@@ -79,6 +79,20 @@ GLIMMER_CUDA_ARCH=sm_86 cargo build --release
 cargo test --release
 ```
 
+### Pairing With Coding Agents ([Castor](https://github.com/usecastor/castor))
+
+Glimmer Forge's 1M unified paged KV pool, 16-token CoW Radix prefix cache, and OpenAI/Anthropic endpoints are built to drive local agentic workflows. Pair it with **[Castor](https://github.com/usecastor/castor)** ([usecastor.dev](https://usecastor.dev)) — an open-source MCP local execution harness (`npx -y mcp-castor`) that delegates repository reading, edits, and test runs to your local 3090 while keeping cloud models focused on planning and review:
+
+```json
+{
+  "max_context": 1048576,
+  "model": "muse-glimmer-1.5-30b",
+  "ports": { "engine": 18020, "status": 18021 }
+}
+```
+
+*(Looking for the earlier `llama.cpp`-based Windows/Linux fork with `--lora-scaled` adapter support? See **[glimmer-turbo-win](https://github.com/ApatheticMioz/glimmer-turbo-win)**.)*
+
 ---
 
 ## Benchmarks
