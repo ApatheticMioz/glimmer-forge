@@ -1,0 +1,50 @@
+THIRD-PARTY NOTICES & ATTRIBUTIONS
+
+`Glimmer Forge` (`glimmer-forge`) is a native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX inference engine
+licensed under the MIT License (see `LICENSE`). No code or files from unlicensed repositories are included.
+
+================================================================================
+1. ADAPTED MIT-LICENSED CODE
+================================================================================
+
+`src/planner.rs` adapts `HybridDraftPlanner`, `DraftEcho`, and the MLP weight table (`DRAFT_ODDS_TABLE`)
+from `oscarsantanaarias/Sneo` (`src/drafttree.h`, `src/draftodds.h`) under the MIT License:
+
+  MIT License
+
+  Copyright (c) 2026 Oscar Santana
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+
+================================================================================
+2. ALGORITHMIC & ARCHITECTURAL REFERENCES (CLEAN-ROOM IMPLEMENTATIONS)
+================================================================================
+
+The remaining CUDA kernels and Rust runtime modules are clean-room implementations informed by
+published papers and permissive open-source projects:
+- `OrtariaCore/Glimmer-3090` (MIT): INT8 Tensor-Core FlashAttention (`fa8_int8`) with golden-ratio dithering.
+- `fjlmcm/glimmer-apex` (MIT): 16-token sub-page Copy-on-Write (CoW) Radix prefix cache & SWA tail snapshots.
+- `lxe/mgx` (MIT) / arXiv:2612.25280: Distribution-exact Zero-Entropy (ZE) exponential-race tree speculation
+  and SuffixDrafterV5 exact suffix-burst verification.
+- HiDraft (arXiv:2612.14420): Hierarchical distant-page KV selection & synthetic-RoPE drafter staging.
+- `ashalliants/ninfer-3090` (Apache-2.0; http://www.apache.org/licenses/LICENSE-2.0): Single-pass WHT-256
+  rotated INT8 prefill (`cuda/glimmer_w8a8.cu`, opt-in via `--w8a8-prefill`; clean-room implementation,
+  no Apache-2.0 source copied).
+- `ggml-org/llama.cpp` (MIT): GGUF v3 format and Meta Muse Glimmer 1.5 ViT-G/14 tensor layout parity.
+- `turboderp/exllamav3` (MIT): FP16-accumulate `mma.m16n8k16` throughput optimization on `sm_86`.

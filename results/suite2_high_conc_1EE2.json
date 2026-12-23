@@ -1,0 +1,56 @@
+{
+  "mode": "high_conc",
+  "idle_telem": {
+    "ded_gpu_mb": 19857.7,
+    "cpu_s": 29.844,
+    "shared_gpu_mb": 80,
+    "priv_mb": 20407.7,
+    "ws_mb": 402.6
+  },
+  "high_concurrency": {
+    "N=16": {
+      "agg_tps": 568.7,
+      "decode_tps": 713.1,
+      "per_user_tps": 35.5,
+      "avg_ttft_ms": 664.3,
+      "total_tokens": 2048,
+      "wall_s": 3.6
+    },
+    "N=32": {
+      "agg_tps": 848.5,
+      "decode_tps": 1201.5,
+      "per_user_tps": 26.5,
+      "avg_ttft_ms": 1340.9,
+      "total_tokens": 4096,
+      "wall_s": 4.83
+    },
+    "N=64": {
+      "agg_tps": 901.3,
+      "decode_tps": 1316.1,
+      "per_user_tps": 14.1,
+      "avg_ttft_ms": 2783.8,
+      "total_tokens": 8192,
+      "wall_s": 9.09
+    }
+  },
+  "final_metrics": {
+    "active_seqs": 0,
+    "cached_tokens_total": 0,
+    "gen_tokens_total": 15890,
+    "prompt_tokens_total": 15904,
+    "requests_total": 224,
+    "spec_avg_tok_per_step": 0.0,
+    "vram_free_mib": 3447,
+    "vram_used_mib": 21127,
+    "waiting_seqs": 0
+  },
+  "final_telem": {
+    "ded_gpu_mb": 19873.7,
+    "cpu_s": 30.359,
+    "shared_gpu_mb": 80,
+    "priv_mb": 20444.9,
+    "ws_mb": 423.6,
+    "eval_wall_s": 24.76,
+    "eval_cpu_cores": 0.0208
+  }
+}

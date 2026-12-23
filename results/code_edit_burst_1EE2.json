@@ -1,0 +1,22 @@
+{
+  "direct_burst_no_think": {
+    "ok_edit": true,
+    "prompt_tokens": 847,
+    "completion_tokens": 774,
+    "ttft_ms": 435.3,
+    "gen_ms": 834.3,
+    "server_decode_tps": 927.7,
+    "wall_s": 1.296,
+    "e2e_tps": 597.3
+  },
+  "xhigh_reasoning_burst": {
+    "ok_edit": true,
+    "prompt_tokens": 951,
+    "completion_tokens": 2241,
+    "ttft_ms": 503.2,
+    "gen_ms": 4575.2,
+    "server_decode_tps": 489.8,
+    "wall_s": 5.08,
+    "e2e_tps": 441.2
+  }
+}

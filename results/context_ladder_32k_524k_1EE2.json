@@ -1,0 +1,100 @@
+{
+  "timestamp": "2026-12-23T23:22:48",
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 64,
+    "min_p": 0.0,
+    "reasoning": true,
+    "reasoning_effort": "xhigh"
+  },
+  "health": {
+    "active_seqs": 0,
+    "engine": "pollux",
+    "max_ctx": 1048576,
+    "max_slots": 8,
+    "model": "muse-glimmer-1.5-30b",
+    "status": "ok",
+    "vram_free_gb": 2.08,
+    "vram_used_gb": 21.92
+  },
+  "idle_telem": {
+    "ded_gpu_mb": 21303.7,
+    "cpu_s": 27.297,
+    "shared_gpu_mb": 80,
+    "priv_mb": 21859.2,
+    "ws_mb": 402.3
+  },
+  "chars_per_tok": 4.0453,
+  "ladder": [
+    {
+      "label": "32K",
+      "prompt_tokens": 31467,
+      "cold_ttft_ms": 17392.0,
+      "cold_prefill_tps": 1809.3,
+      "decode_dflash2_tps": 191.1,
+      "completion_tokens": 256,
+      "recalled_both": true,
+      "marker_leak": false,
+      "warm_cached_tokens": 31440,
+      "warm_ttft_ms": 458.0,
+      "warm_speedup": 38.0,
+      "warm_decode_tps": 221.9,
+      "draft_n": null,
+      "draft_n_accepted": null,
+      "telem": {
+        "ded_gpu_mb": 21307.7,
+        "cpu_s": 27.953,
+        "shared_gpu_mb": 80,
+        "priv_mb": 22672,
+        "ws_mb": 1187.9
+      }
+    },
+    {
+      "label": "131K",
+      "prompt_tokens": 130107,
+      "cold_ttft_ms": 89496.9,
+      "cold_prefill_tps": 1453.8,
+      "decode_dflash2_tps": 124.0,
+      "completion_tokens": 256,
+      "recalled_both": true,
+      "marker_leak": false,
+      "warm_cached_tokens": 130080,
+      "warm_ttft_ms": 645.8,
+      "warm_speedup": 138.6,
+      "warm_decode_tps": 100.6,
+      "draft_n": null,
+      "draft_n_accepted": null,
+      "telem": {
+        "ded_gpu_mb": 21311.7,
+        "cpu_s": 29.391,
+        "shared_gpu_mb": 80,
+        "priv_mb": 24314.3,
+        "ws_mb": 2810.7
+      }
+    },
+    {
+      "label": "524K",
+      "prompt_tokens": 516405,
+      "cold_ttft_ms": 629129.7,
+      "cold_prefill_tps": 820.8,
+      "decode_dflash2_tps": 75.2,
+      "completion_tokens": 256,
+      "recalled_both": true,
+      "marker_leak": false,
+      "warm_cached_tokens": 516384,
+      "warm_ttft_ms": 1100.1,
+      "warm_speedup": 571.9,
+      "warm_decode_tps": 73.8,
+      "draft_n": null,
+      "draft_n_accepted": null,
+      "telem": {
+        "ded_gpu_mb": 21311.7,
+        "cpu_s": 35.109,
+        "shared_gpu_mb": 80,
+        "priv_mb": 29992,
+        "ws_mb": 5678.3
+      }
+    }
+  ]
+}

@@ -1,0 +1,343 @@
+{
+  "timestamp": "2026-12-24T01:11:16",
+  "profile": "1M-unified-np8-draft8-real-agentic-matrix",
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 64,
+    "min_p": 0.0,
+    "reasoning": true
+  },
+  "health": {
+    "active_seqs": 0,
+    "engine": "glimmer-forge",
+    "max_ctx": 1048576,
+    "max_slots": 8,
+    "model": "muse-glimmer-1.5-30b",
+    "status": "ok",
+    "vram_free_gb": 2.1,
+    "vram_used_gb": 21.9
+  },
+  "telemetry_idle": {
+    "ded_gpu_mb": 21303.7,
+    "cpu_s": 17.922,
+    "shared_gpu_mb": 80,
+    "priv_mb": 21859.1,
+    "ws_mb": 402.7
+  },
+  "experiments": {
+    "concurrent_5x200k": {
+      "total_active_prompt_tokens": 947309,
+      "total_completion_tokens": 1920,
+      "wall_s": 751.03,
+      "agg_decode_tps": 171.8,
+      "recalled_all": 5,
+      "marker_leaks": 0,
+      "telemetry": {
+        "ded_gpu_mb": 21311.7,
+        "cpu_s": 27.75,
+        "shared_gpu_mb": 80,
+        "priv_mb": 25089.6,
+        "ws_mb": 1660.4
+      },
+      "workers": [
+        {
+          "worker": "REPO_ALPHA",
+          "prompt_tokens": 187903,
+          "cached_tokens": 0,
+          "completion_tokens": 384,
+          "ttft_ms": 291034.9,
+          "gen_ms": 13032.1,
+          "decode_tps": 29.5,
+          "wall_s": 304.08,
+          "recalled_both": true,
+          "marker_leak": false,
+          "finish": "length"
+        },
+        {
+          "worker": "REPO_BETA",
+          "prompt_tokens": 190342,
+          "cached_tokens": 2784,
+          "completion_tokens": 384,
+          "ttft_ms": 591469.0,
+          "gen_ms": 13042.1,
+          "decode_tps": 29.4,
+          "wall_s": 604.87,
+          "recalled_both": true,
+          "marker_leak": false,
+          "finish": "length"
+        },
+        {
+          "worker": "REPO_GAMMA",
+          "prompt_tokens": 189379,
+          "cached_tokens": 2784,
+          "completion_tokens": 384,
+          "ttft_ms": 440442.5,
+          "gen_ms": 13708.0,
+          "decode_tps": 28.0,
+          "wall_s": 454.71,
+          "recalled_both": true,
+          "marker_leak": false,
+          "finish": "length"
+        },
+        {
+          "worker": "REPO_DELTA",
+          "prompt_tokens": 184738,
+          "cached_tokens": 2784,
+          "completion_tokens": 384,
+          "ttft_ms": 142335.9,
+          "gen_ms": 12709.4,
+          "decode_tps": 30.2,
+          "wall_s": 155.23,
+          "recalled_both": true,
+          "marker_leak": false,
+          "finish": "length"
+        },
+        {
+          "worker": "REPO_EPS",
+          "prompt_tokens": 194947,
+          "cached_tokens": 2784,
+          "completion_tokens": 384,
+          "ttft_ms": 746908.8,
+          "gen_ms": 3382.9,
+          "decode_tps": 113.5,
+          "wall_s": 751.01,
+          "recalled_both": true,
+          "marker_leak": false,
+          "finish": "length"
+        }
+      ]
+    },
+    "concurrent_5x200k_warm_simultaneous": {
+      "total_active_prompt_tokens": 949446,
+      "total_cached_tokens": 189360,
+      "total_completion_tokens": 960,
+      "wall_s": 598.37,
+      "simultaneous_wall_tps": 1.6,
+      "simultaneous_decode_tps": 160.0,
+      "marker_leaks": 0,
+      "telemetry": {
+        "ded_gpu_mb": 21311.7,
+        "cpu_s": 34.359,
+        "shared_gpu_mb": 80,
+        "priv_mb": 24437.3,
+        "ws_mb": 2951.2
+      },
+      "workers": [
+        {
+          "worker": "REPO_ALPHA",
+          "prompt_tokens": 188329,
+          "cached_tokens": 0,
+          "completion_tokens": 192,
+          "ttft_ms": 445614.7,
+          "gen_ms": 6631.8,
+          "decode_tps": 29.0,
+          "wall_s": 452.31,
+          "marker_leak": false
+        },
+        {
+          "worker": "REPO_BETA",
+          "prompt_tokens": 190769,
+          "cached_tokens": 0,
+          "completion_tokens": 192,
+          "ttft_ms": 595334.4,
+          "gen_ms": 2236.8,
+          "decode_tps": 85.8,
+          "wall_s": 598.36,
+          "marker_leak": false
+        },
+        {
+          "worker": "REPO_GAMMA",
+          "prompt_tokens": 189807,
+          "cached_tokens": 189360,
+          "completion_tokens": 192,
+          "ttft_ms": 909.5,
+          "gen_ms": 6909.2,
+          "decode_tps": 27.8,
+          "wall_s": 7.88,
+          "marker_leak": false
+        },
+        {
+          "worker": "REPO_DELTA",
+          "prompt_tokens": 185166,
+          "cached_tokens": 0,
+          "completion_tokens": 192,
+          "ttft_ms": 301375.6,
+          "gen_ms": 7572.8,
+          "decode_tps": 25.4,
+          "wall_s": 309.0,
+          "marker_leak": false
+        },
+        {
+          "worker": "REPO_EPS",
+          "prompt_tokens": 195375,
+          "cached_tokens": 0,
+          "completion_tokens": 192,
+          "ttft_ms": 155987.3,
+          "gen_ms": 6656.4,
+          "decode_tps": 28.8,
+          "wall_s": 162.7,
+          "marker_leak": false
+        }
+      ]
+    },
+    "asymmetric_8_workers_900k": {
+      "total_active_prompt_tokens": 887327,
+      "total_completion_tokens": 1312,
+      "wall_s": 697.01,
+      "recalled_all": 6,
+      "marker_leaks": 0,
+      "telemetry": {
+        "ded_gpu_mb": 21329.7,
+        "cpu_s": 43.656,
+        "shared_gpu_mb": 80,
+        "priv_mb": 25114,
+        "ws_mb": 1566.5
+      },
+      "workers": [
+        {
+          "worker": "ASYM_300K",
+          "prompt_tokens": 294223,
+          "completion_tokens": 192,
+          "ttft_ms": 694805.8,
+          "gen_ms": 1589.0,
+          "decode_tps": 120.8,
+          "tpot_ms": 8.3,
+          "wall_s": 697.0,
+          "recalled_both": true,
+          "marker_leak": false
+        },
+        {
+          "worker": "ASYM_200K",
+          "prompt_tokens": 199421,
+          "completion_tokens": 185,
+          "ttft_ms": 423323.3,
+          "gen_ms": 4322.8,
+          "decode_tps": 42.8,
+          "tpot_ms": 23.4,
+          "wall_s": 427.66,
+          "recalled_both": true,
+          "marker_leak": false
+        },
+        {
+          "worker": "ASYM_150K",
+          "prompt_tokens": 149232,
+          "completion_tokens": 192,
+          "ttft_ms": 261434.4,
+          "gen_ms": 5012.9,
+          "decode_tps": 38.3,
+          "tpot_ms": 26.1,
+          "wall_s": 266.73,
+          "recalled_both": true,
+          "marker_leak": false
+        },
+        {
+          "worker": "ASYM_100K",
+          "prompt_tokens": 98647,
+          "completion_tokens": 192,
+          "ttft_ms": 150838.0,
+          "gen_ms": 5338.5,
+          "decode_tps": 36.0,
+          "tpot_ms": 27.8,
+          "wall_s": 156.66,
+          "recalled_both": true,
+          "marker_leak": false
+        },
+        {
+          "worker": "ASYM_80K",
+          "prompt_tokens": 77374,
+          "completion_tokens": 87,
+          "ttft_ms": 86873.0,
+          "gen_ms": 1418.4,
+          "decode_tps": 61.3,
+          "tpot_ms": 16.3,
+          "wall_s": 88.71,
+          "recalled_both": false,
+          "marker_leak": false
+        },
+        {
+          "worker": "ASYM_50K",
+          "prompt_tokens": 47829,
+          "completion_tokens": 192,
+          "ttft_ms": 38739.2,
+          "gen_ms": 5948.9,
+          "decode_tps": 32.3,
+          "tpot_ms": 31.0,
+          "wall_s": 44.9,
+          "recalled_both": true,
+          "marker_leak": false
+        },
+        {
+          "worker": "ASYM_16K",
+          "prompt_tokens": 16500,
+          "completion_tokens": 102,
+          "ttft_ms": 11629.5,
+          "gen_ms": 2314.8,
+          "decode_tps": 44.1,
+          "tpot_ms": 22.7,
+          "wall_s": 14.2,
+          "recalled_both": false,
+          "marker_leak": false
+        },
+        {
+          "worker": "ASYM_4K",
+          "prompt_tokens": 4101,
+          "completion_tokens": 170,
+          "ttft_ms": 2831.6,
+          "gen_ms": 3125.9,
+          "decode_tps": 54.4,
+          "tpot_ms": 18.4,
+          "wall_s": 6.55,
+          "recalled_both": true,
+          "marker_leak": false
+        }
+      ]
+    },
+    "single_stream_1m": {
+      "prompt_tokens": 1004493,
+      "completion_tokens": 256,
+      "cold_ttft_ms": 1852976.5,
+      "cold_prefill_tps": 542.1,
+      "decode_1m_dflash2_tps": 50.3,
+      "recalled_both_cold": true,
+      "marker_leak_cold": false,
+      "warm_prompt_tokens": 1004769,
+      "warm_cached_tokens": 1004464,
+      "warm_ttft_ms": 1726.9,
+      "warm_speedup": 1073.0,
+      "warm_decode_tps": 43.2,
+      "warm_ans": "We need to output only the two tokens separated by a comma.\n\nPrevious assistant? The user now says: Repeat ONLY the two tokens separated by ",
+      "telemetry_at_1m": {
+        "ded_gpu_mb": 21329.7,
+        "cpu_s": 59.578,
+        "shared_gpu_mb": 80,
+        "priv_mb": 32568.7,
+        "ws_mb": 5752.8
+      }
+    }
+  },
+  "calibration": {
+    "chars_per_tok": 4.0453,
+    "castor_sys_tools_tokens": 2799
+  },
+  "metrics_final": {
+    "active_seqs": 0,
+    "cached_tokens_total": 1224448,
+    "gen_tokens_total": 4598,
+    "prompt_tokens_total": 4808041,
+    "requests_total": 22,
+    "spec_avg_tok_per_step": 5.17,
+    "vram_free_mib": 2121,
+    "vram_used_mib": 22453,
+    "waiting_seqs": 0
+  },
+  "telemetry_final": {
+    "ded_gpu_mb": 21329.7,
+    "cpu_s": 59.766,
+    "shared_gpu_mb": 80,
+    "priv_mb": 22280,
+    "ws_mb": 786.1,
+    "eval_wall_s": 3929.4,
+    "eval_cpu_cores": 0.0106
+  }
+}

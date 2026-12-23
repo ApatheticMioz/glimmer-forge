@@ -1,0 +1,78 @@
+{
+  "engine": "Glimmer Forge (glimmer-forge)",
+  "version": "0.1.0",
+  "repository": "https://github.com/ApatheticMioz/glimmer-forge",
+  "hardware": "NVIDIA GeForce RTX 3090 24 GB (sm_86, 262.5 W), Windows 11, CUDA 13.1, MSVC 19.44",
+  "locked_binary": {
+    "filename": "glimmer-forge.exe",
+    "sha256": "8F7830265468E0B5ECD138AE7164F075F7AF118475B785ADAD33B34E6E611E4C",
+    "size_bytes": 7220224,
+    "compiler_warnings": 0,
+    "portable_cpu": "0 unguarded AVX-512 instructions (26 CPUID-guarded vpclmulqdq in crc32fast)",
+    "cuda_spill_audit": "96/96 unique entry functions at 0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads"
+  },
+  "build_lineage_note": "CUDA kernels (cuda/*.cu), sampling math, and planner tables were mathematically identical across v0.1.0 RC1 (1EE2ED85) -> RC2 (0844328F) -> RC3 (191B0409) -> RC4 (9906E753) -> Final (8F783026). Changes between snapshots were binary naming, cross-platform build/IO, four [[maybe_unused]] warning cleanups, and Radix multi-turn caching fixes (is_turn_ckpt & find_best_match).",
+  "evidence_files": [
+    {
+      "file": "suite1_core_9906.json",
+      "binary_sha256_short": "9906E753",
+      "sampling": "T=1.0, top_p=0.95, top_k=64, xhigh=512",
+      "summary": "OpenAI SSE, Anthropic Stream+Tools, Tool Probe, Vision 1M + 4MB PNG, N=1..8 spec concurrency, Swarm N=8 16K, 80 MB Shared GPU"
+    },
+    {
+      "file": "verify_5x200k_warm_191B.json",
+      "binary_sha256_short": "191B0409",
+      "sampling": "T=1.0, top_p=0.95, top_k=64, xhigh=512",
+      "summary": "5x~192K real Castor agents: Cold 947,296 tok (166.7 tok/s agg, 5/5 recall, 714.8s) + Simultaneous Warm 949,433 tok (5/5 cached = 947,184 tok / 99.76%, 10.20s wall, 138.2 tok/s simul decode, 80 MB Shared GPU)"
+    },
+    {
+      "file": "context_ladder_875k_0844.json",
+      "binary_sha256_short": "0844328F",
+      "sampling": "T=1.0, top_p=0.95, top_k=64, xhigh=512",
+      "summary": "875K (860,130 tok): 599.6 tok/s prefill, 59.9 tok/s DFlash-2 decode, recalled_both=true, warm 1,504.3 ms (953.6x, 860,112 cached), 80 MB Shared GPU, 0.0078 CPU cores"
+    },
+    {
+      "file": "suite3_1m_and_asym8_0844.json",
+      "binary_sha256_short": "0844328F",
+      "sampling": "T=1.0, top_p=0.95, top_k=64, xhigh=512",
+      "summary": "True 1M (1,004,493 tok): 542.1 tok/s prefill, 50.3 tok/s DFlash-2 decode, recalled_both_cold=true, warm 1,726.9 ms (1,073.0x, 1,004,464 cached; warm needle recall not asserted); Asym-8 SRPF 887K (ASYM_4K 6.55s, ASYM_300K 120.8 tok/s, 6/8 text recall as 2 workers emitted tool calls); 80 MB Shared GPU, 0.0106 CPU cores. Note: old 1/5 warm 5x200K inside this file is superseded by verify_5x200k_warm_191B.json (5/5 cached)."
+    },
+    {
+      "file": "quality_full_xhigh_562_1EE2.json",
+      "binary_sha256_short": "1EE2ED85",
+      "profile": "512K v0.1.0 RC1",
+      "sampling": "T=1.0, top_p=0.95, top_k=64, xhigh=512",
+      "summary": "562-case quality gate (2.42M gen tok, 0 leaks, 0 errors, 80 MB Shared GPU): HumanEval 161/164 (98.17%, 2 trunc), GSM8K 198/200 (99.00%, 0 trunc), GPQA-100 93/100 (93.00%) / GPQA-198 178/198 (89.90%, 17 trunc)"
+    },
+    {
+      "file": "context_ladder_32k_524k_1EE2.json",
+      "binary_sha256_short": "1EE2ED85",
+      "sampling": "T=1.0, top_p=0.95, top_k=64, xhigh=512",
+      "summary": "32K (1,809.3 pref / 191.1 dec / 458ms warm), 131K (1,453.8 / 124.0 / 646ms), 524K (820.8 / 75.2 / 1,100ms), all recalled_both=true, 80 MB Shared GPU"
+    },
+    {
+      "file": "sneo_8tasks_1EE2.json",
+      "binary_sha256_short": "1EE2ED85",
+      "sampling": "T=1.0, top_p=0.95, top_k=64, 700 max_tokens",
+      "summary": "Strict separation: no-think 8-task mean 221.5 tok/s (edits 366-505, JSON 330-350) vs xhigh 8-task mean 176.7 tok/s"
+    },
+    {
+      "file": "code_edit_burst_1EE2.json",
+      "binary_sha256_short": "1EE2ED85",
+      "sampling": "T=1.0, top_p=0.95, top_k=64",
+      "summary": "Live HTTP M=64 code-edit burst: no-think 927.7 tok/s server (597.3 e2e, ok_edit=true) vs xhigh 489.8 tok/s server (441.2 e2e, ok_edit=true)"
+    },
+    {
+      "file": "suite2_high_conc_1EE2.json",
+      "binary_sha256_short": "1EE2ED85",
+      "sampling": "T=1.0, top_p=0.95, top_k=64, xhigh=512",
+      "summary": "High concurrency plain continuous batch: N=16 713.1, N=32 1,201.5, N=64 1,316.1 tok/s decode, 80 MB Shared GPU, 0.0208 CPU cores"
+    },
+    {
+      "file": "suite2_dynamic_df_recycle_1EE2.json",
+      "binary_sha256_short": "1EE2ED85",
+      "sampling": "T=1.0, top_p=0.95, top_k=64, xhigh=512",
+      "summary": "Dynamic DFlash-2 slot recycling: N=12 on df=8, promoted_verified=true, late slots 8-11 avg 64.2 tok/s (256.6 agg), 80 MB Shared GPU"
+    }
+  ]
+}

@@ -1,0 +1,157 @@
+{
+  "timestamp": "2026-12-24T03:05:43",
+  "profile": "1M-unified-np8-draft8-visionswap-final",
+  "gates": {
+    "openai_sse": {
+      "ok": true,
+      "has_reasoning": true,
+      "marker_leak": false,
+      "content": "391",
+      "wall_ms": 623.4
+    },
+    "anthropic_stream_and_tools": {
+      "stream_ok": true,
+      "tool_use_ok": true,
+      "roundtrip_ok": true,
+      "marker_leak": false,
+      "t2_text": "The current stock price of **NVDA** is **$142.50 USD**.",
+      "stream_ms": 1071.2
+    },
+    "tool_probe": {
+      "rc": 0,
+      "ok": true,
+      "marker_leak": false,
+      "stage1_wall_s": 0.244,
+      "stage2_wall_s": 0.372,
+      "stage2_content": "The weather in Paris right now is **sunny**, with a temperature of **17\u00b0C**."
+    },
+    "vision_1m_and_large_body": {
+      "probe_ok": true,
+      "probe_wall_s": 1.474,
+      "large_png_mb": 3.0,
+      "large_b64_mb": 4.0,
+      "large_ok": true,
+      "large_ms": 1812.2,
+      "warm_cached_tokens": 1056,
+      "warm_ttft_ms": 37.9,
+      "vram_delta_mib": 8
+    },
+    "spec_concurrency_1m": {
+      "N=1": {
+        "agg_tps": 90.2,
+        "decode_tps": 95.1,
+        "per_user_tps": 90.2,
+        "avg_ttft_ms": 72.1,
+        "total_tokens": 128,
+        "wall_s": 1.42
+      },
+      "N=2": {
+        "agg_tps": 201.9,
+        "decode_tps": 220.1,
+        "per_user_tps": 101.0,
+        "avg_ttft_ms": 102.5,
+        "total_tokens": 256,
+        "wall_s": 1.27
+      },
+      "N=4": {
+        "agg_tps": 272.8,
+        "decode_tps": 323.2,
+        "per_user_tps": 68.2,
+        "avg_ttft_ms": 134.9,
+        "total_tokens": 512,
+        "wall_s": 1.88
+      },
+      "N=8": {
+        "agg_tps": 458.0,
+        "decode_tps": 589.9,
+        "per_user_tps": 57.2,
+        "avg_ttft_ms": 288.9,
+        "total_tokens": 1024,
+        "wall_s": 2.24
+      }
+    },
+    "swarm_n8_16k": {
+      "wall_s": 9.78,
+      "cached_workers": 7,
+      "workers": [
+        {
+          "prompt_tokens": 16209,
+          "cached_tokens": 0,
+          "ttft_ms": 8426.1
+        },
+        {
+          "prompt_tokens": 16209,
+          "cached_tokens": 16176,
+          "ttft_ms": 8588.6
+        },
+        {
+          "prompt_tokens": 16209,
+          "cached_tokens": 16176,
+          "ttft_ms": 8117.3
+        },
+        {
+          "prompt_tokens": 16209,
+          "cached_tokens": 16176,
+          "ttft_ms": 8588.4
+        },
+        {
+          "prompt_tokens": 16209,
+          "cached_tokens": 16176,
+          "ttft_ms": 8588.5
+        },
+        {
+          "prompt_tokens": 16209,
+          "cached_tokens": 16176,
+          "ttft_ms": 8588.1
+        },
+        {
+          "prompt_tokens": 16209,
+          "cached_tokens": 16176,
+          "ttft_ms": 8588.3
+        },
+        {
+          "prompt_tokens": 16209,
+          "cached_tokens": 16176,
+          "ttft_ms": 8117.5
+        }
+      ]
+    }
+  },
+  "health": {
+    "active_seqs": 0,
+    "engine": "glimmer-forge",
+    "max_ctx": 1048576,
+    "max_slots": 8,
+    "model": "muse-glimmer-1.5-30b",
+    "status": "ok",
+    "vram_free_gb": 2.13,
+    "vram_used_gb": 21.87
+  },
+  "telemetry_idle": {
+    "ded_gpu_mb": 21303.7,
+    "cpu_s": 18.406,
+    "shared_gpu_mb": 80,
+    "priv_mb": 21861.5,
+    "ws_mb": 403.2
+  },
+  "metrics_final": {
+    "active_seqs": 0,
+    "cached_tokens_total": 114288,
+    "gen_tokens_total": 3506,
+    "prompt_tokens_total": 135621,
+    "requests_total": 46,
+    "spec_avg_tok_per_step": 2.54,
+    "vram_free_mib": 2100,
+    "vram_used_mib": 22475,
+    "waiting_seqs": 0
+  },
+  "telemetry_final": {
+    "ded_gpu_mb": 21371.7,
+    "cpu_s": 20.781,
+    "shared_gpu_mb": 80,
+    "priv_mb": 23649.4,
+    "ws_mb": 2165,
+    "eval_wall_s": 28.9,
+    "eval_cpu_cores": 0.0822
+  }
+}
