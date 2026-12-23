@@ -773,13 +773,10 @@ impl<T> RingBuffer<T> {
                 None
             };
 
-            let aliases = vec![
-                alias.clone(),
-                "muse-glimmer-1.5-30b".to_string(),
-                "muse-glimmer-1.5-30b-int4".to_string(),
-                "qwen4-35b-a3b".to_string(),
-                "Qwen-4-35B-A3B".to_string(),
-            ];
+            // Advertise ONLY the single `--alias` on `GET /v1/models` (matches llama-server & enables
+            // zero-config auto-binding in Castor and other OpenAI clients; `/v1/chat/completions` &
+            // `/v1/messages` continue accepting any requested `model` string such as `qwen4-35b-a3b`).
+            let aliases = vec![alias.clone()];
             let sched = scheduler::spawn_scheduler(
                 eng,
                 drafter,

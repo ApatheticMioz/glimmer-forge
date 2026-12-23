@@ -1,7 +1,9 @@
 //! Production Zero-Stall OpenAI (`/v1/chat/completions`, `/v1/models`)
-//! + Anthropic (`/v1/messages`) HTTP/SSE + `/health` + `/metrics` Server (Axum)!
+//! + Anthropic (`/v1/messages`) HTTP/SSE + `/health` (`/v1/health`) + `/metrics` Server (Axum)!
 
-use crate::chat::{parse_assistant_output, render_muse_chat_chunks, ChatMessage};
+use crate::chat::{
+    parse_assistant_output_ex, render_muse_chat_chunks, ChatMessage, MuseStreamParser, StreamDelta,
+};
 use crate::cuda::vram_info;
 use crate::scheduler::{EngineSchedulerHandle, GenRequest, StreamEvent};
 use crate::spec::SampleParams;
@@ -82,14 +84,21 @@ pub struct AnthropicReq {
     pub tools: Option<Vec<Value>>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub thinking: Option<Value>,
 }
 
-fn default_anth_max() -> usize { 4096 }
+fn default_anth_max() -> usize {
+    4096
+}
 
 fn parse_stops(v: &Option<Value>) -> Vec<String> {
     match v {
         Some(Value::String(s)) => vec![s.clone()],
-        Some(Value::Array(arr)) => arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -111,7 +120,7 @@ async fn health_handler(State(st): State<Arc<AppState>>) -> Json<Value> {
 }
 
 async fn models_handler(State(st): State<Arc<AppState>>) -> Json<Value> {
-    let mut data = Vec::new();
+    let mut data = Vec::with_capacity(st.aliases.len());
     for id in &st.aliases {
         data.push(json!({
             "id": id,
@@ -214,10 +223,12 @@ async fn chat_completions_handler(
 
     // If strict JSON mode requested, skip thinking prefix so JSON starts cleanly at `{`!
     let start_thinking = eff_thinking && !json_mode;
+    let tools_owned = req.tools;
+    let has_tools = tools_owned.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
 
     let prompt_parts = render_muse_chat_chunks(
         &req.messages,
-        req.tools.as_deref(),
+        tools_owned.as_deref(),
         start_thinking,
         strength,
     );
@@ -246,88 +257,94 @@ async fn chat_completions_handler(
             cid, model_id
         );
         tokio::spawn(async move {
-            let mut in_thinking = start_thinking;
             let mut raw_buf = String::new();
-            let mut switch_pending = String::new();
-            let send_delta = |key: &str, val: &str| {
+            let mut parser = MuseStreamParser::new(start_thinking, has_tools);
+            let send_delta = |key: &str, val: &str| -> bool {
                 if let Ok(esc) = serde_json::to_string(val) {
                     let mut s = String::with_capacity(sse_prefix.len() + key.len() + esc.len() + 32);
                     s.push_str(&sse_prefix);
-                    s.push('"'); s.push_str(key); s.push_str("\":"); s.push_str(&esc);
+                    s.push('"');
+                    s.push_str(key);
+                    s.push_str("\":");
+                    s.push_str(&esc);
                     s.push_str("},\"finish_reason\":null}]}");
-                    let _ = sse_tx.send(Ok(Event::default().data(s)));
+                    return sse_tx.send(Ok(Event::default().data(s))).is_ok();
                 }
+                true
             };
 
-            while let Some(ev) = rx.recv().await {
+            loop {
+                let ev = tokio::select! {
+                    biased;
+                    _ = sse_tx.closed() => break,
+                    maybe_ev = rx.recv() => match maybe_ev {
+                        Some(ev) => ev,
+                        None => break,
+                    }
+                };
                 match ev {
                     StreamEvent::Token { text, .. } => {
                         raw_buf.push_str(&text);
-                        if in_thinking {
-                            switch_pending.push_str(&text);
-                            if let Some(pos) = switch_pending.find("<|start|>assistant to=") {
-                                let rest = &switch_pending[pos + "<|start|>assistant to=".len()..];
-                                if let Some(msg_end) = rest.find("<|message|>") {
-                                    let is_user_target = rest[..msg_end].trim() == "user";
-                                    let before = switch_pending[..pos]
-                                        .replace("<|eom|>", "")
-                                        .replace("<|eot|>", "")
-                                        .to_string();
-                                    let after = rest[msg_end + "<|message|>".len()..].to_string();
-                                    in_thinking = false;
-                                    switch_pending.clear();
-                                    if !before.is_empty() {
-                                        send_delta("reasoning_content", &before);
-                                    }
-                                    if is_user_target && !after.is_empty() && !after.contains("<|eot|>") && !after.contains("<|eom|>") {
-                                        send_delta("content", &after);
-                                    }
-                                }
-                            } else if !switch_pending.contains("<|eot|>")
-                                && !switch_pending.contains("<|eom|>")
-                                && !switch_pending.contains("<|start|>")
-                            {
-                                let flush = std::mem::take(&mut switch_pending);
-                                send_delta("reasoning_content", &flush);
+                        for d in parser.push(&text) {
+                            let ok = match d {
+                                StreamDelta::Reasoning(s) => send_delta("reasoning_content", &s),
+                                StreamDelta::Content(s) => send_delta("content", &s),
+                            };
+                            if !ok {
+                                return;
                             }
-                        } else if !text.contains("<|eot|>")
-                            && !text.contains("<|eom|>")
-                            && !text.contains("<|end_of_text|>")
-                            && !text.contains("<|start|>")
-                            && !raw_buf.contains("<atem:function_calls>")
-                        {
-                            send_delta("content", &text);
                         }
                     }
-                    StreamEvent::Done { prompt_tokens, cached_tokens, completion_tokens, ttft_ms, gen_ms, finish_reason } => {
-                        // Flush any held non-control reasoning suffix before closing stream
-                        if in_thinking && !switch_pending.is_empty() {
-                            let rem = switch_pending
-                                .replace("<|eom|>", "")
-                                .replace("<|eot|>", "")
-                                .replace("<|end_of_text|>", "");
-                            if !rem.is_empty() && !rem.contains("<|start|>") {
-                                send_delta("reasoning_content", &rem);
+                    StreamEvent::Done {
+                        prompt_tokens,
+                        cached_tokens,
+                        completion_tokens,
+                        ttft_ms,
+                        gen_ms,
+                        finish_reason,
+                    } => {
+                        for d in parser.finish() {
+                            let ok = match d {
+                                StreamDelta::Reasoning(s) => send_delta("reasoning_content", &s),
+                                StreamDelta::Content(s) => send_delta("content", &s),
+                            };
+                            if !ok {
+                                return;
                             }
                         }
-                        let parsed = parse_assistant_output(&raw_buf, start_thinking);
+                        let parsed = parse_assistant_output_ex(
+                            &raw_buf,
+                            start_thinking,
+                            tools_owned.as_deref(),
+                            req_id,
+                        );
                         let mut fin = finish_reason;
                         if !parsed.tool_calls.is_empty() {
                             fin = "tool_calls".to_string();
-                            let tcs: Vec<Value> = parsed.tool_calls.iter().enumerate().map(|(i, tc)| {
-                                json!({
-                                    "index": i,
-                                    "id": tc.id,
-                                    "type": "function",
-                                    "function": { "name": tc.name, "arguments": tc.arguments }
-                                })
-                            }).collect();
-                            let tc_chunk = json!({
-                                "id": cid, "object": "chat.completion.chunk", "model": model_id,
-                                "choices": [{"index": 0, "delta": {"tool_calls": tcs}, "finish_reason": null}]
-                            });
-                            let _ = sse_tx.send(Ok(Event::default().data(tc_chunk.to_string())));
+                            for (i, tc) in parsed.tool_calls.iter().enumerate() {
+                                let tc_chunk = json!({
+                                    "id": cid,
+                                    "object": "chat.completion.chunk",
+                                    "model": model_id,
+                                    "choices": [{
+                                        "index": 0,
+                                        "delta": {
+                                            "tool_calls": [{
+                                                "index": i,
+                                                "id": tc.id,
+                                                "type": "function",
+                                                "function": { "name": tc.name, "arguments": tc.arguments }
+                                            }]
+                                        },
+                                        "finish_reason": null
+                                    }]
+                                });
+                                if sse_tx.send(Ok(Event::default().data(tc_chunk.to_string()))).is_err() {
+                                    return;
+                                }
+                            }
                         }
+                        let reasoning_toks = parser.reasoning_tokens.min(completion_tokens);
                         let final_chunk = json!({
                             "id": cid, "object": "chat.completion.chunk", "model": model_id,
                             "choices": [{"index": 0, "delta": {}, "finish_reason": fin}],
@@ -335,7 +352,8 @@ async fn chat_completions_handler(
                                 "prompt_tokens": prompt_tokens,
                                 "completion_tokens": completion_tokens,
                                 "total_tokens": prompt_tokens + completion_tokens,
-                                "prompt_tokens_details": { "cached_tokens": cached_tokens }
+                                "prompt_tokens_details": { "cached_tokens": cached_tokens },
+                                "completion_tokens_details": { "reasoning_tokens": reasoning_toks }
                             },
                             "timings": {
                                 "prompt_n": prompt_tokens.saturating_sub(cached_tokens),
@@ -362,7 +380,9 @@ async fn chat_completions_handler(
             }
         });
         let stream = tokio_stream::wrappers::UnboundedReceiverStream::new(sse_rx);
-        Sse::new(stream).keep_alive(KeepAlive::default()).into_response()
+        Sse::new(stream)
+            .keep_alive(KeepAlive::default())
+            .into_response()
     } else {
         let mut raw = String::new();
         let mut prompt_tokens = 0;
@@ -375,7 +395,14 @@ async fn chat_completions_handler(
         while let Some(ev) = rx.recv().await {
             match ev {
                 StreamEvent::Token { text, .. } => raw.push_str(&text),
-                StreamEvent::Done { prompt_tokens: pt, cached_tokens: ct, completion_tokens: gt, ttft_ms: tm, gen_ms: gm, finish_reason: fr } => {
+                StreamEvent::Done {
+                    prompt_tokens: pt,
+                    cached_tokens: ct,
+                    completion_tokens: gt,
+                    ttft_ms: tm,
+                    gen_ms: gm,
+                    finish_reason: fr,
+                } => {
                     prompt_tokens = pt;
                     cached_tokens = ct;
                     completion_tokens = gt;
@@ -386,12 +413,16 @@ async fn chat_completions_handler(
                 }
                 StreamEvent::Error(e) => {
                     tracing::error!("HTTP request error: {}", e);
-                    return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": {"message": e}}))).into_response();
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({"error": {"message": e}})),
+                    )
+                        .into_response();
                 }
             }
         }
 
-        let parsed = parse_assistant_output(&raw, start_thinking);
+        let parsed = parse_assistant_output_ex(&raw, start_thinking, tools_owned.as_deref(), req_id);
         let mut msg = json!({
             "role": "assistant",
             "content": if parsed.content.is_empty() && !parsed.tool_calls.is_empty() { Value::Null } else { Value::String(parsed.content) },
@@ -473,18 +504,41 @@ async fn anthropic_messages_handler(
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(42),
     };
-    let model_id = if req.model.is_empty() { st.sched.metrics.model_name.clone() } else { req.model.clone() };
+    let model_id = if req.model.is_empty() {
+        st.sched.metrics.model_name.clone()
+    } else {
+        req.model.clone()
+    };
     let stream_mode = req.stream.unwrap_or(false);
-    let anth_strength = match req.reasoning_effort.as_deref() {
-        Some("none") | Some("off") | Some("minimal") | Some("disabled") | Some("0") => 0,
-        Some("low") => 8,
-        Some("medium") => 32,
-        Some("high") => 256,
-        Some("xhigh") | None => 512,
-        _ => 512,
+    let thinking_disabled = req
+        .thinking
+        .as_ref()
+        .and_then(|v| v.get("type"))
+        .and_then(|v| v.as_str())
+        .map(|t| t == "disabled")
+        .unwrap_or(false);
+    let anth_strength = if thinking_disabled {
+        0
+    } else {
+        match req.reasoning_effort.as_deref() {
+            Some("none") | Some("off") | Some("minimal") | Some("disabled") | Some("0") => 0,
+            Some("low") => 8,
+            Some("medium") => 32,
+            Some("high") => 256,
+            Some("xhigh") | None => 512,
+            _ => 512,
+        }
     };
     let anth_thinking = anth_strength > 0;
-    let prompt_parts = render_muse_chat_chunks(&msgs, req.tools.as_deref(), anth_thinking, anth_strength);
+    let tools_owned = req.tools;
+    let has_tools = tools_owned.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
+
+    let prompt_parts = render_muse_chat_chunks(
+        &msgs,
+        tools_owned.as_deref(),
+        anth_thinking,
+        anth_strength,
+    );
     let (tx, mut rx) = mpsc::unbounded_channel();
     let req_id = st.sched.submit(GenRequest {
         id: 0,
@@ -509,84 +563,124 @@ async fn anthropic_messages_handler(
                     "usage": {"input_tokens": 0, "output_tokens": 0}
                 }
             });
-            let _ = sse_tx.send(Ok(Event::default().event("message_start").data(start_ev.to_string())));
+            if sse_tx
+                .send(Ok(Event::default().event("message_start").data(start_ev.to_string())))
+                .is_err()
+            {
+                return;
+            }
 
             let mut raw = String::new();
-            let mut in_thinking = anth_thinking;
-            let mut switch_pending = String::new();
+            let mut parser = MuseStreamParser::new(anth_thinking, has_tools);
             let mut block_idx: usize = 0;
-            let mut thinking_open = false;
-            let mut text_open = false;
+            let mut open_block: Option<&'static str> = None; // Some("thinking") | Some("text")
 
-            while let Some(ev) = rx.recv().await {
+            let emit_deltas = |deltas: Vec<StreamDelta>,
+                               open_block: &mut Option<&'static str>,
+                               block_idx: &mut usize|
+             -> bool {
+                for d in deltas {
+                    match d {
+                        StreamDelta::Reasoning(s) => {
+                            if *open_block != Some("thinking") {
+                                if open_block.is_some() {
+                                    let bstop = json!({"type":"content_block_stop","index":*block_idx});
+                                    if sse_tx
+                                        .send(Ok(Event::default().event("content_block_stop").data(bstop.to_string())))
+                                        .is_err()
+                                    {
+                                        return false;
+                                    }
+                                    *block_idx += 1;
+                                }
+                                *open_block = Some("thinking");
+                                let bstart = json!({"type":"content_block_start","index":*block_idx,"content_block":{"type":"thinking","thinking":""}});
+                                if sse_tx
+                                    .send(Ok(Event::default().event("content_block_start").data(bstart.to_string())))
+                                    .is_err()
+                                {
+                                    return false;
+                                }
+                            }
+                            let delta = json!({"type":"content_block_delta","index":*block_idx,"delta":{"type":"thinking_delta","thinking":s}});
+                            if sse_tx
+                                .send(Ok(Event::default().event("content_block_delta").data(delta.to_string())))
+                                .is_err()
+                            {
+                                return false;
+                            }
+                        }
+                        StreamDelta::Content(s) => {
+                            if *open_block != Some("text") {
+                                if open_block.is_some() {
+                                    let bstop = json!({"type":"content_block_stop","index":*block_idx});
+                                    if sse_tx
+                                        .send(Ok(Event::default().event("content_block_stop").data(bstop.to_string())))
+                                        .is_err()
+                                    {
+                                        return false;
+                                    }
+                                    *block_idx += 1;
+                                }
+                                *open_block = Some("text");
+                                let bstart = json!({"type":"content_block_start","index":*block_idx,"content_block":{"type":"text","text":""}});
+                                if sse_tx
+                                    .send(Ok(Event::default().event("content_block_start").data(bstart.to_string())))
+                                    .is_err()
+                                {
+                                    return false;
+                                }
+                            }
+                            let delta = json!({"type":"content_block_delta","index":*block_idx,"delta":{"type":"text_delta","text":s}});
+                            if sse_tx
+                                .send(Ok(Event::default().event("content_block_delta").data(delta.to_string())))
+                                .is_err()
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                true
+            };
+
+            loop {
+                let ev = tokio::select! {
+                    biased;
+                    _ = sse_tx.closed() => break,
+                    maybe_ev = rx.recv() => match maybe_ev {
+                        Some(ev) => ev,
+                        None => break,
+                    }
+                };
                 match ev {
                     StreamEvent::Token { text, .. } => {
                         raw.push_str(&text);
-                        if in_thinking {
-                            switch_pending.push_str(&text);
-                            if let Some(pos) = switch_pending.find("<|start|>assistant to=") {
-                                let rest = &switch_pending[pos + "<|start|>assistant to=".len()..];
-                                if let Some(msg_end) = rest.find("<|message|>") {
-                                    let is_user_target = rest[..msg_end].trim() == "user";
-                                    let before = switch_pending[..pos].replace("<|eom|>", "").replace("<|eot|>", "");
-                                    let after = rest[msg_end + "<|message|>".len()..].to_string();
-                                    in_thinking = false;
-                                    switch_pending.clear();
-                                    if !before.is_empty() {
-                                        if !thinking_open {
-                                            thinking_open = true;
-                                            let bstart = json!({"type":"content_block_start","index":block_idx,"content_block":{"type":"thinking","thinking":""}});
-                                            let _ = sse_tx.send(Ok(Event::default().event("content_block_start").data(bstart.to_string())));
-                                        }
-                                        let d = json!({"type":"content_block_delta","index":block_idx,"delta":{"type":"thinking_delta","thinking":before}});
-                                        let _ = sse_tx.send(Ok(Event::default().event("content_block_delta").data(d.to_string())));
-                                    }
-                                    if thinking_open {
-                                        let bstop = json!({"type":"content_block_stop","index":block_idx});
-                                        let _ = sse_tx.send(Ok(Event::default().event("content_block_stop").data(bstop.to_string())));
-                                        thinking_open = false;
-                                        block_idx += 1;
-                                    }
-                                    if is_user_target && !after.is_empty() && !after.contains("<|eot|>") {
-                                        text_open = true;
-                                        let bstart = json!({"type":"content_block_start","index":block_idx,"content_block":{"type":"text","text":""}});
-                                        let _ = sse_tx.send(Ok(Event::default().event("content_block_start").data(bstart.to_string())));
-                                        let d = json!({"type":"content_block_delta","index":block_idx,"delta":{"type":"text_delta","text":after}});
-                                        let _ = sse_tx.send(Ok(Event::default().event("content_block_delta").data(d.to_string())));
-                                    }
-                                }
-                            } else if !switch_pending.contains("<|eot|>") && !switch_pending.contains("<|eom|>") && !switch_pending.contains("<|start|>") {
-                                let flush = std::mem::take(&mut switch_pending);
-                                if !thinking_open {
-                                    thinking_open = true;
-                                    let bstart = json!({"type":"content_block_start","index":block_idx,"content_block":{"type":"thinking","thinking":""}});
-                                    let _ = sse_tx.send(Ok(Event::default().event("content_block_start").data(bstart.to_string())));
-                                }
-                                let d = json!({"type":"content_block_delta","index":block_idx,"delta":{"type":"thinking_delta","thinking":flush}});
-                                let _ = sse_tx.send(Ok(Event::default().event("content_block_delta").data(d.to_string())));
-                            }
-                        } else if !text.contains("<|eot|>") && !text.contains("<|eom|>") && !text.contains("<|end_of_text|>") && !text.contains("<|start|>") && !raw.contains("<atem:function_calls>") {
-                            if !text_open {
-                                text_open = true;
-                                let bstart = json!({"type":"content_block_start","index":block_idx,"content_block":{"type":"text","text":""}});
-                                let _ = sse_tx.send(Ok(Event::default().event("content_block_start").data(bstart.to_string())));
-                            }
-                            let d = json!({"type":"content_block_delta","index":block_idx,"delta":{"type":"text_delta","text":text}});
-                            let _ = sse_tx.send(Ok(Event::default().event("content_block_delta").data(d.to_string())));
+                        if !emit_deltas(parser.push(&text), &mut open_block, &mut block_idx) {
+                            return;
                         }
                     }
-                    StreamEvent::Done { completion_tokens, finish_reason, .. } => {
-                        if thinking_open {
+                    StreamEvent::Done {
+                        prompt_tokens,
+                        cached_tokens,
+                        completion_tokens,
+                        finish_reason,
+                        ..
+                    } => {
+                        if !emit_deltas(parser.finish(), &mut open_block, &mut block_idx) {
+                            return;
+                        }
+                        if open_block.is_some() {
                             let bstop = json!({"type":"content_block_stop","index":block_idx});
                             let _ = sse_tx.send(Ok(Event::default().event("content_block_stop").data(bstop.to_string())));
                             block_idx += 1;
                         }
-                        if text_open {
-                            let bstop = json!({"type":"content_block_stop","index":block_idx});
-                            let _ = sse_tx.send(Ok(Event::default().event("content_block_stop").data(bstop.to_string())));
-                            block_idx += 1;
-                        }
-                        let parsed = parse_assistant_output(&raw, anth_thinking);
+                        let parsed = parse_assistant_output_ex(
+                            &raw,
+                            anth_thinking,
+                            tools_owned.as_deref(),
+                            req_id,
+                        );
                         let mut stop_reason = if finish_reason == "length" { "max_tokens" } else { "end_turn" };
                         if !parsed.tool_calls.is_empty() {
                             stop_reason = "tool_use";
@@ -600,7 +694,15 @@ async fn anthropic_messages_handler(
                                 block_idx += 1;
                             }
                         }
-                        let mdelta = json!({"type":"message_delta","delta":{"stop_reason":stop_reason,"stop_sequence":null},"usage":{"output_tokens":completion_tokens}});
+                        let mdelta = json!({
+                            "type": "message_delta",
+                            "delta": {"stop_reason": stop_reason, "stop_sequence": null},
+                            "usage": {
+                                "input_tokens": prompt_tokens.saturating_sub(cached_tokens),
+                                "cache_read_input_tokens": cached_tokens,
+                                "output_tokens": completion_tokens
+                            }
+                        });
                         let _ = sse_tx.send(Ok(Event::default().event("message_delta").data(mdelta.to_string())));
                         let _ = sse_tx.send(Ok(Event::default().event("message_stop").data(json!({"type":"message_stop"}).to_string())));
                         break;
@@ -614,30 +716,46 @@ async fn anthropic_messages_handler(
             }
         });
         let stream = tokio_stream::wrappers::UnboundedReceiverStream::new(sse_rx);
-        return Sse::new(stream).keep_alive(KeepAlive::default()).into_response();
+        return Sse::new(stream)
+            .keep_alive(KeepAlive::default())
+            .into_response();
     }
 
     let mut raw = String::new();
     let mut prompt_tokens = 0;
+    let mut cached_tokens = 0;
     let mut completion_tokens = 0;
     let mut stop_reason = "end_turn".to_string();
 
     while let Some(ev) = rx.recv().await {
         match ev {
             StreamEvent::Token { text, .. } => raw.push_str(&text),
-            StreamEvent::Done { prompt_tokens: pt, completion_tokens: gt, finish_reason, .. } => {
+            StreamEvent::Done {
+                prompt_tokens: pt,
+                cached_tokens: ct,
+                completion_tokens: gt,
+                finish_reason,
+                ..
+            } => {
                 prompt_tokens = pt;
+                cached_tokens = ct;
                 completion_tokens = gt;
-                if finish_reason == "length" { stop_reason = "max_tokens".to_string(); }
+                if finish_reason == "length" {
+                    stop_reason = "max_tokens".to_string();
+                }
                 break;
             }
             StreamEvent::Error(e) => {
-                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"type": "error", "error": {"message": e}}))).into_response();
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"type": "error", "error": {"message": e}})),
+                )
+                    .into_response();
             }
         }
     }
 
-    let parsed = parse_assistant_output(&raw, anth_thinking);
+    let parsed = parse_assistant_output_ex(&raw, anth_thinking, tools_owned.as_deref(), req_id);
     let mut content = Vec::new();
     if let Some(rc) = parsed.reasoning {
         if !rc.is_empty() {
@@ -662,7 +780,11 @@ async fn anthropic_messages_handler(
         "model": model_id,
         "content": content,
         "stop_reason": stop_reason,
-        "usage": { "input_tokens": prompt_tokens, "output_tokens": completion_tokens }
+        "usage": {
+            "input_tokens": prompt_tokens.saturating_sub(cached_tokens),
+            "cache_read_input_tokens": cached_tokens,
+            "output_tokens": completion_tokens
+        }
     }))
     .into_response()
 }
@@ -670,6 +792,7 @@ async fn anthropic_messages_handler(
 pub async fn run_http_server(addr: SocketAddr, state: Arc<AppState>) -> anyhow::Result<()> {
     let app = Router::new()
         .route("/health", get(health_handler))
+        .route("/v1/health", get(health_handler))
         .route("/metrics", get(metrics_handler))
         .route("/v1/models", get(models_handler))
         .route("/v1/chat/completions", post(chat_completions_handler))

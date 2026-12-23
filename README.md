@@ -6,12 +6,12 @@
 
 *Unified 1,048,576-token context · DFlash-2 + Hybrid Tree + `M=64` Suffix Speculation · 50-Layer ViT-G/14 Vision · OpenAI & Anthropic Streaming APIs · Single RTX 3090 24 GB*
 
-[![Version](https://img.shields.io/badge/release-v0.1.0-blue.svg)](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.1.0)
+[![Version](https://img.shields.io/badge/release-v0.1.1-blue.svg)](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.1.1)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![CUDA sm_86](https://img.shields.io/badge/CUDA-13.1%20sm__86%20(RTX%203090)-76B900.svg)](#architecture)
 [![Context](https://img.shields.io/badge/context-1%2C048%2C576%20unified-orange.svg)](#long-context--multi-agent-workloads)
 [![WDDM Shared GPU](https://img.shields.io/badge/WDDM%20Shared%20GPU-80%20MB%20(0%20spill)-brightgreen.svg)](#system-footprint--silicon-efficiency)
-[![Tests](https://img.shields.io/badge/tests-6%2F6%20unit%20%7C%2024%2F24%20selftest-success.svg)](#quality--exactness-verification)
+[![Tests](https://img.shields.io/badge/tests-11%2F11%20unit%20%7C%2024%2F24%20selftest-success.svg)](#quality--exactness-verification)
 
 </div>
 
@@ -36,7 +36,7 @@ Unlike general-purpose engines that pay heavy host-CPU, WDDM shared-memory, or m
 
 ### Option 1: Portable Windows Release (`sm_86`, CUDA 13.1)
 
-Download `glimmer-forge-v0.1.0-win-cu131-sm86.zip` from [Releases](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.1.0) (portable x86-64 binary — `0` unguarded AVX-512 instructions), point it at the official Meta Muse Glimmer 1.5 GGUFs, and start serving:
+Download `glimmer-forge-v0.1.1-win-cu131-sm86.zip` from [Releases](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.1.1) (portable x86-64 binary — `0` unguarded AVX-512 instructions), point it at the official Meta Muse Glimmer 1.5 GGUFs, and start serving:
 
 ```powershell
 .\glimmer-forge.exe `
@@ -241,18 +241,19 @@ Measured via Windows PDH GPU counters (`\GPU Process Memory`) and `Get-Process` 
 
 ## Provenance, Reproducibility & Known Limitations
 
-### Binary Provenance (`v0.1.0`)
+### Binary Provenance (`v0.1.1`)
 
-Final release binary **`glimmer-forge.exe`** SHA-256:
+Latest release binary **`glimmer-forge.exe` (`v0.1.1`)** SHA-256:
 ```text
-8F7830265468E0B5ECD138AE7164F075F7AF118475B785ADAD33B34E6E611E4C
+8CC2538696F11B9FDCD5BA7E5DB6C77CD117B168FD768B9145432486E30E0E67
 ```
 
-All six CUDA translation units (`cuda/*.cu`), sampling math, and planner tables were **frozen and mathematically identical** across the `v0.1.0` release candidates below (`0` Rust warnings, `0` CUDA warnings, `96/96` zero-spill entry functions on `8F783026`); the only diffs across snapshots were binary naming, cross-platform build/I/O, four `[[maybe_unused]]` warning cleanups, and the Radix `is_turn_ckpt` / `find_best_match` multi-turn cache fixes:
+All six CUDA translation units (`cuda/*.cu`), sampling math, and planner tables remain **100% frozen and bit-identical** from `v0.1.0` (`0` Rust warnings, `0` CUDA warnings, `96/96` zero-spill entry functions); `v0.1.1` only patches HTTP/SSE streaming, ATEM multi-segment/parallel tool parsing, Meta GGUF chat-template alignment, `/v1/models` single-alias discovery, `/v1/health`, and SSE disconnect cancellation:
 
 | Build Snapshot | SHA-256 (short) | Suites Verified Directly on This Binary |
 |---|---|---|
-| **Final Release `v0.1.0`** | **`8F783026`** | `0` Rust & `0` CUDA warnings, `96/96` `ptxas -v` zero-spill, `6/6` `cargo test`, `24/24` `selftest` (identical `7,220,224 B` binary size to `9906E753`; only two `[[maybe_unused]]` attributes added) |
+| **Latest Release `v0.1.1`** | **`8CC25386`** | `0` Rust warnings, `11/11` `cargo test --release`, `24/24` `selftest` (graph vs no-graph bit-exact), OpenAI & Anthropic SSE tool/prose/disconnect suite, `3×` live OpenCode + `2×` live Castor multi-turn parallel tool-calling & Radix cache verification (`0` `<atem:` leaks, `80 MB` WDDM Shared GPU), independent read-only adversarial audit (`AUDIT_SENTINEL: PASS`) |
+| Release `v0.1.0` | `8F783026` | `0` Rust & `0` CUDA warnings, `96/96` `ptxas -v` zero-spill, `6/6` `cargo test`, `24/24` `selftest` (identical `7,220,224 B` binary size to `9906E753`; only two `[[maybe_unused]]` attributes added) |
 | `v0.1.0` RC4 | `9906E753` | `bench`, `spec-bench` (`EXACT_MATCH=true`, `279.1` ZE, `970.0` burst), Core/Tools/Vision/Swarm/`N=1..8` (`suite1`, `1.47 s` Vision, `9.78 s` Swarm, `589.9 tok/s` `N=8`), `dumpbin` portability check |
 | `v0.1.0` RC3 | `191B0409` | **`5×~192K` Cold + `5/5` Simultaneous Warm (`947,184` cached, `10.20 s`, `138.2 tok/s` simul decode)**, `6/6` `cargo test`, `24/24` `selftest`, `suite1` |
 | `v0.1.0` RC2 | `0844328F` | `875K` Cold + Warm (`599.6` pref, `59.9` dec, `1,504.3 ms` warm, `860,112` cached), **True 1M (`1,004,493` tok)** live HTTP NIAH + `1,726.9 ms` warm restore, Asymmetric 8-worker SRPF (`887K`) |

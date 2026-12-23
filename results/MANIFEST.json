@@ -1,17 +1,19 @@
 {
   "engine": "Glimmer Forge (glimmer-forge)",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "repository": "https://github.com/ApatheticMioz/glimmer-forge",
   "hardware": "NVIDIA GeForce RTX 3090 24 GB (sm_86, 262.5 W), Windows 11, CUDA 13.1, MSVC 19.44",
   "locked_binary": {
     "filename": "glimmer-forge.exe",
-    "sha256": "8F7830265468E0B5ECD138AE7164F075F7AF118475B785ADAD33B34E6E611E4C",
-    "size_bytes": 7220224,
+    "sha256": "8CC2538696F11B9FDCD5BA7E5DB6C77CD117B168FD768B9145432486E30E0E67",
+    "size_bytes": 7275008,
     "compiler_warnings": 0,
+    "unit_tests": "11/11 passed (cargo test --release)",
+    "selftest": "24/24 GPU vs FP32 CPU + graph vs no-graph bit-exact",
     "portable_cpu": "0 unguarded AVX-512 instructions (26 CPUID-guarded vpclmulqdq in crc32fast)",
-    "cuda_spill_audit": "96/96 unique entry functions at 0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads"
+    "cuda_spill_audit": "96/96 unique entry functions at 0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads (cuda/*.cu unchanged from v0.1.0)"
   },
-  "build_lineage_note": "CUDA kernels (cuda/*.cu), sampling math, and planner tables were mathematically identical across v0.1.0 RC1 (1EE2ED85) -> RC2 (0844328F) -> RC3 (191B0409) -> RC4 (9906E753) -> Final (8F783026). Changes between snapshots were binary naming, cross-platform build/IO, four [[maybe_unused]] warning cleanups, and Radix multi-turn caching fixes (is_turn_ckpt & find_best_match).",
+  "build_lineage_note": "CUDA kernels (cuda/*.cu), sampling math, and planner tables are bit-identical across v0.1.0 RC1 (1EE2ED85) -> RC2 (0844328F) -> RC3 (191B0409) -> RC4 (9906E753) -> v0.1.0 (8F783026) -> v0.1.1 (8CC25386). v0.1.1 patches only HTTP/SSE streaming (MuseStreamParser), multi-segment/parallel ATEM tool-call parsing, Meta GGUF chat-template alignment, single-alias /v1/models discovery, /v1/health, and SSE disconnect cancellation.",
   "evidence_files": [
     {
       "file": "suite1_core_9906.json",

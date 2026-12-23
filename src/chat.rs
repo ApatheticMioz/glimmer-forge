@@ -1,8 +1,10 @@
 //! Compiled Zero-Alloc Muse ATEM Chat Template Renderer + Incremental Message Chunking
-//! + Union-Typed `<atem:function_calls>` Streaming Parser + Fast Top-64 JSON Grammar Mask.
-//! Eliminates the quadratic O(M^2) Jinja template stall observed at 350K-450K in overnight OpenCode!
+//! + Multi-Segment Schema-Aware `<atem:function_calls>` Parser + Chunk-Safe Streaming State Machine
+//! + Fast Top-64 JSON Grammar Mask.
+//! Matches Meta Muse Glimmer 1.5's GGUF `tokenizer.chat_template` without quadratic Jinja stalls.
 
 use base64::Engine as _;
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -10,7 +12,7 @@ use serde_json::Value;
 pub struct ChatMessage {
     pub role: String,
     #[serde(default)]
-    pub content: Value, // String or Array of {type: "text"|"image_url", ...}
+    pub content: Value, // String or Array of {type: "text"|"image_url"|"tool_use"|"tool_result", ...}
     #[serde(default)]
     pub reasoning_content: Option<String>,
     #[serde(default)]
@@ -27,20 +29,45 @@ pub enum PromptPart {
     ImageBytes(Vec<u8>),
 }
 
+/// Neutralize structural control markers and bare media placeholders in caller-supplied text
+/// (matches Meta Muse Glimmer 1.5 GGUF `esc()` macro so reading source files with `<|eot|>` cannot hijack turns).
+fn esc_text(value: &str) -> String {
+    if !value.contains("<|") && !value.contains("<image>") && !value.contains("<video>") {
+        return value.to_string();
+    }
+    value
+        .replace("<|", "< |")
+        .replace("<image>", "< image>")
+        .replace("<video>", "< video>")
+}
+
+fn esc_header(value: &str) -> String {
+    esc_text(value).replace('\r', " ").replace('\n', " ")
+}
+
+fn esc_attr(value: &str) -> String {
+    esc_header(value)
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 /// Extract text + any inline base64 images from an OpenAI/Anthropic message `content` field.
 fn extract_content_parts(content: &Value, out: &mut Vec<PromptPart>, cur_text: &mut String) {
     match content {
-        Value::String(s) => cur_text.push_str(s),
+        Value::String(s) => cur_text.push_str(&esc_text(s)),
         Value::Array(arr) => {
             for item in arr {
                 let typ = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
                 match typ {
-                    "text" => {
+                    "text" | "input_text" | "output_text" => {
                         if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
-                            cur_text.push_str(t);
+                            cur_text.push_str(&esc_text(t));
                         }
                     }
-                    "image_url" => {
+                    "image_url" | "input_image" => {
                         let url = item
                             .get("image_url")
                             .and_then(|u| u.get("url").or(Some(u)))
@@ -68,37 +95,8 @@ fn extract_content_parts(content: &Value, out: &mut Vec<PromptPart>, cur_text: &
                             }
                         }
                     }
-                    "thinking" => {
-                        // Anthropic thinking block in history (ignored or handled separately)
-                    }
-                    "tool_use" => {
-                        // Anthropic assistant tool_use content block -> render ATEM function call
-                        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                        if !name.is_empty() {
-                            cur_text.push_str("<atem:function_calls>\n<atem:invoke name=\"");
-                            cur_text.push_str(name);
-                            cur_text.push_str("\">\n");
-                            if let Some(obj) = item.get("input").and_then(|v| v.as_object()) {
-                                for (k, v) in obj {
-                                    let vs = if let Some(sv) = v.as_str() {
-                                        sv.to_string()
-                                    } else {
-                                        serde_json::to_string(v).unwrap_or_default()
-                                    };
-                                    cur_text.push_str(&format!("<atem:parameter name=\"{}\">{}</atem:parameter>\n", k, vs));
-                                }
-                            }
-                            cur_text.push_str("</atem:invoke>\n</atem:function_calls>");
-                        }
-                    }
-                    "tool_result" => {
-                        // Anthropic user tool_result content block -> emit tool response cleanly
-                        let tid = item.get("tool_use_id").and_then(|v| v.as_str()).unwrap_or("tool");
-                        cur_text.push_str(&format!("<|eot|><|start|>tool name={}<|message|>", tid));
-                        if let Some(c) = item.get("content") {
-                            extract_content_parts(c, out, cur_text);
-                        }
-                    }
+                    // Handled structurally by assistant/user role loops
+                    "thinking" | "tool_use" | "tool_result" => {}
                     _ => {}
                 }
             }
@@ -124,36 +122,254 @@ fn decode_data_uri_base64(url: &str) -> Option<Vec<u8>> {
     }
 }
 
-/// Format OpenAI (`{type:"function", function:{name,description,parameters}}`)
-/// or Anthropic (`{name, description, input_schema}`) tool definitions into Meta Muse Glimmer 1.5's ATEM schema!
+fn render_atem_call(name: &str, args: &Value, buf: &mut String) {
+    buf.push_str("<atem:function_calls>\n<atem:invoke name=\"");
+    buf.push_str(&esc_attr(name));
+    buf.push_str("\">\n");
+    if let Some(obj) = args.as_object() {
+        for (k, v) in obj {
+            buf.push_str("<atem:parameter name=\"");
+            buf.push_str(&esc_attr(k));
+            buf.push_str("\">");
+            match v {
+                Value::Bool(true) => buf.push_str("true"),
+                Value::Bool(false) => buf.push_str("false"),
+                Value::Null => buf.push_str("null"),
+                Value::String(sv) => buf.push_str(&esc_text(sv)),
+                Value::Number(n) => buf.push_str(&n.to_string()),
+                Value::Array(_) | Value::Object(_) => {
+                    if let Ok(js) = serde_json::to_string(v) {
+                        buf.push_str(&esc_text(&js));
+                    }
+                }
+            }
+            buf.push_str("</atem:parameter>\n");
+        }
+    }
+    buf.push_str("</atem:invoke>\n</atem:function_calls>");
+}
+
+fn format_fn_line(name: &str, desc: &str, params: Option<&Value>, deferred: bool) -> String {
+    let name_js = esc_text(&serde_json::to_string(name).unwrap_or_else(|_| "\"\"".into()));
+    if deferred {
+        let d_full = if desc.is_empty() {
+            "[deferred: use tool_search to load full schema]".to_string()
+        } else {
+            format!("{} [deferred: use tool_search to load full schema]", desc)
+        };
+        let desc_js = esc_text(&serde_json::to_string(&d_full).unwrap_or_else(|_| "\"\"".into()));
+        return format!(
+            "\n{{\"name\": {}, \"description\": {}, \"defer_loading\": true}}",
+            name_js, desc_js
+        );
+    }
+    let desc_js = esc_text(&serde_json::to_string(desc).unwrap_or_else(|_| "\"\"".into()));
+    let p_str = match params {
+        Some(Value::Object(m)) if m.is_empty() => {
+            "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}".to_string()
+        }
+        Some(Value::Object(m)) if !m.contains_key("additionalProperties") => {
+            let mut raw = serde_json::to_string(m).unwrap_or_else(|_| "{}".into());
+            if raw.ends_with('}') {
+                raw.pop();
+                raw.push_str(", \"additionalProperties\": false}");
+            }
+            raw
+        }
+        Some(v) => serde_json::to_string(v).unwrap_or_else(|_| "{}".into()),
+        None => "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}".to_string(),
+    };
+    format!(
+        "\n{{\"name\": {}, \"description\": {}, \"parameters\": {}}}",
+        name_js,
+        desc_js,
+        esc_text(&p_str)
+    )
+}
+
+/// Format OpenAI (`{type:"function", function:{name,description,parameters}}`),
+/// Anthropic (`{name, description, input_schema}`), or namespace tool definitions
+/// into Meta Muse Glimmer 1.5's exact GGUF ATEM schema (including parallel tool-call rules).
 fn render_tools_block(tools: &[Value]) -> String {
-    let mut s = String::with_capacity(tools.len() * 320 + 512);
+    let mut s = String::with_capacity(tools.len() * 384 + 1400);
     s.push_str("\n\nIn this environment you have access to a set of tools you can use to answer the user's question.\n\n");
     s.push_str("You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n");
     s.push_str("<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\n");
-    s.push_str("String and scalar parameters should be specified as is, while lists and objects should use JSON format.\n");
-    s.push_str("Here are the functions available in JSONSchema format:\n// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas");
+    s.push_str("String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\n");
+    s.push_str("Here are the functions available in JSONSchema format:\n");
+
+    let mut meta = String::new();
+    let mut fns = String::new();
+    let mut loose = false;
+
     for tool in tools {
-        let f_owned;
-        let f: &Value = if let Some(func) = tool.get("function") {
-            func
-        } else if tool.get("input_schema").is_some() {
-            // Convert Anthropic tool schema -> OpenAI/ATEM `{name, description, parameters}`
-            f_owned = serde_json::json!({
-                "name": tool.get("name").cloned().unwrap_or(Value::String(String::new())),
-                "description": tool.get("description").cloned().unwrap_or(Value::String(String::new())),
-                "parameters": tool.get("input_schema").cloned().unwrap_or_else(|| serde_json::json!({"type": "object", "properties": {}})),
-            });
-            &f_owned
+        if tool.get("type").and_then(|v| v.as_str()) == Some("namespace") {
+            let ns_name = tool.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let ns_desc = tool.get("description").and_then(|v| v.as_str()).unwrap_or("");
+            let ns_deferred = tool.get("defer_loading").and_then(|v| v.as_bool()).unwrap_or(false);
+            let members = tool.get("tools").and_then(|v| v.as_array());
+            let d_meta = if ns_deferred {
+                if ns_desc.is_empty() {
+                    "[deferred: use tool_search to discover functions]".to_string()
+                } else {
+                    format!("{} [deferred: use tool_search to discover functions]", ns_desc)
+                }
+            } else {
+                ns_desc.to_string()
+            };
+            let ns_name_js = esc_text(&serde_json::to_string(ns_name).unwrap_or_else(|_| "\"\"".into()));
+            let d_meta_js = esc_text(&serde_json::to_string(&d_meta).unwrap_or_else(|_| "\"\"".into()));
+            if ns_deferred {
+                meta.push_str(&format!(
+                    "\n{{\"name\": {}, \"description\": {}, \"has_deferred_functions\": true}}",
+                    ns_name_js, d_meta_js
+                ));
+            } else {
+                meta.push_str(&format!(
+                    "\n{{\"name\": {}, \"description\": {}}}",
+                    ns_name_js, d_meta_js
+                ));
+            }
+            if let Some(mems) = members {
+                let any_def = mems.iter().any(|m| {
+                    let f = m.get("function").unwrap_or(m);
+                    f.get("defer_loading").and_then(|v| v.as_bool()) != Some(false)
+                });
+                let any_eager = mems.iter().any(|m| {
+                    let f = m.get("function").unwrap_or(m);
+                    f.get("defer_loading").and_then(|v| v.as_bool()) == Some(false)
+                });
+                for m in mems {
+                    let f = m.get("function").unwrap_or(m);
+                    let eager = any_def && any_eager && f.get("defer_loading").and_then(|v| v.as_bool()) == Some(false);
+                    if !ns_deferred || eager {
+                        let fname = format!("{}.{}", ns_name, f.get("name").and_then(|v| v.as_str()).unwrap_or(""));
+                        let fdesc = f.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                        let fparams = f.get("parameters").or_else(|| f.get("input_schema"));
+                        let is_def = if ns_deferred {
+                            !eager
+                        } else {
+                            f.get("defer_loading").and_then(|v| v.as_bool()).unwrap_or(false)
+                        };
+                        fns.push_str(&format_fn_line(&fname, fdesc, fparams, is_def));
+                    }
+                }
+            }
         } else {
-            tool
-        };
-        if let Ok(js) = serde_json::to_string(f) {
-            s.push('\n');
-            s.push_str(&js);
+            if !loose {
+                meta.push_str("\n{\"name\": \"\", \"description\": \"\"}");
+                loose = true;
+            }
+            let f = tool.get("function").unwrap_or(tool);
+            let fname = f.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let fdesc = f.get("description").and_then(|v| v.as_str()).unwrap_or("");
+            let fparams = f.get("parameters").or_else(|| f.get("input_schema"));
+            let is_def = f.get("defer_loading").and_then(|v| v.as_bool()).unwrap_or(false);
+            fns.push_str(&format_fn_line(fname, fdesc, fparams, is_def));
         }
     }
+
+    s.push_str("// Tool metadata");
+    s.push_str(&meta);
+    s.push_str("\n// Function schemas");
+    s.push_str(&fns);
+    s.push_str("\n\nHere are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n");
+    s.push_str("(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\n");
+    s.push_str("to=example_tool_name_1.example_function_name_1\n\n");
+    s.push_str("<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n");
+    s.push_str("<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n");
+    s.push_str("</atem:invoke>\n</atem:function_calls>\n\n");
+    s.push_str("to=example_tool_name_2.example_function_name_2\n\n");
+    s.push_str("<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n");
+    s.push_str("<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n");
+    s.push_str("<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n");
+    s.push_str("</atem:invoke>\n</atem:function_calls>\n\n");
+    s.push_str("Tool Use Constraints:\n");
+    s.push_str("You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.");
     s
+}
+
+fn render_valid_recipients(tools: Option<&[Value]>) -> String {
+    let mut recipients: Vec<String> = vec!["\"self\"".into(), "\"commentary\"".into()];
+    let mut s = String::with_capacity(512);
+    s.push_str("\n\nUse the appropriate recipient for each message:\n\n");
+    s.push_str("- \"self\": private reasoning and tool planning.\n");
+    s.push_str("- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n");
+
+    if let Some(tlist) = tools {
+        if !tlist.is_empty() {
+            let mut first_loose: Option<String> = None;
+            let mut tool_recs: Vec<String> = Vec::new();
+            for tool in tlist {
+                if tool.get("type").and_then(|v| v.as_str()) == Some("namespace") {
+                    if let Some(n) = tool.get("name").and_then(|v| v.as_str()) {
+                        let rec = format!("{}.*", n);
+                        if !tool_recs.contains(&rec) {
+                            tool_recs.push(rec);
+                        }
+                    }
+                } else if first_loose.is_none() {
+                    let f = tool.get("function").unwrap_or(tool);
+                    if let Some(n) = f.get("name").and_then(|v| v.as_str()) {
+                        if !n.is_empty() {
+                            first_loose = Some(n.to_string());
+                            tool_recs.push(format!("[func_name] (e.g., {})", n));
+                        }
+                    }
+                }
+            }
+            tool_recs.sort();
+            tool_recs.dedup();
+            for r in tool_recs {
+                recipients.push(format!("\"{}\"", esc_header(&r)));
+            }
+            s.push_str("- \"tool\" or \"[tool name]\": the name of the tool to call.\n");
+        }
+    }
+
+    recipients.push("\"user\"".into());
+    s.push_str("- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: ");
+    s.push_str(&recipients.join(", "));
+    s.push('.');
+    s
+}
+
+/// Build a `tool_call_id -> function_name` lookup across all assistant messages in the conversation
+/// so `role == "tool"` and Anthropic `tool_result` messages always render the real tool name!
+fn build_tool_id_map(messages: &[ChatMessage]) -> FxHashMap<String, String> {
+    let mut map = FxHashMap::default();
+    for m in messages {
+        if m.role != "assistant" {
+            continue;
+        }
+        if let Some(ref tcs) = m.tool_calls {
+            for tc in tcs {
+                let id = tc.get("id").and_then(|v| v.as_str());
+                let f = tc.get("function").unwrap_or(tc);
+                let name = f.get("name").and_then(|v| v.as_str());
+                if let (Some(i), Some(n)) = (id, name) {
+                    if !i.is_empty() && !n.is_empty() {
+                        map.insert(i.to_string(), n.to_string());
+                    }
+                }
+            }
+        }
+        if let Value::Array(arr) = &m.content {
+            for item in arr {
+                if item.get("type").and_then(|v| v.as_str()) == Some("tool_use") {
+                    if let (Some(i), Some(n)) = (
+                        item.get("id").and_then(|v| v.as_str()),
+                        item.get("name").and_then(|v| v.as_str()),
+                    ) {
+                        if !i.is_empty() && !n.is_empty() {
+                            map.insert(i.to_string(), n.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    map
 }
 
 /// Render messages in O(N) single pass into per-message `PromptPart` chunks so `Tokenizer::encode_chunks_cached`
@@ -165,6 +381,8 @@ pub fn render_muse_chat_chunks(
     reasoning_strength: u32,
 ) -> Vec<PromptPart> {
     let mut parts: Vec<PromptPart> = Vec::with_capacity(messages.len() + 2);
+    let tool_id_map = build_tool_id_map(messages);
+    let has_tools = tools.map(|t| !t.is_empty()).unwrap_or(false);
 
     // 1. Collect system prompt(s) first (or synthesize Meta Muse Glimmer 1.5 default system prompt)
     let mut sys_text = String::new();
@@ -175,115 +393,227 @@ pub fn render_muse_chat_chunks(
                 sys_text.push_str("\n\n");
             }
             if let Some(s) = m.content.as_str() {
-                sys_text.push_str(s);
+                sys_text.push_str(&esc_text(s));
             } else if let Some(arr) = m.content.as_array() {
                 for item in arr {
                     if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
-                        sys_text.push_str(t);
+                        sys_text.push_str(&esc_text(t));
                     }
                 }
             }
             has_sys = true;
         }
     }
-    let mut sys_chunk = String::with_capacity(sys_text.len() + 384);
+    let mut sys_chunk = String::with_capacity(sys_text.len() + 512);
     sys_chunk.push_str("<|start|>system<|message|>");
     if has_sys {
         if !sys_text.contains("Meta Superintelligence Labs") {
             sys_chunk.push_str("You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\n");
         }
         sys_chunk.push_str(&sys_text);
+        if let Some(tlist) = tools {
+            if !tlist.is_empty() {
+                sys_chunk.push_str(&render_tools_block(tlist));
+            }
+        }
         if enable_thinking && !sys_text.to_ascii_lowercase().contains("reasoning strength:") {
             sys_chunk.push_str(&format!("\n\nReasoning strength: {}.", reasoning_strength));
         }
     } else if enable_thinking {
-        sys_chunk.push_str(&format!(
-            "You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nReasoning strength: {}.",
-            reasoning_strength
-        ));
+        sys_chunk.push_str("You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.");
+        if let Some(tlist) = tools {
+            if !tlist.is_empty() {
+                sys_chunk.push_str(&render_tools_block(tlist));
+            }
+        }
+        sys_chunk.push_str(&format!("\n\nReasoning strength: {}.", reasoning_strength));
     } else {
         sys_chunk.push_str("You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.");
-    }
-    if let Some(tlist) = tools {
-        if !tlist.is_empty() {
-            sys_chunk.push_str(&render_tools_block(tlist));
+        if let Some(tlist) = tools {
+            if !tlist.is_empty() {
+                sys_chunk.push_str(&render_tools_block(tlist));
+            }
         }
     }
-    // Meta Muse Glimmer 1.5 valid-recipients footer for non-tool reasoning prompts
-    // (prevents runaway `to=self` loops while keeping ATEM tool-calling format 100% intact when tools are supplied!)
-    if enable_thinking && tools.map(|t| t.is_empty()).unwrap_or(true) && !sys_text.contains("# Valid recipients:") {
-        sys_chunk.push_str("\n\nUse the appropriate recipient for each message:\n\n");
-        sys_chunk.push_str("- \"self\": private reasoning and tool planning.\n");
-        sys_chunk.push_str("- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n");
-        sys_chunk.push_str("- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".");
+    // Meta Muse Glimmer 1.5 valid-recipients footer (both with AND without tools!)
+    if (enable_thinking || has_tools) && !sys_text.contains("# Valid recipients:") {
+        sys_chunk.push_str(&render_valid_recipients(tools));
     }
     sys_chunk.push_str("<|eot|>");
     parts.push(PromptPart::TextChunk(sys_chunk));
 
     // 2. Render each non-system message as its own independent cacheable chunk!
-    for m in messages {
-        if m.role == "system" || m.role == "developer" {
-            continue;
-        }
+    let non_sys: Vec<&ChatMessage> = messages
+        .iter()
+        .filter(|m| m.role != "system" && m.role != "developer")
+        .collect();
+
+    for (idx, m) in non_sys.iter().enumerate() {
+        let same_next_role = idx + 1 < non_sys.len() && non_sys[idx + 1].role == m.role;
+        let end_tok = if same_next_role { "<|eom|>" } else { "<|eot|>" };
         let mut buf = String::with_capacity(256);
+
         match m.role.as_str() {
             "user" => {
-                buf.push_str("<|start|>user<|message|>");
-                extract_content_parts(&m.content, &mut parts, &mut buf);
-                buf.push_str("<|eot|>");
-                parts.push(PromptPart::TextChunk(buf));
+                // Check if this Anthropic user message is purely `tool_result` blocks (or mixed!)
+                let has_tool_results = m
+                    .content
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .any(|it| it.get("type").and_then(|v| v.as_str()) == Some("tool_result"))
+                    })
+                    .unwrap_or(false);
+
+                if has_tool_results {
+                    if let Some(arr) = m.content.as_array() {
+                        let mut non_tool_items = Vec::new();
+                        for item in arr {
+                            if item.get("type").and_then(|v| v.as_str()) == Some("tool_result") {
+                                let tid = item
+                                    .get("tool_use_id")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("tool");
+                                let tname = tool_id_map.get(tid).map(|s| s.as_str()).unwrap_or(tid);
+                                buf.push_str(&format!(
+                                    "<|start|>tool {}<|message|><tool_output name=\"{}\">\n",
+                                    esc_header(tname),
+                                    esc_attr(tname)
+                                ));
+                                if let Some(c) = item.get("content") {
+                                    extract_content_parts(c, &mut parts, &mut buf);
+                                }
+                                buf.push_str("\n</tool_output><|eot|>");
+                            } else {
+                                non_tool_items.push(item.clone());
+                            }
+                        }
+                        if !non_tool_items.is_empty() {
+                            buf.push_str("<|start|>user<|message|>");
+                            extract_content_parts(&Value::Array(non_tool_items), &mut parts, &mut buf);
+                            buf.push_str("<|eot|>");
+                        }
+                    }
+                    if !buf.is_empty() {
+                        parts.push(PromptPart::TextChunk(buf));
+                    }
+                } else {
+                    buf.push_str("<|start|>user<|message|>");
+                    extract_content_parts(&m.content, &mut parts, &mut buf);
+                    buf.push_str("<|eot|>");
+                    parts.push(PromptPart::TextChunk(buf));
+                }
             }
             "assistant" => {
-                if let Some(ref rc) = m.reasoning_content {
-                    if !rc.is_empty() {
-                        buf.push_str("<|start|>assistant to=self<|message|>");
-                        buf.push_str(rc);
-                        buf.push_str("<|eot|>");
-                    }
-                }
-                buf.push_str("<|start|>assistant to=user<|message|>");
-                extract_content_parts(&m.content, &mut parts, &mut buf);
-                if let Some(ref tcs) = m.tool_calls {
-                    if !tcs.is_empty() {
-                        buf.push_str("<atem:function_calls>\n");
-                        for tc in tcs {
-                            let f = tc.get("function").unwrap_or(tc);
-                            let name = f.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                            buf.push_str(&format!("<atem:invoke name=\"{}\">\n", name));
-                            if let Some(args_val) = f.get("arguments") {
-                                let parsed: Value = if let Some(s) = args_val.as_str() {
-                                    serde_json::from_str(s).unwrap_or(Value::Null)
-                                } else {
-                                    args_val.clone()
-                                };
-                                if let Some(obj) = parsed.as_object() {
-                                    for (k, v) in obj {
-                                        let vs = if let Some(sv) = v.as_str() {
-                                            sv.to_string()
-                                        } else {
-                                            serde_json::to_string(v).unwrap_or_default()
-                                        };
-                                        buf.push_str(&format!("<atem:parameter name=\"{}\">{}</atem:parameter>\n", k, vs));
+                // Collect any Anthropic `thinking` and `tool_use` blocks if present
+                let mut anth_thinking = String::new();
+                let mut anth_tool_uses: Vec<(String, Value)> = Vec::new();
+                if let Value::Array(arr) = &m.content {
+                    for item in arr {
+                        match item.get("type").and_then(|v| v.as_str()) {
+                            Some("thinking") => {
+                                if let Some(t) = item.get("thinking").and_then(|v| v.as_str()) {
+                                    if !anth_thinking.is_empty() {
+                                        anth_thinking.push_str("\n\n");
                                     }
+                                    anth_thinking.push_str(t);
                                 }
                             }
-                            buf.push_str("</atem:invoke>\n");
+                            Some("tool_use") => {
+                                let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                                if !name.is_empty() {
+                                    let inp = item
+                                        .get("input")
+                                        .cloned()
+                                        .unwrap_or_else(|| serde_json::json!({}));
+                                    anth_tool_uses.push((name.to_string(), inp));
+                                }
+                            }
+                            _ => {}
                         }
-                        buf.push_str("</atem:function_calls>");
                     }
                 }
-                buf.push_str("<|eot|>");
+
+                // 1) Reasoning block uses `<|eom|>` (exact match to Muse's live generated stream -> 99%+ Radix KV reuse!)
+                let rc_opt = m
+                    .reasoning_content
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| if anth_thinking.is_empty() { None } else { Some(anth_thinking.as_str()) });
+                if let Some(rc) = rc_opt {
+                    buf.push_str("<|start|>assistant to=self<|message|>");
+                    buf.push_str(&esc_text(rc));
+                    buf.push_str("<|eom|>");
+                }
+
+                // 2) Extract plain body text
+                let mut body_text = String::new();
+                extract_content_parts(&m.content, &mut parts, &mut body_text);
+
+                // 3) Collect OpenAI or Anthropic tool calls
+                let mut calls: Vec<(String, Value)> = Vec::new();
+                if let Some(ref tcs) = m.tool_calls {
+                    for tc in tcs {
+                        let f = tc.get("function").unwrap_or(tc);
+                        let name = f.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let parsed = match f.get("arguments") {
+                            Some(Value::String(s)) => serde_json::from_str(s).unwrap_or(Value::Null),
+                            Some(v) => v.clone(),
+                            None => Value::Null,
+                        };
+                        calls.push((name.to_string(), parsed));
+                    }
+                } else if !anth_tool_uses.is_empty() {
+                    calls = anth_tool_uses;
+                }
+
+                if !calls.is_empty() {
+                    if !body_text.is_empty() {
+                        buf.push_str("<|start|>assistant to=commentary<|message|>");
+                        buf.push_str(&body_text);
+                        buf.push_str("<|eom|>");
+                    }
+                    let n_calls = calls.len();
+                    for (ci, (name, args)) in calls.iter().enumerate() {
+                        buf.push_str("<|start|>assistant to=");
+                        buf.push_str(&esc_header(name));
+                        buf.push_str("<|message|>");
+                        render_atem_call(name, args, &mut buf);
+                        buf.push_str(if ci + 1 == n_calls { end_tok } else { "<|eom|>" });
+                    }
+                } else {
+                    buf.push_str("<|start|>assistant to=user<|message|>");
+                    buf.push_str(&body_text);
+                    buf.push_str("<|eot|>");
+                }
                 parts.push(PromptPart::TextChunk(buf));
             }
             "tool" => {
-                let tname = m.name.as_deref().or(m.tool_call_id.as_deref()).unwrap_or("tool");
-                buf.push_str(&format!("<|start|>tool name={}<|message|>", tname));
+                let tname = m
+                    .name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        m.tool_call_id
+                            .as_deref()
+                            .and_then(|id| tool_id_map.get(id).map(|s| s.as_str()))
+                    })
+                    .or(m.tool_call_id.as_deref())
+                    .unwrap_or("tool");
+                buf.push_str(&format!(
+                    "<|start|>tool {}<|message|><tool_output name=\"{}\">\n",
+                    esc_header(tname),
+                    esc_attr(tname)
+                ));
                 extract_content_parts(&m.content, &mut parts, &mut buf);
-                buf.push_str("<|eot|>");
+                buf.push_str("\n</tool_output><|eot|>");
                 parts.push(PromptPart::TextChunk(buf));
             }
             other => {
-                buf.push_str(&format!("<|start|>{}<|message|>", other));
+                buf.push_str(&format!("<|start|>{}<|message|>", esc_header(other)));
                 extract_content_parts(&m.content, &mut parts, &mut buf);
                 buf.push_str("<|eot|>");
                 parts.push(PromptPart::TextChunk(buf));
@@ -300,7 +630,7 @@ pub fn render_muse_chat_chunks(
     parts
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ParsedToolCall {
     pub id: String,
     pub name: String,
@@ -314,8 +644,149 @@ pub struct ParsedAssistantOutput {
     pub tool_calls: Vec<ParsedToolCall>,
 }
 
-fn strip_control_markers(s: &str) -> String {
-    // Truncate cleanly at any stray turn-end marker so raw template tokens NEVER leak into API output!
+/// Expected JSONSchema parameter type for schema-aware ATEM parameter decoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParamSchemaKind {
+    StringOnly,
+    NumberOrInt,
+    Boolean,
+    JsonStructured,
+    Any,
+}
+
+fn build_param_schema_map(tools: Option<&[Value]>) -> FxHashMap<(String, String), ParamSchemaKind> {
+    let mut map = FxHashMap::default();
+    let Some(tlist) = tools else {
+        return map;
+    };
+
+    let mut register_fn = |fname: &str, f: &Value| {
+        let params = f.get("parameters").or_else(|| f.get("input_schema"));
+        let Some(props) = params.and_then(|p| p.get("properties")).and_then(|v| v.as_object()) else {
+            return;
+        };
+        for (pname, pschema) in props {
+            let kind = classify_param_schema(pschema);
+            map.insert((fname.to_string(), pname.clone()), kind);
+        }
+    };
+
+    for tool in tlist {
+        if tool.get("type").and_then(|v| v.as_str()) == Some("namespace") {
+            let ns = tool.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            if let Some(mems) = tool.get("tools").and_then(|v| v.as_array()) {
+                for m in mems {
+                    let f = m.get("function").unwrap_or(m);
+                    let mname = f.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    if !mname.is_empty() {
+                        register_fn(&format!("{}.{}", ns, mname), f);
+                        register_fn(mname, f);
+                    }
+                }
+            }
+        } else {
+            let f = tool.get("function").unwrap_or(tool);
+            if let Some(fname) = f.get("name").and_then(|v| v.as_str()) {
+                if !fname.is_empty() {
+                    register_fn(fname, f);
+                }
+            }
+        }
+    }
+    map
+}
+
+fn classify_param_schema(schema: &Value) -> ParamSchemaKind {
+    if let Some(t) = schema.get("type") {
+        match t {
+            Value::String(s) => match s.as_str() {
+                "string" => return ParamSchemaKind::StringOnly,
+                "integer" | "number" => return ParamSchemaKind::NumberOrInt,
+                "boolean" => return ParamSchemaKind::Boolean,
+                "array" | "object" => return ParamSchemaKind::JsonStructured,
+                _ => return ParamSchemaKind::Any,
+            },
+            Value::Array(arr) => {
+                let non_null: Vec<&str> = arr
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .filter(|&s| s != "null")
+                    .collect();
+                if non_null.len() == 1 {
+                    return match non_null[0] {
+                        "string" => ParamSchemaKind::StringOnly,
+                        "integer" | "number" => ParamSchemaKind::NumberOrInt,
+                        "boolean" => ParamSchemaKind::Boolean,
+                        "array" | "object" => ParamSchemaKind::JsonStructured,
+                        _ => ParamSchemaKind::Any,
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+    ParamSchemaKind::Any
+}
+
+/// Decode an `<atem:parameter>` raw body without ever stripping leading/trailing whitespace on strings!
+fn decode_atem_param_value(raw_val: &str, kind: ParamSchemaKind) -> Value {
+    match kind {
+        ParamSchemaKind::StringOnly => Value::String(raw_val.to_string()),
+        ParamSchemaKind::Boolean => {
+            let t = raw_val.trim();
+            match t {
+                "true" => Value::Bool(true),
+                "false" => Value::Bool(false),
+                "null" => Value::Null,
+                _ => Value::String(raw_val.to_string()),
+            }
+        }
+        ParamSchemaKind::NumberOrInt => {
+            let t = raw_val.trim();
+            if t == "null" {
+                return Value::Null;
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(t) {
+                if v.is_number() {
+                    return v;
+                }
+            }
+            Value::String(raw_val.to_string())
+        }
+        ParamSchemaKind::JsonStructured => {
+            let t = raw_val.trim();
+            if let Ok(v) = serde_json::from_str::<Value>(t) {
+                if v.is_object() || v.is_array() || v.is_null() {
+                    return v;
+                }
+            }
+            Value::String(raw_val.to_string())
+        }
+        ParamSchemaKind::Any => {
+            // Preserve exact whitespace on strings; only parse unambiguous JSON structures/scalars
+            let t = raw_val.trim();
+            if t.is_empty() {
+                return Value::String(raw_val.to_string());
+            }
+            // If raw_val itself has leading/trailing spaces around non-bracket text, treat as string!
+            let starts_struct = t.starts_with('{') || t.starts_with('[');
+            if starts_struct {
+                if let Ok(v) = serde_json::from_str::<Value>(t) {
+                    return v;
+                }
+            } else if raw_val == t {
+                if let Ok(v) = serde_json::from_str::<Value>(t) {
+                    if v.is_boolean() || v.is_number() || v.is_null() {
+                        return v;
+                    }
+                }
+            }
+            Value::String(raw_val.to_string())
+        }
+    }
+}
+
+fn strip_segment_control_tokens(s: &str) -> String {
     let mut out = s;
     if let Some(p) = out.find("<|eot|>") {
         out = &out[..p];
@@ -323,107 +794,232 @@ fn strip_control_markers(s: &str) -> String {
     if let Some(p) = out.find("<|end_of_text|>") {
         out = &out[..p];
     }
-    if let Some(p) = out.find("<|start|>assistant to=") {
-        out = &out[..p];
-    }
-    out.replace("<|eom|>", "").trim().to_string()
+    out.replace("<|eom|>", "")
 }
 
-/// Union-typed parser for Muse Glimmer 1.5 assistant output:
-/// Separates `to=self` reasoning from `to=user` content AND parses `<atem:function_calls>`
-/// without dropping union-typed / nested JSON parameters or leaking control markers!
-pub fn parse_assistant_output(raw: &str, started_in_thinking: bool) -> ParsedAssistantOutput {
-    let mut reasoning: Option<String> = None;
-    let body: String;
+/// Extract all `<atem:invoke ...>...</atem:invoke>` blocks inside an ATEM calls block.
+fn extract_atem_invokes(
+    block: &str,
+    schema_map: &FxHashMap<(String, String), ParamSchemaKind>,
+    req_id: u64,
+    call_idx: &mut usize,
+    out_calls: &mut Vec<ParsedToolCall>,
+) {
+    let mut cursor = 0usize;
+    while let Some(inv_rel) = block[cursor..].find("<atem:invoke") {
+        let inv_pos = cursor + inv_rel;
+        let tag_end = match block[inv_pos..].find('>') {
+            Some(e) => inv_pos + e,
+            None => break,
+        };
+        let tag_hdr = &block[inv_pos..tag_end];
+        let name = extract_xml_attr(tag_hdr, "name").unwrap_or_default();
+        let close_rel = block[tag_end..]
+            .find("</atem:invoke>")
+            .unwrap_or(block.len() - tag_end);
+        let inner = &block[tag_end + 1..tag_end + close_rel];
 
-    if started_in_thinking {
-        // Match `<|start|>assistant to=<dest><|message|>` transition (covers `to=user`, `to=tool`, `to=<fn_name>`!)
-        if let Some(idx) = raw.find("<|start|>assistant to=") {
-            let r = raw[..idx]
-                .replace("<|eom|>", "")
-                .replace("<|eot|>", "")
-                .replace("<|end_of_text|>", "")
-                .trim()
-                .to_string();
-            if !r.is_empty() { reasoning = Some(r); }
-            let after_hdr = raw[idx..]
-                .find("<|message|>")
-                .map(|o| idx + o + "<|message|>".len())
-                .unwrap_or(idx);
-            body = strip_control_markers(&raw[after_hdr..]);
-        } else if let Some(idx) = raw.find("</think>") {
-            let r = raw[..idx].trim_start_matches("<think>").trim().to_string();
-            if !r.is_empty() { reasoning = Some(r); }
-            body = strip_control_markers(&raw[idx + "</think>".len()..]);
-        } else {
-            body = strip_control_markers(raw);
-        }
-    } else {
-        body = strip_control_markers(raw);
-    }
-
-    let mut tool_calls = Vec::new();
-    let mut clean_content = body.clone();
-
-    if let Some(fc_start) = body.find("<atem:function_calls>") {
-        clean_content = body[..fc_start].trim().to_string();
-        let fc_end = body[fc_start..]
-            .find("</atem:function_calls>")
-            .map(|rel| fc_start + rel)
-            .unwrap_or(body.len());
-        let block = &body[fc_start..fc_end];
-        let mut cursor = 0usize;
-        let mut call_idx = 0usize;
-        while let Some(inv_rel) = block[cursor..].find("<atem:invoke") {
-            let inv_pos = cursor + inv_rel;
-            let tag_end = match block[inv_pos..].find('>') {
-                Some(e) => inv_pos + e,
+        let mut args_map = serde_json::Map::new();
+        let mut pcur = 0usize;
+        while let Some(p_rel) = inner[pcur..].find("<atem:parameter") {
+            let p_pos = pcur + p_rel;
+            let p_tag_end = match inner[p_pos..].find('>') {
+                Some(e) => p_pos + e,
                 None => break,
             };
-            let tag_hdr = &block[inv_pos..tag_end];
-            let name = extract_xml_attr(tag_hdr, "name").unwrap_or_default();
-            let close_rel = block[tag_end..].find("</atem:invoke>").unwrap_or(block.len() - tag_end);
-            let inner = &block[tag_end + 1..tag_end + close_rel];
-
-            let mut args_map = serde_json::Map::new();
-            let mut pcur = 0usize;
-            while let Some(p_rel) = inner[pcur..].find("<atem:parameter") {
-                let p_pos = pcur + p_rel;
-                let p_tag_end = match inner[p_pos..].find('>') {
-                    Some(e) => p_pos + e,
-                    None => break,
-                };
-                let pname = extract_xml_attr(&inner[p_pos..p_tag_end], "name").unwrap_or_default();
-                let p_close = inner[p_tag_end..].find("</atem:parameter>").unwrap_or(inner.len() - p_tag_end);
-                let raw_val = inner[p_tag_end + 1..p_tag_end + p_close].trim();
-                // Union-typed decode: if raw_val parses cleanly as JSON object/array/number/bool/null, use it; else string!
-                let jval = match serde_json::from_str::<Value>(raw_val) {
-                    Ok(v) if !raw_val.is_empty() => v,
-                    _ => Value::String(raw_val.to_string()),
-                };
-                if !pname.is_empty() {
-                    args_map.insert(pname, jval);
-                }
-                pcur = (p_tag_end + p_close + "</atem:parameter>".len()).min(inner.len());
+            let pname = extract_xml_attr(&inner[p_pos..p_tag_end], "name").unwrap_or_default();
+            let p_close = inner[p_tag_end..]
+                .find("</atem:parameter>")
+                .unwrap_or(inner.len() - p_tag_end);
+            // CRITICAL: do NOT trim `raw_val` — Muse's template specifies spaces in string values are preserved!
+            let raw_val = &inner[p_tag_end + 1..p_tag_end + p_close];
+            let kind = schema_map
+                .get(&(name.clone(), pname.clone()))
+                .copied()
+                .unwrap_or(ParamSchemaKind::Any);
+            let jval = decode_atem_param_value(raw_val, kind);
+            if !pname.is_empty() {
+                args_map.insert(pname, jval);
             }
+            pcur = (p_tag_end + p_close + "</atem:parameter>".len()).min(inner.len());
+        }
 
-            if !name.is_empty() {
-                call_idx += 1;
-                tool_calls.push(ParsedToolCall {
-                    id: format!("call_{}", call_idx),
-                    name,
-                    arguments: serde_json::to_string(&Value::Object(args_map)).unwrap_or_else(|_| "{}".to_string()),
-                });
-            }
-            cursor = (tag_end + close_rel + "</atem:invoke>".len()).min(block.len());
+        if !name.is_empty() {
+            *call_idx += 1;
+            let id = if req_id > 0 {
+                format!("call_{}_{}", req_id, *call_idx)
+            } else {
+                format!("call_{}", *call_idx)
+            };
+            out_calls.push(ParsedToolCall {
+                id,
+                name,
+                arguments: serde_json::to_string(&Value::Object(args_map))
+                    .unwrap_or_else(|_| "{}".to_string()),
+            });
+        }
+        cursor = (tag_end + close_rel + "</atem:invoke>".len()).min(block.len());
+    }
+}
+
+/// Extract any real `<atem:function_calls>\s*<atem:invoke ...>...</atem:function_calls>` blocks
+/// from a `to=user` / `to=commentary` segment while leaving prose mentions like `` `<atem:function_calls>` `` intact!
+fn split_inline_atem_blocks(
+    body: &str,
+    has_tools: bool,
+    schema_map: &FxHashMap<(String, String), ParamSchemaKind>,
+    req_id: u64,
+    call_idx: &mut usize,
+    out_calls: &mut Vec<ParsedToolCall>,
+) -> String {
+    if !has_tools || !body.contains("<atem:function_calls>") {
+        return body.to_string();
+    }
+    let mut clean = String::with_capacity(body.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = body[cursor..].find("<atem:function_calls>") {
+        let start = cursor + rel;
+        let after_open = start + "<atem:function_calls>".len();
+        let trimmed_after = body[after_open..].trim_start_matches([' ', '\t', '\r', '\n']);
+        if trimmed_after.starts_with("<atem:invoke") {
+            clean.push_str(&body[cursor..start]);
+            let (end_content, next_cur) = match body[after_open..].find("</atem:function_calls>") {
+                Some(close_rel) => (
+                    after_open + close_rel,
+                    after_open + close_rel + "</atem:function_calls>".len(),
+                ),
+                None => (body.len(), body.len()),
+            };
+            extract_atem_invokes(&body[start..end_content], schema_map, req_id, call_idx, out_calls);
+            cursor = next_cur;
+        } else {
+            // Prose mention of `<atem:function_calls>` (no `<atem:invoke` follows) — keep verbatim!
+            clean.push_str(&body[cursor..after_open]);
+            cursor = after_open;
         }
     }
+    clean.push_str(&body[cursor..]);
+    clean
+}
+
+/// Multi-segment, schema-aware parser for Muse Glimmer 1.5 assistant output:
+/// Separates ALL `to=self`, `to=commentary`, `to=user`, and `to=<tool_name>` segments cleanly,
+/// supports parallel tool calls across consecutive `<|eom|><|start|>assistant to=...` segments,
+/// preserves leading/trailing whitespace in string tool params, and never strips prose mentions of `<atem:function_calls>`.
+pub fn parse_assistant_output_ex(
+    raw: &str,
+    started_in_thinking: bool,
+    tools: Option<&[Value]>,
+    req_id: u64,
+) -> ParsedAssistantOutput {
+    let schema_map = build_param_schema_map(tools);
+    let has_tools = tools.map(|t| !t.is_empty()).unwrap_or(false);
+
+    let mut reasoning_parts: Vec<String> = Vec::new();
+    let mut content_parts: Vec<String> = Vec::new();
+    let mut tool_calls: Vec<ParsedToolCall> = Vec::new();
+    let mut call_idx = 0usize;
+
+    // Fallback for legacy `<think>...</think>` if no Muse `<|start|>assistant to=` transitions exist
+    if started_in_thinking && !raw.contains("<|start|>assistant to=") && raw.contains("</think>") {
+        if let Some(idx) = raw.find("</think>") {
+            let r = strip_segment_control_tokens(raw[..idx].trim_start_matches("<think>"))
+                .trim()
+                .to_string();
+            let b = strip_segment_control_tokens(&raw[idx + "</think>".len()..]);
+            let clean = split_inline_atem_blocks(
+                &b,
+                has_tools || b.contains("<atem:invoke"),
+                &schema_map,
+                req_id,
+                &mut call_idx,
+                &mut tool_calls,
+            )
+            .trim()
+            .to_string();
+            return ParsedAssistantOutput {
+                reasoning: if r.is_empty() { None } else { Some(r) },
+                content: clean,
+                tool_calls,
+            };
+        }
+    }
+
+    // Split `raw` into `(recipient, body)` segments across ALL `<|start|>assistant to=<dest><|message|>` headers!
+    let marker = "<|start|>assistant to=";
+    let mut segments: Vec<(&str, &str)> = Vec::new();
+    let initial_rec = if started_in_thinking { "self" } else { "user" };
+    let mut cur_rec = initial_rec;
+    let mut seg_start = 0usize;
+    let mut scan = 0usize;
+
+    while let Some(rel) = raw[scan..].find(marker) {
+        let pos = scan + rel;
+        segments.push((cur_rec, &raw[seg_start..pos]));
+        let dest_start = pos + marker.len();
+        if let Some(msg_rel) = raw[dest_start..].find("<|message|>") {
+            cur_rec = raw[dest_start..dest_start + msg_rel].trim();
+            seg_start = dest_start + msg_rel + "<|message|>".len();
+            scan = seg_start;
+        } else {
+            // Incomplete trailing header (e.g., truncated by max_tokens) — stop here without leaking header!
+            seg_start = raw.len();
+            break;
+        }
+    }
+    if seg_start <= raw.len() {
+        segments.push((cur_rec, &raw[seg_start..]));
+    }
+
+    for (rec, seg_raw) in segments {
+        let seg = strip_segment_control_tokens(seg_raw);
+        match rec {
+            "self" => {
+                let t = seg.trim();
+                if !t.is_empty() {
+                    reasoning_parts.push(t.to_string());
+                }
+            }
+            "commentary" | "user" => {
+                let cleaned = split_inline_atem_blocks(
+                    &seg,
+                    has_tools || seg.contains("<atem:invoke"),
+                    &schema_map,
+                    req_id,
+                    &mut call_idx,
+                    &mut tool_calls,
+                );
+                let t = cleaned.trim();
+                if !t.is_empty() {
+                    content_parts.push(t.to_string());
+                }
+            }
+            _tool_recipient => {
+                // Dedicated tool recipient (`to=read_file`, `to=bash`, `to=tool`, etc.) -> NEVER emit to content!
+                if seg.contains("<atem:invoke") {
+                    extract_atem_invokes(&seg, &schema_map, req_id, &mut call_idx, &mut tool_calls);
+                }
+            }
+        }
+    }
+
+    let reasoning = if reasoning_parts.is_empty() {
+        None
+    } else {
+        Some(reasoning_parts.join("\n\n"))
+    };
+    let content = content_parts.join("\n\n");
 
     ParsedAssistantOutput {
         reasoning,
-        content: clean_content,
+        content,
         tool_calls,
     }
+}
+
+/// Backward-compatible convenience wrapper for callers without tool schema / req_id.
+pub fn parse_assistant_output(raw: &str, started_in_thinking: bool) -> ParsedAssistantOutput {
+    parse_assistant_output_ex(raw, started_in_thinking, None, 0)
 }
 
 fn extract_xml_attr(tag: &str, attr: &str) -> Option<String> {
@@ -432,11 +1028,305 @@ fn extract_xml_attr(tag: &str, attr: &str) -> Option<String> {
         if let Some(pos) = tag.find(&needle) {
             let start = pos + needle.len();
             if let Some(end) = tag[start..].find(quote) {
-                return Some(tag[start..start + end].replace("&quot;", "\"").replace("&apos;", "'"));
+                return Some(
+                    tag[start..start + end]
+                        .replace("&quot;", "\"")
+                        .replace("&apos;", "'")
+                        .replace("&#39;", "'")
+                        .replace("&lt;", "<")
+                        .replace("&gt;", ">")
+                        .replace("&amp;", "&"),
+                );
             }
         }
     }
     None
+}
+
+// ============================================================================
+// Chunk-Safe Streaming Muse Segment State Machine (Shared by OpenAI & Anthropic SSE!)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamRecipient {
+    SelfThinking,
+    Commentary,
+    User,
+    Tool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamDelta {
+    Reasoning(String),
+    Content(String),
+}
+
+pub struct MuseStreamParser {
+    recipient: StreamRecipient,
+    has_tools: bool,
+    pending: String,
+    in_inline_atem: bool,
+    pub reasoning_tokens: usize,
+    pub content_tokens: usize,
+}
+
+impl MuseStreamParser {
+    pub fn new(started_in_thinking: bool, has_tools: bool) -> Self {
+        Self {
+            recipient: if started_in_thinking {
+                StreamRecipient::SelfThinking
+            } else {
+                StreamRecipient::User
+            },
+            has_tools,
+            pending: String::new(),
+            in_inline_atem: false,
+            reasoning_tokens: 0,
+            content_tokens: 0,
+        }
+    }
+
+    pub fn current_recipient(&self) -> StreamRecipient {
+        self.recipient
+    }
+
+    /// Feed one decoded token piece (or arbitrary UTF-8 chunk) and return all safe-to-emit deltas.
+    pub fn push(&mut self, piece: &str) -> Vec<StreamDelta> {
+        match self.recipient {
+            StreamRecipient::SelfThinking => self.reasoning_tokens += 1,
+            StreamRecipient::User | StreamRecipient::Commentary => self.content_tokens += 1,
+            StreamRecipient::Tool => {}
+        }
+        self.pending.push_str(piece);
+        let mut out = Vec::new();
+        self.drain(&mut out, false);
+        out
+    }
+
+    /// Flush any remaining non-control text when the stream finishes.
+    pub fn finish(&mut self) -> Vec<StreamDelta> {
+        let mut out = Vec::new();
+        self.drain(&mut out, true);
+        out
+    }
+
+    fn emit_for_current(&self, text: &str, out: &mut Vec<StreamDelta>) {
+        if text.is_empty() {
+            return;
+        }
+        match self.recipient {
+            StreamRecipient::SelfThinking => out.push(StreamDelta::Reasoning(text.to_string())),
+            StreamRecipient::User | StreamRecipient::Commentary => {
+                out.push(StreamDelta::Content(text.to_string()))
+            }
+            StreamRecipient::Tool => {}
+        }
+    }
+
+    fn drain(&mut self, out: &mut Vec<StreamDelta>, eof: bool) {
+        const CTRL_PREFIXES: &[&str] = &[
+            "<|eom|>",
+            "<|eot|>",
+            "<|end_of_text|>",
+            "<|start|>",
+        ];
+        const ATEM_OPEN: &str = "<atem:function_calls>";
+        const ATEM_CLOSE: &str = "</atem:function_calls>";
+        const ATEM_INVOKE: &str = "<atem:invoke";
+
+        loop {
+            if self.pending.is_empty() {
+                break;
+            }
+
+            // 1. If suppressing an inline `<atem:function_calls>\s*<atem:invoke...` block inside User/Commentary:
+            if self.in_inline_atem {
+                if let Some(cpos) = self.pending.find(ATEM_CLOSE) {
+                    self.pending.drain(..cpos + ATEM_CLOSE.len());
+                    self.in_inline_atem = false;
+                    continue;
+                }
+                // Check if a `<|start|>assistant to=` or `<|eom|>`/`<|eot|>` ended the segment without closing tag
+                if let Some(spos) = self.pending.find("<|") {
+                    if spos > 0 {
+                        self.pending.drain(..spos);
+                    }
+                    self.in_inline_atem = false;
+                    continue;
+                }
+                if eof {
+                    self.pending.clear();
+                    self.in_inline_atem = false;
+                } else if self.pending.len() > ATEM_CLOSE.len() + 16 {
+                    // Keep only a safe tail for matching `</atem:function_calls>` or `<|`
+                    let mut cut = self.pending.len() - (ATEM_CLOSE.len() + 4);
+                    while cut > 0 && !self.pending.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    self.pending.drain(..cut);
+                }
+                break;
+            }
+
+            // 2. In Tool recipient, suppress everything except structural `<|` transitions!
+            if self.recipient == StreamRecipient::Tool {
+                if let Some(pos) = self.pending.find("<|") {
+                    if pos > 0 {
+                        self.pending.drain(..pos);
+                    }
+                    // Fall through to control-tag handling at index 0!
+                } else {
+                    if eof {
+                        self.pending.clear();
+                    } else if self.pending.ends_with('<') {
+                        let keep = self.pending.len() - 1;
+                        self.pending.drain(..keep);
+                    } else {
+                        self.pending.clear();
+                    }
+                    break;
+                }
+            }
+
+            // 3. Find the earliest `<` that could start a control tag (`<|...`) or inline ATEM tag (`<atem:function_calls>`)
+            let watch_inline_atem = self.has_tools
+                && matches!(self.recipient, StreamRecipient::User | StreamRecipient::Commentary);
+
+            let Some(lt_pos) = self.pending.find('<') else {
+                // No `<` anywhere -> safe to flush the entire pending buffer!
+                let txt = std::mem::take(&mut self.pending);
+                self.emit_for_current(&txt, out);
+                break;
+            };
+
+            if lt_pos > 0 {
+                // Everything strictly before `<` is guaranteed safe to emit right now!
+                let safe = self.pending[..lt_pos].to_string();
+                self.pending.drain(..lt_pos);
+                self.emit_for_current(&safe, out);
+                continue;
+            }
+
+            // Now `self.pending` starts with `<` at byte 0!
+            // 3a. Check exact control tags (`<|eom|>`, `<|eot|>`, `<|end_of_text|>`)
+            if self.pending.starts_with("<|eom|>") {
+                self.pending.drain(.."<|eom|>".len());
+                continue;
+            }
+            if self.pending.starts_with("<|eot|>") {
+                self.pending.drain(.."<|eot|>".len());
+                continue;
+            }
+            if self.pending.starts_with("<|end_of_text|>") {
+                self.pending.drain(.."<|end_of_text|>".len());
+                continue;
+            }
+
+            // 3b. Check `<|start|>` recipient transition header (`<|start|>assistant to=<dest><|message|>`)
+            if self.pending.starts_with("<|start|>") {
+                let after_start = &self.pending["<|start|>".len()..];
+                const ASS_TO: &str = "assistant to=";
+                if let Some(rest) = after_start.strip_prefix(ASS_TO) {
+                    if let Some(msg_end) = rest.find("<|message|>") {
+                        let dest = rest[..msg_end].trim().to_string();
+                        let consume = "<|start|>".len() + ASS_TO.len() + msg_end + "<|message|>".len();
+                        self.pending.drain(..consume);
+                        self.recipient = match dest.as_str() {
+                            "self" => StreamRecipient::SelfThinking,
+                            "commentary" => StreamRecipient::Commentary,
+                            "user" => StreamRecipient::User,
+                            _ => StreamRecipient::Tool,
+                        };
+                        continue;
+                    }
+                    // Header still streaming (e.g., `<|start|>assistant to=read_file`)
+                    if !eof && rest.len() < 128 && !rest.contains('\n') {
+                        break;
+                    }
+                    // On EOF (e.g., truncated mid-header), drop incomplete control header cleanly!
+                    if eof {
+                        self.pending.clear();
+                        break;
+                    }
+                } else if ASS_TO.starts_with(after_start) {
+                    if eof {
+                        self.pending.clear();
+                    }
+                    break;
+                }
+                // Unknown `<|start|>` sequence -> strip `<|start|>` control token cleanly
+                self.pending.drain(.."<|start|>".len());
+                continue;
+            }
+
+            // 3c. Could `pending` be a partial prefix of any control tag (`<|eom|>`, `<|eot|>`, `<|end_of_text|>`, `<|start|>`)?
+            let is_ctrl_prefix = CTRL_PREFIXES.iter().any(|p| p.starts_with(&self.pending));
+            if is_ctrl_prefix {
+                if eof {
+                    // Never leak a bare partial control prefix like `<|` at EOF; emit bare `<` if it was just `<`
+                    if self.pending == "<" {
+                        let txt = std::mem::take(&mut self.pending);
+                        self.emit_for_current(&txt, out);
+                    } else {
+                        self.pending.clear();
+                    }
+                }
+                break;
+            }
+
+            // 3d. Check inline `<atem:function_calls>` when in User/Commentary with tools enabled!
+            if watch_inline_atem {
+                if ATEM_OPEN.starts_with(&self.pending) && self.pending.len() < ATEM_OPEN.len() {
+                    if eof {
+                        // Partial `<atem:...` never completed -> flush if prose (unless it's clearly a truncated `<atem:function_calls`)
+                        if !self.pending.starts_with("<atem:") {
+                            let txt = std::mem::take(&mut self.pending);
+                            self.emit_for_current(&txt, out);
+                        } else {
+                            self.pending.clear();
+                        }
+                    }
+                    break;
+                }
+                if self.pending.starts_with(ATEM_OPEN) {
+                    let after_open = &self.pending[ATEM_OPEN.len()..];
+                    let trimmed = after_open.trim_start_matches([' ', '\t', '\r', '\n']);
+                    if trimmed.is_empty() {
+                        // Wait for first non-whitespace token after `<atem:function_calls>` to distinguish tool call vs prose!
+                        if eof {
+                            // Standalone `<atem:function_calls>` at EOF with no invoke -> prose!
+                            let txt = std::mem::take(&mut self.pending);
+                            self.emit_for_current(&txt, out);
+                        }
+                        break;
+                    }
+                    if trimmed.starts_with(ATEM_INVOKE) {
+                        // Confirmed real inline ATEM tool call block! Suppress until `</atem:function_calls>`!
+                        self.in_inline_atem = true;
+                        continue;
+                    }
+                    if ATEM_INVOKE.starts_with(trimmed) {
+                        // Still accumulating `<atem:invoke` prefix
+                        if eof {
+                            let txt = std::mem::take(&mut self.pending);
+                            self.emit_for_current(&txt, out);
+                        }
+                        break;
+                    }
+                    // First non-whitespace char after `<atem:function_calls>` is NOT `<atem:invoke` (e.g. backtick `` ` `` or prose) -> emit!
+                    let emit_len = ATEM_OPEN.len();
+                    let txt = self.pending[..emit_len].to_string();
+                    self.pending.drain(..emit_len);
+                    self.emit_for_current(&txt, out);
+                    continue;
+                }
+            }
+
+            // 3e. The leading `<` is ordinary text (e.g. `a < b`, `<div>`, `Vec<T>`) -> emit `<` and continue scanning!
+            self.pending.drain(..1);
+            self.emit_for_current("<", out);
+        }
+    }
 }
 
 /// Fast incremental JSON syntax constraint on GPU top-64 candidate tokens (ZERO 202K CPU stall!).
@@ -506,8 +1396,12 @@ impl FastJsonGuard {
                     b'{' | b'[' => depth += 1,
                     b'}' | b']' => {
                         depth -= 1;
-                        if depth < 0 { return false; }
-                        if depth == 0 { finished = true; }
+                        if depth < 0 {
+                            return false;
+                        }
+                        if depth == 0 {
+                            finished = true;
+                        }
                     }
                     _ => {}
                 }
@@ -517,9 +1411,13 @@ impl FastJsonGuard {
     }
 
     pub fn advance(&mut self, bytes: &[u8]) {
-        if !self.enabled { return; }
+        if !self.enabled {
+            return;
+        }
         for &b in bytes {
-            if self.finished { continue; }
+            if self.finished {
+                continue;
+            }
             if !self.started {
                 if b == b'{' || b == b'[' {
                     self.started = true;
@@ -541,7 +1439,9 @@ impl FastJsonGuard {
                     b'{' | b'[' => self.depth += 1,
                     b'}' | b']' => {
                         self.depth -= 1;
-                        if self.depth == 0 { self.finished = true; }
+                        if self.depth == 0 {
+                            self.finished = true;
+                        }
                     }
                     _ => {}
                 }
@@ -553,6 +1453,30 @@ impl FastJsonGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    fn run_stream_chunked(raw: &str, started_in_thinking: bool, has_tools: bool, chunk_chars: usize) -> (String, String) {
+        let mut parser = MuseStreamParser::new(started_in_thinking, has_tools);
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let chars: Vec<char> = raw.chars().collect();
+        for ch in chars.chunks(chunk_chars) {
+            let piece: String = ch.iter().collect();
+            for d in parser.push(&piece) {
+                match d {
+                    StreamDelta::Reasoning(s) => reasoning.push_str(&s),
+                    StreamDelta::Content(s) => content.push_str(&s),
+                }
+            }
+        }
+        for d in parser.finish() {
+            match d {
+                StreamDelta::Reasoning(s) => reasoning.push_str(&s),
+                StreamDelta::Content(s) => content.push_str(&s),
+            }
+        }
+        (reasoning, content)
+    }
 
     #[test]
     fn parse_atem_tool_calls_and_strip_markers() {
@@ -573,6 +1497,116 @@ mod tests {
         assert_eq!(args["days"], 3);
         assert_eq!(args["opts"]["unit"], "c");
         assert!(!p.content.contains("<|eot|>"));
+
+        // Verify 1-char, 3-char, and 7-char streaming emit ZERO `<atem:function_calls` leaks!
+        for step in [1, 3, 7, 19] {
+            let (r, c) = run_stream_chunked(raw, true, true, step);
+            assert_eq!(r, "Thinking step", "step={}", step);
+            assert!(c.is_empty(), "step={} leaked content: {:?}", step, c);
+        }
+    }
+
+    #[test]
+    fn parallel_tool_calls_and_commentary_never_drop_or_leak() {
+        let raw = "Need two files.<|eom|><|start|>assistant to=commentary<|message|>Reading both files.<|eom|>\
+<|start|>assistant to=read_file<|message|><atem:function_calls>\n\
+<atem:invoke name=\"read_file\">\n<atem:parameter name=\"path\">Cargo.toml</atem:parameter>\n</atem:invoke>\n\
+</atem:function_calls><|eom|>\
+<|start|>assistant to=read_file<|message|><atem:function_calls>\n\
+<atem:invoke name=\"read_file\">\n<atem:parameter name=\"path\">src/server.rs</atem:parameter>\n</atem:invoke>\n\
+</atem:function_calls><|eot|>";
+
+        let p = parse_assistant_output_ex(raw, true, None, 42);
+        assert_eq!(p.reasoning.as_deref(), Some("Need two files."));
+        assert_eq!(p.content, "Reading both files.");
+        assert_eq!(p.tool_calls.len(), 2);
+        assert_eq!(p.tool_calls[0].id, "call_42_1");
+        assert_eq!(p.tool_calls[1].id, "call_42_2");
+        assert_eq!(p.tool_calls[0].name, "read_file");
+        assert_eq!(p.tool_calls[1].name, "read_file");
+        let a0: Value = serde_json::from_str(&p.tool_calls[0].arguments).unwrap();
+        let a1: Value = serde_json::from_str(&p.tool_calls[1].arguments).unwrap();
+        assert_eq!(a0["path"], "Cargo.toml");
+        assert_eq!(a1["path"], "src/server.rs");
+
+        for step in [1, 2, 5, 13] {
+            let (r, c) = run_stream_chunked(raw, true, true, step);
+            assert_eq!(r, "Need two files.");
+            assert_eq!(c, "Reading both files.");
+            assert!(!c.contains("assistant to="));
+            assert!(!c.contains("<atem:"));
+        }
+    }
+
+    #[test]
+    fn prose_mentioning_atem_tag_is_never_muted() {
+        let raw = "User asked about `<atem:function_calls>` in prose.<|eom|>\
+<|start|>assistant to=user<|message|>Muse uses `<atem:function_calls>` blocks to invoke tools, and `a < b` works too.<|eot|>";
+        let tools = vec![json!({"type": "function", "function": {"name": "read_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}})];
+        let p = parse_assistant_output_ex(raw, true, Some(&tools), 9);
+        assert!(p.tool_calls.is_empty());
+        assert_eq!(
+            p.content,
+            "Muse uses `<atem:function_calls>` blocks to invoke tools, and `a < b` works too."
+        );
+        for step in [1, 2, 4, 11] {
+            let (r, c) = run_stream_chunked(raw, true, true, step);
+            assert_eq!(r, "User asked about `<atem:function_calls>` in prose.");
+            assert_eq!(
+                c,
+                "Muse uses `<atem:function_calls>` blocks to invoke tools, and `a < b` works too."
+            );
+        }
+    }
+
+    #[test]
+    fn inline_atem_in_user_segment_no_think_is_suppressed_and_parsed() {
+        let raw = "<atem:function_calls>\n<atem:invoke name=\"bash\">\n<atem:parameter name=\"command\">git status</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>";
+        let tools = vec![json!({"type": "function", "function": {"name": "bash", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}})];
+        let p = parse_assistant_output_ex(raw, false, Some(&tools), 5);
+        assert!(p.content.is_empty());
+        assert_eq!(p.tool_calls.len(), 1);
+        assert_eq!(p.tool_calls[0].id, "call_5_1");
+        assert_eq!(p.tool_calls[0].name, "bash");
+        for step in [1, 3, 8] {
+            let (r, c) = run_stream_chunked(raw, false, true, step);
+            assert!(r.is_empty());
+            assert!(c.is_empty(), "step={} leaked: {:?}", step, c);
+        }
+    }
+
+    #[test]
+    fn string_param_preserves_indentation_and_numeric_strings() {
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "edit",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "oldString": {"type": "string"},
+                        "newString": {"type": "string"},
+                        "line": {"type": "integer"},
+                        "flag": {"type": "boolean"}
+                    }
+                }
+            }
+        })];
+        let raw = "Editing.<|eom|><|start|>assistant to=edit<|message|><atem:function_calls>\n\
+<atem:invoke name=\"edit\">\n\
+<atem:parameter name=\"oldString\">    flag = \"true\"</atem:parameter>\n\
+<atem:parameter name=\"newString\">123</atem:parameter>\n\
+<atem:parameter name=\"line\">42</atem:parameter>\n\
+<atem:parameter name=\"flag\">true</atem:parameter>\n\
+</atem:invoke>\n\
+</atem:function_calls><|eot|>";
+        let p = parse_assistant_output_ex(raw, true, Some(&tools), 11);
+        assert_eq!(p.tool_calls.len(), 1);
+        let args: Value = serde_json::from_str(&p.tool_calls[0].arguments).unwrap();
+        assert_eq!(args["oldString"], "    flag = \"true\"");
+        assert_eq!(args["newString"], "123");
+        assert_eq!(args["line"], 42);
+        assert_eq!(args["flag"], true);
     }
 
     #[test]
@@ -586,9 +1620,59 @@ mod tests {
             name: None,
         }];
         let parts = render_muse_chat_chunks(&msgs, None, true, 512);
-        let PromptPart::TextChunk(ref sys) = parts[0] else { panic!("expected sys text"); };
+        let PromptPart::TextChunk(ref sys) = parts[0] else {
+            panic!("expected sys text");
+        };
         assert!(sys.contains("Meta Superintelligence Labs"));
         assert!(sys.contains("Reasoning strength: 512."));
         assert!(sys.contains("# Valid recipients: \"self\", \"commentary\", \"user\"."));
+    }
+
+    #[test]
+    fn render_history_matches_muse_eom_tool_output_and_escapes_control_tokens() {
+        let tools = vec![json!({"type": "function", "function": {"name": "read_file", "description": "Read", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}})];
+        let msgs = vec![
+            ChatMessage {
+                role: "user".into(),
+                content: Value::String("Inspect <|eot|> marker".into()),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: Value::Null,
+                reasoning_content: Some("Plan read".into()),
+                tool_calls: Some(vec![
+                    json!({"id": "call_1_1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"a.rs\"}"}}),
+                    json!({"id": "call_1_2", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"b.rs\"}"}}),
+                ]),
+                tool_call_id: None,
+                name: None,
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: Value::String("const S = \"<|eot|>\";".into()),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: Some("call_1_1".into()),
+                name: None,
+            },
+        ];
+        let parts = render_muse_chat_chunks(&msgs, Some(&tools), true, 512);
+        let all: String = parts
+            .iter()
+            .filter_map(|p| match p {
+                PromptPart::TextChunk(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(all.contains("To invoke multiple tools in parallel"));
+        assert!(all.contains("# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., read_file)\", \"user\"."));
+        assert!(all.contains("<|start|>user<|message|>Inspect < |eot|> marker<|eot|>"));
+        assert!(all.contains("<|start|>assistant to=self<|message|>Plan read<|eom|><|start|>assistant to=read_file<|message|>"));
+        assert!(all.contains("</atem:function_calls><|eom|><|start|>assistant to=read_file<|message|>"));
+        assert!(all.contains("<|start|>tool read_file<|message|><tool_output name=\"read_file\">\nconst S = \"< |eot|>\";\n</tool_output><|eot|>"));
     }
 }
