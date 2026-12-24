@@ -1,0 +1,510 @@
+//! Lossless Option 1+ fragment-major repack helpers for Profile 2 mixed quant slabs.
+
+use super::tables::{IQ_GROUP, IQ_TILE};
+use super::BlockKind;
+use anyhow::{bail, Result};
+use rayon::prelude::*;
+
+// ============================================================================
+// Option 1+ Fragment-Major Lossless Repack (Zero VRAM Growth)
+// ============================================================================
+
+#[inline]
+pub(super) fn get_scale_min_k4(j: usize, sc: &[u8]) -> (u8, u8) {
+    if j < 4 {
+        (sc[j] & 63, sc[j + 4] & 63)
+    } else {
+        (
+            (sc[j + 4] & 0x0F) | ((sc[j - 4] >> 6) << 4),
+            (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4),
+        )
+    }
+}
+
+#[inline]
+pub(super) fn write_u16_le(dst: &mut [u8], off: usize, v: u16) {
+    dst[off..off + 2].copy_from_slice(&v.to_le_bytes());
+}
+
+#[inline]
+pub(super) fn write_u32_le(dst: &mut [u8], off: usize, v: u32) {
+    dst[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+#[inline]
+pub(super) fn read_u16_le(src: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([src[off], src[off + 1]])
+}
+
+#[inline]
+pub(super) fn read_u32_le(src: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]])
+}
+
+/// Repack one or more vertically stacked tensors of `kind` into `[n_tiles][n_groups][slab_bytes]`.
+/// Lossless permutation of native bytes: `out.len() == total_rows * (cols / 256) * native_bytes_per_256`.
+pub fn pack_mixed_stacked(parts: &[(&[u8], usize)], cols: usize, kind: BlockKind) -> Result<Vec<u8>> {
+    if !cols.is_multiple_of(IQ_GROUP) {
+        bail!("cols {} not divisible by {}", cols, IQ_GROUP);
+    }
+    let total_rows: usize = parts.iter().map(|(_, r)| *r).sum();
+    if !total_rows.is_multiple_of(IQ_TILE) {
+        bail!("total_rows {} not divisible by {}", total_rows, IQ_TILE);
+    }
+
+    let n_groups = cols / IQ_GROUP;
+    let n_tiles = total_rows / IQ_TILE;
+    let blk256_bytes = kind.native_bytes_per_256();
+    let row_bytes = n_groups * blk256_bytes;
+    let slab_bytes = kind.slab_bytes();
+
+    for (pi, &(buf, nrows)) in parts.iter().enumerate() {
+        if buf.len() != nrows * row_bytes {
+            bail!(
+                "part {} buffer length {} != expected {} (rows={}, cols={}, kind={})",
+                pi,
+                buf.len(),
+                nrows * row_bytes,
+                nrows,
+                cols,
+                kind.name()
+            );
+        }
+    }
+
+    let mut row_map = Vec::with_capacity(total_rows);
+    for (pi, &(_, nrows)) in parts.iter().enumerate() {
+        for r in 0..nrows {
+            row_map.push((pi, r));
+        }
+    }
+
+    let mut out = vec![0u8; n_tiles * n_groups * slab_bytes];
+    out.par_chunks_mut(n_groups * slab_bytes)
+        .enumerate()
+        .for_each(|(tile, tile_dst)| {
+            let mut row_ptrs = [0usize; IQ_TILE];
+            let mut part_idxs = [0usize; IQ_TILE];
+            for r in 0..IQ_TILE {
+                let (pi, lr) = row_map[tile * IQ_TILE + r];
+                part_idxs[r] = pi;
+                row_ptrs[r] = lr * row_bytes;
+            }
+            for g in 0..n_groups {
+                let slab = &mut tile_dst[g * slab_bytes..(g + 1) * slab_bytes];
+                let mut rows_src: [&[u8]; IQ_TILE] = [&[]; IQ_TILE];
+                for r in 0..IQ_TILE {
+                    let off = row_ptrs[r] + g * blk256_bytes;
+                    rows_src[r] = &parts[part_idxs[r]].0[off..off + blk256_bytes];
+                }
+                pack_slab_256(kind, &rows_src, slab);
+            }
+        });
+
+    Ok(out)
+}
+
+#[inline]
+fn pack_4bit_tc_nibble_layout(q_rows: &[[u8; 256]; 16], dst: &mut [u8]) {
+    // [4 k4][32 lanes][16 B]: lo nibble = row r, hi nibble = row r+8
+    for lane in 0..32 {
+        let r = lane >> 2;
+        let c = lane & 3;
+        for half_chunk in 0..16 {
+            let k0 = half_chunk * 16 + c * 4;
+            let u4_idx = half_chunk >> 2;
+            let w_in_u4 = half_chunk & 3;
+            let w_off = u4_idx * 512 + lane * 16 + w_in_u4 * 4;
+            for j in 0..4 {
+                let lo = q_rows[r][k0 + j] & 0x0F;
+                let hi = q_rows[r + 8][k0 + j] & 0x0F;
+                dst[w_off + j] = (hi << 4) | lo;
+            }
+        }
+    }
+}
+
+fn pack_slab_256(kind: BlockKind, rows: &[&[u8]; 16], slab: &mut [u8]) {
+    match kind {
+        BlockKind::Q8_0 => {
+            // [0..4096]: uint2 qs[8 k32][2 h][32 lanes] (.x=row r, .y=row r+8)
+            // [4096..4352]: u32 d[8 k32][8 r] (half2(d_r, d_{r+8}))
+            for k32 in 0..8 {
+                let blk_off = k32 * 34;
+                for r in 0..8 {
+                    let d_r = read_u16_le(rows[r], blk_off);
+                    let d_hi = read_u16_le(rows[r + 8], blk_off);
+                    write_u32_le(slab, 4096 + (k32 * 8 + r) * 4, (d_r as u32) | ((d_hi as u32) << 16));
+                    for c in 0..4 {
+                        let lane = r * 4 + c;
+                        for h in 0..2 {
+                            let col = h * 16 + c * 4;
+                            let dst_off = (k32 * 2 + h) * 256 + lane * 8;
+                            slab[dst_off..dst_off + 4]
+                                .copy_from_slice(&rows[r][blk_off + 2 + col..blk_off + 2 + col + 4]);
+                            slab[dst_off + 4..dst_off + 8]
+                                .copy_from_slice(&rows[r + 8][blk_off + 2 + col..blk_off + 2 + col + 4]);
+                        }
+                    }
+                }
+            }
+        }
+        BlockKind::Q2_0 => {
+            // [0..1024]: uint4 qs[8 k32][8 r] (8B row r, 8B row r+8)
+            // [1024..1152]: u32 d[4 b64][8 r] (half2(d_r, d_{r+8}))
+            for b64 in 0..4 {
+                let blk_off = b64 * 18;
+                for r in 0..8 {
+                    let d_r = read_u16_le(rows[r], blk_off);
+                    let d_hi = read_u16_le(rows[r + 8], blk_off);
+                    write_u32_le(slab, 1024 + (b64 * 8 + r) * 4, (d_r as u32) | ((d_hi as u32) << 16));
+                    for sub in 0..2 {
+                        let k32 = b64 * 2 + sub;
+                        let qs_off = blk_off + 2 + sub * 8;
+                        let dst_off = (k32 * 8 + r) * 16;
+                        slab[dst_off..dst_off + 8].copy_from_slice(&rows[r][qs_off..qs_off + 8]);
+                        slab[dst_off + 8..dst_off + 16]
+                            .copy_from_slice(&rows[r + 8][qs_off..qs_off + 8]);
+                    }
+                }
+            }
+        }
+        BlockKind::Q4K => {
+            // [0..2048]: 4-bit tc nibble layout (unsigned 0..15)
+            // [2048..2304]: [8 r][2 pair] * 16B header (d, dmin, scales[12])
+            let mut q_rows = [[0u8; 256]; 16];
+            for row in 0..16 {
+                let src = rows[row];
+                for c in 0..4 {
+                    let base_q = c * 64;
+                    let base_b = 16 + c * 32;
+                    for i in 0..32 {
+                        let b = src[base_b + i];
+                        q_rows[row][base_q + i] = b & 0x0F;
+                        q_rows[row][base_q + 32 + i] = b >> 4;
+                    }
+                }
+            }
+            pack_4bit_tc_nibble_layout(&q_rows, &mut slab[0..2048]);
+            for r in 0..8 {
+                let dst_off = 2048 + r * 32;
+                slab[dst_off..dst_off + 16].copy_from_slice(&rows[r][0..16]);
+                slab[dst_off + 16..dst_off + 32].copy_from_slice(&rows[r + 8][0..16]);
+            }
+        }
+        BlockKind::Iq4Xs => {
+            // [0..2048]: 4-bit tc nibble layout (LUT idx 0..15)
+            // [2048..2176]: [8 r] * 16B (8B hdr row r, 8B hdr row r+8)
+            let mut q_rows = [[0u8; 256]; 16];
+            for row in 0..16 {
+                let src = rows[row];
+                for ib in 0..8 {
+                    let base_q = ib * 32;
+                    let base_b = 8 + ib * 16;
+                    for j in 0..16 {
+                        let b = src[base_b + j];
+                        q_rows[row][base_q + j] = b & 0x0F;
+                        q_rows[row][base_q + 16 + j] = b >> 4;
+                    }
+                }
+            }
+            pack_4bit_tc_nibble_layout(&q_rows, &mut slab[0..2048]);
+            for r in 0..8 {
+                let dst_off = 2048 + r * 16;
+                slab[dst_off..dst_off + 8].copy_from_slice(&rows[r][0..8]);
+                slab[dst_off + 8..dst_off + 16].copy_from_slice(&rows[r + 8][0..8]);
+            }
+        }
+        BlockKind::Q2K => {
+            // [0..64]: uint2 dm[8 r] (.x=half2(d,dmin)[r], .y=half2(d,dmin)[r+8])
+            // [64..320]: u32 scales[8 k32][8 r] (b0=sc_lo_r, b1=sc_hi_r, b2=sc_lo_hi, b3=sc_hi_hi)
+            // [320..1344]: uint4 qs[8 k32][8 r] (8B linear 2-bit codes for row r, 8B for row r+8)
+            for r in 0..8 {
+                slab[r * 8..r * 8 + 4].copy_from_slice(&rows[r][80..84]);
+                slab[r * 8 + 4..r * 8 + 8].copy_from_slice(&rows[r + 8][80..84]);
+            }
+            let mut lin_q = [[0u8; 64]; 16];
+            for row in 0..16 {
+                let src_qs = &rows[row][16..80];
+                let mut out_q = [0u8; 256];
+                let mut idx = 0usize;
+                for n in 0..2 {
+                    let q = &src_qs[n * 32..n * 32 + 32];
+                    for j in 0..4 {
+                        let shift = j * 2;
+                        for &b in &q[..16] {
+                            out_q[idx] = (b >> shift) & 3;
+                            idx += 1;
+                        }
+                        for &b in &q[16..] {
+                            out_q[idx] = (b >> shift) & 3;
+                            idx += 1;
+                        }
+                    }
+                }
+                for b in 0..64 {
+                    lin_q[row][b] = out_q[b * 4]
+                        | (out_q[b * 4 + 1] << 2)
+                        | (out_q[b * 4 + 2] << 4)
+                        | (out_q[b * 4 + 3] << 6);
+                }
+            }
+            for k32 in 0..8 {
+                for r in 0..8 {
+                    let sc_off = 64 + (k32 * 8 + r) * 4;
+                    slab[sc_off] = rows[r][k32 * 2];
+                    slab[sc_off + 1] = rows[r][k32 * 2 + 1];
+                    slab[sc_off + 2] = rows[r + 8][k32 * 2];
+                    slab[sc_off + 3] = rows[r + 8][k32 * 2 + 1];
+
+                    let qs_off = 320 + (k32 * 8 + r) * 16;
+                    slab[qs_off..qs_off + 8].copy_from_slice(&lin_q[r][k32 * 8..k32 * 8 + 8]);
+                    slab[qs_off + 8..qs_off + 16]
+                        .copy_from_slice(&lin_q[r + 8][k32 * 8..k32 * 8 + 8]);
+                }
+            }
+        }
+        BlockKind::Q3K => {
+            // [0..32]: u32 d[8 r] (half2(d_r, d_{r+8}))
+            // [32..224]: u32 sc_words[6][8 r] (0..2 = row r scales[12], 3..5 = row r+8 scales[12])
+            // [224..736]: uint2 hmask[8 k32][8 r] (.x=32 high bits row r, .y=32 high bits row r+8)
+            // [736..1760]: uint4 qs[8 k32][8 r] (8B row r, 8B row r+8)
+            for r in 0..8 {
+                let d_r = read_u16_le(rows[r], 108);
+                let d_hi = read_u16_le(rows[r + 8], 108);
+                write_u32_le(slab, r * 4, (d_r as u32) | ((d_hi as u32) << 16));
+                for w in 0..3 {
+                    write_u32_le(slab, 32 + (w * 8 + r) * 4, read_u32_le(rows[r], 96 + w * 4));
+                    write_u32_le(
+                        slab,
+                        32 + ((w + 3) * 8 + r) * 4,
+                        read_u32_le(rows[r + 8], 96 + w * 4),
+                    );
+                }
+            }
+            let mut lin_q = [[0u8; 64]; 16];
+            let mut lin_h = [[0u32; 8]; 16];
+            for row in 0..16 {
+                let hm = &rows[row][0..32];
+                let qs = &rows[row][32..96];
+                let mut out_q = [0u8; 256];
+                for n in 0..2 {
+                    let q = &qs[n * 32..n * 32 + 32];
+                    for j in 0..4 {
+                        let k32 = n * 4 + j;
+                        let shift = j * 2;
+                        let m = 1u8 << k32;
+                        let mut hbits = 0u32;
+                        for l in 0..16 {
+                            out_q[k32 * 32 + l] = (q[l] >> shift) & 3;
+                            if (hm[l] & m) != 0 {
+                                hbits |= 1u32 << l;
+                            }
+                        }
+                        for l in 0..16 {
+                            out_q[k32 * 32 + 16 + l] = (q[l + 16] >> shift) & 3;
+                            if (hm[l + 16] & m) != 0 {
+                                hbits |= 1u32 << (l + 16);
+                            }
+                        }
+                        lin_h[row][k32] = hbits;
+                    }
+                }
+                for b in 0..64 {
+                    lin_q[row][b] = out_q[b * 4]
+                        | (out_q[b * 4 + 1] << 2)
+                        | (out_q[b * 4 + 2] << 4)
+                        | (out_q[b * 4 + 3] << 6);
+                }
+            }
+            for k32 in 0..8 {
+                for r in 0..8 {
+                    let h_off = 224 + (k32 * 8 + r) * 8;
+                    write_u32_le(slab, h_off, lin_h[r][k32]);
+                    write_u32_le(slab, h_off + 4, lin_h[r + 8][k32]);
+
+                    let q_off = 736 + (k32 * 8 + r) * 16;
+                    slab[q_off..q_off + 8].copy_from_slice(&lin_q[r][k32 * 8..k32 * 8 + 8]);
+                    slab[q_off + 8..q_off + 16]
+                        .copy_from_slice(&lin_q[r + 8][k32 * 8..k32 * 8 + 8]);
+                }
+            }
+        }
+        BlockKind::Iq2Xxs => {
+            // [0..32]: u32 d[8 r]
+            // [32..1056]: uint4 aux[8 k32][8 r] (8B row r, 8B row r+8)
+            for r in 0..8 {
+                let d_r = read_u16_le(rows[r], 0);
+                let d_hi = read_u16_le(rows[r + 8], 0);
+                write_u32_le(slab, r * 4, (d_r as u32) | ((d_hi as u32) << 16));
+            }
+            for k32 in 0..8 {
+                let src_off = 2 + k32 * 8;
+                for r in 0..8 {
+                    let dst_off = 32 + (k32 * 8 + r) * 16;
+                    slab[dst_off..dst_off + 8].copy_from_slice(&rows[r][src_off..src_off + 8]);
+                    slab[dst_off + 8..dst_off + 16]
+                        .copy_from_slice(&rows[r + 8][src_off..src_off + 8]);
+                }
+            }
+        }
+        BlockKind::Iq2Xs => {
+            // [0..32]: u32 d[8 r]
+            // [32..160]: u16 scales[8 k32][8 r] (lo byte = row r, hi byte = row r+8)
+            // [160..1184]: uint4 qs[8 k32][8 r] (8B row r, 8B row r+8)
+            for r in 0..8 {
+                let d_r = read_u16_le(rows[r], 0);
+                let d_hi = read_u16_le(rows[r + 8], 0);
+                write_u32_le(slab, r * 4, (d_r as u32) | ((d_hi as u32) << 16));
+            }
+            for k32 in 0..8 {
+                let q_src = 2 + k32 * 8;
+                for r in 0..8 {
+                    let sc_val = (rows[r][66 + k32] as u16) | ((rows[r + 8][66 + k32] as u16) << 8);
+                    write_u16_le(slab, 32 + (k32 * 8 + r) * 2, sc_val);
+
+                    let q_dst = 160 + (k32 * 8 + r) * 16;
+                    slab[q_dst..q_dst + 8].copy_from_slice(&rows[r][q_src..q_src + 8]);
+                    slab[q_dst + 8..q_dst + 16].copy_from_slice(&rows[r + 8][q_src..q_src + 8]);
+                }
+            }
+        }
+        BlockKind::Iq2S => {
+            // [0..32]: u32 d[8 r]
+            // [32..288]: u32 qh_sc[8 k32][8 r] (b0=qh_r, b1=sc_r, b2=qh_hi, b3=sc_hi)
+            // [288..1312]: uint4 qs_signs[8 k32][8 r] (.x=qs4_r, .y=signs4_r, .z=qs4_hi, .w=signs4_hi)
+            for r in 0..8 {
+                let d_r = read_u16_le(rows[r], 0);
+                let d_hi = read_u16_le(rows[r + 8], 0);
+                write_u32_le(slab, r * 4, (d_r as u32) | ((d_hi as u32) << 16));
+            }
+            for k32 in 0..8 {
+                for r in 0..8 {
+                    let hs_off = 32 + (k32 * 8 + r) * 4;
+                    slab[hs_off] = rows[r][66 + k32];
+                    slab[hs_off + 1] = rows[r][74 + k32];
+                    slab[hs_off + 2] = rows[r + 8][66 + k32];
+                    slab[hs_off + 3] = rows[r + 8][74 + k32];
+
+                    let q_off = 288 + (k32 * 8 + r) * 16;
+                    slab[q_off..q_off + 4]
+                        .copy_from_slice(&rows[r][2 + k32 * 4..2 + k32 * 4 + 4]);
+                    slab[q_off + 4..q_off + 8]
+                        .copy_from_slice(&rows[r][34 + k32 * 4..34 + k32 * 4 + 4]);
+                    slab[q_off + 8..q_off + 12]
+                        .copy_from_slice(&rows[r + 8][2 + k32 * 4..2 + k32 * 4 + 4]);
+                    slab[q_off + 12..q_off + 16]
+                        .copy_from_slice(&rows[r + 8][34 + k32 * 4..34 + k32 * 4 + 4]);
+                }
+            }
+        }
+        BlockKind::Iq3Xxs => {
+            // [0..32]: u32 d[8 r]
+            // [32..544]: uint2 aux[8 k32][8 r] (.x=aux32_r, .y=aux32_hi)
+            // [544..1568]: uint4 qs[8 k32][8 r] (8B row r, 8B row r+8)
+            for r in 0..8 {
+                let d_r = read_u16_le(rows[r], 0);
+                let d_hi = read_u16_le(rows[r + 8], 0);
+                write_u32_le(slab, r * 4, (d_r as u32) | ((d_hi as u32) << 16));
+            }
+            for k32 in 0..8 {
+                for r in 0..8 {
+                    let aux_off = 32 + (k32 * 8 + r) * 8;
+                    slab[aux_off..aux_off + 4]
+                        .copy_from_slice(&rows[r][66 + k32 * 4..66 + k32 * 4 + 4]);
+                    slab[aux_off + 4..aux_off + 8]
+                        .copy_from_slice(&rows[r + 8][66 + k32 * 4..66 + k32 * 4 + 4]);
+
+                    let q_off = 544 + (k32 * 8 + r) * 16;
+                    slab[q_off..q_off + 8]
+                        .copy_from_slice(&rows[r][2 + k32 * 8..2 + k32 * 8 + 8]);
+                    slab[q_off + 8..q_off + 16]
+                        .copy_from_slice(&rows[r + 8][2 + k32 * 8..2 + k32 * 8 + 8]);
+                }
+            }
+        }
+        BlockKind::Iq3S => {
+            // [0..32]: u32 d[8 r]
+            // [32..96]: uint2 scales[8 r] (4B scales row r, 4B scales row r+8)
+            // [96..224]: u32 qh[4 k64][8 r] (b0=qh_r[2k], b1=qh_r[2k+1], b2=qh_hi[2k], b3=qh_hi[2k+1])
+            // [224..1248]: uint4 qs[8 k32][8 r] (8B row r, 8B row r+8)
+            // [1248..1760]: uint2 signs[8 k32][8 r] (4B row r, 4B row r+8)
+            for r in 0..8 {
+                let d_r = read_u16_le(rows[r], 0);
+                let d_hi = read_u16_le(rows[r + 8], 0);
+                write_u32_le(slab, r * 4, (d_r as u32) | ((d_hi as u32) << 16));
+
+                let sc_off = 32 + r * 8;
+                slab[sc_off..sc_off + 4].copy_from_slice(&rows[r][106..110]);
+                slab[sc_off + 4..sc_off + 8].copy_from_slice(&rows[r + 8][106..110]);
+
+                for k64 in 0..4 {
+                    let qh_off = 96 + (k64 * 8 + r) * 4;
+                    slab[qh_off] = rows[r][66 + k64 * 2];
+                    slab[qh_off + 1] = rows[r][66 + k64 * 2 + 1];
+                    slab[qh_off + 2] = rows[r + 8][66 + k64 * 2];
+                    slab[qh_off + 3] = rows[r + 8][66 + k64 * 2 + 1];
+                }
+            }
+            for k32 in 0..8 {
+                for r in 0..8 {
+                    let q_off = 224 + (k32 * 8 + r) * 16;
+                    slab[q_off..q_off + 8]
+                        .copy_from_slice(&rows[r][2 + k32 * 8..2 + k32 * 8 + 8]);
+                    slab[q_off + 8..q_off + 16]
+                        .copy_from_slice(&rows[r + 8][2 + k32 * 8..2 + k32 * 8 + 8]);
+
+                    let s_off = 1248 + (k32 * 8 + r) * 8;
+                    slab[s_off..s_off + 4]
+                        .copy_from_slice(&rows[r][74 + k32 * 4..74 + k32 * 4 + 4]);
+                    slab[s_off + 4..s_off + 8]
+                        .copy_from_slice(&rows[r + 8][74 + k32 * 4..74 + k32 * 4 + 4]);
+                }
+            }
+        }
+        BlockKind::Iq1S => {
+            // [0..32]: u32 d[8 r]
+            // [32..544]: uint2 qs[8 k32][8 r] (4B row r, 4B row r+8)
+            // [544..800]: u32 qh[8 k32][8 r] (lo16=qh_r, hi16=qh_hi)
+            for r in 0..8 {
+                let d_r = read_u16_le(rows[r], 0);
+                let d_hi = read_u16_le(rows[r + 8], 0);
+                write_u32_le(slab, r * 4, (d_r as u32) | ((d_hi as u32) << 16));
+            }
+            for k32 in 0..8 {
+                for r in 0..8 {
+                    let q_off = 32 + (k32 * 8 + r) * 8;
+                    slab[q_off..q_off + 4]
+                        .copy_from_slice(&rows[r][2 + k32 * 4..2 + k32 * 4 + 4]);
+                    slab[q_off + 4..q_off + 8]
+                        .copy_from_slice(&rows[r + 8][2 + k32 * 4..2 + k32 * 4 + 4]);
+
+                    let h_r = read_u16_le(rows[r], 34 + k32 * 2);
+                    let h_hi = read_u16_le(rows[r + 8], 34 + k32 * 2);
+                    write_u32_le(slab, 544 + (k32 * 8 + r) * 4, (h_r as u32) | ((h_hi as u32) << 16));
+                }
+            }
+        }
+        BlockKind::Iq1M => {
+            // [0..128]: uint4 scales[8 r] (8B scales row r, 8B scales row r+8)
+            // [128..640]: uint2 qs[8 k32][8 r] (4B row r, 4B row r+8)
+            // [640..896]: u32 qh[8 k32][8 r] (lo16=qh2_r, hi16=qh2_hi)
+            for r in 0..8 {
+                let sc_off = r * 16;
+                slab[sc_off..sc_off + 8].copy_from_slice(&rows[r][48..56]);
+                slab[sc_off + 8..sc_off + 16].copy_from_slice(&rows[r + 8][48..56]);
+            }
+            for k32 in 0..8 {
+                for r in 0..8 {
+                    let q_off = 128 + (k32 * 8 + r) * 8;
+                    slab[q_off..q_off + 4].copy_from_slice(&rows[r][k32 * 4..k32 * 4 + 4]);
+                    slab[q_off + 4..q_off + 8].copy_from_slice(&rows[r + 8][k32 * 4..k32 * 4 + 4]);
+
+                    let h_r = read_u16_le(rows[r], 32 + k32 * 2);
+                    let h_hi = read_u16_le(rows[r + 8], 32 + k32 * 2);
+                    write_u32_le(slab, 640 + (k32 * 8 + r) * 4, (h_r as u32) | ((h_hi as u32) << 16));
+                }
+            }
+        }
+    }
+}

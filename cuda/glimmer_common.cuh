@@ -122,3 +122,175 @@ __device__ __forceinline__ void glimmer_rope_sincos(int pos, int tid, float rope
     float red = (float)((turns - rint(turns)) * 6.28318530717958647692);
     __sincosf(red, &s, &c);
 }
+
+// ============================================================================
+// Shared Vectorized Load / Store & Q8G256 Quantization Helpers
+// ============================================================================
+__device__ __forceinline__ void load_half4(const half* ptr, float& f0, float& f1, float& f2, float& f3) {
+    uint2 v = *reinterpret_cast<const uint2*>(ptr);
+    float2 a = __half22float2(*reinterpret_cast<const half2*>(&v.x));
+    float2 b = __half22float2(*reinterpret_cast<const half2*>(&v.y));
+    f0 = a.x; f1 = a.y; f2 = b.x; f3 = b.y;
+}
+
+__device__ __forceinline__ void store_half4(half* ptr, float f0, float f1, float f2, float f3) {
+    half2 a = __floats2half2_rn(f0, f1);
+    half2 b = __floats2half2_rn(f2, f3);
+    uint2 v;
+    v.x = *reinterpret_cast<const uint32_t*>(&a);
+    v.y = *reinterpret_cast<const uint32_t*>(&b);
+    *reinterpret_cast<uint2*>(ptr) = v;
+}
+
+__device__ __forceinline__ void warp_quant_store_group(
+    const float v[8], float am, float sam,
+    int g, int lg, int t, int M, int total_nt, int m_pad, int lane,
+    uint2* __restrict__ xq,
+    float* __restrict__ ratios,
+    float* __restrict__ gsums_smem
+) {
+    const float inv_g   = (am > 0.0f)  ? (127.0f / am) : 0.0f;
+    const float ratio_g = (sam > 0.0f) ? (am / sam)    : 0.0f;
+
+    int q0 = (int)clamp_s8(__float2int_rn(v[0] * inv_g));
+    int q1 = (int)clamp_s8(__float2int_rn(v[1] * inv_g));
+    int q2 = (int)clamp_s8(__float2int_rn(v[2] * inv_g));
+    int q3 = (int)clamp_s8(__float2int_rn(v[3] * inv_g));
+    int q4 = (int)clamp_s8(__float2int_rn(v[4] * inv_g));
+    int q5 = (int)clamp_s8(__float2int_rn(v[5] * inv_g));
+    int q6 = (int)clamp_s8(__float2int_rn(v[6] * inv_g));
+    int q7 = (int)clamp_s8(__float2int_rn(v[7] * inv_g));
+
+    uint32_t b0 = ((uint32_t)(uint8_t)q0)       |
+                  ((uint32_t)(uint8_t)q1 << 8)  |
+                  ((uint32_t)(uint8_t)q2 << 16) |
+                  ((uint32_t)(uint8_t)q3 << 24);
+    uint32_t b1 = ((uint32_t)(uint8_t)q4)       |
+                  ((uint32_t)(uint8_t)q5 << 8)  |
+                  ((uint32_t)(uint8_t)q6 << 16) |
+                  ((uint32_t)(uint8_t)q7 << 24);
+
+    const int kc = lane >> 2;
+    const int c  = lane & 3;
+    if (M == 1) {
+        xq[(size_t)g * 32 + c * 8 + kc] = make_uint2(b0, b1);
+    } else {
+        const int nt = t >> 3;
+        const int r  = t & 7;
+        const int mma_lane = (r << 2) | c;
+        xq[((size_t)g * total_nt + nt) * 256 + kc * 32 + mma_lane] = make_uint2(b0, b1);
+    }
+
+    float s = warp_reduce_sum((float)(q0 + q1 + q2 + q3 + q4 + q5 + q6 + q7));
+    if (lane == 0) {
+        gsums_smem[lg] = s * ratio_g;
+        ratios[(size_t)g * m_pad + t] = ratio_g;
+    }
+}
+
+__device__ __forceinline__ void write_slab_sums(
+    const float* __restrict__ gsums,
+    int slab, int t, int total_nt,
+    uint2* __restrict__ sums
+) {
+    const int tid = threadIdx.x;
+    if (tid < 8) {
+        const int kh = tid >> 2;
+        const int c  = tid & 3;
+        const int nt = t >> 3;
+        const int r  = t & 7;
+        const int lane = (r << 2) | c;
+        const int g0 = kh * 16;
+        half2 h0 = __floats2half2_rn(gsums[g0 + 2 * c],     gsums[g0 + 2 * c + 1]);
+        half2 h1 = __floats2half2_rn(gsums[g0 + 2 * c + 8], gsums[g0 + 2 * c + 9]);
+        uint32_t u0 = *reinterpret_cast<uint32_t*>(&h0);
+        uint32_t u1 = *reinterpret_cast<uint32_t*>(&h1);
+        sums[((size_t)slab * total_nt + nt) * 64 + kh * 32 + lane] = make_uint2(u0, u1);
+    }
+}
+
+__device__ __forceinline__ void zero_tail_token(
+    int t, int slab, int g_beg, int gps, int total_nt, int m_pad,
+    uint2* __restrict__ xq, float* __restrict__ ratios, float* __restrict__ scales, uint2* __restrict__ sums
+) {
+    const int tid = threadIdx.x;
+    if (tid == 0) scales[(size_t)slab * m_pad + t] = 0.0f;
+    const int nt = t >> 3, r = t & 7;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int kc = lane >> 2, c = lane & 3;
+    const int mma_lane = (r << 2) | c;
+    #pragma unroll
+    for (int it = 0; it < 4; ++it) {
+        const int lg = warp + it * 8;
+        if (lg < gps) {
+            const int g = g_beg + lg;
+            if (lane == 0) ratios[(size_t)g * m_pad + t] = 0.0f;
+            xq[((size_t)g * total_nt + nt) * 256 + kc * 32 + mma_lane] = make_uint2(0, 0);
+        }
+    }
+    if (tid < 8) {
+        const int kh = tid >> 2, c0 = tid & 3;
+        sums[((size_t)slab * total_nt + nt) * 64 + kh * 32 + ((r << 2) | c0)] = make_uint2(0, 0);
+    }
+}
+
+__device__ __forceinline__ void warp_quant_store_group_qe(
+    const float v[8], float inv,
+    int g, int t, int M, int total_nt, int m_pad, int lane,
+    uint2* __restrict__ xq,
+    int32_t* __restrict__ xs
+) {
+    int q0 = (int)clamp_s8(__float2int_rn(v[0] * inv));
+    int q1 = (int)clamp_s8(__float2int_rn(v[1] * inv));
+    int q2 = (int)clamp_s8(__float2int_rn(v[2] * inv));
+    int q3 = (int)clamp_s8(__float2int_rn(v[3] * inv));
+    int q4 = (int)clamp_s8(__float2int_rn(v[4] * inv));
+    int q5 = (int)clamp_s8(__float2int_rn(v[5] * inv));
+    int q6 = (int)clamp_s8(__float2int_rn(v[6] * inv));
+    int q7 = (int)clamp_s8(__float2int_rn(v[7] * inv));
+
+    uint32_t b0 = ((uint32_t)(uint8_t)q0)       |
+                  ((uint32_t)(uint8_t)q1 << 8)  |
+                  ((uint32_t)(uint8_t)q2 << 16) |
+                  ((uint32_t)(uint8_t)q3 << 24);
+    uint32_t b1 = ((uint32_t)(uint8_t)q4)       |
+                  ((uint32_t)(uint8_t)q5 << 8)  |
+                  ((uint32_t)(uint8_t)q6 << 16) |
+                  ((uint32_t)(uint8_t)q7 << 24);
+
+    const int kc = lane >> 2;
+    const int c  = lane & 3;
+    if (M == 1) {
+        xq[(size_t)g * 32 + c * 8 + kc] = make_uint2(b0, b1);
+    } else {
+        const int nt = t >> 3;
+        const int r  = t & 7;
+        const int mma_lane = (r << 2) | c;
+        xq[((size_t)g * total_nt + nt) * 256 + kc * 32 + mma_lane] = make_uint2(b0, b1);
+    }
+
+    int s = q0 + q1 + q2 + q3 + q4 + q5 + q6 + q7;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        s += __shfl_xor_sync(0xffffffffu, s, off);
+    }
+    if (lane == 0) {
+        xs[(size_t)g * m_pad + t] = s;
+    }
+}
+
+__device__ __forceinline__ void zero_tail_token_qe(
+    int t, int n_groups, int total_nt, int m_pad,
+    uint2* __restrict__ xq, int32_t* __restrict__ xs, float* __restrict__ sx
+) {
+    const int tid = threadIdx.x;
+    if (tid == 0) sx[t] = 0.0f;
+    const int nt = t >> 3, r = t & 7;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int kc = lane >> 2, c = lane & 3;
+    const int mma_lane = (r << 2) | c;
+    for (int g = warp; g < n_groups; g += 8) {
+        if (lane == 0) xs[(size_t)g * m_pad + t] = 0;
+        xq[((size_t)g * total_nt + nt) * 256 + kc * 32 + mma_lane] = make_uint2(0, 0);
+    }
+}
