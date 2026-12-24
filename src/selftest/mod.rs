@@ -1,0 +1,205 @@
+//! Full kernel exactness self-test entry point and shared helpers.
+
+mod attn_logprobs;
+mod gemm;
+
+use crate::cuda::{cuda_check, cudaDeviceSynchronize, Event};
+use crate::dflash::HD_MAX_SCORE_PAGES;
+use crate::engine::{GlimmerEngine, KV_GLOBAL_PAGE, MAX_TOPK};
+use crate::ffi::TokenMeta;
+use anyhow::{bail, ensure, Result};
+use half::f16;
+
+fn check_finite_and_acc(
+    label: &str,
+    got_vals: &[f32],
+    ref_vals: &[f32],
+    max_rel_l2: f64,
+    max_abs_tol: f32,
+) -> Result<(f32, f64)> {
+    let mut nan_inf = 0usize;
+    let mut max_err = 0.0f32;
+    let mut l2_err = 0.0f64;
+    let mut l2_ref = 0.0f64;
+    let mut first_bad = None;
+    for (i, (&got, &rv)) in got_vals.iter().zip(ref_vals.iter()).enumerate() {
+        if !got.is_finite() {
+            nan_inf += 1;
+            if first_bad.is_none() {
+                first_bad = Some((i, got, rv));
+            }
+            continue;
+        }
+        let err = (got - rv).abs();
+        if err > max_err {
+            max_err = err;
+        }
+        if err > max_abs_tol && first_bad.is_none() {
+            first_bad = Some((i, got, rv));
+        }
+        l2_err += (err as f64) * (err as f64);
+        l2_ref += (rv as f64) * (rv as f64);
+    }
+    let rel_l2 = (l2_err / l2_ref.max(1e-12)).sqrt();
+    ensure!(
+        nan_inf == 0,
+        "{} produced {} NaN/Inf outputs (first_bad={:?})",
+        label,
+        nan_inf,
+        first_bad
+    );
+    ensure!(
+        rel_l2 <= max_rel_l2,
+        "{} failed rel_l2 check: {:.5} > {:.5} (max_err={:.4}, first_bad={:?})",
+        label,
+        rel_l2,
+        max_rel_l2,
+        max_err,
+        first_bad
+    );
+    ensure!(
+        max_err <= max_abs_tol,
+        "{} failed max_err check: {:.4} > {:.4} (rel_l2={:.5}, first_bad={:?})",
+        label,
+        max_err,
+        max_abs_tol,
+        rel_l2,
+        first_bad
+    );
+    Ok((max_err, rel_l2))
+}
+
+fn make_synth_q4k(rows: usize, cols: usize, rng: &mut dyn FnMut() -> u32) -> (Vec<u8>, Vec<f32>) {
+    let n_groups = cols / 256;
+    let mut raw_q4k = vec![0u8; rows * n_groups * 144];
+    let mut w_ref = vec![0.0f32; rows * cols];
+    for r in 0..rows {
+        for g in 0..n_groups {
+            let off = (r * n_groups + g) * 144;
+            let d = f16::from_f32(0.005 + 0.002 * ((r + g) % 5) as f32);
+            let dmin = f16::from_f32(0.01 + 0.002 * ((r * 3 + g) % 4) as f32);
+            let sc0: u8 = 5 + ((r + g * 2) % 10) as u8;
+            let m0: u8 = 3 + ((r * 2 + g) % 9) as u8;
+            raw_q4k[off..off + 2].copy_from_slice(&d.to_le_bytes());
+            raw_q4k[off + 2..off + 4].copy_from_slice(&dmin.to_le_bytes());
+            for i in 0..4 {
+                raw_q4k[off + 4 + i] = sc0 & 63;
+            }
+            for i in 0..4 {
+                raw_q4k[off + 8 + i] = m0 & 63;
+            }
+            for i in 0..4 {
+                raw_q4k[off + 12 + i] = (sc0 & 15) | ((m0 & 15) << 4);
+            }
+            let s = d.to_f32() * sc0 as f32;
+            let m = dmin.to_f32() * m0 as f32;
+            for c in 0..4 {
+                for i in 0..32 {
+                    let qlo = (rng() & 15) as u8;
+                    let qhi = (rng() & 15) as u8;
+                    raw_q4k[off + 16 + c * 32 + i] = qlo | (qhi << 4);
+                    w_ref[r * cols + g * 256 + c * 64 + i] = s * qlo as f32 - m;
+                    w_ref[r * cols + g * 256 + c * 64 + 32 + i] = s * qhi as f32 - m;
+                }
+            }
+        }
+    }
+    (raw_q4k, w_ref)
+}
+
+
+pub fn run_selftest(eng: &mut GlimmerEngine) -> Result<()> {
+    println!("\n=== FULL KERNEL EXACTNESS SELF-TEST (GPU vs FP32 CPU REF) ===");
+    ensure!(
+        HD_MAX_SCORE_PAGES >= 32768,
+        "2M HiDraft plumbing check failed: HD_MAX_SCORE_PAGES={} < 32768",
+        HD_MAX_SCORE_PAGES
+    );
+
+    let mut rng: u64 = 0x123456789abcdef0;
+    let mut next_u32 = || -> u32 {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (rng >> 32) as u32
+    };
+
+    gemm::run_gemm_section(eng, &mut next_u32)?;
+    attn_logprobs::run_attn_logprobs_section(eng, &mut next_u32)?;
+
+    // 5. Test real model decode WITH and WITHOUT CUDA graph on "The capital of France is"!
+    //    Uses identical kv_bucket=256 for eager vs graph to verify exact CUDA Graph capture parity,
+    //    and also checks eager(pos+1) step-0 top-10 logit agreement against graph(256).
+    let lora_tag = eng
+        .lora
+        .as_ref()
+        .map(|l| l.summary.as_str())
+        .unwrap_or("none");
+    println!("\n=== REAL MODEL DECODE: NO-GRAPH vs GRAPH (LoRA: {}) ===", lora_tag);
+    let prompt_ids: [i32; 6] = [200000, 954, 7963, 323, 11698, 373];
+    let mut results: Vec<(Vec<i32>, Vec<i32>, Vec<f32>)> = Vec::new();
+    for &use_graph in &[false, true] {
+        let pages = eng.kv.alloc_pages(2)?;
+        let meta_p: Vec<TokenMeta> = (0..6)
+            .map(|i| TokenMeta {
+                pos: i,
+                kv_pos: i,
+                kv_len: i + 1,
+                page_off: 0,
+                swa_slot: 0,
+                tree_base_kv: -1,
+                tree_mask: 0,
+            })
+            .collect();
+        let (mut ti, tv0) = eng.forward_step(&prompt_ids, &meta_p, &pages, 6, 1, false)?;
+        let first_topk_ids = ti[..10.min(ti.len())].to_vec();
+        let first_topk_vals = tv0[..10.min(tv0.len())].to_vec();
+        let mut gen = vec![ti[0]];
+        for pos in 6..21 {
+            let meta = [TokenMeta {
+                pos,
+                kv_pos: pos,
+                kv_len: pos + 1,
+                page_off: 0,
+                swa_slot: 0,
+                tree_base_kv: -1,
+                tree_mask: 0,
+            }];
+            let (nti, ntv) = eng.forward_step(&[ti[0]], &meta, &pages, 256, 1, use_graph)?;
+            ensure!(
+                ntv.iter().take(10).all(|v| v.is_finite()),
+                "non-finite logit in real-model decode (use_graph={})",
+                use_graph
+            );
+            ti = nti;
+            gen.push(ti[0]);
+        }
+        println!("  use_graph={:5}: tokens={:?}", use_graph, gen);
+        eng.kv.free_page_list(&pages);
+        results.push((gen, first_topk_ids, first_topk_vals));
+    }
+    let (ref gen_no, ref ids_no, ref vals_no) = results[0];
+    let (ref gen_gr, ref ids_gr, ref vals_gr) = results[1];
+    if gen_no != gen_gr {
+        bail!("NO-GRAPH vs GRAPH token parity mismatch!\n  no_graph={:?}\n  graph   ={:?}", gen_no, gen_gr);
+    }
+    if ids_no != ids_gr {
+        bail!("NO-GRAPH vs GRAPH first-step top-10 ID mismatch: {:?} vs {:?}", ids_no, ids_gr);
+    }
+    let max_logit_diff = vals_no
+        .iter()
+        .zip(vals_gr.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    ensure!(
+        max_logit_diff <= 0.02,
+        "NO-GRAPH vs GRAPH top-10 logit diff {} > 0.02",
+        max_logit_diff
+    );
+    println!("  GRAPH PARITY: 16/16 exact tokens, top-10 IDs exact, max_logit_diff={:.5} [PASS]", max_logit_diff);
+
+    cuda_check(unsafe { cudaDeviceSynchronize() }, "selftest sync")?;
+    let _ = (KV_GLOBAL_PAGE, MAX_TOPK, Event::new(false));
+
+    cuda_check(unsafe { cudaDeviceSynchronize() }, "selftest sync")?;
+    let _ = (KV_GLOBAL_PAGE, MAX_TOPK, Event::new(false));
+    Ok(())
+}

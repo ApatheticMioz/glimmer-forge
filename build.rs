@@ -1,33 +1,82 @@
 use std::env;
+use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
+
+fn parse_cuda_version_dir(name: &str) -> Option<(u32, u32)> {
+    let rest = name.strip_prefix('v')?;
+    let mut parts = rest.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    Some((major, minor))
+}
+
+fn detect_cuda_root(is_windows: bool) -> PathBuf {
+    if let Ok(path) = env::var("CUDA_PATH") {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Ok(path) = env::var("CUDA_HOME") {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if is_windows {
+        let base = PathBuf::from(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA");
+        if let Ok(entries) = fs::read_dir(&base) {
+            let mut candidates: Vec<((u32, u32), PathBuf)> = entries
+                .flatten()
+                .filter_map(|entry| {
+                    let path = entry.path();
+                    let name = entry.file_name();
+                    let ver = parse_cuda_version_dir(name.to_str()?)?;
+                    if path.join("bin").join("nvcc.exe").is_file() {
+                        Some((ver, path))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+            if let Some((_, best)) = candidates.into_iter().next() {
+                return best;
+            }
+        }
+        PathBuf::from(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.1")
+    } else {
+        PathBuf::from("/usr/local/cuda")
+    }
+}
 
 fn main() {
     println!("cargo:rerun-if-changed=cuda/");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
+    println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=GLIMMER_CUDA_ARCH");
+    println!("cargo:rerun-if-env-changed=GLIMMER_CHECK_ONLY");
+
+    if env::var("GLIMMER_CHECK_ONLY").as_deref() == Ok("1") {
+        return;
+    }
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let is_windows = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
     let cuda_arch = env::var("GLIMMER_CUDA_ARCH").unwrap_or_else(|_| "sm_86".to_string());
 
-    let cuda_root = env::var("CUDA_PATH").unwrap_or_else(|_| {
-        if is_windows {
-            r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.1".to_string()
-        } else {
-            "/usr/local/cuda".to_string()
-        }
-    });
+    let cuda_root = detect_cuda_root(is_windows);
 
-    let nvcc = PathBuf::from(&cuda_root)
+    let nvcc = cuda_root
         .join("bin")
         .join(if is_windows { "nvcc.exe" } else { "nvcc" });
     let cuda_lib = if is_windows {
-        PathBuf::from(&cuda_root).join("lib").join("x64")
+        cuda_root.join("lib").join("x64")
     } else {
-        let lib64 = PathBuf::from(&cuda_root).join("lib64");
-        if lib64.exists() { lib64 } else { PathBuf::from(&cuda_root).join("lib") }
+        let lib64 = cuda_root.join("lib64");
+        if lib64.exists() { lib64 } else { cuda_root.join("lib") }
     };
 
     let cu_files = [
@@ -35,6 +84,7 @@ fn main() {
         "cuda/glimmer_gemm.cu",
         "cuda/glimmer_attn.cu",
         "cuda/glimmer_dflash.cu",
+        "cuda/glimmer_iq.cu",
         "cuda/glimmer_vision.cu",
         "cuda/glimmer_w8a8.cu",
     ];
@@ -111,6 +161,20 @@ fn main() {
     }
 
     println!("cargo:rustc-link-search=native={}", cuda_lib.display());
+    if !is_windows {
+        // On Linux/WSL (e.g. cuda-toolkit-13-1), libcuda.so lives in stubs/ (SONAME libcuda.so.1)
+        for rel in [
+            "lib64/stubs",
+            "lib/stubs",
+            "targets/x86_64-linux/lib/stubs",
+            "targets/x86_64-linux/lib",
+        ] {
+            let p = PathBuf::from(&cuda_root).join(rel);
+            if p.exists() {
+                println!("cargo:rustc-link-search=native={}", p.display());
+            }
+        }
+    }
     println!("cargo:rustc-link-lib=dylib=cudart");
     println!("cargo:rustc-link-lib=dylib=cublas");
     println!("cargo:rustc-link-lib=dylib=cublasLt");

@@ -17,8 +17,16 @@ jobs:
           test -f NOTICE
           test -f Cargo.toml
           test -f build.rs
-          for f in cuda/glimmer_kernels.cu cuda/glimmer_gemm.cu cuda/glimmer_attn.cu cuda/glimmer_dflash.cu cuda/glimmer_vision.cu cuda/glimmer_w8a8.cu; do
+          for f in cuda/glimmer_kernels.cu cuda/glimmer_gemm.cu cuda/glimmer_attn.cu cuda/glimmer_dflash.cu cuda/glimmer_iq.cu cuda/glimmer_vision.cu cuda/glimmer_w8a8.cu; do
             test -f "$f"
           done
       - name: Verify cross-platform build.rs syntax
         run: rustc --edition 2021 --crate-type bin build.rs -o /tmp/check_build_rs && rm -f /tmp/check_build_rs
+      - name: Check Rust compilation without CUDA toolkit (type-check + unit test compile)
+        env:
+          GLIMMER_CHECK_ONLY: "1"
+        run: cargo check --all-targets
+      - name: Clippy (deny warnings) without CUDA toolkit
+        env:
+          GLIMMER_CHECK_ONLY: "1"
+        run: cargo clippy --all-targets -- -D warnings

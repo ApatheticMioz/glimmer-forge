@@ -1,4 +1,5 @@
 /target/
+/.scratch/
 **/*.rs.bk
 *.pdb
 *.lib
