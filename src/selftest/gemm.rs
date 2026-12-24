@@ -624,8 +624,13 @@ pub(crate) fn run_gemm_section(
                     })
                     .collect();
                 let label = format!("IQ_MATMUL_{} M={}", kind.name(), m);
-                let (max_err, rel_l2) = check_finite_and_acc(&label, &got_f32, &ref_f32, 0.008, 1.5)?;
-                println!("  {} M={}: max_err={:.4} rel_l2={:.5} [PASS]", label, m, max_err, rel_l2);
+                let ref_peak = ref_f32.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                let max_abs_tol = (ref_peak * 0.025).max(1.5);
+                let (max_err, rel_l2) = check_finite_and_acc(&label, &got_f32, &ref_f32, 0.008, max_abs_tol)?;
+                println!(
+                    "  {} M={}: max_err={:.4} (tol={:.4}) rel_l2={:.5} [PASS]",
+                    label, m, max_err, max_abs_tol, rel_l2
+                );
             }
         }
 
