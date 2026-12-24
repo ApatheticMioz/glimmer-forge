@@ -145,10 +145,6 @@ __global__ void embd_lookup_bf16_host_rmsnorm_kernel(
             v7 = bf16_bits_to_float(b.w);
         }
 
-        const size_t res_base = static_cast<size_t>(t) * GL_N_EMBD;
-        iq_store_half4(residual_out + res_base + col0, make_float4(v0, v1, v2, v3));
-        iq_store_half4(residual_out + res_base + col1, make_float4(v4, v5, v6, v7));
-
         *reinterpret_cast<float4*>(s_x + col0) = make_float4(v0, v1, v2, v3);
         *reinterpret_cast<float4*>(s_x + col1) = make_float4(v4, v5, v6, v7);
 
@@ -168,11 +164,21 @@ __global__ void embd_lookup_bf16_host_rmsnorm_kernel(
     __syncthreads();
 
     const float inv_rms = s_warp[0];
+    const size_t res_base = static_cast<size_t>(t) * GL_N_EMBD;
     for (int g = wid; g < n_groups; g += 8) {
         const int col0 = g * 256 + kc * 32 + c * 4;
         const int col1 = col0 + 16;
         const float4 x0 = *reinterpret_cast<const float4*>(s_x + col0);
         const float4 x1 = *reinterpret_cast<const float4*>(s_x + col1);
+        // Residual stream starts as unit-RMSNormed embedding (matches Profile 1 embd_lookup_rmsnorm).
+        iq_store_half4(
+            residual_out + res_base + col0,
+            make_float4(x0.x * inv_rms, x0.y * inv_rms, x0.z * inv_rms, x0.w * inv_rms)
+        );
+        iq_store_half4(
+            residual_out + res_base + col1,
+            make_float4(x1.x * inv_rms, x1.y * inv_rms, x1.z * inv_rms, x1.w * inv_rms)
+        );
         const float4 w0 = *reinterpret_cast<const float4*>(norm_w + col0);
         const float4 w1 = *reinterpret_cast<const float4*>(norm_w + col1);
         quantize_group256_to_iq8(
