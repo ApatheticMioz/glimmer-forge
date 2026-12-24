@@ -1,6 +1,6 @@
 use crate::config::ModelConfig;
 use crate::cuda::DevBuf;
-use crate::gguf::{GgmlType, GgufFile};
+use crate::gguf::GgufFile;
 use anyhow::{bail, Result};
 use half::f16;
 use rayon::prelude::*;
@@ -254,14 +254,11 @@ pub struct TargetWeights {
 impl TargetWeights {
     pub fn load(g: &GgufFile, cfg: &ModelConfig) -> Result<Self> {
         let t0 = std::time::Instant::now();
-        let (emb_info, emb_bytes) = g.tensor_bytes("token_embd.weight")?;
-        if emb_info.ggml_type != GgmlType::Q4K {
-            bail!("expected Q4_K token_embd, got {:?}", emb_info.ggml_type);
-        }
+        let (_, emb_bytes) = g.tensor_q4k_uniform_bytes("token_embd.weight")?;
         let tok_embd = pack_q4k_to_row(&emb_bytes, cfg.n_vocab, cfg.n_embd)?;
         drop(emb_bytes);
 
-        let (_, out_bytes) = g.tensor_bytes("output.weight")?;
+        let (_, out_bytes) = g.tensor_q4k_uniform_bytes("output.weight")?;
         let output = pack_q4k_stacked_to_tc(&[(&out_bytes, cfg.n_vocab)], cfg.n_embd)?;
         drop(out_bytes);
         let output_norm = DevBuf::from_slice(&g.tensor_f32("output_norm.weight")?)?;
@@ -271,29 +268,29 @@ impl TargetWeights {
         let kv_dim = cfg.n_head_kv * cfg.head_dim;
         for il in 0..cfg.n_layer {
             let p = format!("blk.{}", il);
-            let (_, wq) = g.tensor_bytes(&format!("{}.attn_q.weight", p))?;
-            let (_, wk) = g.tensor_bytes(&format!("{}.attn_k.weight", p))?;
-            let (_, wv) = g.tensor_bytes(&format!("{}.attn_v.weight", p))?;
-            let (_, wg) = g.tensor_bytes(&format!("{}.attn_gate.weight", p))?;
+            let (_, wq) = g.tensor_q4k_uniform_bytes(&format!("{}.attn_q.weight", p))?;
+            let (_, wk) = g.tensor_q4k_uniform_bytes(&format!("{}.attn_k.weight", p))?;
+            let (_, wv) = g.tensor_q4k_uniform_bytes(&format!("{}.attn_v.weight", p))?;
+            let (_, wg) = g.tensor_q4k_uniform_bytes(&format!("{}.attn_gate.weight", p))?;
             let qkvg = pack_q4k_stacked_to_tc(
                 &[(&wq, q_dim), (&wk, kv_dim), (&wv, kv_dim), (&wg, q_dim)],
                 cfg.n_embd,
             )?;
             drop((wq, wk, wv, wg));
 
-            let (_, wo_b) = g.tensor_bytes(&format!("{}.attn_output.weight", p))?;
+            let (_, wo_b) = g.tensor_q4k_uniform_bytes(&format!("{}.attn_output.weight", p))?;
             let wo = pack_q4k_stacked_to_tc(&[(&wo_b, cfg.n_embd)], q_dim)?;
             drop(wo_b);
 
-            let (_, fgate) = g.tensor_bytes(&format!("{}.ffn_gate.weight", p))?;
-            let (_, fup) = g.tensor_bytes(&format!("{}.ffn_up.weight", p))?;
+            let (_, fgate) = g.tensor_q4k_uniform_bytes(&format!("{}.ffn_gate.weight", p))?;
+            let (_, fup) = g.tensor_q4k_uniform_bytes(&format!("{}.ffn_up.weight", p))?;
             let ffn_gu = pack_q4k_stacked_to_tc(
                 &[(&fgate, cfg.n_ff), (&fup, cfg.n_ff)],
                 cfg.n_embd,
             )?;
             drop((fgate, fup));
 
-            let (_, fdn) = g.tensor_bytes(&format!("{}.ffn_down.weight", p))?;
+            let (_, fdn) = g.tensor_q4k_uniform_bytes(&format!("{}.ffn_down.weight", p))?;
             let ffn_down = pack_q4k_stacked_to_tc(&[(&fdn, cfg.n_embd)], cfg.n_ff)?;
             drop(fdn);
 

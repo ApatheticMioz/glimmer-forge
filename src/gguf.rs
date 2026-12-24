@@ -377,4 +377,208 @@ impl GgufFile {
         }
         Ok(out)
     }
+
+    /// Read a Q4_K weight tensor and verify it matches the uniform group-256 layout
+    /// assumed by the sm_86 Q4G256 kernels.
+    pub fn tensor_q4k_uniform_bytes(&self, name: &str) -> Result<(&TensorInfo, Vec<u8>)> {
+        let info = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| anyhow!("missing tensor: {}", name))?;
+        if info.ggml_type != GgmlType::Q4K {
+            bail!(
+                "tensor '{}' has quantization type {:?}, but glimmer-forge requires uniform group-256 Q4_K weights (incompatible files such as Q4_0 or mixed Q4_K_M/Q6_K tensors are not supported)",
+                name,
+                info.ggml_type
+            );
+        }
+        let (info, bytes) = self.tensor_bytes(name)?;
+        validate_uniform_q4k_bytes(name, &bytes)?;
+        Ok((info, bytes))
+    }
+}
+
+pub const Q4K_BLOCK_BYTES: usize = 144;
+
+/// Unpack the 6-bit scale and min for sub-block `j` (0..8) from a Q4_K `scales[12]` array.
+#[inline]
+fn q4k_subblock_scale_min(scales: &[u8; 12], j: usize) -> (u8, u8) {
+    if j < 4 {
+        (scales[j] & 63, scales[j + 4] & 63)
+    } else {
+        let sc = (scales[j + 4] & 0x0F) | ((scales[j - 4] >> 6) << 4);
+        let m = (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4);
+        (sc, m)
+    }
+}
+
+/// Validate that raw Q4_K super-blocks use uniform sub-block scales and mins across all 8
+/// sub-blocks of 32 weights (uniform group-256 layout). Samples up to 1024 evenly-spaced
+/// super-blocks (checking every block for smaller tensors).
+pub fn validate_uniform_q4k_bytes(name: &str, bytes: &[u8]) -> Result<()> {
+    if bytes.len() % Q4K_BLOCK_BYTES != 0 {
+        bail!(
+            "tensor '{}' has byte length {} which is not a multiple of the {}-byte Q4_K super-block size",
+            name,
+            bytes.len(),
+            Q4K_BLOCK_BYTES
+        );
+    }
+    let n_blocks = bytes.len() / Q4K_BLOCK_BYTES;
+    if n_blocks == 0 {
+        return Ok(());
+    }
+
+    const MAX_SAMPLES: usize = 1024;
+    let step = (n_blocks / MAX_SAMPLES).max(1);
+    let check_block = |blk_idx: usize| -> Result<()> {
+        let off = blk_idx * Q4K_BLOCK_BYTES;
+        let blk = &bytes[off..off + Q4K_BLOCK_BYTES];
+        let d_nonzero = (u16::from_le_bytes([blk[0], blk[1]]) & 0x7FFF) != 0;
+        let dmin_nonzero = (u16::from_le_bytes([blk[2], blk[3]]) & 0x7FFF) != 0;
+        if !d_nonzero && !dmin_nonzero {
+            return Ok(());
+        }
+        let scales: &[u8; 12] = blk[4..16].try_into().unwrap();
+        let (sc0, m0) = q4k_subblock_scale_min(scales, 0);
+        for j in 1..8 {
+            let (scj, mj) = q4k_subblock_scale_min(scales, j);
+            if (d_nonzero && scj != sc0) || (dmin_nonzero && mj != m0) {
+                bail!(
+                    "tensor '{}' uses non-uniform Q4_K sub-block scales (e.g. standard Q4_K_M or Q4_K_S); glimmer-forge sm_86 kernels require uniform group-256 Q4_K weights (mismatch at super-block {}, sub-block {})",
+                    name,
+                    blk_idx,
+                    j
+                );
+            }
+        }
+        Ok(())
+    };
+
+    let mut idx = 0;
+    while idx < n_blocks {
+        check_block(idx)?;
+        idx += step;
+    }
+    if (n_blocks - 1) % step != 0 {
+        check_block(n_blocks - 1)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn make_q4k_block(d_bits: u16, dmin_bits: u16, sc: [u8; 8], m: [u8; 8]) -> [u8; Q4K_BLOCK_BYTES] {
+        let mut blk = [0u8; Q4K_BLOCK_BYTES];
+        blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
+        blk[2..4].copy_from_slice(&dmin_bits.to_le_bytes());
+        for j in 0..4 {
+            blk[4 + j] = (sc[j] & 63) | ((sc[j + 4] >> 4) << 6);
+            blk[8 + j] = (m[j] & 63) | ((m[j + 4] >> 4) << 6);
+            blk[12 + j] = (sc[j + 4] & 0x0F) | ((m[j + 4] & 0x0F) << 4);
+        }
+        blk
+    }
+
+    #[test]
+    fn accepts_uniform_q4k_blocks() {
+        let mut buf = Vec::new();
+        // Small scales (< 16)
+        buf.extend_from_slice(&make_q4k_block(0x3C00, 0x3800, [7; 8], [3; 8]));
+        // Full 6-bit scales (up to 63, using upper 2 bits packed into scales[0..8])
+        buf.extend_from_slice(&make_q4k_block(0x3C00, 0x3C00, [53; 8], [41; 8]));
+        // Zero d/dmin block with arbitrary sub-block fields is effectively zero
+        buf.extend_from_slice(&make_q4k_block(0x0000, 0x8000, [1, 2, 3, 4, 5, 6, 7, 8], [8, 7, 6, 5, 4, 3, 2, 1]));
+        validate_uniform_q4k_bytes("blk.0.attn_q.weight", &buf).unwrap();
+    }
+
+    #[test]
+    fn rejects_non_uniform_q4k_subblock_scales_and_mins() {
+        let bad_scale_lo = make_q4k_block(0x3C00, 0x3800, [10, 10, 12, 10, 10, 10, 10, 10], [4; 8]);
+        let err = validate_uniform_q4k_bytes("blk.0.attn_q.weight", &bad_scale_lo).unwrap_err();
+        assert!(err.to_string().contains("non-uniform Q4_K"));
+
+        let bad_scale_hi = make_q4k_block(0x3C00, 0x3800, [20, 20, 20, 20, 20, 20, 20, 52], [4; 8]);
+        let err = validate_uniform_q4k_bytes("blk.0.ffn_down.weight", &bad_scale_hi).unwrap_err();
+        assert!(err.to_string().contains("sub-block 7"));
+
+        let bad_min = make_q4k_block(0x3C00, 0x3800, [10; 8], [5, 5, 5, 5, 6, 5, 5, 5]);
+        let err = validate_uniform_q4k_bytes("output.weight", &bad_min).unwrap_err();
+        assert!(err.to_string().contains("sub-block 4"));
+    }
+
+    #[test]
+    fn rejects_unaligned_q4k_buffer() {
+        let err = validate_uniform_q4k_bytes("bad.weight", &[0u8; 100]).unwrap_err();
+        assert!(err.to_string().contains("not a multiple"));
+    }
+
+    #[test]
+    fn gguf_loader_rejects_q4_0_and_non_uniform_q4k() {
+        let mut path = std::env::temp_dir();
+        path.push(format!("glimmer_forge_q4k_test_{}.gguf", std::process::id()));
+
+        let write_str = |out: &mut Vec<u8>, s: &str| {
+            out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+        };
+
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"GGUF");
+        raw.extend_from_slice(&3u32.to_le_bytes()); // version 3
+        raw.extend_from_slice(&3u64.to_le_bytes()); // 3 tensors
+        raw.extend_from_slice(&0u64.to_le_bytes()); // 0 kv pairs (default alignment = 32)
+
+        // Tensor 0: uniform Q4_K (256 elems = 144 bytes, padded to 160)
+        write_str(&mut raw, "uniform.weight");
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&256u64.to_le_bytes());
+        raw.extend_from_slice(&(GgmlType::Q4K as u32).to_le_bytes());
+        raw.extend_from_slice(&0u64.to_le_bytes());
+
+        // Tensor 1: non-uniform Q4_K (256 elems = 144 bytes at offset 160)
+        write_str(&mut raw, "nonuniform.weight");
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&256u64.to_le_bytes());
+        raw.extend_from_slice(&(GgmlType::Q4K as u32).to_le_bytes());
+        raw.extend_from_slice(&160u64.to_le_bytes());
+
+        // Tensor 2: Q4_0 (32 elems = 18 bytes at offset 320)
+        write_str(&mut raw, "q4_0.weight");
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&32u64.to_le_bytes());
+        raw.extend_from_slice(&(GgmlType::Q4_0 as u32).to_le_bytes());
+        raw.extend_from_slice(&320u64.to_le_bytes());
+
+        // Align data section to 32 bytes
+        while raw.len() % 32 != 0 {
+            raw.push(0);
+        }
+        let data_start = raw.len();
+        raw.resize(data_start + 352, 0);
+
+        let good_blk = make_q4k_block(0x3C00, 0x3800, [19; 8], [11; 8]);
+        let bad_blk = make_q4k_block(0x3C00, 0x3800, [19, 21, 19, 19, 19, 19, 19, 19], [11; 8]);
+        raw[data_start..data_start + Q4K_BLOCK_BYTES].copy_from_slice(&good_blk);
+        raw[data_start + 160..data_start + 160 + Q4K_BLOCK_BYTES].copy_from_slice(&bad_blk);
+
+        {
+            let mut f = File::create(&path).unwrap();
+            f.write_all(&raw).unwrap();
+        }
+
+        let gguf = GgufFile::open(&path, false).unwrap();
+        assert!(gguf.tensor_q4k_uniform_bytes("uniform.weight").is_ok());
+
+        let err_nu = gguf.tensor_q4k_uniform_bytes("nonuniform.weight").unwrap_err();
+        assert!(err_nu.to_string().contains("non-uniform Q4_K"));
+
+        let err_q40 = gguf.tensor_q4k_uniform_bytes("q4_0.weight").unwrap_err();
+        assert!(err_q40.to_string().contains("Q4_0"));
+
+        let _ = std::fs::remove_file(&path);
+    }
 }

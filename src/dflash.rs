@@ -121,7 +121,7 @@ impl DFlash2Drafter {
         let g = GgufFile::open(path, true)?;
         let cfg = DraftConfig::from_gguf(&g)?;
 
-        let (_, fc_bytes) = g.tensor_bytes("fc.weight")?;
+        let (_, fc_bytes) = g.tensor_q4k_uniform_bytes("fc.weight")?;
         let fc = pack_q4k_stacked_to_tc(&[(&fc_bytes, cfg.n_embd)], cfg.target_layers.len() * cfg.n_embd)?;
         drop(fc_bytes);
         let enc_output_norm = DevBuf::from_slice(&g.tensor_f32("enc.output_norm.weight")?)?;
@@ -146,24 +146,24 @@ impl DFlash2Drafter {
 
         for il in 0..cfg.n_layer {
             let p = format!("blk.{}", il);
-            let (_, wq) = g.tensor_bytes(&format!("{}.attn_q.weight", p))?;
-            let (_, wk) = g.tensor_bytes(&format!("{}.attn_k.weight", p))?;
-            let (_, wv) = g.tensor_bytes(&format!("{}.attn_v.weight", p))?;
+            let (_, wq) = g.tensor_q4k_uniform_bytes(&format!("{}.attn_q.weight", p))?;
+            let (_, wk) = g.tensor_q4k_uniform_bytes(&format!("{}.attn_k.weight", p))?;
+            let (_, wv) = g.tensor_q4k_uniform_bytes(&format!("{}.attn_v.weight", p))?;
             let qkv = pack_q4k_stacked_to_tc(&[(&wq, q_dim), (&wk, kv_dim), (&wv, kv_dim)], cfg.n_embd)?;
             drop(wq);
             kv_all5_owned.push((wk, kv_dim));
             kv_all5_owned.push((wv, kv_dim));
 
-            let (_, wo_b) = g.tensor_bytes(&format!("{}.attn_output.weight", p))?;
+            let (_, wo_b) = g.tensor_q4k_uniform_bytes(&format!("{}.attn_output.weight", p))?;
             let wo = pack_q4k_stacked_to_tc(&[(&wo_b, cfg.n_embd)], q_dim)?;
             drop(wo_b);
 
-            let (_, fg) = g.tensor_bytes(&format!("{}.ffn_gate.weight", p))?;
-            let (_, fu) = g.tensor_bytes(&format!("{}.ffn_up.weight", p))?;
+            let (_, fg) = g.tensor_q4k_uniform_bytes(&format!("{}.ffn_gate.weight", p))?;
+            let (_, fu) = g.tensor_q4k_uniform_bytes(&format!("{}.ffn_up.weight", p))?;
             let ffn_gu = pack_q4k_stacked_to_tc(&[(&fg, cfg.n_ff), (&fu, cfg.n_ff)], cfg.n_embd)?;
             drop((fg, fu));
 
-            let (_, fd) = g.tensor_bytes(&format!("{}.ffn_down.weight", p))?;
+            let (_, fd) = g.tensor_q4k_uniform_bytes(&format!("{}.ffn_down.weight", p))?;
             let ffn_down = pack_q4k_stacked_to_tc(&[(&fd, cfg.n_embd)], cfg.n_ff)?;
             drop(fd);
 
