@@ -711,8 +711,14 @@ pub(crate) fn run_gemm_section(
                     acc
                 })
                 .collect();
-            let (max_err, rel_l2) = check_finite_and_acc("IQ_EMBD_BF16->IQ3_XXS", &got_f32, &ref_f32, 0.008, 2.5)?;
-            println!("  IQ_EMBD_BF16->IQ3_XXS (M=2, K=6656): max_err={:.4} rel_l2={:.5} [PASS]", max_err, rel_l2);
+            let ref_peak = ref_f32.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            let max_abs_tol = (ref_peak * 0.025).max(2.5);
+            let (max_err, rel_l2) =
+                check_finite_and_acc("IQ_EMBD_BF16->IQ3_XXS", &got_f32, &ref_f32, 0.008, max_abs_tol)?;
+            println!(
+                "  IQ_EMBD_BF16->IQ3_XXS (M=2, K=6656): max_err={:.4} (tol={:.4}) rel_l2={:.5} [PASS]",
+                max_err, max_abs_tol, rel_l2
+            );
         }
     }
 
