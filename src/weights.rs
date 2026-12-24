@@ -474,7 +474,7 @@ pub struct TargetWeights {
     pub output: Q4TcMatrix,    // [202048, 6656]
 }
 
-fn check_q4k_tensor(g: &GgufFile, name: &str) -> Result<()> {
+fn check_q4k_tensor_header(g: &GgufFile, name: &str) -> Result<()> {
     let info = g
         .tensors
         .get(name)
@@ -488,16 +488,21 @@ fn check_q4k_tensor(g: &GgufFile, name: &str) -> Result<()> {
             info.raw_type
         );
     }
+    Ok(())
+}
+
+fn read_q4k_uniform(g: &GgufFile, name: &str) -> Result<Vec<u8>> {
     let (_, bytes) = g.tensor_bytes(name)?;
-    validate_uniform_q4k_bytes(name, &bytes)
+    validate_uniform_q4k_bytes(name, &bytes)?;
+    Ok(bytes)
 }
 
 impl TargetWeights {
     pub fn load(g: &GgufFile, cfg: &ModelConfig) -> Result<Self> {
         let t0 = std::time::Instant::now();
-        // Upfront format validation before allocating VRAM (rejects mixed-IQ / BF16 embd GGUFs cleanly)
-        check_q4k_tensor(g, "token_embd.weight")?;
-        check_q4k_tensor(g, "output.weight")?;
+        // Upfront header/type validation before reading bytes or allocating VRAM (rejects wrong GGUFs cleanly)
+        check_q4k_tensor_header(g, "token_embd.weight")?;
+        check_q4k_tensor_header(g, "output.weight")?;
         for il in 0..cfg.n_layer {
             let p = format!("blk.{}", il);
             for suffix in [
@@ -510,15 +515,17 @@ impl TargetWeights {
                 "ffn_up.weight",
                 "ffn_down.weight",
             ] {
-                check_q4k_tensor(g, &format!("{}.{}", p, suffix))?;
+                check_q4k_tensor_header(g, &format!("{}.{}", p, suffix))?;
             }
         }
 
-        let (_, emb_bytes) = g.tensor_bytes("token_embd.weight")?;
+        // Single-pass read + uniform-Q4_K validation (avoids reading the 15+ GiB GGUF twice, which
+        // exceeded 120s on WSL /mnt/d 9p storage).
+        let emb_bytes = read_q4k_uniform(g, "token_embd.weight")?;
         let tok_embd = pack_q4k_to_row(&emb_bytes, cfg.n_vocab, cfg.n_embd)?;
         drop(emb_bytes);
 
-        let (_, out_bytes) = g.tensor_bytes("output.weight")?;
+        let out_bytes = read_q4k_uniform(g, "output.weight")?;
         let output = pack_q4k_stacked_to_tc(&[(&out_bytes, cfg.n_vocab)], cfg.n_embd)?;
         drop(out_bytes);
         let output_norm = DevBuf::from_slice(&g.tensor_f32("output_norm.weight")?)?;
@@ -529,10 +536,10 @@ impl TargetWeights {
         let kv_dim = cfg.n_head_kv * cfg.head_dim;
         for il in 0..cfg.n_layer {
             let p = format!("blk.{}", il);
-            let (_, wq) = g.tensor_bytes(&format!("{}.attn_q.weight", p))?;
-            let (_, wk) = g.tensor_bytes(&format!("{}.attn_k.weight", p))?;
-            let (_, wv) = g.tensor_bytes(&format!("{}.attn_v.weight", p))?;
-            let (_, wg) = g.tensor_bytes(&format!("{}.attn_gate.weight", p))?;
+            let wq = read_q4k_uniform(g, &format!("{}.attn_q.weight", p))?;
+            let wk = read_q4k_uniform(g, &format!("{}.attn_k.weight", p))?;
+            let wv = read_q4k_uniform(g, &format!("{}.attn_v.weight", p))?;
+            let wg = read_q4k_uniform(g, &format!("{}.attn_gate.weight", p))?;
             let qkvg = pack_q4k_stacked_to_mat(
                 &[(&wq, q_dim), (&wk, kv_dim), (&wv, kv_dim), (&wg, q_dim)],
                 cfg.n_embd,
@@ -540,12 +547,12 @@ impl TargetWeights {
             )?;
             drop((wq, wk, wv, wg));
 
-            let (_, wo_b) = g.tensor_bytes(&format!("{}.attn_output.weight", p))?;
+            let wo_b = read_q4k_uniform(g, &format!("{}.attn_output.weight", p))?;
             let wo = pack_q4k_stacked_to_mat(&[(&wo_b, cfg.n_embd)], q_dim, use_qe)?;
             drop(wo_b);
 
-            let (_, fgate) = g.tensor_bytes(&format!("{}.ffn_gate.weight", p))?;
-            let (_, fup) = g.tensor_bytes(&format!("{}.ffn_up.weight", p))?;
+            let fgate = read_q4k_uniform(g, &format!("{}.ffn_gate.weight", p))?;
+            let fup = read_q4k_uniform(g, &format!("{}.ffn_up.weight", p))?;
             let ffn_gu = pack_q4k_stacked_to_mat(
                 &[(&fgate, cfg.n_ff), (&fup, cfg.n_ff)],
                 cfg.n_embd,
@@ -553,7 +560,7 @@ impl TargetWeights {
             )?;
             drop((fgate, fup));
 
-            let (_, fdn) = g.tensor_bytes(&format!("{}.ffn_down.weight", p))?;
+            let fdn = read_q4k_uniform(g, &format!("{}.ffn_down.weight", p))?;
             let ffn_down = pack_q4k_stacked_to_mat(&[(&fdn, cfg.n_embd)], cfg.n_ff, use_qe)?;
             drop(fdn);
 
