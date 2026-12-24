@@ -44,7 +44,6 @@ pub struct RadixBlock {
 
 pub struct SwaTailSnap {
     pub hash: u64,
-    pub seq_len: usize,
     pub swa_bytes: Vec<u8>,          // ~42.7 MiB host RAM (0 WDDM Shared GPU bloat!)
     pub dflash_k: Option<Vec<u8>>,   // ~6.3 MiB host RAM per side
     pub dflash_v: Option<Vec<u8>>,   // ~6.3 MiB host RAM per side
@@ -68,6 +67,9 @@ pub struct RadixKvManager {
     pub hits_tokens: u64,
     pub hits_count: u64,
 }
+
+/// Result of a radix restore: (matched tokens, page table, used cached snapshot, snapshot bytes).
+pub type RestoreOutcome = (usize, Vec<i32>, bool, Option<Arc<Vec<u8>>>);
 
 impl RadixKvManager {
     pub fn new(max_global_pages: usize) -> Self {
@@ -262,6 +264,7 @@ impl RadixKvManager {
     /// Match longest 16-token-aligned cached prefix (with valid SWA tail snapshot!),
     /// bind CoW global pages (copying ONLY 1 incomplete tail page if not 128-aligned),
     /// and restore SWA + DFlash-2 rings!
+    /// Result of a radix restore: (matched tokens, page table, used cached snapshot, snapshot bytes).
     pub fn match_and_restore(
         &mut self,
         kv: &mut PagedKvPool,
@@ -270,7 +273,7 @@ impl RadixKvManager {
         swa_slot: usize,
         dflash_slot: usize,
         stream: *mut c_void,
-    ) -> Result<(usize, Vec<i32>, bool, Option<Arc<Vec<u8>>>)> {
+    ) -> Result<RestoreOutcome> {
         self.tick += 1;
         let tick = self.tick;
 
@@ -475,7 +478,6 @@ impl RadixKvManager {
                 cur_hash,
                 SwaTailSnap {
                     hash: cur_hash,
-                    seq_len: aligned_len,
                     swa_bytes,
                     dflash_k,
                     dflash_v,
@@ -537,7 +539,7 @@ mod tests {
             rkv.tick += 1;
             let tick = rkv.tick;
             let mut cur = 0u64;
-            for (bidx, chunk) in toks.chunks_exact(KV_GLOBAL_PAGE).enumerate() {
+            for (bidx, chunk) in toks.as_chunks::<KV_GLOBAL_PAGE>().0.iter().enumerate() {
                 let h = hash_span(cur, chunk);
                 let p_new = ptbl[bidx];
                 if let Some(ex) = rkv.blocks.get_mut(&h) {
@@ -593,7 +595,7 @@ mod tests {
             hash: h1_part, parent_hash: h0, block_idx: 1, block_len: 112, phys_page: 1, pin_children: 0, last_tick: 1,
         });
         rkv.swa_snaps.insert(h1_part, SwaTailSnap {
-            hash: h1_part, seq_len: 240, swa_bytes: Vec::new(), dflash_k: None, dflash_v: None, hidraft_q8: None, last_tick: 1,
+            hash: h1_part, swa_bytes: Vec::new(), dflash_k: None, dflash_v: None, hidraft_q8: None, last_tick: 1,
         });
         // Turn-1 finish_seq also inserted full page 1 [128..256) WITHOUT a SwaTailSnap
         let h1_full = hash_span(h0, &turn1[128..256]);

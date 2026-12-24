@@ -1,693 +1,29 @@
-//! Single-GPU-Thread Continuous-Batching + Sarathi-Serve Mixed Prefill/Decode
-//! + 16-Tok CoW Radix Prefix Cache + Exact ZE DFlash-2 (Single & Batched) Scheduler!
+//! Sarathi-Serve mixed prefill/decode + speculative/plain stepping functions.
 
+use super::logprobs::emit_seq_token_isolated;
+use super::{
+    flush_hidraft_pending, ActiveSeq, GenRequest, ServerMetrics,
+};
 use crate::chat::{FastJsonGuard, PromptPart};
 use crate::cuda::{cudaMemcpyAsync, cuda_check, CUDA_MEMCPY_DEVICE_TO_DEVICE};
 use crate::dflash::{DFlash2Drafter, DF_RING_CAP, HD_LOCAL_TOKENS, HD_PAGE, HD_TOK_Q8_BYTES};
 use crate::engine::{GlimmerEngine, KV_GLOBAL_PAGE, MAX_TOPK};
 use crate::ffi::{glimmer_compact_tree, glimmer_hidraft_commit_q_path, TokenMeta};
-use crate::planner::HybridDraftPlanner;
-use crate::radix::{hash_span, InFlightPrefix, RadixKvManager};
+use crate::radix::RadixKvManager;
 use crate::spec::{
-    build_ze_tree, exp_race_draw, target_dist, verify_ze_tree, AsyncSuffixDrafter, DraftTree,
-    SampleParams, SpecGovernor,
+    build_ze_tree, exp_race_draw, target_dist, verify_ze_tree, DraftTree, SampleParams,
 };
 use crate::tokenizer::Tokenizer;
 use crate::vision::{EncodedImage, VisionEncoder};
 use anyhow::Result;
 use rustc_hash::FxHashMap;
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Instant;
-use tokio::sync::mpsc;
 
-pub struct GenRequest {
-    pub id: u64,
-    pub prompt_parts: Vec<PromptPart>,
-    pub max_tokens: usize,
-    pub params: SampleParams,
-    pub stop_strings: Vec<String>,
-    pub json_mode: bool,
-    pub started_in_thinking: bool,
-    pub tx: mpsc::UnboundedSender<StreamEvent>,
-}
+/// Tokenized prompt text and image placements ready for admission.
+pub(super) type PreparedRequest = (Vec<u32>, Vec<(usize, Arc<EncodedImage>)>);
 
-#[derive(Debug, Clone)]
-pub enum StreamEvent {
-    Token {
-        _token_id: u32,
-        text: String,
-    },
-    Done {
-        prompt_tokens: usize,
-        cached_tokens: usize,
-        completion_tokens: usize,
-        ttft_ms: f64,
-        gen_ms: f64,
-        finish_reason: String,
-    },
-    Error(String),
-}
-
-pub struct ServerMetrics {
-    pub requests_total: AtomicU64,
-    pub active_seqs: AtomicU64,
-    pub waiting_seqs: AtomicU64,
-    pub prompt_tokens_total: AtomicU64,
-    pub cached_tokens_total: AtomicU64,
-    pub gen_tokens_total: AtomicU64,
-    pub spec_steps_total: AtomicU64,
-    pub spec_accepted_total: AtomicU64,
-    pub max_ctx: usize,
-    pub max_slots: usize,
-    pub model_name: String,
-}
-
-struct ActiveSeq {
-    req_id: u64,
-    swa_slot: usize,
-    dflash_slot: Option<usize>,
-    df_ring_start: usize,  // First position populated in this dflash_slot (supports dynamic slot promotion!)
-    df_taps_seeded: usize, // Count of taps injected into this dflash_slot
-    // Native Glimmer Forge HiDraft (arXiv:2612.14420) zero-copy Arc base + append-only tail (0 WDDM Shared GPU!)
-    hidraft_enabled: bool,
-    hidraft_base: Option<Arc<Vec<u8>>>,
-    hidraft_tail: Vec<u8>,
-    hidraft_staged_len: usize,
-    hidraft_planned_pages: Vec<i32>,
-    hidraft_far_staged: bool,
-    turn_ckpt_saved: bool,
-    page_tbl: Vec<i32>,
-    prompt_tokens: Vec<u32>,
-    /// Pre-computed negative token IDs -> local vis_embd index for chunks containing images
-    vis_images: Vec<(usize, Arc<EncodedImage>)>, // (start_pos_in_prompt, EncodedImage)
-    prompt_len: usize,
-    cached_len: usize,
-    pos: usize,         // KV length currently populated
-    prefill_done: bool,
-    anchor: u32,        // Next token to feed on decode step
-    gen_tokens: Vec<u32>,
-    history: Vec<u32>,
-    gen_text: String,
-    max_tokens: usize,
-    params: SampleParams,
-    stop_strings: Vec<String>,
-    json_guard: FastJsonGuard,
-    suffix: Option<AsyncSuffixDrafter>,
-    planner: HybridDraftPlanner,
-    gov: SpecGovernor,
-    tx: mpsc::UnboundedSender<StreamEvent>,
-    t_submit: Instant,
-    t_first_tok: Option<Instant>,
-    seen_thinking_switch: bool,
-    started_in_thinking: bool,
-    stopped_by_emit: bool,
-    first_emitted: bool,
-}
-
-impl ActiveSeq {
-    fn emit_token(&mut self, tok: &Tokenizer, id: u32, eos: u32, eot: u32, eom: u32) -> bool {
-        if self.t_first_tok.is_none() {
-            self.t_first_tok = Some(Instant::now());
-        }
-        if id == eos {
-            self.stopped_by_emit = true;
-            return true;
-        }
-        if id == eom {
-            if self.started_in_thinking && !self.seen_thinking_switch {
-                self.seen_thinking_switch = true;
-            }
-            let piece = tok.decode_one(id);
-            self.gen_text.push_str(piece);
-            let _ = self.tx.send(StreamEvent::Token { _token_id: id, text: piece.to_string() });
-            return false;
-        }
-        if id == eot {
-            if self.started_in_thinking && !self.seen_thinking_switch && !self.gen_text.contains("<|start|>assistant to=") {
-                self.seen_thinking_switch = true;
-                // First `<|eot|>` ends thinking; continue decoding `assistant to=user` / `to=<tool>`!
-                let piece = tok.decode_one(id);
-                self.gen_text.push_str(piece);
-                let _ = self.tx.send(StreamEvent::Token { _token_id: id, text: piece.to_string() });
-                return false;
-            }
-            self.stopped_by_emit = true;
-            return true;
-        }
-        if self.max_tokens == 0 {
-            self.stopped_by_emit = true;
-            return true;
-        }
-        self.gen_tokens.push(id);
-        let bytes = tok.decode_token_bytes(id);
-        self.json_guard.advance(bytes);
-        let piece = tok.decode_one(id);
-        self.gen_text.push_str(piece);
-        if self.started_in_thinking && !self.seen_thinking_switch && self.gen_text.contains("<|start|>assistant to=") {
-            self.seen_thinking_switch = true;
-        }
-        let _ = self.tx.send(StreamEvent::Token { _token_id: id, text: piece.to_string() });
-
-        if self.gen_tokens.len() >= self.max_tokens {
-            self.stopped_by_emit = true;
-            return true;
-        }
-        if self.json_guard.enabled && self.json_guard.finished {
-            self.stopped_by_emit = true;
-            return true;
-        }
-        for stop in &self.stop_strings {
-            if !stop.is_empty() && self.gen_text.ends_with(stop) {
-                self.stopped_by_emit = true;
-                return true;
-            }
-        }
-        false
-    }
-}
-
-pub struct EngineSchedulerHandle {
-    pub req_tx: mpsc::UnboundedSender<GenRequest>,
-    pub metrics: Arc<ServerMetrics>,
-    pub next_id: AtomicU64,
-}
-
-impl EngineSchedulerHandle {
-    pub fn submit(&self, mut req: GenRequest) -> u64 {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-        req.id = id;
-        self.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
-        let _ = self.req_tx.send(req);
-        id
-    }
-}
-
-pub fn spawn_scheduler(
-    mut eng: GlimmerEngine,
-    drafter: Option<DFlash2Drafter>,
-    vision: Option<VisionEncoder>,
-    mmproj_swap_path: Option<std::path::PathBuf>,
-    tok: Arc<Tokenizer>,
-    model_name: String,
-    mixed_batch_budget: usize,
-) -> EngineSchedulerHandle {
-    let (req_tx, mut req_rx) = mpsc::unbounded_channel::<GenRequest>();
-    let metrics = Arc::new(ServerMetrics {
-        requests_total: AtomicU64::new(0),
-        active_seqs: AtomicU64::new(0),
-        waiting_seqs: AtomicU64::new(0),
-        prompt_tokens_total: AtomicU64::new(0),
-        cached_tokens_total: AtomicU64::new(0),
-        gen_tokens_total: AtomicU64::new(0),
-        spec_steps_total: AtomicU64::new(0),
-        spec_accepted_total: AtomicU64::new(0),
-        max_ctx: eng.kv.max_global_pages * KV_GLOBAL_PAGE,
-        max_slots: eng.kv.max_swa_slots,
-        model_name,
-    });
-    let m_bg = metrics.clone();
-
-    std::thread::Builder::new()
-        .name("glimmer-gpu-sched".into())
-        .spawn(move || {
-            let mut rkv = RadixKvManager::new(eng.kv.max_global_pages);
-            let mut waiting: VecDeque<(GenRequest, Vec<u32>, Vec<(usize, Arc<EncodedImage>)>, Instant)> =
-                VecDeque::new();
-            let mut active: Vec<ActiveSeq> = Vec::new();
-            let mut free_swa: Vec<usize> = (0..eng.kv.max_swa_slots).rev().collect();
-            let max_df_slots = drafter.as_ref().map(|d| d.max_slots).unwrap_or(0);
-            let mut free_df: Vec<usize> = (0..max_df_slots).rev().collect();
-            let mut vis_cache: FxHashMap<u64, Arc<EncodedImage>> = FxHashMap::default();
-
-            let eos = eng.weights.cfg.eos_token_id;
-            let eot = eng.weights.cfg.eot_token_id;
-            let eom = tok.piece_id("<|eom|>").unwrap_or(u32::MAX);
-            let img_start_id = tok.piece_id("<|image_start|>").unwrap_or(200000);
-            let img_end_id = tok.piece_id("<|image_end|>").unwrap_or(200000);
-
-            // Pre-capture hottest canonical tree-verify graphs (M=8,16,24,32 @ 256 & 1024 + M=16 @ 16384)
-            // so short/med/long requests hit peak decode with zero WDDM stalls and minimal short-ctx splits!
-            if let Some(ref df) = drafter {
-                if let Ok(wp) = rkv.alloc_pages(&mut eng.kv, 1) {
-                    for &wm in &[8usize, 16, 24, 32] {
-                        let wtoks = vec![1i32; wm];
-                        let wmeta: Vec<TokenMeta> = (0..wm)
-                            .map(|j| TokenMeta {
-                                pos: j as i32,
-                                kv_pos: j as i32,
-                                kv_len: wm as i32,
-                                page_off: 0,
-                                swa_slot: 0,
-                                tree_base_kv: 0,
-                                tree_mask: (1u64 << (j + 1)) - 1,
-                            })
-                            .collect();
-                        let _ = eng.forward_step_ex(&wtoks, &wmeta, &wp, 256, wm, true, true);
-                        let _ = eng.forward_step_ex(&wtoks, &wmeta, &wp, 1024, wm, true, true);
-                        if wm == 16 {
-                            let _ = eng.forward_step_ex(&wtoks, &wmeta, &wp, 16384, 16, true, true);
-                        }
-                    }
-                    let _ = df.draft_block(&eng, 1, 16, 0, 16, 16);
-                    let _ = eng.kv.reset_hidraft_q_slot(0, eng.stream.raw);
-                    rkv.release_pages(&mut eng.kv, &wp);
-                }
-            }
-
-            loop {
-                // 1. Drain newly arrived requests (block when completely idle -> 0.000 CPU cores!)
-                if active.is_empty() && waiting.is_empty() {
-                    match req_rx.blocking_recv() {
-                        Some(req) => {
-                            let t_sub = Instant::now();
-                            match prepare_request(&req, &tok, vision.as_ref(), mmproj_swap_path.as_deref(), &mut vis_cache, img_start_id, img_end_id) {
-                                Ok((ptoks, vimgs)) => waiting.push_back((req, ptoks, vimgs, t_sub)),
-                                Err(e) => { let _ = req.tx.send(StreamEvent::Error(format!("{}", e))); }
-                            }
-                        }
-                        None => break,
-                    }
-                }
-                while let Ok(req) = req_rx.try_recv() {
-                    let t_sub = Instant::now();
-                    match prepare_request(&req, &tok, vision.as_ref(), mmproj_swap_path.as_deref(), &mut vis_cache, img_start_id, img_end_id) {
-                        Ok((ptoks, vimgs)) => waiting.push_back((req, ptoks, vimgs, t_sub)),
-                        Err(e) => { let _ = req.tx.send(StreamEvent::Error(format!("{}", e))); }
-                    }
-                }
-
-                // 2. Admit waiting requests into free SWA slots (with 16-tok CoW Radix restore + in-flight dedup!)
-                let mut deferred = VecDeque::new();
-                while let Some((req, ptoks, vimgs, t_sub)) = waiting.pop_front() {
-                    // Reject prompts that cannot fit even 1 token inside max_ctx immediately (never hang!)
-                    if ptoks.len() >= m_bg.max_ctx {
-                        let _ = req.tx.send(StreamEvent::Error(format!(
-                            "prompt length {} exceeds max_ctx {}",
-                            ptoks.len(), m_bg.max_ctx
-                        )));
-                        continue;
-                    }
-                    if free_swa.is_empty() || active.len() >= eng.kv.max_swa_slots {
-                        deferred.push_back((req, ptoks, vimgs, t_sub));
-                        continue;
-                    }
-                    // Drop cancelled requests early
-                    if req.tx.is_closed() {
-                        continue;
-                    }
-                    let swa_slot = free_swa.pop().unwrap();
-                    let df_slot = free_df.pop();
-
-                    // Try 16-token sub-page CoW Radix prefix match!
-                    let (matched, mut page_tbl, df_restored, hd_restored) = match rkv.match_and_restore(
-                        &mut eng.kv,
-                        if df_slot.is_some() { drafter.as_ref() } else { None },
-                        &ptoks,
-                        swa_slot,
-                        df_slot.unwrap_or(0),
-                        eng.stream.raw,
-                    ) {
-                        Ok(res) => res,
-                        Err(e) => {
-                            free_swa.push(swa_slot);
-                            if let Some(d) = df_slot { free_df.push(d); }
-                            let _ = req.tx.send(StreamEvent::Error(format!("radix error: {}", e)));
-                            continue;
-                        }
-                    };
-
-                    // In-flight prefix deduplication: if another active request is prefilling a longer shared prefix, wait!
-                    if !active.is_empty() && rkv.should_defer_for_inflight(&ptoks, matched) {
-                        rkv.release_pages(&mut eng.kv, &page_tbl);
-                        free_swa.push(swa_slot);
-                        if let Some(d) = df_slot { free_df.push(d); }
-                        deferred.push_back((req, ptoks, vimgs, t_sub));
-                        continue;
-                    }
-
-                    // Allocate pages required for the prompt + 1 decode token (never over-allocate +4096 near max_ctx!)
-                    let need_initial_pages = ((ptoks.len() + 1) + KV_GLOBAL_PAGE - 1) / KV_GLOBAL_PAGE;
-                    let extra_needed = need_initial_pages.saturating_sub(page_tbl.len());
-                    match rkv.alloc_pages(&mut eng.kv, extra_needed) {
-                        Ok(extra) => page_tbl.extend_from_slice(&extra),
-                        Err(e) => {
-                            rkv.release_pages(&mut eng.kv, &page_tbl);
-                            free_swa.push(swa_slot);
-                            if let Some(d) = df_slot { free_df.push(d); }
-                            if active.is_empty() {
-                                let _ = req.tx.send(StreamEvent::Error(format!("KV OOM admitting request: {}", e)));
-                                continue;
-                            }
-                            deferred.push_back((req, ptoks, vimgs, t_sub));
-                            break;
-                        }
-                    }
-
-                    // Register in-flight prefix checkpoints (every 1024 tok + final EOT boundary) for concurrent swarm dedup!
-                    if ptoks.len() - matched >= 256 {
-                        let mut cps = Vec::new();
-                        let mut cur = 0u64;
-                        let mut off = 0usize;
-                        while off + KV_GLOBAL_PAGE <= ptoks.len() {
-                            cur = hash_span(cur, &ptoks[off..off + KV_GLOBAL_PAGE]);
-                            off += KV_GLOBAL_PAGE;
-                            if off % 1024 == 0 || off + KV_GLOBAL_PAGE > ptoks.len() {
-                                cps.push((off, cur));
-                            }
-                        }
-                        rkv.in_flight.push(InFlightPrefix {
-                            req_id: req.id,
-                            prefix_hashes: cps,
-                        });
-                    }
-
-                    m_bg.prompt_tokens_total.fetch_add(ptoks.len() as u64, Ordering::Relaxed);
-                    m_bg.cached_tokens_total.fetch_add(matched as u64, Ordering::Relaxed);
-                    let _ = eng.kv.reset_hidraft_q_slot(swa_slot, eng.stream.raw);
-
-                    // Spawn SuffixDrafterV5 asynchronously ONLY when sequence has a dflash_slot (saves 60 threads at N=64!)
-                    let suffix = if df_slot.is_some() && ptoks.len() >= 24 {
-                        Some(AsyncSuffixDrafter::spawn(&ptoks, tok.clone()))
-                    } else {
-                        None
-                    };
-                    let prompt_len = ptoks.len();
-                    let hidraft_allow = std::env::var("GLIMMER_HIDRAFT").ok().as_deref() != Some("0");
-                    let cur_hd_bytes: usize = active.iter().map(|s| s.hidraft_tail.capacity()).sum();
-                    let need_hd_bytes = prompt_len.saturating_add(1024).saturating_mul(HD_TOK_Q8_BYTES);
-                    let (hidraft_enabled, hidraft_base, hidraft_tail) = if let Some(hd_arc) = hd_restored {
-                        if hidraft_allow && drafter.is_some() && df_slot.is_some() && hd_arc.len() == matched * HD_TOK_Q8_BYTES && prompt_len > 2048 {
-                            let tail_cap = (prompt_len.saturating_sub(matched) + 512) * HD_TOK_Q8_BYTES;
-                            (true, Some(hd_arc), Vec::with_capacity(tail_cap))
-                        } else {
-                            (false, None, Vec::new())
-                        }
-                    } else if hidraft_allow
-                        && drafter.is_some()
-                        && df_slot.is_some()
-                        && matched == 0
-                        && prompt_len > 2048
-                        && cur_hd_bytes.saturating_add(need_hd_bytes) <= 12usize * 1024 * 1024 * 1024
-                    {
-                        (true, None, Vec::with_capacity(need_hd_bytes))
-                    } else {
-                        (false, None, Vec::new())
-                    };
-                    let history = ptoks.clone();
-
-                    active.push(ActiveSeq {
-                        req_id: req.id,
-                        swa_slot,
-                        dflash_slot: df_slot,
-                        df_ring_start: if df_restored { matched.saturating_sub(DF_RING_CAP) } else { matched },
-                        df_taps_seeded: if df_restored { matched.min(DF_RING_CAP) } else { 0 },
-                        hidraft_enabled,
-                        hidraft_base,
-                        hidraft_tail,
-                        hidraft_staged_len: 0,
-                        hidraft_planned_pages: Vec::new(),
-                        hidraft_far_staged: false,
-                        turn_ckpt_saved: false,
-                        page_tbl,
-                        prompt_tokens: ptoks,
-                        vis_images: vimgs,
-                        prompt_len,
-                        cached_len: matched,
-                        pos: matched,
-                        prefill_done: false,
-                        anchor: 0,
-                        gen_tokens: Vec::with_capacity(req.max_tokens.min(1024)),
-                        history,
-                        gen_text: String::new(),
-                        max_tokens: req.max_tokens,
-                        params: req.params,
-                        stop_strings: req.stop_strings,
-                        json_guard: FastJsonGuard::new(req.json_mode),
-                        suffix,
-                        planner: HybridDraftPlanner::new(req.params.seed),
-                        gov: SpecGovernor::default(),
-                        tx: req.tx,
-                        t_submit: t_sub,
-                        t_first_tok: None,
-                        seen_thinking_switch: false,
-                        started_in_thinking: req.started_in_thinking,
-                        stopped_by_emit: false,
-                        first_emitted: false,
-                    });
-                }
-                while let Some(d) = deferred.pop_front() {
-                    waiting.push_back(d);
-                }
-                // 2B. Dynamic DFlash-2 Slot Recycling: whenever a dflash_slot becomes free, immediately promote
-                //     an active decoding sequence that started without one (zero idle drafter slots after slots 0..7 finish!)
-                if drafter.is_some() && !free_df.is_empty() {
-                    for s in active.iter_mut() {
-                        if s.dflash_slot.is_none() && s.prefill_done && !s.json_guard.enabled {
-                            if let Some(ds) = free_df.pop() {
-                                s.dflash_slot = Some(ds);
-                                s.df_ring_start = s.pos;
-                                s.df_taps_seeded = 0;
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                }
-                m_bg.active_seqs.store(active.len() as u64, Ordering::Relaxed);
-                m_bg.waiting_seqs.store(waiting.len() as u64, Ordering::Relaxed);
-
-                if active.is_empty() {
-                    std::thread::sleep(std::time::Duration::from_millis(2));
-                    continue;
-                }
-
-                // 3. Step Execution:
-                //    (A) Check if any sequence still needs prefill chunks (Sarathi-Serve chunked prefill!)
-                //    (B) If ALL active sequences are decoding:
-                //        - B == 1 with drafter -> Exact ZE DFlash-2 Tree (16) or SuffixDrafterV5 Burst (32)!
-                //        - B in 2..=16 with drafter (and all have dflash_slot) -> Batched ZE DFlash-2 Speculation!
-                //        - Else -> Pure Continuous Batched Decode (up to M=128)!
-                let any_decoding = active.iter().any(|s| s.prefill_done);
-                let prefill_indices: Vec<usize> = active
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, s)| !s.prefill_done)
-                    .map(|(i, _)| i)
-                    .collect();
-
-                if !prefill_indices.is_empty() {
-                    // Check if we can pack multiple short text prompts (no vision, total <= 512) into ONE batched prefill!
-                    let short_batch: Vec<usize> = prefill_indices
-                        .iter()
-                        .copied()
-                        .filter(|&i| active[i].vis_images.is_empty() && (active[i].prompt_len - active[i].pos) <= 128)
-                        .collect();
-
-                    if short_batch.len() >= 2 && (any_decoding || short_batch.len() > max_df_slots || drafter.is_none()) {
-                        if let Err(e) = step_batched_short_prefill(
-                            &mut eng,
-                            drafter.as_ref(),
-                            &mut active,
-                            &short_batch,
-                            &tok,
-                            eos,
-                            eot,
-                            eom,
-                        ) {
-                            tracing::error!("batched short prefill error: {}", e);
-                            let mut rev = short_batch.clone();
-                            rev.sort_unstable_by(|a, b| b.cmp(a));
-                            for idx in rev {
-                                if idx < active.len() {
-                                    let _ = active[idx].tx.send(StreamEvent::Error(format!("prefill error: {}", e)));
-                                    finish_seq(&mut eng, drafter.as_ref(), &mut rkv, &mut active, idx, &mut free_swa, &mut free_df, "error", &m_bg);
-                                }
-                            }
-                        }
-                    } else {
-                        // Shortest-Remaining-Prefill-First (SRPF): prevents short 4K/16K workers from starving behind 300K prefills!
-                        let pidx = *prefill_indices
-                            .iter()
-                            .min_by_key(|&&i| active[i].prompt_len.saturating_sub(active[i].pos))
-                            .unwrap();
-                        let chunk_budget = if any_decoding {
-                            mixed_batch_budget.min(eng.scratch.max_batch)
-                        } else {
-                            eng.scratch.max_batch
-                        };
-                        if let Err(e) = step_prefill_chunk(
-                            &mut eng,
-                            drafter.as_ref(),
-                            &mut rkv,
-                            &mut active[pidx],
-                            chunk_budget,
-                            &tok,
-                            eos,
-                            eot,
-                            eom,
-                        ) {
-                            let _ = active[pidx].tx.send(StreamEvent::Error(format!("prefill error: {}", e)));
-                            finish_seq(&mut eng, drafter.as_ref(), &mut rkv, &mut active, pidx, &mut free_swa, &mut free_df, "error", &m_bg);
-                        }
-                        if any_decoding {
-                            let dec_indices: Vec<usize> = active
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, s)| s.prefill_done)
-                                .map(|(i, _)| i)
-                                .collect();
-                            if dec_indices.len() == 1
-                                && drafter.is_some()
-                                && active[dec_indices[0]].dflash_slot.is_some()
-                            {
-                                let didx = dec_indices[0];
-                                if let Err(e) = step_single_spec(
-                                    &mut eng,
-                                    drafter.as_ref().unwrap(),
-                                    &mut rkv,
-                                    &mut active[didx],
-                                    &tok,
-                                    eos,
-                                    eot,
-                                    eom,
-                                    &m_bg,
-                                ) {
-                                    let _ = active[didx].tx.send(StreamEvent::Error(format!("mixed spec error: {}", e)));
-                                    finish_seq(&mut eng, drafter.as_ref(), &mut rkv, &mut active, didx, &mut free_swa, &mut free_df, "error", &m_bg);
-                                }
-                            } else if dec_indices.len() >= 2
-                                && dec_indices.len() <= 16
-                                && drafter.is_some()
-                                && dec_indices.iter().filter(|&&i| active[i].dflash_slot.is_some() && active[i].df_taps_seeded >= 1 && !active[i].json_guard.enabled).count() * 2 >= dec_indices.len()
-                            {
-                                if let Err(e) = step_batched_spec(
-                                    &mut eng,
-                                    drafter.as_ref().unwrap(),
-                                    &mut rkv,
-                                    &mut active,
-                                    &tok,
-                                    eos,
-                                    eot,
-                                    eom,
-                                    &m_bg,
-                                ) {
-                                    tracing::warn!("mixed batched spec fallback: {}", e);
-                                    let dec_now: Vec<usize> = active.iter().enumerate().filter(|(_, s)| s.prefill_done).map(|(i, _)| i).collect();
-                                    let _ = step_batched_decode_plain(&mut eng, drafter.as_ref(), &mut rkv, &mut active, &dec_now, &tok, eos, eot, eom, &m_bg, max_df_slots);
-                                }
-                            } else if !dec_indices.is_empty() {
-                                if let Err(e) = step_batched_decode_plain(
-                                    &mut eng,
-                                    drafter.as_ref(),
-                                    &mut rkv,
-                                    &mut active,
-                                    &dec_indices,
-                                    &tok,
-                                    eos,
-                                    eot,
-                                    eom,
-                                    &m_bg,
-                                    max_df_slots,
-                                ) {
-                                    tracing::error!("mixed decode error: {}", e);
-                                    let mut rev = dec_indices.clone();
-                                    rev.sort_unstable_by(|a, b| b.cmp(a));
-                                    for idx in rev {
-                                        if idx < active.len() {
-                                            let _ = active[idx].tx.send(StreamEvent::Error(format!("decode error: {}", e)));
-                                            finish_seq(&mut eng, drafter.as_ref(), &mut rkv, &mut active, idx, &mut free_swa, &mut free_df, "error", &m_bg);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else if active.len() == 1 && drafter.is_some() && active[0].dflash_slot.is_some() {
-                    // Single-sequence max-speed Exact ZE DFlash-2 + SuffixDrafterV5 M=32 Burst!
-                    if let Err(e) = step_single_spec(
-                        &mut eng,
-                        drafter.as_ref().unwrap(),
-                        &mut rkv,
-                        &mut active[0],
-                        &tok,
-                        eos,
-                        eot,
-                        eom,
-                        &m_bg,
-                    ) {
-                        let _ = active[0].tx.send(StreamEvent::Error(format!("spec error: {}", e)));
-                        finish_seq(&mut eng, drafter.as_ref(), &mut rkv, &mut active, 0, &mut free_swa, &mut free_df, "error", &m_bg);
-                    }
-                } else if active.len() >= 2
-                    && active.len() <= 16
-                    && drafter.is_some()
-                    && active.iter().filter(|s| s.dflash_slot.is_some() && s.df_taps_seeded >= 1 && !s.json_guard.enabled).count() * 2 >= active.len()
-                {
-                    // Mixed/Full Batched Exact ZE DFlash-2 Speculation (speculative slots NEVER stall when >draft_slots arrive!)
-                    if let Err(e) = step_batched_spec(
-                        &mut eng,
-                        drafter.as_ref().unwrap(),
-                        &mut rkv,
-                        &mut active,
-                        &tok,
-                        eos,
-                        eot,
-                        eom,
-                        &m_bg,
-                    ) {
-                        tracing::warn!("batched spec fallback: {}", e);
-                        let all_idx: Vec<usize> = (0..active.len()).collect();
-                        if let Err(e2) = step_batched_decode_plain(&mut eng, drafter.as_ref(), &mut rkv, &mut active, &all_idx, &tok, eos, eot, eom, &m_bg, max_df_slots) {
-                            tracing::error!("batched decode fallback error: {}", e2);
-                            while !active.is_empty() {
-                                let idx = active.len() - 1;
-                                let _ = active[idx].tx.send(StreamEvent::Error(format!("decode error: {}", e2)));
-                                finish_seq(&mut eng, drafter.as_ref(), &mut rkv, &mut active, idx, &mut free_swa, &mut free_df, "error", &m_bg);
-                            }
-                        }
-                    }
-                } else {
-                    // High-concurrency Continuous Batching (N=1..128)
-                    let all_idx: Vec<usize> = (0..active.len()).collect();
-                    if let Err(e) = step_batched_decode_plain(&mut eng, drafter.as_ref(), &mut rkv, &mut active, &all_idx, &tok, eos, eot, eom, &m_bg, max_df_slots) {
-                        tracing::error!("batched decode error: {}", e);
-                        while !active.is_empty() {
-                            let idx = active.len() - 1;
-                            let _ = active[idx].tx.send(StreamEvent::Error(format!("decode error: {}", e)));
-                            finish_seq(&mut eng, drafter.as_ref(), &mut rkv, &mut active, idx, &mut free_swa, &mut free_df, "error", &m_bg);
-                        }
-                    }
-                }
-
-                // 4. Reap completed or disconnected sequences (saving Radix prefix snapshot on completion!)
-                let mut i = active.len();
-                while i > 0 {
-                    i -= 1;
-                    let s = &active[i];
-                    let done_ctx = s.prefill_done && s.pos + 1 >= m_bg.max_ctx;
-                    let done_len = s.prefill_done && (s.gen_tokens.len() >= s.max_tokens || done_ctx);
-                    let done_json = s.json_guard.enabled && s.json_guard.finished;
-                    let closed = s.tx.is_closed();
-                    let hit_stop = s.stop_strings.iter().any(|st| !st.is_empty() && s.gen_text.ends_with(st));
-                    if s.stopped_by_emit || done_len || done_json || closed || hit_stop {
-                        let reason = if done_len { "length" } else { "stop" };
-                        finish_seq(&mut eng, drafter.as_ref(), &mut rkv, &mut active, i, &mut free_swa, &mut free_df, reason, &m_bg);
-                    }
-                }
-            }
-        })
-        .expect("failed to spawn scheduler thread");
-
-    EngineSchedulerHandle {
-        req_tx,
-        metrics,
-        next_id: AtomicU64::new(0),
-    }
-}
-
-fn prepare_request(
+pub(super) fn prepare_request(
     req: &GenRequest,
     tok: &Tokenizer,
     vision: Option<&VisionEncoder>,
@@ -695,7 +31,7 @@ fn prepare_request(
     vis_cache: &mut FxHashMap<u64, Arc<EncodedImage>>,
     img_start_id: u32,
     img_end_id: u32,
-) -> Result<(Vec<u32>, Vec<(usize, Arc<EncodedImage>)>)> {
+) -> Result<PreparedRequest> {
     let mut text_chunks = Vec::new();
     let mut all_tokens: Vec<u32> = Vec::new();
     let mut vis_images = Vec::new();
@@ -759,14 +95,14 @@ fn sample_with_guard(
     abs_pos: usize,
     guard: &FastJsonGuard,
     tok: &Tokenizer,
-) -> u32 {
+) -> Result<u32> {
     if !guard.enabled {
         let dist = target_dist(ids, vals, params);
-        return if params.temperature <= 1e-5 {
+        return Ok(if params.temperature <= 1e-5 {
             dist[0].0
         } else {
             exp_race_draw(&dist, params.seed, abs_pos).0
-        };
+        });
     }
     let mut f_ids = Vec::with_capacity(ids.len());
     let mut f_vals = Vec::with_capacity(vals.len());
@@ -776,19 +112,18 @@ fn sample_with_guard(
             f_vals.push(v);
         }
     }
-    let dist = if f_ids.is_empty() {
-        target_dist(ids, vals, params)
-    } else {
-        target_dist(&f_ids, &f_vals, params)
-    };
-    if params.temperature <= 1e-5 {
+    if f_ids.is_empty() {
+        anyhow::bail!("JSON guard excluded all top-k candidate tokens (no silent unfiltered fallback)");
+    }
+    let dist = target_dist(&f_ids, &f_vals, params);
+    Ok(if params.temperature <= 1e-5 {
         dist[0].0
     } else {
         exp_race_draw(&dist, params.seed, abs_pos).0
-    }
+    })
 }
 
-fn step_prefill_chunk(
+pub(super) fn step_prefill_chunk(
     eng: &mut GlimmerEngine,
     drafter: Option<&DFlash2Drafter>,
     rkv: &mut RadixKvManager,
@@ -902,7 +237,8 @@ fn step_prefill_chunk(
         .collect();
 
     let want = if is_last { 1 } else { 0 };
-    let (ti, tv) = eng.forward_step_mixed(
+    let need_lse = is_last && seq.logprobs_top_n.is_some();
+    let (ti, tv) = eng.forward_step_mixed_with_lse(
         &chunk_toks,
         &meta,
         &seq.page_tbl,
@@ -911,6 +247,7 @@ fn step_prefill_chunk(
         false,
         capture_taps,
         if vis_count > 0 { Some(&chunk_vis_embds) } else { None },
+        need_lse,
     )?;
 
     if capture_taps {
@@ -964,10 +301,11 @@ fn step_prefill_chunk(
     if is_last {
         seq.prefill_done = true;
         // Emit first token IMMEDIATELY before any Radix work!
-        let first = sample_with_guard(&ti, &tv, &seq.params, seq.pos, &seq.json_guard, tok);
+        let first = sample_with_guard(&ti, &tv, &seq.params, seq.pos, &seq.json_guard, tok)?;
         seq.anchor = first;
         seq.first_emitted = true;
-        seq.emit_token(tok, first, eos, eot, eom);
+        let lr = if need_lse { Some((ti.as_slice(), tv.as_slice(), eng.last_topk_lse[0])) } else { None };
+        emit_seq_token_isolated(seq, tok, first, eos, eot, eom, lr);
 
         rkv.in_flight.retain(|inf| inf.req_id != seq.req_id);
         // Skip duplicate 57 MiB D2H snapshot inside gen_ms when turn_ckpt was already saved <= 32 tok ago!
@@ -987,9 +325,9 @@ fn step_prefill_chunk(
     Ok(())
 }
 
-fn ensure_seq_pages(eng: &mut GlimmerEngine, rkv: &mut RadixKvManager, seq: &mut ActiveSeq, extra_toks: usize, max_ctx: usize) -> Result<()> {
+pub(super) fn ensure_seq_pages(eng: &mut GlimmerEngine, rkv: &mut RadixKvManager, seq: &mut ActiveSeq, extra_toks: usize, max_ctx: usize) -> Result<()> {
     let target_len = (seq.pos + extra_toks).min(max_ctx);
-    let need = (target_len + KV_GLOBAL_PAGE - 1) / KV_GLOBAL_PAGE;
+    let need = target_len.div_ceil(KV_GLOBAL_PAGE);
     if seq.page_tbl.len() < need {
         let add = rkv.alloc_pages(&mut eng.kv, need - seq.page_tbl.len())?;
         seq.page_tbl.extend_from_slice(&add);
@@ -997,7 +335,7 @@ fn ensure_seq_pages(eng: &mut GlimmerEngine, rkv: &mut RadixKvManager, seq: &mut
     Ok(())
 }
 
-fn step_single_spec(
+pub(super) fn step_single_spec(
     eng: &mut GlimmerEngine,
     df: &DFlash2Drafter,
     rkv: &mut RadixKvManager,
@@ -1054,6 +392,7 @@ fn step_single_spec(
     } else if !seq.json_guard.enabled && seq.df_taps_seeded >= 1 && seq.gov.should_speculate() && rem_ctx > 32 {
         let (df_pos0, df_ctx_len, df_ctx_beg) = if seq.hidraft_enabled && seq.pos >= HD_LOCAL_TOKENS + HD_PAGE {
             if seq.hidraft_staged_len == 0 || seq.hidraft_staged_len + 16 > 2048 {
+                flush_hidraft_pending(eng, df, seq, true)?;
                 let hd_base: &[u8] = seq.hidraft_base.as_deref().map(|v| v.as_slice()).unwrap_or(&[]);
                 let st = df.hidraft_score_and_stage(
                     eng, seq.swa_slot, dslot, &seq.page_tbl, seq.pos,
@@ -1072,12 +411,15 @@ fn step_single_spec(
             (seq.pos, seq.pos, seq.df_ring_start)
         };
         let lat = df.draft_block_with_beg(eng, seq.anchor, df_pos0, dslot, df_ctx_len, df_ctx_beg, 16)?;
+        // `draft_block_batch_with_beg` already synced `eng.stream` -> flush any prior deferred HiDraft capture with 0 syncs!
+        flush_hidraft_pending(eng, df, seq, false)?;
         if use_ze {
             Some(build_ze_tree(seq.anchor, &lat, seq.pos + 1, &seq.params, 16, seq.pos))
         } else {
-            // Dynamic 8/16/24/32 hybrid tree at short/med ctx (<=16K); 16-node (1x KV scan) at long ctx (>=16K)!
-            let max_n = if seq.pos < 16384 { 32 } else { 16 };
-            Some(seq.planner.build_tree(seq.anchor, &lat, &seq.params, max_n, [0.01, 0.03, 0.05], &seq.history))
+            // Dynamic 8/16/24/32 hybrid tree with calibrated SPEC_TREE_GROW=[0.01, 0.5, 0.8] thresholds
+            // (matches glimmer-turbo v0.6.0 pruning so low-worth steps stay lean at 8-16 nodes).
+            let max_n = if seq.pos < 16384 { 32 } else { 24 };
+            Some(seq.planner.build_tree(seq.anchor, &lat, &seq.params, max_n, [0.01, 0.5, 0.8], &seq.history))
         }
     } else {
         None
@@ -1099,9 +441,12 @@ fn step_single_spec(
             })
             .collect();
 
-        let (ti, tv) = eng.forward_step_ex(
-            &toks_i32, &meta, &seq.page_tbl, seq.pos + n_nodes, n_nodes, true, true,
+        let need_lse = seq.logprobs_top_n.is_some();
+        let (ti, tv) = eng.forward_step_ex_with_lse(
+            &toks_i32, &meta, &seq.page_tbl, seq.pos + n_nodes, n_nodes, true, true, need_lse,
         )?;
+        // `forward_step_ex` already synced `eng.stream` -> flush any deferred HiDraft capture (e.g. suffix burst path) with 0 syncs!
+        flush_hidraft_pending(eng, df, seq, false)?;
         let (path, accepted, bonus) = if use_ze {
             verify_ze_tree(&tree, &ti, &tv, MAX_TOPK, seq.pos + 1, &seq.params)
         } else {
@@ -1141,14 +486,24 @@ fn step_single_spec(
         let slots = vec![dslot as i32; n_keep];
         if seq.hidraft_enabled && seq.hidraft_staged_len > 0 {
             let syn_pos: Vec<i32> = (0..n_keep).map(|i| (seq.hidraft_staged_len + i) as i32).collect();
-            df.inject_taps_ex(
-                eng.scratch.taps_buf.ptr,
-                &syn_pos,
-                &slots,
-                Some(&mut seq.hidraft_tail),
-                true,
-                eng.stream.raw,
-            )?;
+            if n_keep <= df.max_m {
+                seq.hidraft_pending_bytes = df.inject_taps_deferred(
+                    eng.scratch.taps_buf.ptr,
+                    &syn_pos,
+                    &slots,
+                    true,
+                    eng.stream.raw,
+                )?;
+            } else {
+                df.inject_taps_ex(
+                    eng.scratch.taps_buf.ptr,
+                    &syn_pos,
+                    &slots,
+                    Some(&mut seq.hidraft_tail),
+                    true,
+                    eng.stream.raw,
+                )?;
+            }
             seq.hidraft_staged_len += n_keep;
         } else {
             let positions: Vec<i32> = (0..n_keep).map(|i| (seq.pos + i) as i32).collect();
@@ -1158,9 +513,13 @@ fn step_single_spec(
 
         seq.history.push(seq.anchor);
         let mut stopped = false;
-        for &t in &accepted {
+        for (acc_i, &t) in accepted.iter().enumerate() {
             seq.history.push(t);
-            if seq.emit_token(tok, t, eos, eot, eom) {
+            let node_idx = path[acc_i];
+            let rids = &ti[node_idx * MAX_TOPK..(node_idx + 1) * MAX_TOPK];
+            let rvals = &tv[node_idx * MAX_TOPK..(node_idx + 1) * MAX_TOPK];
+            let lr = if need_lse { Some((rids, rvals, eng.last_topk_lse[node_idx])) } else { None };
+            if emit_seq_token_isolated(seq, tok, t, eos, eot, eom, lr) {
                 stopped = true;
                 break;
             }
@@ -1177,7 +536,11 @@ fn step_single_spec(
 
         if !stopped {
             seq.anchor = bonus;
-            seq.emit_token(tok, bonus, eos, eot, eom);
+            let last_node = *path.last().unwrap();
+            let rids = &ti[last_node * MAX_TOPK..(last_node + 1) * MAX_TOPK];
+            let rvals = &tv[last_node * MAX_TOPK..(last_node + 1) * MAX_TOPK];
+            let lr = if need_lse { Some((rids, rvals, eng.last_topk_lse[last_node])) } else { None };
+            emit_seq_token_isolated(seq, tok, bonus, eos, eot, eom, lr);
         } else {
             seq.anchor = eos;
         }
@@ -1188,23 +551,24 @@ fn step_single_spec(
             pos: seq.pos as i32, kv_pos: seq.pos as i32, kv_len: (seq.pos + 1) as i32,
             page_off: 0, swa_slot: seq.swa_slot as i32, tree_base_kv: -1, tree_mask: 0,
         }];
-        let (ti, tv) = eng.forward_step_ex(&[seq.anchor as i32], &meta, &seq.page_tbl, seq.pos + 1, 1, true, true)?;
+        let need_lse = seq.logprobs_top_n.is_some();
+        let (ti, tv) = eng.forward_step_ex_with_lse(&[seq.anchor as i32], &meta, &seq.page_tbl, seq.pos + 1, 1, true, true, need_lse)?;
+        // `forward_step_ex` already synced `eng.stream` -> flush any prior deferred HiDraft capture with 0 syncs!
+        flush_hidraft_pending(eng, df, seq, false)?;
         if seq.hidraft_enabled && seq.hidraft_staged_len > 0 {
-            df.inject_taps_ex(
+            seq.hidraft_pending_bytes = df.inject_taps_deferred(
                 eng.scratch.taps_buf.ptr,
                 &[seq.hidraft_staged_len as i32],
                 &[dslot as i32],
-                Some(&mut seq.hidraft_tail),
                 true,
                 eng.stream.raw,
             )?;
             seq.hidraft_staged_len += 1;
         } else if seq.hidraft_enabled {
-            df.inject_taps_ex(
+            seq.hidraft_pending_bytes = df.inject_taps_deferred(
                 eng.scratch.taps_buf.ptr,
                 &[seq.pos as i32],
                 &[dslot as i32],
-                Some(&mut seq.hidraft_tail),
                 true,
                 eng.stream.raw,
             )?;
@@ -1215,10 +579,11 @@ fn step_single_spec(
         seq.df_taps_seeded += 1;
         seq.history.push(seq.anchor);
         seq.pos += 1;
-        let nxt = sample_with_guard(&ti, &tv, &seq.params, seq.pos, &seq.json_guard, tok);
+        let nxt = sample_with_guard(&ti, &tv, &seq.params, seq.pos, &seq.json_guard, tok)?;
         seq.anchor = nxt;
         metrics.gen_tokens_total.fetch_add(1, Ordering::Relaxed);
-        seq.emit_token(tok, nxt, eos, eot, eom);
+        let lr = if need_lse { Some((ti.as_slice(), tv.as_slice(), eng.last_topk_lse[0])) } else { None };
+        emit_seq_token_isolated(seq, tok, nxt, eos, eot, eom, lr);
     }
     Ok(())
 }
@@ -1227,7 +592,7 @@ fn step_single_spec(
 /// Sequences with a seeded `dflash_slot` speculate in ONE batched draft + ONE batched target verify pass
 /// (firing Shared-KV 4x/8x Q4_1 FlashDecoding!), while any non-drafted or newly promoted sequences
 /// piggyback 1 plain decode token in the EXACT SAME target forward pass!
-fn step_batched_spec(
+pub(super) fn step_batched_spec(
     eng: &mut GlimmerEngine,
     df: &DFlash2Drafter,
     rkv: &mut RadixKvManager,
@@ -1238,6 +603,7 @@ fn step_batched_spec(
     eom: u32,
     metrics: &ServerMetrics,
 ) -> Result<()> {
+    flush_all_hidraft_pending(eng, Some(df), active, true)?;
     let mut spec_idx: Vec<usize> = Vec::with_capacity(active.len());
     let mut plain_idx: Vec<usize> = Vec::with_capacity(active.len());
     let mut max_spec_pos = 0usize;
@@ -1396,7 +762,8 @@ fn step_batched_spec(
     }
 
     let total_m = all_toks.len();
-    let (ti, tv) = eng.forward_step_ex(&all_toks, &all_meta, &flat_ptbl, max_kv, total_m, true, true)?;
+    let need_lse = spec_idx.iter().chain(plain_idx.iter()).any(|&idx| active[idx].logprobs_top_n.is_some());
+    let (ti, tv) = eng.forward_step_ex_with_lse(&all_toks, &all_meta, &flat_ptbl, max_kv, total_m, true, true, need_lse)?;
 
     // Verify each speculative sequence, compact KV/taps, pack all committed taps (plus newly promoted plain seq taps!),
     // and call df.inject_taps ONCE for the entire batch!
@@ -1404,15 +771,21 @@ fn step_batched_spec(
     let mut pack_cursor = 0usize;
     let mut all_tap_pos: Vec<i32> = Vec::with_capacity(total_m);
     let mut all_tap_slots: Vec<i32> = Vec::with_capacity(total_m);
+    let last_hd_k = spec_idx
+        .iter()
+        .rposition(|&si| active[si].hidraft_enabled && active[si].hidraft_staged_len > 0);
 
     for (k, &si) in spec_idx.iter().enumerate() {
         let off = tree_offs[k];
         let n_nodes = trees[k].tokens.len();
         let seq = &mut active[si];
+        let ti_seq = &ti[off * MAX_TOPK..(off + n_nodes) * MAX_TOPK];
+        let tv_seq = &tv[off * MAX_TOPK..(off + n_nodes) * MAX_TOPK];
+        let lse_seq = if need_lse { &eng.last_topk_lse[off..off + n_nodes] } else { &[][..] };
         let (path, accepted, bonus) = verify_ze_tree(
             &trees[k],
-            &ti[off * MAX_TOPK..(off + n_nodes) * MAX_TOPK],
-            &tv[off * MAX_TOPK..(off + n_nodes) * MAX_TOPK],
+            ti_seq,
+            tv_seq,
             MAX_TOPK,
             seq.pos + 1,
             &seq.params,
@@ -1453,14 +826,24 @@ fn step_batched_spec(
             let syn_pos: Vec<i32> = (0..n_keep).map(|j| (seq.hidraft_staged_len + j) as i32).collect();
             let syn_slots = vec![dslot; n_keep];
             let src_ptr = unsafe { (eng.scratch.taps_buf.ptr as *const u8).add(off * tap_row_bytes) as *const std::ffi::c_void };
-            df.inject_taps_ex(
-                src_ptr,
-                &syn_pos,
-                &syn_slots,
-                Some(&mut seq.hidraft_tail),
-                true,
-                eng.stream.raw,
-            )?;
+            if Some(k) == last_hd_k && n_keep <= df.max_m {
+                seq.hidraft_pending_bytes = df.inject_taps_deferred(
+                    src_ptr,
+                    &syn_pos,
+                    &syn_slots,
+                    true,
+                    eng.stream.raw,
+                )?;
+            } else {
+                df.inject_taps_ex(
+                    src_ptr,
+                    &syn_pos,
+                    &syn_slots,
+                    Some(&mut seq.hidraft_tail),
+                    true,
+                    eng.stream.raw,
+                )?;
+            }
             seq.hidraft_staged_len += n_keep;
         } else {
             if pack_cursor != off {
@@ -1503,9 +886,14 @@ fn step_batched_spec(
 
         seq.history.push(seq.anchor);
         let mut stopped = false;
-        for &t in &accepted {
+        let want_seq_lp = seq.logprobs_top_n.is_some();
+        for (acc_i, &t) in accepted.iter().enumerate() {
             seq.history.push(t);
-            if seq.emit_token(tok, t, eos, eot, eom) {
+            let node_idx = path[acc_i];
+            let rids = &ti_seq[node_idx * MAX_TOPK..(node_idx + 1) * MAX_TOPK];
+            let rvals = &tv_seq[node_idx * MAX_TOPK..(node_idx + 1) * MAX_TOPK];
+            let lr = if want_seq_lp { Some((rids, rvals, lse_seq[node_idx])) } else { None };
+            if emit_seq_token_isolated(seq, tok, t, eos, eot, eom, lr) {
                 stopped = true;
                 break;
             }
@@ -1523,7 +911,11 @@ fn step_batched_spec(
 
         if !stopped {
             seq.anchor = bonus;
-            seq.emit_token(tok, bonus, eos, eot, eom);
+            let last_node = *path.last().unwrap();
+            let rids = &ti_seq[last_node * MAX_TOPK..(last_node + 1) * MAX_TOPK];
+            let rvals = &tv_seq[last_node * MAX_TOPK..(last_node + 1) * MAX_TOPK];
+            let lr = if want_seq_lp { Some((rids, rvals, lse_seq[last_node])) } else { None };
+            emit_seq_token_isolated(seq, tok, bonus, eos, eot, eom, lr);
         } else {
             seq.anchor = eos;
         }
@@ -1558,10 +950,11 @@ fn step_batched_spec(
         seq.pos += 1;
         let row_ids = &ti[off * MAX_TOPK..(off + 1) * MAX_TOPK];
         let row_vals = &tv[off * MAX_TOPK..(off + 1) * MAX_TOPK];
-        let nxt = sample_with_guard(row_ids, row_vals, &seq.params, seq.pos, &seq.json_guard, tok);
+        let nxt = sample_with_guard(row_ids, row_vals, &seq.params, seq.pos, &seq.json_guard, tok)?;
         seq.anchor = nxt;
         metrics.gen_tokens_total.fetch_add(1, Ordering::Relaxed);
-        seq.emit_token(tok, nxt, eos, eot, eom);
+        let lr = if seq.logprobs_top_n.is_some() { Some((row_ids, row_vals, eng.last_topk_lse[off])) } else { None };
+        emit_seq_token_isolated(seq, tok, nxt, eos, eot, eom, lr);
     }
 
     if !all_tap_pos.is_empty() {
@@ -1572,7 +965,7 @@ fn step_batched_spec(
 
 /// Pack multiple short text prompts arriving concurrently into ONE batched prefill pass (eliminates N*25ms serial stall!)
 /// Captures & injects DFlash-2 context taps for all slot-holding sequences so N=2..16 speculation keeps full prompt context!
-fn step_batched_short_prefill(
+pub(super) fn step_batched_short_prefill(
     eng: &mut GlimmerEngine,
     drafter: Option<&DFlash2Drafter>,
     active: &mut [ActiveSeq],
@@ -1680,7 +1073,8 @@ fn step_batched_short_prefill(
     let mut off = 0usize;
     while off < fin_toks.len() {
         let cnt = (fin_toks.len() - off).min(eng.scratch.max_logit_rows);
-        let (ti, tv) = eng.forward_step_ex(
+        let need_lse_chunk = (0..cnt).any(|j| active[indices[off + j]].logprobs_top_n.is_some());
+        let (ti, tv) = eng.forward_step_ex_with_lse(
             &fin_toks[off..off + cnt],
             &fin_meta[off..off + cnt],
             &flat_ptbl,
@@ -1688,6 +1082,7 @@ fn step_batched_short_prefill(
             cnt,
             cnt <= 64,
             any_fin_df,
+            need_lse_chunk,
         )?;
         if any_fin_df {
             if let Some(df) = drafter {
@@ -1711,10 +1106,11 @@ fn step_batched_short_prefill(
             seq.prefill_done = true;
             let row_ids = &ti[j * MAX_TOPK..(j + 1) * MAX_TOPK];
             let row_vals = &tv[j * MAX_TOPK..(j + 1) * MAX_TOPK];
-            let first = sample_with_guard(row_ids, row_vals, &seq.params, seq.pos, &seq.json_guard, tok);
+            let first = sample_with_guard(row_ids, row_vals, &seq.params, seq.pos, &seq.json_guard, tok)?;
             seq.anchor = first;
             seq.first_emitted = true;
-            seq.emit_token(tok, first, eos, eot, eom);
+            let lr = if seq.logprobs_top_n.is_some() { Some((row_ids, row_vals, eng.last_topk_lse[j])) } else { None };
+            emit_seq_token_isolated(seq, tok, first, eos, eot, eom, lr);
         }
         off += cnt;
     }
@@ -1722,7 +1118,7 @@ fn step_batched_short_prefill(
 }
 
 /// Plain Continuous-Batched Decode (handles N = 1..128 active sequences in a single forward pass!)
-fn step_batched_decode_plain(
+pub(super) fn step_batched_decode_plain(
     eng: &mut GlimmerEngine,
     drafter: Option<&DFlash2Drafter>,
     rkv: &mut RadixKvManager,
@@ -1769,7 +1165,8 @@ fn step_batched_decode_plain(
     let mut off = 0usize;
     while off < m {
         let cnt = (m - off).min(eng.scratch.max_logit_rows);
-        let (ti, tv) = eng.forward_step_ex(
+        let need_lse_chunk = (0..cnt).any(|j| active[indices[off + j]].logprobs_top_n.is_some());
+        let (ti, tv) = eng.forward_step_ex_with_lse(
             &toks_i32[off..off + cnt],
             &meta[off..off + cnt],
             &flat_ptbl,
@@ -1777,7 +1174,9 @@ fn step_batched_decode_plain(
             cnt,
             cnt <= 64,
             need_taps,
+            need_lse_chunk,
         )?;
+        flush_all_hidraft_pending(eng, drafter, active, false)?;
         if need_taps {
             if let Some(df) = drafter {
                 let mut tpos = Vec::new();
@@ -1810,60 +1209,38 @@ fn step_batched_decode_plain(
             seq.pos += 1;
             let row_ids = &ti[j * MAX_TOPK..(j + 1) * MAX_TOPK];
             let row_vals = &tv[j * MAX_TOPK..(j + 1) * MAX_TOPK];
-            let nxt = sample_with_guard(row_ids, row_vals, &seq.params, seq.pos, &seq.json_guard, tok);
+            let nxt = sample_with_guard(row_ids, row_vals, &seq.params, seq.pos, &seq.json_guard, tok)?;
             seq.anchor = nxt;
             metrics.gen_tokens_total.fetch_add(1, Ordering::Relaxed);
-            seq.emit_token(tok, nxt, eos, eot, eom);
+            let lr = if seq.logprobs_top_n.is_some() { Some((row_ids, row_vals, eng.last_topk_lse[j])) } else { None };
+            emit_seq_token_isolated(seq, tok, nxt, eos, eot, eom, lr);
         }
         off += cnt;
     }
     Ok(())
 }
 
-fn finish_seq(
-    eng: &mut GlimmerEngine,
+pub(super) fn flush_all_hidraft_pending(
+    eng: &GlimmerEngine,
     drafter: Option<&DFlash2Drafter>,
-    rkv: &mut RadixKvManager,
-    active: &mut Vec<ActiveSeq>,
-    idx: usize,
-    free_swa: &mut Vec<usize>,
-    free_df: &mut Vec<usize>,
-    reason: &str,
-    metrics: &ServerMetrics,
-) {
-    let seq = active.swap_remove(idx);
-    rkv.in_flight.retain(|inf| inf.req_id != seq.req_id);
-
-    // Cache multi-turn prefixes >= 512 tokens into 16-tok CoW Radix cache without evicting short vision checkpoints!
-    if seq.prefill_done && seq.history.len() >= 512 {
-        let _ = rkv.insert_prefix(
-            &mut eng.kv,
-            if seq.dflash_slot.is_some() && seq.df_taps_seeded > 0 && seq.hidraft_staged_len == 0 { drafter } else { None },
-            &seq.history,
-            &seq.page_tbl,
-            seq.swa_slot,
-            seq.dflash_slot.unwrap_or(0),
-            None,
-            eng.stream.raw,
-        );
+    active: &mut [ActiveSeq],
+    sync_stream: bool,
+) -> Result<()> {
+    let Some(df) = drafter else {
+        return Ok(());
+    };
+    let any_pending = active.iter().any(|s| s.hidraft_pending_bytes > 0);
+    if !any_pending {
+        return Ok(());
     }
-
-    rkv.release_pages(&mut eng.kv, &seq.page_tbl);
-    free_swa.push(seq.swa_slot);
-    if let Some(d) = seq.dflash_slot {
-        free_df.push(d);
+    if sync_stream {
+        eng.stream.sync()?;
     }
-
-    let now = Instant::now();
-    let ttft_ms = seq.t_first_tok.map(|t| (t - seq.t_submit).as_secs_f64() * 1000.0).unwrap_or(0.0);
-    let gen_ms = seq.t_first_tok.map(|t| (now - t).as_secs_f64() * 1000.0).unwrap_or(0.0);
-    let _ = seq.tx.send(StreamEvent::Done {
-        prompt_tokens: seq.prompt_len,
-        cached_tokens: seq.cached_len,
-        completion_tokens: seq.gen_tokens.len(),
-        ttft_ms,
-        gen_ms,
-        finish_reason: reason.to_string(),
-    });
-    metrics.active_seqs.store(active.len() as u64, Ordering::Relaxed);
+    for s in active.iter_mut() {
+        if s.hidraft_pending_bytes > 0 {
+            df.read_hd_cap_host(s.hidraft_pending_bytes, &mut s.hidraft_tail);
+            s.hidraft_pending_bytes = 0;
+        }
+    }
+    Ok(())
 }

@@ -1,4 +1,4 @@
-#![allow(dead_code)]
+#![allow(clippy::too_many_arguments)] // CUDA launch wrappers mirror kernel argument lists 1:1.
 
 mod chat;
 mod config;
@@ -7,6 +7,7 @@ mod dflash;
 mod engine;
 mod ffi;
 mod gguf;
+mod iq;
 mod planner;
 mod radix;
 mod scheduler;
@@ -17,18 +18,18 @@ mod tokenizer;
 mod vision;
 mod weights;
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 use config::ModelConfig;
 use dflash::DFlash2Drafter;
-use engine::{GlimmerEngine, KV_GLOBAL_PAGE, MAX_TOPK};
+use engine::{GlimmerEngine, ModelBackend, KV_GLOBAL_PAGE, MAX_TOPK};
 use ffi::{glimmer_compact_tree, TokenMeta};
 use gguf::GgufFile;
 use planner::HybridDraftPlanner;
 use spec::{build_ze_tree, exp_race_draw, target_dist, verify_ze_tree, DraftTree, SampleParams, SpecGovernor, SuffixDrafterV5};
 use std::path::PathBuf;
 use tokenizer::Tokenizer;
-use weights::TargetWeights;
+use weights::{LoraSpec, TargetLora};
 
 #[derive(Parser)]
 #[command(name = "glimmer-forge", about = "Glimmer Forge — High-throughput native Rust + CUDA inference engine for Muse Glimmer 1.5 30B")]
@@ -42,6 +43,15 @@ struct Cli {
     #[arg(long, env = "GLIMMER_MMPROJ", default_value = r"D:\LLM\models\muse-glimmer-1.5\meta-int4\mmproj-Muse-Glimmer-1.5-30B-INT4.gguf")]
     mmproj: PathBuf,
 
+    #[arg(long, env = "GLIMMER_LORA")]
+    lora: Vec<PathBuf>,
+
+    #[arg(long, default_value_t = 1.0)]
+    lora_scale: f32,
+
+    #[arg(long)]
+    lora_scaled: Vec<String>,
+
     #[arg(long, default_value_t = 131072)]
     max_ctx: usize,
 
@@ -51,8 +61,30 @@ struct Cli {
     #[arg(long, default_value_t = 1024)]
     max_batch: usize,
 
+    #[arg(long, env = "GLIMMER_DRAFT_MIN_JOINT_P", default_value_t = 0.0)]
+    draft_min_joint_p: f32,
+
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+fn parse_lora_scaled(spec: &str) -> Result<LoraSpec> {
+    let Some((path_str, scale_str)) = spec.rsplit_once(':') else {
+        bail!("--lora-scaled '{}' must be formatted as <path>:<scale>", spec);
+    };
+    if path_str.is_empty() {
+        bail!("--lora-scaled '{}' has empty path", spec);
+    }
+    let scale: f32 = scale_str
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid scale '{}' in --lora-scaled '{}'", scale_str, spec))?;
+    if !scale.is_finite() {
+        bail!("non-finite scale in --lora-scaled '{}'", spec);
+    }
+    Ok(LoraSpec {
+        path: PathBuf::from(path_str),
+        scale,
+    })
 }
 
 #[derive(Subcommand)]
@@ -111,9 +143,9 @@ enum Cmd {
         no_vision: bool,
         #[arg(long, default_value_t = false)]
         mmproj_vram_swap: bool,
-        #[arg(long, default_value_t = 4)]
+        #[arg(long, default_value_t = 8)]
         draft_slots: usize,
-        #[arg(long, default_value_t = 192)]
+        #[arg(long, default_value_t = 512)]
         mixed_batch: usize,
     },
 }
@@ -136,9 +168,9 @@ fn run_spec_generate(
     use_planner: bool,
 ) -> Result<(Vec<u32>, f64, f64, f64)> {
     let total_needed = prompt_ids.len() + max_tokens + 64;
-    let n_pages = (total_needed + KV_GLOBAL_PAGE - 1) / KV_GLOBAL_PAGE;
+    let n_pages = total_needed.div_ceil(KV_GLOBAL_PAGE);
     let page_tbl = eng.kv.alloc_pages(n_pages)?;
-    let cfg = eng.weights.cfg.clone();
+    let cfg = eng.cfg().clone();
 
     // 1. Prefill prompt in chunks of max_batch, capturing & injecting taps into DFlash-2!
     let mut pos = 0usize;
@@ -356,9 +388,11 @@ fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    spec::init_draft_min_joint_p(cli.draft_min_joint_p)?;
+    spec::init_ze_beta()?;
     cuda::init_blocking_sync();
     tracing::info!("Opening GGUF: {}", cli.model.display());
-    let (cfg, tok, weights) = {
+    let (cfg, tok, backend) = {
         let gguf = GgufFile::open(&cli.model, true)?;
         let cfg = ModelConfig::from_gguf(&gguf)?;
         let tok = Tokenizer::from_gguf(&gguf)?;
@@ -367,10 +401,22 @@ fn main() -> Result<()> {
             cfg.n_layer, cfg.n_embd, cfg.n_ff, cfg.n_head, cfg.n_head_kv, cfg.head_dim,
             cfg.n_vocab, cfg.swa_window, cfg.final_logit_softcap
         );
-        let weights = TargetWeights::load(&gguf, &cfg)?;
-        (cfg, tok, weights)
+        let backend = ModelBackend::load(&gguf, &cfg)?;
+        (cfg, tok, backend)
     };
-    let mut eng = GlimmerEngine::new(weights, cli.max_ctx, cli.max_slots, cli.max_batch)?;
+    let mut lora_specs: Vec<LoraSpec> = cli
+        .lora
+        .iter()
+        .map(|p| LoraSpec {
+            path: p.clone(),
+            scale: cli.lora_scale,
+        })
+        .collect();
+    for s in &cli.lora_scaled {
+        lora_specs.push(parse_lora_scaled(s)?);
+    }
+    let lora = TargetLora::load(&lora_specs, &cfg, cli.max_batch)?;
+    let mut eng = GlimmerEngine::new_with_lora(backend, lora, cli.max_ctx, cli.max_slots, cli.max_batch)?;
 
     match cli.cmd {
         Cmd::Selftest => {
@@ -385,7 +431,7 @@ fn main() -> Result<()> {
             println!("Prompt ({} tokens): {:?}", ids.len(), &ids[..ids.len().min(20)]);
 
             let total_needed = ids.len() + max_tokens + 16;
-            let n_pages = (total_needed + KV_GLOBAL_PAGE - 1) / KV_GLOBAL_PAGE;
+            let n_pages = total_needed.div_ceil(KV_GLOBAL_PAGE);
             let page_tbl = eng.kv.alloc_pages(n_pages)?;
 
             let mut pos = 0usize;
@@ -560,7 +606,7 @@ impl<T> RingBuffer<T> {
             prompt_ids.extend_from_slice(&q_ids);
 
             println!("\n=== LONG-CONTEXT BENCHMARK (target={} tok, actual={} tok, chunk={}) ===", ctx_len, prompt_ids.len(), eng.scratch.max_batch);
-            let n_pages = (prompt_ids.len() + 64 + KV_GLOBAL_PAGE - 1) / KV_GLOBAL_PAGE;
+            let n_pages = (prompt_ids.len() + 64).div_ceil(KV_GLOBAL_PAGE);
             let page_tbl = rkv.alloc_pages(&mut eng.kv, n_pages)?;
 
             let mut pos = 0usize;
@@ -623,7 +669,7 @@ impl<T> RingBuffer<T> {
                 let t_warm = std::time::Instant::now();
                 let (matched, mut warm_pages, _, _) = rkv.match_and_restore(&mut eng.kv, None, &prompt_ids, 1, 0, eng.stream.raw)?;
                 let rem_toks = prompt_ids.len() - matched;
-                let total_pages_needed = (prompt_ids.len() + 32 + KV_GLOBAL_PAGE - 1) / KV_GLOBAL_PAGE;
+                let total_pages_needed = (prompt_ids.len() + 32).div_ceil(KV_GLOBAL_PAGE);
                 if warm_pages.len() < total_pages_needed {
                     let extra = rkv.alloc_pages(&mut eng.kv, total_pages_needed - warm_pages.len())?;
                     warm_pages.extend_from_slice(&extra);
@@ -686,7 +732,7 @@ impl<T> RingBuffer<T> {
             for &id in &post_ids { mixed_toks.push(id as i32); }
 
             let total_needed = mixed_toks.len() + max_tokens + 16;
-            let n_pages = (total_needed + KV_GLOBAL_PAGE - 1) / KV_GLOBAL_PAGE;
+            let n_pages = total_needed.div_ceil(KV_GLOBAL_PAGE);
             let page_tbl = eng.kv.alloc_pages(n_pages)?;
 
             let mut pos = 0usize;
@@ -732,29 +778,29 @@ impl<T> RingBuffer<T> {
             eng.kv.free_page_list(&page_tbl);
         }
         Cmd::Serve { host, port, alias, no_draft, no_vision, mmproj_vram_swap, draft_slots, mixed_batch } => {
-            let drafter = if !no_draft && cli.draft.exists() {
+            if !no_draft && !cli.draft.exists() {
+                bail!(
+                    "DFlash-2 drafter GGUF not found at {} (pass --no-draft to run without speculation)",
+                    cli.draft.display()
+                );
+            }
+            if !no_vision && !cli.mmproj.exists() {
+                bail!(
+                    "mmproj GGUF not found at {} (pass --no-vision to disable vision)",
+                    cli.mmproj.display()
+                );
+            }
+            let drafter = if !no_draft {
                 let ds = draft_slots.min(cli.max_slots).max(1);
-                match DFlash2Drafter::load(&cli.draft, ds) {
-                    Ok(d) => Some(d),
-                    Err(e) => {
-                        tracing::warn!("Skipping DFlash-2 drafter: {}", e);
-                        None
-                    }
-                }
+                Some(DFlash2Drafter::load(&cli.draft, ds)?)
             } else {
                 None
             };
 
-            let vision = if !no_vision && !mmproj_vram_swap && cli.mmproj.exists() {
-                let (free, _) = cuda::vram_info().unwrap_or((0, 0));
+            let vision = if !no_vision && !mmproj_vram_swap {
+                let (free, _) = cuda::vram_info()?;
                 if free >= 3_000 * 1024 * 1024 {
-                    match vision::VisionEncoder::load(&cli.mmproj) {
-                        Ok(v) => Some(v),
-                        Err(e) => {
-                            tracing::warn!("Skipping VisionEncoder: {}", e);
-                            None
-                        }
-                    }
+                    Some(vision::VisionEncoder::load(&cli.mmproj)?)
                 } else {
                     tracing::info!(
                         "Auto-selecting On-Demand Vision VRAM-Swap ({:.2} GiB free < 2.93 GiB resident threshold; preserves >= 2 GiB headroom)",
@@ -766,7 +812,7 @@ impl<T> RingBuffer<T> {
                 None
             };
 
-            let mmproj_swap_path = if vision.is_none() && !no_vision && cli.mmproj.exists() {
+            let mmproj_swap_path = if vision.is_none() && !no_vision {
                 tracing::info!("1M/Tight-VRAM Vision Swap ENABLED (on-demand load/drop from {})", cli.mmproj.display());
                 Some(cli.mmproj.clone())
             } else {
@@ -797,4 +843,24 @@ impl<T> RingBuffer<T> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_lora_scaled_handles_windows_and_unix_paths() {
+        let win = parse_lora_scaled(r"D:\LLM\models\spellbreak.gguf:0.85").unwrap();
+        assert_eq!(win.path, PathBuf::from(r"D:\LLM\models\spellbreak.gguf"));
+        assert!((win.scale - 0.85).abs() < 1e-6);
+
+        let unix = parse_lora_scaled("/mnt/d/LLM/loras/unbound.gguf:1.25").unwrap();
+        assert_eq!(unix.path, PathBuf::from("/mnt/d/LLM/loras/unbound.gguf"));
+        assert!((unix.scale - 1.25).abs() < 1e-6);
+
+        assert!(parse_lora_scaled(r"D:\LLM\models\spellbreak.gguf").is_err());
+        assert!(parse_lora_scaled(r"D:\LLM\models\spellbreak.gguf:abc").is_err());
+        assert!(parse_lora_scaled(":1.0").is_err());
+    }
 }

@@ -4,13 +4,14 @@ use crate::cuda::{
     GraphExec, PinnedBuf, Stream, CUDA_MEMCPY_DEVICE_TO_HOST,
 };
 use crate::ffi::*;
-use crate::weights::{num_slabs, Q4TcMatrix, TargetWeights, GROUP};
+use crate::gguf::GgufFile;
+use crate::iq::{BlockKind, MixedIqWeights, MixedMatrix};
+use crate::weights::{num_slabs, LoraSlice, Q4TcMatrix, TargetLora, TargetWeights, WeightMat, GROUP};
 use anyhow::{bail, Result};
 use std::collections::HashMap;
 use std::ffi::c_void;
 
 pub const KV_GLOBAL_PAGE: usize = 128;
-pub const KV_SWA_PAGE: usize = 64;
 pub const KV_GLOBAL_LAYER_BYTES: usize = 40960;
 pub const KV_SWA_LAYER_BYTES: usize = 34816;
 pub const MAX_TOPK: usize = 64;
@@ -46,9 +47,25 @@ impl PagedKvPool {
                 n_g += 1;
             }
         }
-        let max_global_pages = (max_global_tokens + KV_GLOBAL_PAGE - 1) / KV_GLOBAL_PAGE;
+        let max_global_pages = max_global_tokens.div_ceil(KV_GLOBAL_PAGE);
         let global_bytes = max_global_pages * n_g * KV_GLOBAL_LAYER_BYTES;
         let swa_bytes = max_swa_slots * 33 * n_s * KV_SWA_LAYER_BYTES;
+        let hidraft_bytes = max_swa_slots * 8 * 32 * 128 * 2 + max_swa_slots * 8 * 4 + 64 * 32 * 128 * 2;
+        let total_kv_bytes = global_bytes + swa_bytes + hidraft_bytes;
+        let (free_now, total_vram) = vram_info()?;
+        if total_kv_bytes > free_now {
+            bail!(
+                "VRAM budget exceeded allocating PagedKvPool: need {:.2} GiB ({} global pages = {:.2} GiB + {} SWA slots @ {:.1} MiB/slot = {:.1} MiB), but only {:.2}/{:.2} GiB free (reduce --max-ctx or --max-slots)",
+                total_kv_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                max_global_pages,
+                global_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                max_swa_slots,
+                (33 * n_s * KV_SWA_LAYER_BYTES) as f64 / (1024.0 * 1024.0),
+                swa_bytes as f64 / (1024.0 * 1024.0),
+                free_now as f64 / (1024.0 * 1024.0 * 1024.0),
+                total_vram as f64 / (1024.0 * 1024.0 * 1024.0),
+            );
+        }
 
         let global_pool = DevBuf::alloc(global_bytes)?;
         let swa_pool = DevBuf::alloc(swa_bytes)?;
@@ -134,12 +151,19 @@ pub struct ScratchArena {
     pub logits_raw: DevBuf,    // [max_logit_rows, 202048] half
     pub topk_tmp_ids: DevBuf,  // [max_logit_rows, 64 * 64] i32
     pub topk_tmp_vals: DevBuf, // [max_logit_rows, 64 * 64] f32
+    pub topk_lse_tmp_max: Option<DevBuf>, // lazily allocated only on first logprobs request
+    pub topk_lse_tmp_sum: Option<DevBuf>, // lazily allocated only on first logprobs request
     pub topk_ids: DevBuf,      // [max_logit_rows, 64] i32
     pub topk_vals: DevBuf,     // [max_logit_rows, 64] f32
+    pub topk_lse: Option<DevBuf>, // lazily allocated [max_logit_rows] f32 (exact full-vocab logsumexp)
     pub topk_ids_host: PinnedBuf,  // 16 KB pinned D2H staging (0 MB WDDM impact!)
     pub topk_vals_host: PinnedBuf, // 16 KB pinned D2H staging
+    pub topk_lse_host: Option<PinnedBuf>, // lazily allocated 256 B pinned D2H staging for full-vocab LSE
     // Tap capture buffer for DFlash-2 (5 layers x max_logit_rows x 6656 half)
     pub taps_buf: DevBuf,
+    // Profile 2 (MixedIq) per-k32 activation metadata (allocated ONLY when is_mixed == true -> 0 bytes for Profile 1!)
+    pub iq_sx32: Option<DevBuf>,         // [624][max_m_pad] f32 (~2.55 MiB @ 1024)
+    pub iq_xsum16: Option<DevBuf>,       // [624][max_m_pad] short4 (~5.11 MiB @ 1024)
     // Optional WHT-256 Rotated cuBLAS INT8 Prefill scratch (~358 MiB, allocated only when free VRAM >= 1.8 GiB!)
     pub w8a8_w_i8: Option<DevBuf>,      // 39936 * 6656 = 253.5 MiB
     pub w8a8_w_scale: Option<DevBuf>,   // 39936 * 4 B
@@ -150,12 +174,21 @@ pub struct ScratchArena {
 }
 
 impl ScratchArena {
-    pub fn new(max_batch: usize, max_logit_rows: usize, page_tbl_cap: usize) -> Result<Self> {
-        let max_m_pad = ((max_batch + 7) / 8) * 8;
+    pub fn new(max_batch: usize, max_logit_rows: usize, page_tbl_cap: usize, is_mixed: bool) -> Result<Self> {
+        let max_m_pad = max_batch.div_ceil(8) * 8;
         let max_nt = max_m_pad / 8;
-        let max_splits = 128usize;
+        let max_splits = 256usize;
         // Size part_o/part_l for >= 2048 (M*n_splits) so M=16 hits exact n_splits=82 (2.00 full waves on 82 SMs!)
-        let max_splits_total = max_batch.max(2048);
+        let max_splits_total = (max_batch + 384).max(2048);
+
+        let (iq_sx32, iq_xsum16) = if is_mixed {
+            (
+                Some(DevBuf::alloc(624 * max_m_pad * 4)?),
+                Some(DevBuf::alloc(624 * max_m_pad * 8)?),
+            )
+        } else {
+            (None, None)
+        };
 
         let arena = Self {
             max_batch,
@@ -175,16 +208,22 @@ impl ScratchArena {
             act_sums: DevBuf::alloc(3 * max_nt * 64 * 8)?,
             part_o: DevBuf::alloc(max_splits_total * 32 * 128 * 4)?,
             part_l: DevBuf::alloc(max_splits_total * 32 * 2 * 4)?,
-            fa8_scratch: DevBuf::alloc(9 * 1024 * 1024)?,
+            fa8_scratch: DevBuf::alloc(18 * 1024 * 1024)?,
             max_logit_rows,
             logits_raw: DevBuf::alloc(max_logit_rows * 202048 * 2)?,
             topk_tmp_ids: DevBuf::alloc(max_logit_rows * 64 * MAX_TOPK * 4)?,
             topk_tmp_vals: DevBuf::alloc(max_logit_rows * 64 * MAX_TOPK * 4)?,
+            topk_lse_tmp_max: None,
+            topk_lse_tmp_sum: None,
             topk_ids: DevBuf::alloc(max_logit_rows * MAX_TOPK * 4)?,
             topk_vals: DevBuf::alloc(max_logit_rows * MAX_TOPK * 4)?,
+            topk_lse: None,
             topk_ids_host: PinnedBuf::alloc(max_logit_rows * MAX_TOPK * 4)?,
             topk_vals_host: PinnedBuf::alloc(max_logit_rows * MAX_TOPK * 4)?,
+            topk_lse_host: None,
             taps_buf: DevBuf::alloc(max_batch * 5 * 6656 * 2)?,
+            iq_sx32,
+            iq_xsum16,
             w8a8_w_i8: None,
             w8a8_w_scale: None,
             w8a8_x_i8: None,
@@ -193,27 +232,33 @@ impl ScratchArena {
             w8a8_c_budget: 0,
         };
         let mut arena = arena;
-        // Custom Q4TC prefill (2,224-2,355 tok/s) beats W8A8 on sm_86; keep W8A8 opt-in via GLIMMER_W8A8=1
+        // Custom Q4TC prefill beats W8A8 on sm_86; keep W8A8 opt-in via GLIMMER_W8A8=1 (fail loudly if requested and unavailable!)
         let enable_w8a8 = std::env::var("GLIMMER_W8A8").ok().as_deref() == Some("1");
-        let (free_now, _) = vram_info()?;
-        if enable_w8a8 && max_batch >= 1024 && free_now >= 3_600 * 1024 * 1024 {
-            let c_budget = 84 * 1024 * 1024; // 84 MiB -> fits 1024x19968 or tiled 2048x19968 cleanly (~249 MiB total!)
-            if unsafe { glimmer_w8a8_init() } == 0 {
-                if let (Ok(wi), Ok(ws), Ok(xi), Ok(xs), Ok(ci)) = (
-                    DevBuf::alloc(19968 * 6656), // 126.7 MiB (19968-row strip!)
-                    DevBuf::alloc(19968 * 4),
-                    DevBuf::alloc(max_batch * 19968),
-                    DevBuf::alloc(max_batch * 4),
-                    DevBuf::alloc(c_budget),
-                ) {
-                    arena.w8a8_w_i8 = Some(wi);
-                    arena.w8a8_w_scale = Some(ws);
-                    arena.w8a8_x_i8 = Some(xi);
-                    arena.w8a8_x_scale = Some(xs);
-                    arena.w8a8_c_i32 = Some(ci);
-                    arena.w8a8_c_budget = c_budget;
-                }
+        if enable_w8a8 {
+            if is_mixed {
+                bail!("GLIMMER_W8A8=1 requires Profile 1 (Q4TC) weights; unsupported with Profile 2 (MixedIq)");
             }
+            let (free_now, _) = vram_info()?;
+            if max_batch < 1024 {
+                bail!("GLIMMER_W8A8=1 requires max_batch >= 1024 (got {})", max_batch);
+            }
+            if free_now < 3_600 * 1024 * 1024 {
+                bail!(
+                    "GLIMMER_W8A8=1 requires >= 3.60 GiB free VRAM (only {:.2} GiB free)",
+                    free_now as f64 / (1024.0 * 1024.0 * 1024.0)
+                );
+            }
+            let c_budget = 84 * 1024 * 1024; // 84 MiB -> fits 1024x19968 or tiled 2048x19968 cleanly (~249 MiB total!)
+            let rc = unsafe { glimmer_w8a8_init() };
+            if rc != 0 {
+                bail!("GLIMMER_W8A8=1 requested but glimmer_w8a8_init() failed with rc={}", rc);
+            }
+            arena.w8a8_w_i8 = Some(DevBuf::alloc(19968 * 6656)?);
+            arena.w8a8_w_scale = Some(DevBuf::alloc(19968 * 4)?);
+            arena.w8a8_x_i8 = Some(DevBuf::alloc(max_batch * 19968)?);
+            arena.w8a8_x_scale = Some(DevBuf::alloc(max_batch * 4)?);
+            arena.w8a8_c_i32 = Some(DevBuf::alloc(c_budget)?);
+            arena.w8a8_c_budget = c_budget;
         }
         let (free, total) = vram_info()?;
         tracing::info!(
@@ -224,36 +269,188 @@ impl ScratchArena {
             total as f64 / (1024.0 * 1024.0 * 1024.0),
             free as f64 / (1024.0 * 1024.0 * 1024.0),
         );
+        unsafe {
+            if !is_mixed {
+                glimmer_q4tcqe_init(std::ptr::null_mut());
+            }
+            glimmer_attn_init(std::ptr::null_mut());
+        }
         Ok(arena)
+    }
+
+    /// Lazily allocate LSE scratch only when a request actually asks for logprobs (zero overhead otherwise).
+    pub fn ensure_lse_scratch(&mut self) -> Result<()> {
+        if self.topk_lse_tmp_max.is_none() {
+            let rows = self.max_logit_rows;
+            self.topk_lse_tmp_max = Some(DevBuf::alloc(rows * 64 * 4)?);
+            self.topk_lse_tmp_sum = Some(DevBuf::alloc(rows * 64 * 4)?);
+            self.topk_lse = Some(DevBuf::alloc(rows * 4)?);
+            self.topk_lse_host = Some(PinnedBuf::alloc(rows * 4)?);
+        }
+        Ok(())
+    }
+}
+
+pub enum ModelBackend {
+    Q4Tc(TargetWeights),
+    MixedIq(MixedIqWeights),
+}
+
+impl ModelBackend {
+    #[inline]
+    pub fn cfg(&self) -> &ModelConfig {
+        match self {
+            ModelBackend::Q4Tc(w) => &w.cfg,
+            ModelBackend::MixedIq(w) => &w.cfg,
+        }
+    }
+
+    #[inline]
+    pub fn is_mixed(&self) -> bool {
+        matches!(self, ModelBackend::MixedIq(_))
+    }
+
+    pub fn load(g: &GgufFile, cfg: &ModelConfig) -> Result<Self> {
+        let emb_raw = g
+            .tensors
+            .get("token_embd.weight")
+            .ok_or_else(|| anyhow::anyhow!("missing tensor: token_embd.weight"))?
+            .raw_type;
+        let out_raw = g
+            .tensors
+            .get("output.weight")
+            .ok_or_else(|| anyhow::anyhow!("missing tensor: output.weight"))?
+            .raw_type;
+
+        let mut all_q4k = emb_raw == 12 && out_raw == 12;
+        let mut all_mixed_supported =
+            emb_raw == 30 && BlockKind::from_raw_type(out_raw).is_some();
+
+        for il in 0..cfg.n_layer {
+            let p = format!("blk.{}", il);
+            for suf in [
+                "attn_q.weight",
+                "attn_k.weight",
+                "attn_v.weight",
+                "attn_gate.weight",
+                "attn_output.weight",
+                "ffn_gate.weight",
+                "ffn_up.weight",
+                "ffn_down.weight",
+            ] {
+                let tname = format!("{}.{}", p, suf);
+                let rt = g
+                    .tensors
+                    .get(&tname)
+                    .ok_or_else(|| anyhow::anyhow!("missing tensor: {}", tname))?
+                    .raw_type;
+                if rt != 12 {
+                    all_q4k = false;
+                }
+                if BlockKind::from_raw_type(rt).is_none() {
+                    all_mixed_supported = false;
+                }
+            }
+        }
+
+        if all_q4k {
+            tracing::info!("Detected Profile 1 (uniform Q4_K) model backend");
+            Ok(Self::Q4Tc(TargetWeights::load(g, cfg)?))
+        } else if all_mixed_supported {
+            tracing::info!("Detected Profile 2 (MixedIq BF16-host-embd + mixed IQ/K) model backend");
+            Ok(Self::MixedIq(MixedIqWeights::load(g, cfg)?))
+        } else {
+            bail!(
+                "unsupported GGUF weight layout (token_embd raw_type={}, output raw_type={}): \
+                 expected either Profile 1 (uniform Q4_K across all tensors) or Profile 2 (BF16 token_embd + supported IQ/K layer matrices)",
+                emb_raw,
+                out_raw
+            );
+        }
     }
 }
 
 pub struct GlimmerEngine {
-    pub weights: TargetWeights,
+    pub backend: ModelBackend,
+    pub lora: Option<TargetLora>,
     pub kv: PagedKvPool,
     pub scratch: ScratchArena,
     pub stream: Stream,
-    pub graphs: HashMap<(usize, usize, bool, i32), GraphExec>, // (M, kv_bucket, capture_taps, kv_group_size)
+    pub graphs: HashMap<(usize, usize, bool, i32, bool), GraphExec>, // (M, kv_bucket, capture_taps, kv_group_size, need_lse)
+    pub last_topk_lse: Vec<f32>,
 }
 
 impl GlimmerEngine {
-    pub fn new(
-        weights: TargetWeights,
+    #[inline]
+    pub fn cfg(&self) -> &ModelConfig {
+        self.backend.cfg()
+    }
+
+    pub fn new_with_lora(
+        backend: ModelBackend,
+        lora: Option<TargetLora>,
         max_global_tokens: usize,
         max_swa_slots: usize,
         max_batch: usize,
     ) -> Result<Self> {
-        let kv = PagedKvPool::new(&weights.cfg, max_global_tokens, max_swa_slots)?;
+        if backend.is_mixed() && lora.is_some() {
+            bail!("--lora / --lora-scaled is supported for Profile 1 (Q4TC) only; incompatible with Profile 2 (MixedIq)");
+        }
+        let kv = PagedKvPool::new(backend.cfg(), max_global_tokens, max_swa_slots)?;
         let ptbl_cap = max_swa_slots.saturating_mul(kv.max_global_pages).max(131072);
-        let scratch = ScratchArena::new(max_batch, 64, ptbl_cap)?;
+        let scratch = ScratchArena::new(max_batch, 64, ptbl_cap, backend.is_mixed())?;
+        // WDDM zero-spillover fail-loud guard: never leave < 1.5 GiB free dedicated VRAM after all allocations.
+        let (free_after, total_after) = vram_info()?;
+        const MIN_FREE_WDDM_HEADROOM: usize = 1536 * 1024 * 1024;
+        if free_after < MIN_FREE_WDDM_HEADROOM {
+            bail!(
+                "insufficient VRAM headroom after allocation: only {:.2}/{:.2} GiB free (< 1.50 GiB WDDM zero-spillover guard); reduce --max-ctx/--max-slots/--max-batch",
+                free_after as f64 / (1024.0 * 1024.0 * 1024.0),
+                total_after as f64 / (1024.0 * 1024.0 * 1024.0),
+            );
+        }
+        tracing::info!(
+            "VRAM headroom after weights+KV+scratch: {:.2}/{:.2} GiB free (>= 1.50 GiB WDDM zero-spillover guard OK)",
+            free_after as f64 / (1024.0 * 1024.0 * 1024.0),
+            total_after as f64 / (1024.0 * 1024.0 * 1024.0),
+        );
         let stream = Stream::new()?;
         Ok(Self {
-            weights,
+            backend,
+            lora,
             kv,
             scratch,
             stream,
             graphs: HashMap::new(),
+            last_topk_lse: Vec::new(),
         })
+    }
+
+    #[inline]
+    unsafe fn apply_lora_slices(&self, lora: &TargetLora, slices: &[LoraSlice], y_ptr: *mut c_void, y_stride: usize, m: usize) {
+        for s in slices {
+            glimmer_lora_a_proj(
+                s.a.ptr,
+                lora.x_buf.ptr,
+                lora.h_buf.as_mut_ptr(),
+                m as i32,
+                s.rank as i32,
+                s.in_dim as i32,
+                self.stream.raw,
+            );
+            glimmer_lora_b_add(
+                s.b.ptr,
+                lora.h_buf.as_ptr(),
+                y_ptr,
+                m as i32,
+                s.out_dim as i32,
+                s.rank as i32,
+                y_stride as i32,
+                s.out_offset as i32,
+                s.eff_scale,
+                self.stream.raw,
+            );
+        }
     }
 
     #[inline]
@@ -280,7 +477,56 @@ impl GlimmerEngine {
     }
 
     #[inline]
-    fn launch_w8a8_mm(&self, mat: &Q4TcMatrix, y_ptr: *mut c_void, m: usize) {
+    fn launch_mat(&self, mat: &WeightMat, y_ptr: *mut c_void, m: usize, m_pad: usize) {
+        match mat {
+            WeightMat::Qe(q) => unsafe {
+                glimmer_q4tcqe_matmul(
+                    q.w.ptr,
+                    q.os.ptr,
+                    q.grid.ptr,
+                    self.scratch.act_xq.ptr,
+                    self.scratch.act_ratios.ptr,
+                    self.scratch.act_scales.as_ptr(),
+                    y_ptr,
+                    m as i32,
+                    q.rows as i32,
+                    q.cols as i32,
+                    m_pad as i32,
+                    self.stream.raw,
+                );
+            },
+            WeightMat::Legacy(t) => self.launch_q4tc(t, y_ptr, m, m_pad),
+        }
+    }
+
+    #[inline]
+    fn launch_iq(&self, mat: &MixedMatrix, y_ptr: *mut c_void, y_stride: usize, m: usize, m_pad: usize) {
+        let sx32 = self.scratch.iq_sx32.as_ref().expect("iq_sx32 allocated for MixedIq").as_ptr();
+        let xsum16 = self.scratch.iq_xsum16.as_ref().expect("iq_xsum16 allocated for MixedIq").ptr;
+        unsafe {
+            glimmer_iq_matmul(
+                mat.data.ptr,
+                mat.rows as i32,
+                mat.cols as i32,
+                mat.kind as i32,
+                self.scratch.act_xq.ptr,
+                sx32,
+                xsum16,
+                y_ptr,
+                y_stride as i32,
+                m as i32,
+                m_pad as i32,
+                self.stream.raw,
+            );
+        }
+    }
+
+    #[inline]
+    fn launch_w8a8_mm(&self, mat: &WeightMat, y_ptr: *mut c_void, m: usize) {
+        let mat = match mat {
+            WeightMat::Legacy(t) => t,
+            WeightMat::Qe(_) => panic!("GLIMMER_W8A8=1 requires GLIMMER_QE=0"),
+        };
         unsafe {
             glimmer_w8a8_q4tc_matmul(
                 mat.w.ptr,
@@ -316,18 +562,364 @@ impl GlimmerEngine {
         stage_pos0: i32,
         kv_group_size: i32,
         vis_embds_ptr: *const c_void,
+        need_lse: bool,
     ) -> Result<()> {
-        let cfg = &self.weights.cfg;
-        let m_pad = ((m + 7) / 8) * 8;
+        match &self.backend {
+            ModelBackend::Q4Tc(weights) => self.enqueue_forward_q4tc(
+                weights,
+                m,
+                max_kv_len,
+                logit_rows,
+                capture_taps,
+                is_causal_prefill,
+                page_off_prefill,
+                stage_pos0,
+                kv_group_size,
+                vis_embds_ptr,
+                need_lse,
+            ),
+            ModelBackend::MixedIq(mixed) => self.enqueue_forward_mixed_iq(
+                mixed,
+                m,
+                max_kv_len,
+                logit_rows,
+                capture_taps,
+                is_causal_prefill,
+                page_off_prefill,
+                stage_pos0,
+                kv_group_size,
+                vis_embds_ptr,
+                need_lse,
+            ),
+        }
+    }
+
+    fn enqueue_forward_mixed_iq(
+        &self,
+        mixed: &MixedIqWeights,
+        m: usize,
+        max_kv_len: usize,
+        logit_rows: usize,
+        capture_taps: bool,
+        is_causal_prefill: bool,
+        page_off_prefill: i32,
+        stage_pos0: i32,
+        kv_group_size: i32,
+        vis_embds_ptr: *const c_void,
+        need_lse: bool,
+    ) -> Result<()> {
+        let cfg = &mixed.cfg;
+        let m_pad = m.div_ceil(8) * 8;
+        let kq_scale = 1.0f32 / (cfg.head_dim as f32).sqrt();
+        let max_splits_now = (self.scratch.max_batch.max(2048) / m.max(1)).clamp(1, self.scratch.max_splits);
+        let sx32 = self.scratch.iq_sx32.as_ref().expect("iq_sx32").as_mut_ptr();
+        let xsum16 = self.scratch.iq_xsum16.as_ref().expect("iq_xsum16").ptr;
+        let q_dim = cfg.n_head * cfg.head_dim;
+        let kv_dim = cfg.n_head_kv * cfg.head_dim;
+        let qkvg_stride = q_dim * 2 + kv_dim * 2;
+        let gu_stride = cfg.n_ff * 2;
+
+        unsafe {
+            glimmer_iq_embd_rmsnorm(
+                mixed.tok_embd_bf16.dev_ptr,
+                self.scratch.tokens_dev.as_ptr(),
+                vis_embds_ptr,
+                mixed.layers[0].attn_norm.as_ptr(),
+                self.scratch.residual.ptr,
+                self.scratch.act_xq.ptr,
+                sx32,
+                xsum16,
+                m as i32,
+                m_pad as i32,
+                cfg.rms_eps,
+                self.stream.raw,
+            );
+
+            for il in 0..cfg.n_layer {
+                let layer = &mixed.layers[il];
+
+                let q_ptr = self.scratch.qkvg.ptr;
+                let k_ptr = (self.scratch.qkvg.ptr as *mut u8).add(q_dim * 2) as *mut c_void;
+                let v_ptr = (self.scratch.qkvg.ptr as *mut u8).add((q_dim + kv_dim) * 2) as *mut c_void;
+                let g_ptr = (self.scratch.qkvg.ptr as *mut u8).add((q_dim + 2 * kv_dim) * 2) as *mut c_void;
+
+                self.launch_iq(&layer.attn_q, q_ptr, qkvg_stride, m, m_pad);
+                self.launch_iq(&layer.attn_k, k_ptr, qkvg_stride, m, m_pad);
+                self.launch_iq(&layer.attn_v, v_ptr, qkvg_stride, m, m_pad);
+                self.launch_iq(&layer.attn_gate, g_ptr, qkvg_stride, m, m_pad);
+
+                let pool_ptr = if layer.is_swa {
+                    self.kv.swa_pool.ptr
+                } else {
+                    self.kv.global_pool.ptr
+                };
+                let n_pool_layers = if layer.is_swa {
+                    self.kv.n_swa_layers
+                } else {
+                    self.kv.n_global_layers
+                };
+                let pool_lidx = self.kv.layer_to_pool_idx[il];
+
+                let use_swa_stage = layer.is_swa && is_causal_prefill && m > 64;
+                let store_pool_ptr = if use_swa_stage {
+                    self.scratch.fa8_scratch.ptr
+                } else {
+                    pool_ptr
+                };
+                let store_swa_mode = if use_swa_stage { 2 } else if layer.is_swa { 1 } else { 0 };
+
+                glimmer_qk_norm_rope_kv_store(
+                    self.scratch.qkvg.ptr,
+                    layer.q_norm.as_ptr(),
+                    layer.k_norm.as_ptr(),
+                    self.scratch.meta_dev.ptr,
+                    self.scratch.page_tbl_dev.as_ptr(),
+                    self.scratch.q_buf.ptr,
+                    store_pool_ptr,
+                    m as i32,
+                    store_swa_mode,
+                    pool_lidx as i32,
+                    n_pool_layers as i32,
+                    cfg.rope_freq_base,
+                    cfg.rms_eps,
+                    self.stream.raw,
+                );
+
+                glimmer_paged_attn(
+                    self.scratch.q_buf.ptr,
+                    pool_ptr,
+                    self.scratch.page_tbl_dev.as_ptr(),
+                    self.scratch.meta_dev.ptr,
+                    self.scratch.part_o.as_mut_ptr(),
+                    self.scratch.part_l.as_mut_ptr(),
+                    self.scratch.fa8_scratch.ptr,
+                    if layer.is_swa { stage_pos0 } else { page_off_prefill },
+                    is_causal_prefill as i32,
+                    kv_group_size,
+                    self.scratch.attn_out.ptr,
+                    m as i32,
+                    max_kv_len as i32,
+                    max_splits_now as i32,
+                    layer.is_swa as i32,
+                    pool_lidx as i32,
+                    n_pool_layers as i32,
+                    kq_scale,
+                    self.stream.raw,
+                );
+
+                if use_swa_stage {
+                    glimmer_swa_commit_stage(
+                        self.scratch.fa8_scratch.ptr,
+                        self.kv.swa_pool.ptr,
+                        self.scratch.meta_dev.ptr,
+                        m as i32,
+                        pool_lidx as i32,
+                        n_pool_layers as i32,
+                        self.stream.raw,
+                    );
+                }
+
+                glimmer_iq_attn_gate(
+                    self.scratch.attn_out.ptr,
+                    self.scratch.qkvg.ptr,
+                    self.scratch.act_xq.ptr,
+                    sx32,
+                    xsum16,
+                    m as i32,
+                    m_pad as i32,
+                    self.stream.raw,
+                );
+
+                self.launch_iq(&layer.wo, self.scratch.proj_out.ptr, cfg.n_embd, m, m_pad);
+
+                glimmer_iq_post_norm_add(
+                    self.scratch.proj_out.ptr,
+                    layer.post_attn_norm.as_ptr(),
+                    layer.ffn_norm.as_ptr(),
+                    self.scratch.residual.ptr,
+                    std::ptr::null_mut(),
+                    self.scratch.act_xq.ptr,
+                    sx32,
+                    xsum16,
+                    m as i32,
+                    m_pad as i32,
+                    cfg.post_norm_eps,
+                    cfg.rms_eps,
+                    self.stream.raw,
+                );
+
+                let gu_g_ptr = self.scratch.ffn_gu.ptr;
+                let gu_u_ptr = (self.scratch.ffn_gu.ptr as *mut u8).add(cfg.n_ff * 2) as *mut c_void;
+                self.launch_iq(&layer.ffn_gate, gu_g_ptr, gu_stride, m, m_pad);
+                self.launch_iq(&layer.ffn_up, gu_u_ptr, gu_stride, m, m_pad);
+
+                glimmer_iq_swiglu(
+                    self.scratch.ffn_gu.ptr,
+                    self.scratch.act_xq.ptr,
+                    sx32,
+                    xsum16,
+                    m as i32,
+                    m_pad as i32,
+                    self.stream.raw,
+                );
+
+                self.launch_iq(&layer.ffn_down, self.scratch.proj_out.ptr, cfg.n_embd, m, m_pad);
+
+                let tap_dst = if capture_taps {
+                    match il {
+                        1  => self.scratch.taps_buf.ptr,
+                        13 => (self.scratch.taps_buf.ptr as *mut u8).add(cfg.n_embd * 2) as *mut c_void,
+                        25 => (self.scratch.taps_buf.ptr as *mut u8).add(2 * cfg.n_embd * 2) as *mut c_void,
+                        37 => (self.scratch.taps_buf.ptr as *mut u8).add(3 * cfg.n_embd * 2) as *mut c_void,
+                        49 => (self.scratch.taps_buf.ptr as *mut u8).add(4 * cfg.n_embd * 2) as *mut c_void,
+                        _  => std::ptr::null_mut(),
+                    }
+                } else {
+                    std::ptr::null_mut()
+                };
+
+                if il + 1 < cfg.n_layer {
+                    glimmer_iq_post_norm_add(
+                        self.scratch.proj_out.ptr,
+                        layer.post_ffn_norm.as_ptr(),
+                        mixed.layers[il + 1].attn_norm.as_ptr(),
+                        self.scratch.residual.ptr,
+                        tap_dst,
+                        self.scratch.act_xq.ptr,
+                        sx32,
+                        xsum16,
+                        m as i32,
+                        m_pad as i32,
+                        cfg.post_norm_eps,
+                        cfg.rms_eps,
+                        self.stream.raw,
+                    );
+                } else if logit_rows == m {
+                    glimmer_iq_post_norm_add(
+                        self.scratch.proj_out.ptr,
+                        layer.post_ffn_norm.as_ptr(),
+                        mixed.output_norm.as_ptr(),
+                        self.scratch.residual.ptr,
+                        std::ptr::null_mut(),
+                        self.scratch.act_xq.ptr,
+                        sx32,
+                        xsum16,
+                        m as i32,
+                        m_pad as i32,
+                        cfg.post_norm_eps,
+                        cfg.rms_eps,
+                        self.stream.raw,
+                    );
+                } else if !tap_dst.is_null() {
+                    glimmer_iq_post_norm_add(
+                        self.scratch.proj_out.ptr,
+                        layer.post_ffn_norm.as_ptr(),
+                        mixed.layers[(il + 1).min(cfg.n_layer - 1)].attn_norm.as_ptr(),
+                        self.scratch.residual.ptr,
+                        tap_dst,
+                        self.scratch.act_xq.ptr,
+                        sx32,
+                        xsum16,
+                        m as i32,
+                        m_pad as i32,
+                        cfg.post_norm_eps,
+                        cfg.rms_eps,
+                        self.stream.raw,
+                    );
+                } else {
+                    glimmer_post_norm_add(
+                        self.scratch.proj_out.ptr,
+                        layer.post_ffn_norm.as_ptr(),
+                        self.scratch.residual.ptr,
+                        m as i32,
+                        cfg.post_norm_eps,
+                        self.stream.raw,
+                    );
+                }
+            }
+
+            if logit_rows > 0 {
+                let lr_pad = logit_rows.div_ceil(8) * 8;
+                if logit_rows != m {
+                    let start_tok = m - logit_rows;
+                    let res_ptr = (self.scratch.residual.ptr as *const u8)
+                        .add(start_tok * cfg.n_embd * 2) as *const c_void;
+                    glimmer_iq_rmsnorm_only(
+                        res_ptr,
+                        mixed.output_norm.as_ptr(),
+                        self.scratch.act_xq.ptr,
+                        sx32,
+                        xsum16,
+                        logit_rows as i32,
+                        cfg.n_embd as i32,
+                        lr_pad as i32,
+                        cfg.rms_eps,
+                        self.stream.raw,
+                    );
+                }
+
+                self.launch_iq(&mixed.output, self.scratch.logits_raw.ptr, mixed.output.rows, logit_rows, lr_pad);
+
+                let (lse_tmp_max, lse_tmp_sum, lse_out) = if need_lse {
+                    (
+                        self.scratch.topk_lse_tmp_max.as_ref().expect("LSE scratch not allocated").as_mut_ptr::<f32>(),
+                        self.scratch.topk_lse_tmp_sum.as_ref().expect("LSE scratch not allocated").as_mut_ptr::<f32>(),
+                        self.scratch.topk_lse.as_ref().expect("LSE scratch not allocated").as_mut_ptr::<f32>(),
+                    )
+                } else {
+                    (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut())
+                };
+
+                glimmer_logit_softcap_topk(
+                    self.scratch.logits_raw.ptr,
+                    self.scratch.topk_tmp_ids.as_mut_ptr(),
+                    self.scratch.topk_tmp_vals.as_mut_ptr(),
+                    lse_tmp_max,
+                    lse_tmp_sum,
+                    self.scratch.topk_ids.as_mut_ptr(),
+                    self.scratch.topk_vals.as_mut_ptr(),
+                    lse_out,
+                    logit_rows as i32,
+                    cfg.n_vocab as i32,
+                    MAX_TOPK as i32,
+                    cfg.logit_scale,
+                    cfg.final_logit_softcap,
+                    self.stream.raw,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn enqueue_forward_q4tc(
+        &self,
+        weights: &TargetWeights,
+        m: usize,
+        max_kv_len: usize,
+        logit_rows: usize,
+        capture_taps: bool,
+        is_causal_prefill: bool,
+        page_off_prefill: i32,
+        stage_pos0: i32,
+        kv_group_size: i32,
+        vis_embds_ptr: *const c_void,
+        need_lse: bool,
+    ) -> Result<()> {
+        let cfg = &weights.cfg;
+        let m_pad = m.div_ceil(8) * 8;
         let kq_scale = 1.0f32 / (cfg.head_dim as f32).sqrt();
         let max_splits_now = (self.scratch.max_batch.max(2048) / m.max(1)).clamp(1, self.scratch.max_splits);
         let use_w8a8 = m >= 768 && self.scratch.w8a8_w_i8.is_some();
+        let use_qe = matches!(weights.layers[0].qkvg, WeightMat::Qe(_));
+        if use_w8a8 && use_qe {
+            bail!("GLIMMER_W8A8=1 requires GLIMMER_QE=0 (cannot combine W8A8 with QE-repacked weights)");
+        }
 
         unsafe {
             // 1. Token (or Vision) embedding + unit RMSNorm
             glimmer_embd_lookup_rmsnorm(
-                self.weights.tok_embd.qs.ptr,
-                self.weights.tok_embd.sm.ptr,
+                weights.tok_embd.qs.ptr,
+                weights.tok_embd.sm.ptr,
                 self.scratch.tokens_dev.as_ptr(),
                 vis_embds_ptr,
                 self.scratch.residual.ptr,
@@ -338,22 +930,36 @@ impl GlimmerEngine {
 
             // 2. 52 Transformer Layers
             if !use_w8a8 {
-                glimmer_rmsnorm_to_q8(
-                    self.scratch.residual.ptr,
-                    self.weights.layers[0].attn_norm.as_ptr(),
-                    self.scratch.act_xq.ptr,
-                    self.scratch.act_ratios.as_mut_ptr(),
-                    self.scratch.act_scales.as_mut_ptr(),
-                    self.scratch.act_sums.ptr,
-                    m as i32,
-                    m_pad as i32,
-                    cfg.rms_eps,
-                    self.stream.raw,
-                );
+                if use_qe {
+                    glimmer_rmsnorm_to_qe(
+                        self.scratch.residual.ptr,
+                        weights.layers[0].attn_norm_f16.as_ptr(),
+                        self.scratch.act_xq.ptr,
+                        self.scratch.act_ratios.ptr,
+                        self.scratch.act_scales.as_mut_ptr(),
+                        m as i32,
+                        m_pad as i32,
+                        cfg.rms_eps,
+                        self.stream.raw,
+                    );
+                } else {
+                    glimmer_rmsnorm_to_q8(
+                        self.scratch.residual.ptr,
+                        weights.layers[0].attn_norm.as_ptr(),
+                        self.scratch.act_xq.ptr,
+                        self.scratch.act_ratios.as_mut_ptr(),
+                        self.scratch.act_scales.as_mut_ptr(),
+                        self.scratch.act_sums.ptr,
+                        m as i32,
+                        m_pad as i32,
+                        cfg.rms_eps,
+                        self.stream.raw,
+                    );
+                }
             }
 
             for il in 0..cfg.n_layer {
-                let layer = &self.weights.layers[il];
+                let layer = &weights.layers[il];
 
                 if use_w8a8 {
                     glimmer_w8a8_quant_act(
@@ -364,7 +970,23 @@ impl GlimmerEngine {
                     );
                     self.launch_w8a8_mm(&layer.qkvg, self.scratch.qkvg.ptr, m);
                 } else {
-                    self.launch_q4tc(&layer.qkvg, self.scratch.qkvg.ptr, m, m_pad);
+                    self.launch_mat(&layer.qkvg, self.scratch.qkvg.ptr, m, m_pad);
+                }
+                if let Some(ref lora) = self.lora {
+                    let ll = &lora.layers[il];
+                    if !ll.qkvg.is_empty() {
+                        glimmer_rmsnorm_f16(
+                            self.scratch.residual.ptr,
+                            layer.attn_norm.as_ptr(),
+                            lora.x_buf.ptr,
+                            m as i32,
+                            cfg.n_embd as i32,
+                            cfg.rms_eps,
+                            self.stream.raw,
+                        );
+                        let qkvg_stride = cfg.n_head * cfg.head_dim * 2 + cfg.n_head_kv * cfg.head_dim * 2;
+                        self.apply_lora_slices(lora, &ll.qkvg, self.scratch.qkvg.ptr, qkvg_stride, m);
+                    }
                 }
 
                 let pool_ptr = if layer.is_swa {
@@ -417,27 +1039,87 @@ impl GlimmerEngine {
                     );
                 }
 
-                glimmer_paged_attn(
-                    self.scratch.q_buf.ptr,
-                    pool_ptr,
-                    self.scratch.page_tbl_dev.as_ptr(),
-                    self.scratch.meta_dev.ptr,
-                    self.scratch.part_o.as_mut_ptr(),
-                    self.scratch.part_l.as_mut_ptr(),
-                    self.scratch.fa8_scratch.ptr,
-                    if layer.is_swa { stage_pos0 } else { page_off_prefill },
-                    is_causal_prefill as i32,
-                    kv_group_size,
-                    self.scratch.attn_out.ptr,
-                    m as i32,
-                    max_kv_len as i32,
-                    max_splits_now as i32,
-                    layer.is_swa as i32,
-                    pool_lidx as i32,
-                    n_pool_layers as i32,
-                    kq_scale,
-                    self.stream.raw,
-                );
+                let has_wo_lora = self.lora.as_ref().is_some_and(|l| !l.layers[il].wo.is_empty());
+                if !use_w8a8 && !has_wo_lora {
+                    if use_qe {
+                        glimmer_paged_attn_gate_qe(
+                            self.scratch.q_buf.ptr,
+                            pool_ptr,
+                            self.scratch.page_tbl_dev.as_ptr(),
+                            self.scratch.meta_dev.ptr,
+                            self.scratch.part_o.as_mut_ptr(),
+                            self.scratch.part_l.as_mut_ptr(),
+                            self.scratch.fa8_scratch.ptr,
+                            if layer.is_swa { stage_pos0 } else { page_off_prefill },
+                            is_causal_prefill as i32,
+                            kv_group_size,
+                            self.scratch.attn_out.ptr,
+                            self.scratch.qkvg.ptr,
+                            self.scratch.act_xq.ptr,
+                            self.scratch.act_ratios.ptr,
+                            self.scratch.act_scales.as_mut_ptr(),
+                            m as i32,
+                            m_pad as i32,
+                            max_kv_len as i32,
+                            max_splits_now as i32,
+                            layer.is_swa as i32,
+                            pool_lidx as i32,
+                            n_pool_layers as i32,
+                            kq_scale,
+                            self.stream.raw,
+                        );
+                    } else {
+                        glimmer_paged_attn_gate_q8(
+                            self.scratch.q_buf.ptr,
+                            pool_ptr,
+                            self.scratch.page_tbl_dev.as_ptr(),
+                            self.scratch.meta_dev.ptr,
+                            self.scratch.part_o.as_mut_ptr(),
+                            self.scratch.part_l.as_mut_ptr(),
+                            self.scratch.fa8_scratch.ptr,
+                            if layer.is_swa { stage_pos0 } else { page_off_prefill },
+                            is_causal_prefill as i32,
+                            kv_group_size,
+                            self.scratch.attn_out.ptr,
+                            self.scratch.qkvg.ptr,
+                            self.scratch.act_xq.ptr,
+                            self.scratch.act_ratios.as_mut_ptr(),
+                            self.scratch.act_scales.as_mut_ptr(),
+                            self.scratch.act_sums.ptr,
+                            m as i32,
+                            m_pad as i32,
+                            max_kv_len as i32,
+                            max_splits_now as i32,
+                            layer.is_swa as i32,
+                            pool_lidx as i32,
+                            n_pool_layers as i32,
+                            kq_scale,
+                            self.stream.raw,
+                        );
+                    }
+                } else {
+                    glimmer_paged_attn(
+                        self.scratch.q_buf.ptr,
+                        pool_ptr,
+                        self.scratch.page_tbl_dev.as_ptr(),
+                        self.scratch.meta_dev.ptr,
+                        self.scratch.part_o.as_mut_ptr(),
+                        self.scratch.part_l.as_mut_ptr(),
+                        self.scratch.fa8_scratch.ptr,
+                        if layer.is_swa { stage_pos0 } else { page_off_prefill },
+                        is_causal_prefill as i32,
+                        kv_group_size,
+                        self.scratch.attn_out.ptr,
+                        m as i32,
+                        max_kv_len as i32,
+                        max_splits_now as i32,
+                        layer.is_swa as i32,
+                        pool_lidx as i32,
+                        n_pool_layers as i32,
+                        kq_scale,
+                        self.stream.raw,
+                    );
+                }
 
                 if use_swa_stage {
                     glimmer_swa_commit_stage(
@@ -459,6 +1141,19 @@ impl GlimmerEngine {
                         m as i32, (cfg.n_head * cfg.head_dim) as i32, 0.0, 2, self.stream.raw,
                     );
                     self.launch_w8a8_mm(&layer.wo, self.scratch.proj_out.ptr, m);
+                    if let Some(ref lora) = self.lora {
+                        let ll = &lora.layers[il];
+                        if !ll.wo.is_empty() {
+                            glimmer_attn_gate_f16(
+                                self.scratch.attn_out.ptr,
+                                self.scratch.qkvg.ptr,
+                                lora.x_buf.ptr,
+                                m as i32,
+                                self.stream.raw,
+                            );
+                            self.apply_lora_slices(lora, &ll.wo, self.scratch.proj_out.ptr, cfg.n_embd, m);
+                        }
+                    }
                     glimmer_post_norm_add(
                         self.scratch.proj_out.ptr,
                         layer.post_attn_norm.as_ptr(),
@@ -474,6 +1169,21 @@ impl GlimmerEngine {
                         m as i32, cfg.n_embd as i32, cfg.rms_eps, 1, self.stream.raw,
                     );
                     self.launch_w8a8_mm(&layer.ffn_gu, self.scratch.ffn_gu.ptr, m);
+                    if let Some(ref lora) = self.lora {
+                        let ll = &lora.layers[il];
+                        if !ll.ffn_gu.is_empty() {
+                            glimmer_rmsnorm_f16(
+                                self.scratch.residual.ptr,
+                                layer.ffn_norm.as_ptr(),
+                                lora.x_buf.ptr,
+                                m as i32,
+                                cfg.n_embd as i32,
+                                cfg.rms_eps,
+                                self.stream.raw,
+                            );
+                            self.apply_lora_slices(lora, &ll.ffn_gu, self.scratch.ffn_gu.ptr, cfg.n_ff * 2, m);
+                        }
+                    }
                     glimmer_w8a8_quant_act(
                         self.scratch.ffn_gu.ptr, std::ptr::null(), std::ptr::null(),
                         self.scratch.w8a8_x_i8.as_ref().unwrap().ptr,
@@ -481,59 +1191,158 @@ impl GlimmerEngine {
                         m as i32, cfg.n_ff as i32, 0.0, 3, self.stream.raw,
                     );
                     self.launch_w8a8_mm(&layer.ffn_down, self.scratch.proj_out.ptr, m);
+                    if let Some(ref lora) = self.lora {
+                        let ll = &lora.layers[il];
+                        if !ll.ffn_down.is_empty() {
+                            glimmer_swiglu_f16(
+                                self.scratch.ffn_gu.ptr,
+                                lora.x_buf.ptr,
+                                m as i32,
+                                cfg.n_ff as i32,
+                                self.stream.raw,
+                            );
+                            self.apply_lora_slices(lora, &ll.ffn_down, self.scratch.proj_out.ptr, cfg.n_embd, m);
+                        }
+                    }
                 } else {
-                    glimmer_attn_gate_to_q8(
-                        self.scratch.attn_out.ptr,
-                        self.scratch.qkvg.ptr,
-                        self.scratch.act_xq.ptr,
-                        self.scratch.act_ratios.as_mut_ptr(),
-                        self.scratch.act_scales.as_mut_ptr(),
-                        self.scratch.act_sums.ptr,
-                        m as i32,
-                        m_pad as i32,
-                        self.stream.raw,
-                    );
+                    if has_wo_lora {
+                        if use_qe {
+                            glimmer_attn_gate_to_qe(
+                                self.scratch.attn_out.ptr,
+                                self.scratch.qkvg.ptr,
+                                self.scratch.act_xq.ptr,
+                                self.scratch.act_ratios.ptr,
+                                self.scratch.act_scales.as_mut_ptr(),
+                                m as i32,
+                                m_pad as i32,
+                                self.stream.raw,
+                            );
+                        } else {
+                            glimmer_attn_gate_to_q8(
+                                self.scratch.attn_out.ptr,
+                                self.scratch.qkvg.ptr,
+                                self.scratch.act_xq.ptr,
+                                self.scratch.act_ratios.as_mut_ptr(),
+                                self.scratch.act_scales.as_mut_ptr(),
+                                self.scratch.act_sums.ptr,
+                                m as i32,
+                                m_pad as i32,
+                                self.stream.raw,
+                            );
+                        }
+                    }
 
-                    self.launch_q4tc(&layer.wo, self.scratch.proj_out.ptr, m, m_pad);
+                    self.launch_mat(&layer.wo, self.scratch.proj_out.ptr, m, m_pad);
+                    if let Some(ref lora) = self.lora {
+                        let ll = &lora.layers[il];
+                        if !ll.wo.is_empty() {
+                            glimmer_attn_gate_f16(
+                                self.scratch.attn_out.ptr,
+                                self.scratch.qkvg.ptr,
+                                lora.x_buf.ptr,
+                                m as i32,
+                                self.stream.raw,
+                            );
+                            self.apply_lora_slices(lora, &ll.wo, self.scratch.proj_out.ptr, cfg.n_embd, m);
+                        }
+                    }
 
-                    glimmer_post_norm_add_rmsnorm_to_q8(
-                        self.scratch.proj_out.ptr,
-                        layer.post_attn_norm.as_ptr(),
-                        layer.ffn_norm.as_ptr(),
-                        self.scratch.residual.ptr,
-                        std::ptr::null_mut(),
-                        self.scratch.act_xq.ptr,
-                        self.scratch.act_ratios.as_mut_ptr(),
-                        self.scratch.act_scales.as_mut_ptr(),
-                        self.scratch.act_sums.ptr,
-                        m as i32,
-                        m_pad as i32,
-                        cfg.post_norm_eps,
-                        cfg.rms_eps,
-                        self.stream.raw,
-                    );
+                    if use_qe {
+                        glimmer_post_norm_add_rmsnorm_to_qe(
+                            self.scratch.proj_out.ptr,
+                            layer.post_attn_norm_f16.as_ptr(),
+                            layer.ffn_norm_f16.as_ptr(),
+                            self.scratch.residual.ptr,
+                            std::ptr::null_mut(),
+                            self.scratch.act_xq.ptr,
+                            self.scratch.act_ratios.ptr,
+                            self.scratch.act_scales.as_mut_ptr(),
+                            m as i32,
+                            m_pad as i32,
+                            cfg.post_norm_eps,
+                            cfg.rms_eps,
+                            self.stream.raw,
+                        );
+                    } else {
+                        glimmer_post_norm_add_rmsnorm_to_q8(
+                            self.scratch.proj_out.ptr,
+                            layer.post_attn_norm.as_ptr(),
+                            layer.ffn_norm.as_ptr(),
+                            self.scratch.residual.ptr,
+                            std::ptr::null_mut(),
+                            self.scratch.act_xq.ptr,
+                            self.scratch.act_ratios.as_mut_ptr(),
+                            self.scratch.act_scales.as_mut_ptr(),
+                            self.scratch.act_sums.ptr,
+                            m as i32,
+                            m_pad as i32,
+                            cfg.post_norm_eps,
+                            cfg.rms_eps,
+                            self.stream.raw,
+                        );
+                    }
 
-                    self.launch_q4tc(&layer.ffn_gu, self.scratch.ffn_gu.ptr, m, m_pad);
+                    self.launch_mat(&layer.ffn_gu, self.scratch.ffn_gu.ptr, m, m_pad);
+                    if let Some(ref lora) = self.lora {
+                        let ll = &lora.layers[il];
+                        if !ll.ffn_gu.is_empty() {
+                            glimmer_rmsnorm_f16(
+                                self.scratch.residual.ptr,
+                                layer.ffn_norm.as_ptr(),
+                                lora.x_buf.ptr,
+                                m as i32,
+                                cfg.n_embd as i32,
+                                cfg.rms_eps,
+                                self.stream.raw,
+                            );
+                            self.apply_lora_slices(lora, &ll.ffn_gu, self.scratch.ffn_gu.ptr, cfg.n_ff * 2, m);
+                        }
+                    }
 
-                    glimmer_swiglu_to_q8(
-                        self.scratch.ffn_gu.ptr,
-                        self.scratch.act_xq.ptr,
-                        self.scratch.act_ratios.as_mut_ptr(),
-                        self.scratch.act_scales.as_mut_ptr(),
-                        self.scratch.act_sums.ptr,
-                        m as i32,
-                        m_pad as i32,
-                        self.stream.raw,
-                    );
+                    if use_qe {
+                        glimmer_swiglu_to_qe(
+                            self.scratch.ffn_gu.ptr,
+                            self.scratch.act_xq.ptr,
+                            self.scratch.act_ratios.ptr,
+                            self.scratch.act_scales.as_mut_ptr(),
+                            m as i32,
+                            m_pad as i32,
+                            self.stream.raw,
+                        );
+                    } else {
+                        glimmer_swiglu_to_q8(
+                            self.scratch.ffn_gu.ptr,
+                            self.scratch.act_xq.ptr,
+                            self.scratch.act_ratios.as_mut_ptr(),
+                            self.scratch.act_scales.as_mut_ptr(),
+                            self.scratch.act_sums.ptr,
+                            m as i32,
+                            m_pad as i32,
+                            self.stream.raw,
+                        );
+                    }
 
-                    self.launch_q4tc(&layer.ffn_down, self.scratch.proj_out.ptr, m, m_pad);
+                    self.launch_mat(&layer.ffn_down, self.scratch.proj_out.ptr, m, m_pad);
+                    if let Some(ref lora) = self.lora {
+                        let ll = &lora.layers[il];
+                        if !ll.ffn_down.is_empty() {
+                            glimmer_swiglu_f16(
+                                self.scratch.ffn_gu.ptr,
+                                lora.x_buf.ptr,
+                                m as i32,
+                                cfg.n_ff as i32,
+                                self.stream.raw,
+                            );
+                            self.apply_lora_slices(lora, &ll.ffn_down, self.scratch.proj_out.ptr, cfg.n_embd, m);
+                        }
+                    }
                 }
 
                 // DFlash-2 tap slot if (il + 1) is in [2, 14, 26, 38, 50] -> il in [1, 13, 25, 37, 49]!
                 let tap_dst = if capture_taps {
                     match il {
                         1  => self.scratch.taps_buf.ptr,
-                        13 => (self.scratch.taps_buf.ptr as *mut u8).add(1 * cfg.n_embd * 2) as *mut c_void,
+                        13 => (self.scratch.taps_buf.ptr as *mut u8).add(cfg.n_embd * 2) as *mut c_void,
                         25 => (self.scratch.taps_buf.ptr as *mut u8).add(2 * cfg.n_embd * 2) as *mut c_void,
                         37 => (self.scratch.taps_buf.ptr as *mut u8).add(3 * cfg.n_embd * 2) as *mut c_void,
                         49 => (self.scratch.taps_buf.ptr as *mut u8).add(4 * cfg.n_embd * 2) as *mut c_void,
@@ -544,27 +1353,45 @@ impl GlimmerEngine {
                 };
 
                 if !use_w8a8 && il + 1 < cfg.n_layer {
-                    glimmer_post_norm_add_rmsnorm_to_q8(
-                        self.scratch.proj_out.ptr,
-                        layer.post_ffn_norm.as_ptr(),
-                        self.weights.layers[il + 1].attn_norm.as_ptr(),
-                        self.scratch.residual.ptr,
-                        tap_dst,
-                        self.scratch.act_xq.ptr,
-                        self.scratch.act_ratios.as_mut_ptr(),
-                        self.scratch.act_scales.as_mut_ptr(),
-                        self.scratch.act_sums.ptr,
-                        m as i32,
-                        m_pad as i32,
-                        cfg.post_norm_eps,
-                        cfg.rms_eps,
-                        self.stream.raw,
-                    );
+                    if use_qe {
+                        glimmer_post_norm_add_rmsnorm_to_qe(
+                            self.scratch.proj_out.ptr,
+                            layer.post_ffn_norm_f16.as_ptr(),
+                            weights.layers[il + 1].attn_norm_f16.as_ptr(),
+                            self.scratch.residual.ptr,
+                            tap_dst,
+                            self.scratch.act_xq.ptr,
+                            self.scratch.act_ratios.ptr,
+                            self.scratch.act_scales.as_mut_ptr(),
+                            m as i32,
+                            m_pad as i32,
+                            cfg.post_norm_eps,
+                            cfg.rms_eps,
+                            self.stream.raw,
+                        );
+                    } else {
+                        glimmer_post_norm_add_rmsnorm_to_q8(
+                            self.scratch.proj_out.ptr,
+                            layer.post_ffn_norm.as_ptr(),
+                            weights.layers[il + 1].attn_norm.as_ptr(),
+                            self.scratch.residual.ptr,
+                            tap_dst,
+                            self.scratch.act_xq.ptr,
+                            self.scratch.act_ratios.as_mut_ptr(),
+                            self.scratch.act_scales.as_mut_ptr(),
+                            self.scratch.act_sums.ptr,
+                            m as i32,
+                            m_pad as i32,
+                            cfg.post_norm_eps,
+                            cfg.rms_eps,
+                            self.stream.raw,
+                        );
+                    }
                 } else if !use_w8a8 && logit_rows == m {
                     glimmer_post_norm_add_rmsnorm_to_q8(
                         self.scratch.proj_out.ptr,
                         layer.post_ffn_norm.as_ptr(),
-                        self.weights.output_norm.as_ptr(),
+                        weights.output_norm.as_ptr(),
                         self.scratch.residual.ptr,
                         std::ptr::null_mut(),
                         self.scratch.act_xq.ptr,
@@ -583,7 +1410,7 @@ impl GlimmerEngine {
                         glimmer_post_norm_add_rmsnorm_to_q8(
                             self.scratch.proj_out.ptr,
                             layer.post_ffn_norm.as_ptr(),
-                            self.weights.layers[(il + 1).min(cfg.n_layer - 1)].attn_norm.as_ptr(),
+                            weights.layers[(il + 1).min(cfg.n_layer - 1)].attn_norm.as_ptr(),
                             self.scratch.residual.ptr,
                             tap_dst,
                             self.scratch.act_xq.ptr,
@@ -610,7 +1437,7 @@ impl GlimmerEngine {
             }
 
             if logit_rows > 0 {
-                let lr_pad = ((logit_rows + 7) / 8) * 8;
+                let lr_pad = logit_rows.div_ceil(8) * 8;
                 if logit_rows != m || use_w8a8 {
                     let start_tok = m - logit_rows;
                     let res_ptr = (self.scratch.residual.ptr as *const u8)
@@ -618,7 +1445,7 @@ impl GlimmerEngine {
 
                     glimmer_rmsnorm_to_q8(
                         res_ptr,
-                        self.weights.output_norm.as_ptr(),
+                        weights.output_norm.as_ptr(),
                         self.scratch.act_xq.ptr,
                         self.scratch.act_ratios.as_mut_ptr(),
                         self.scratch.act_scales.as_mut_ptr(),
@@ -630,14 +1457,27 @@ impl GlimmerEngine {
                     );
                 }
 
-                self.launch_q4tc(&self.weights.output, self.scratch.logits_raw.ptr, logit_rows, lr_pad);
+                self.launch_q4tc(&weights.output, self.scratch.logits_raw.ptr, logit_rows, lr_pad);
+
+                let (lse_tmp_max, lse_tmp_sum, lse_out) = if need_lse {
+                    (
+                        self.scratch.topk_lse_tmp_max.as_ref().expect("LSE scratch not allocated").as_mut_ptr::<f32>(),
+                        self.scratch.topk_lse_tmp_sum.as_ref().expect("LSE scratch not allocated").as_mut_ptr::<f32>(),
+                        self.scratch.topk_lse.as_ref().expect("LSE scratch not allocated").as_mut_ptr::<f32>(),
+                    )
+                } else {
+                    (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut())
+                };
 
                 glimmer_logit_softcap_topk(
                     self.scratch.logits_raw.ptr,
                     self.scratch.topk_tmp_ids.as_mut_ptr(),
                     self.scratch.topk_tmp_vals.as_mut_ptr(),
+                    lse_tmp_max,
+                    lse_tmp_sum,
                     self.scratch.topk_ids.as_mut_ptr(),
                     self.scratch.topk_vals.as_mut_ptr(),
+                    lse_out,
                     logit_rows as i32,
                     cfg.n_vocab as i32,
                     MAX_TOPK as i32,
@@ -651,7 +1491,7 @@ impl GlimmerEngine {
     }
 
     fn enqueue_forward(&self, m: usize, max_kv_len: usize, logit_rows: usize) -> Result<()> {
-        self.enqueue_forward_with_taps(m, max_kv_len, logit_rows, false, m >= 16, 0, 0, 1, std::ptr::null())
+        self.enqueue_forward_with_taps(m, max_kv_len, logit_rows, false, m >= 16, 0, 0, 1, std::ptr::null(), false)
     }
 
     /// Detect if a batch is a single contiguous causal prefill chunk (all same page_off/swa_slot, no tree).
@@ -675,12 +1515,12 @@ impl GlimmerEngine {
         (true, m0.page_off, m0.kv_pos)
     }
 
-    /// Detect if consecutive groups of 16, 8, or 4 queries share the exact same `(page_off, swa_slot)`
-    /// (enables 4x-16x Register-Q Shared-KV FlashDecoding on BOTH all 39 SWA layers AND all 13 Global layers!).
+    /// Detect if consecutive groups of 16, 8, 4, or 2 queries share the exact same `(page_off, swa_slot)`
+    /// (enables 2x-16x Register-Q Shared-KV FlashDecoding on BOTH all 39 SWA layers AND all 13 Global layers!).
     fn detect_kv_group_size(meta: &[TokenMeta]) -> i32 {
         let m = meta.len();
-        for g in [16usize, 8, 4] {
-            if m >= g && m % g == 0 && meta.chunks(g).all(|ch| {
+        for g in [16usize, 8, 4, 2] {
+            if m >= g && m.is_multiple_of(g) && meta.chunks(g).all(|ch| {
                 let p0 = ch[0].page_off;
                 let s0 = ch[0].swa_slot;
                 let tb0 = ch[0].tree_base_kv;
@@ -692,8 +1532,9 @@ impl GlimmerEngine {
         1
     }
 
-    /// Run a forward step with optional pre-computed vision embeddings (for negative token IDs `-1, -2, ...`).
-    pub fn forward_step_mixed(
+    /// Run a forward step with optional pre-computed vision embeddings (for negative token IDs `-1, -2, ...`)
+    /// and explicit `need_lse` gating (DO_LSE=false when `need_lse == false`, zero logprob overhead).
+    pub fn forward_step_mixed_with_lse(
         &mut self,
         tokens: &[i32],
         meta: &[TokenMeta],
@@ -703,6 +1544,7 @@ impl GlimmerEngine {
         use_graph: bool,
         capture_taps: bool,
         vis_embds_f16: Option<&[u16]>,
+        need_lse: bool,
     ) -> Result<(Vec<i32>, Vec<f32>)> {
         let m = tokens.len();
         if m == 0 || m > self.scratch.max_batch {
@@ -710,6 +1552,9 @@ impl GlimmerEngine {
         }
         if logit_rows > self.scratch.max_logit_rows {
             bail!("invalid logit_rows {} (max {})", logit_rows, self.scratch.max_logit_rows);
+        }
+        if need_lse {
+            self.scratch.ensure_lse_scratch()?;
         }
 
         let vis_buf = if let Some(ve) = vis_embds_f16 {
@@ -742,18 +1587,18 @@ impl GlimmerEngine {
             } else if max_kv_len <= 4096 {
                 max_kv_len.next_power_of_two()
             } else if max_kv_len < 16384 {
-                ((max_kv_len + 4095) / 4096) * 4096
+                max_kv_len.div_ceil(4096) * 4096
             } else {
                 16384
             };
-            let key = (m, kv_bucket, capture_taps, kv_group_size);
+            let key = (m, kv_bucket, capture_taps, kv_group_size, need_lse);
             let is_canonical_m = matches!(m, 1 | 2 | 3 | 4 | 6 | 8 | 12 | 16 | 20 | 24 | 28 | 32 | 48 | 64);
             if self.graphs.contains_key(&key) {
                 self.graphs.get(&key).unwrap().launch(self.stream.raw)?;
             } else if is_canonical_m {
                 let g = GraphExec::capture(self.stream.raw, || {
                     self.enqueue_forward_with_taps(
-                        m, kv_bucket, logit_rows, capture_taps, false, 0, 0, kv_group_size, std::ptr::null(),
+                        m, kv_bucket, logit_rows, capture_taps, false, 0, 0, kv_group_size, std::ptr::null(), need_lse,
                     )
                 })?;
                 self.graphs.insert(key, g);
@@ -761,23 +1606,27 @@ impl GlimmerEngine {
             } else {
                 // Transient ramp-down batch size: run eagerly to avoid 150ms WDDM graph compile!
                 self.enqueue_forward_with_taps(
-                    m, max_kv_len, logit_rows, capture_taps, is_causal_prefill, page_off_prefill, stage_pos0, kv_group_size, vis_ptr,
+                    m, max_kv_len, logit_rows, capture_taps, is_causal_prefill, page_off_prefill, stage_pos0, kv_group_size, vis_ptr, need_lse,
                 )?;
             }
         } else {
             self.enqueue_forward_with_taps(
-                m, max_kv_len, logit_rows, capture_taps, is_causal_prefill, page_off_prefill, stage_pos0, kv_group_size, vis_ptr,
+                m, max_kv_len, logit_rows, capture_taps, is_causal_prefill, page_off_prefill, stage_pos0, kv_group_size, vis_ptr, need_lse,
             )?;
         }
 
         if logit_rows == 0 {
-            self.stream.sync()?;
+            if !vis_ptr.is_null() {
+                self.stream.sync()?;
+            }
             drop(vis_buf);
+            self.last_topk_lse.clear();
             return Ok((Vec::new(), Vec::new()));
         }
 
         let n_elems = logit_rows * MAX_TOPK;
         let n_bytes = n_elems * 4;
+        let lse_bytes = logit_rows * 4;
         unsafe {
             cuda_check(
                 cudaMemcpyAsync(
@@ -799,13 +1648,79 @@ impl GlimmerEngine {
                 ),
                 "topk_vals pinned D2H",
             )?;
+            if need_lse {
+                let lse_host = self
+                    .scratch
+                    .topk_lse_host
+                    .as_ref()
+                    .expect("LSE host scratch not allocated")
+                    .ptr as *mut c_void;
+                let lse_dev = self
+                    .scratch
+                    .topk_lse
+                    .as_ref()
+                    .expect("LSE device scratch not allocated")
+                    .ptr;
+                cuda_check(
+                    cudaMemcpyAsync(
+                        lse_host,
+                        lse_dev,
+                        lse_bytes,
+                        CUDA_MEMCPY_DEVICE_TO_HOST,
+                        self.stream.raw,
+                    ),
+                    "topk_lse pinned D2H",
+                )?;
+            }
         }
         self.stream.sync()?;
         drop(vis_buf);
 
         let ids_slice: &[i32] = bytemuck::cast_slice(&self.scratch.topk_ids_host.as_slice()[..n_bytes]);
         let vals_slice: &[f32] = bytemuck::cast_slice(&self.scratch.topk_vals_host.as_slice()[..n_bytes]);
+        self.last_topk_lse.clear();
+        if need_lse {
+            let lse_host = self
+                .scratch
+                .topk_lse_host
+                .as_ref()
+                .expect("LSE host scratch not allocated");
+            let lse_slice: &[f32] = bytemuck::cast_slice(&lse_host.as_slice()[..lse_bytes]);
+            self.last_topk_lse.extend_from_slice(lse_slice);
+        }
         Ok((ids_slice.to_vec(), vals_slice.to_vec()))
+    }
+
+    pub fn forward_step_mixed(
+        &mut self,
+        tokens: &[i32],
+        meta: &[TokenMeta],
+        page_table: &[i32],
+        max_kv_len: usize,
+        logit_rows: usize,
+        use_graph: bool,
+        capture_taps: bool,
+        vis_embds_f16: Option<&[u16]>,
+    ) -> Result<(Vec<i32>, Vec<f32>)> {
+        self.forward_step_mixed_with_lse(
+            tokens, meta, page_table, max_kv_len, logit_rows, use_graph, capture_taps, vis_embds_f16, false,
+        )
+    }
+
+    pub fn forward_step_ex_with_lse(
+        &mut self,
+        tokens: &[i32],
+        meta: &[TokenMeta],
+        page_table: &[i32],
+        max_kv_len: usize,
+        logit_rows: usize,
+        use_graph: bool,
+        capture_taps: bool,
+        need_lse: bool,
+    ) -> Result<(Vec<i32>, Vec<f32>)> {
+        self.forward_step_mixed_with_lse(
+            tokens, meta, page_table, max_kv_len, logit_rows, use_graph, capture_taps, None, need_lse,
+        )
     }
 
     pub fn forward_step_ex(
@@ -818,7 +1733,9 @@ impl GlimmerEngine {
         use_graph: bool,
         capture_taps: bool,
     ) -> Result<(Vec<i32>, Vec<f32>)> {
-        self.forward_step_mixed(tokens, meta, page_table, max_kv_len, logit_rows, use_graph, capture_taps, None)
+        self.forward_step_mixed_with_lse(
+            tokens, meta, page_table, max_kv_len, logit_rows, use_graph, capture_taps, None, false,
+        )
     }
 
     pub fn forward_step(
@@ -865,7 +1782,7 @@ impl GlimmerEngine {
             }
             let reps = 20;
             ev0.record(self.stream.raw)?;
-            let key = (m, 256, false, Self::detect_kv_group_size(&meta));
+            let key = (m, 256, false, Self::detect_kv_group_size(&meta), false);
             let g = self.graphs.get(&key).unwrap();
             for _ in 0..reps {
                 g.launch(self.stream.raw)?;
@@ -918,7 +1835,7 @@ impl GlimmerEngine {
         println!("\n--- PER-OP GPU BREAKDOWN (ms scaled to 52 layers + lm_head) ---");
         for &(m, kv) in &[(1usize, 256usize), (16, 256), (64, 256), (512, 512)] {
             if m > self.scratch.max_batch { continue; }
-            let m_pad = ((m + 7) / 8) * 8;
+            let m_pad = m.div_ceil(8) * 8;
             let tokens = vec![100i32; m];
             let meta: Vec<TokenMeta> = (0..m).map(|i| TokenMeta {
                 pos: i as i32, kv_pos: i as i32, kv_len: kv as i32,
@@ -929,8 +1846,7 @@ impl GlimmerEngine {
             self.scratch.meta_dev.copy_from_host(bytemuck::cast_slice(&meta))?;
             let max_splits_now = (self.scratch.max_batch.max(2048) / m.max(1)).clamp(1, self.scratch.max_splits);
             let kq_scale = 1.0f32 / 128.0f32.sqrt();
-            let l0 = &self.weights.layers[0];
-            let l3 = &self.weights.layers[3];
+            let cfg = self.cfg();
             let time_op = |reps: usize, mut f: Box<dyn FnMut()>| -> Result<f32> {
                 f();
                 self.stream.sync()?;
@@ -940,15 +1856,46 @@ impl GlimmerEngine {
                 self.stream.sync()?;
                 Ok(ev0.elapsed_ms(&ev1)? / reps as f32)
             };
+            let (q_norm_ptr, k_norm_ptr) = match &self.backend {
+                ModelBackend::Q4Tc(w) => (w.layers[0].q_norm.as_ptr(), w.layers[0].k_norm.as_ptr()),
+                ModelBackend::MixedIq(w) => (w.layers[0].q_norm.as_ptr(), w.layers[0].k_norm.as_ptr()),
+            };
             let t_norm_q8 = time_op(20, Box::new(|| unsafe {
-                glimmer_rmsnorm_to_q8(self.scratch.residual.ptr, l0.attn_norm.as_ptr(),
-                    self.scratch.act_xq.ptr, self.scratch.act_ratios.as_mut_ptr(),
-                    self.scratch.act_scales.as_mut_ptr(), self.scratch.act_sums.ptr,
-                    m as i32, m_pad as i32, 1e-5, self.stream.raw);
+                match &self.backend {
+                    ModelBackend::Q4Tc(w) => {
+                        let l0 = &w.layers[0];
+                        if matches!(l0.qkvg, WeightMat::Qe(_)) {
+                            glimmer_rmsnorm_to_qe(self.scratch.residual.ptr, l0.attn_norm_f16.as_ptr(),
+                                self.scratch.act_xq.ptr, self.scratch.act_ratios.ptr,
+                                self.scratch.act_scales.as_mut_ptr(),
+                                m as i32, m_pad as i32, 1e-5, self.stream.raw);
+                        } else {
+                            glimmer_rmsnorm_to_q8(self.scratch.residual.ptr, l0.attn_norm.as_ptr(),
+                                self.scratch.act_xq.ptr, self.scratch.act_ratios.as_mut_ptr(),
+                                self.scratch.act_scales.as_mut_ptr(), self.scratch.act_sums.ptr,
+                                m as i32, m_pad as i32, 1e-5, self.stream.raw);
+                        }
+                    }
+                    ModelBackend::MixedIq(w) => {
+                        let sx32 = self.scratch.iq_sx32.as_ref().unwrap().as_mut_ptr();
+                        let xsum16 = self.scratch.iq_xsum16.as_ref().unwrap().ptr;
+                        glimmer_iq_rmsnorm_only(self.scratch.residual.ptr, w.layers[0].attn_norm.as_ptr(),
+                            self.scratch.act_xq.ptr, sx32, xsum16, m as i32, 6656, m_pad as i32, 1e-5, self.stream.raw);
+                    }
+                }
             }))?;
-            let t_qkvg = time_op(20, Box::new(|| { self.launch_q4tc(&l0.qkvg, self.scratch.qkvg.ptr, m, m_pad); }))?;
+            let t_qkvg = time_op(20, Box::new(|| match &self.backend {
+                ModelBackend::Q4Tc(w) => self.launch_mat(&w.layers[0].qkvg, self.scratch.qkvg.ptr, m, m_pad),
+                ModelBackend::MixedIq(w) => {
+                    let l0 = &w.layers[0];
+                    self.launch_iq(&l0.attn_q, self.scratch.qkvg.ptr, 8704, m, m_pad);
+                    self.launch_iq(&l0.attn_k, unsafe { (self.scratch.qkvg.ptr as *mut u8).add(4096 * 2) as *mut c_void }, 8704, m, m_pad);
+                    self.launch_iq(&l0.attn_v, unsafe { (self.scratch.qkvg.ptr as *mut u8).add(4352 * 2) as *mut c_void }, 8704, m, m_pad);
+                    self.launch_iq(&l0.attn_gate, unsafe { (self.scratch.qkvg.ptr as *mut u8).add(4608 * 2) as *mut c_void }, 8704, m, m_pad);
+                }
+            }))?;
             let t_qkrope = time_op(20, Box::new(|| unsafe {
-                glimmer_qk_norm_rope_kv_store(self.scratch.qkvg.ptr, l0.q_norm.as_ptr(), l0.k_norm.as_ptr(),
+                glimmer_qk_norm_rope_kv_store(self.scratch.qkvg.ptr, q_norm_ptr, k_norm_ptr,
                     self.scratch.meta_dev.ptr, self.scratch.page_tbl_dev.as_ptr(), self.scratch.q_buf.ptr,
                     self.kv.swa_pool.ptr, m as i32, 1, 0, self.kv.n_swa_layers as i32, 500000.0, 1e-5, self.stream.raw);
             }))?;
@@ -967,37 +1914,108 @@ impl GlimmerEngine {
                     self.kv.n_global_layers as i32, kq_scale, self.stream.raw);
             }))?;
             let t_gate_q8 = time_op(20, Box::new(|| unsafe {
-                glimmer_attn_gate_to_q8(self.scratch.attn_out.ptr, self.scratch.qkvg.ptr,
-                    self.scratch.act_xq.ptr, self.scratch.act_ratios.as_mut_ptr(),
-                    self.scratch.act_scales.as_mut_ptr(), self.scratch.act_sums.ptr,
-                    m as i32, m_pad as i32, self.stream.raw);
+                match &self.backend {
+                    ModelBackend::Q4Tc(w) => {
+                        if matches!(w.layers[0].qkvg, WeightMat::Qe(_)) {
+                            glimmer_attn_gate_to_qe(self.scratch.attn_out.ptr, self.scratch.qkvg.ptr,
+                                self.scratch.act_xq.ptr, self.scratch.act_ratios.ptr,
+                                self.scratch.act_scales.as_mut_ptr(),
+                                m as i32, m_pad as i32, self.stream.raw);
+                        } else {
+                            glimmer_attn_gate_to_q8(self.scratch.attn_out.ptr, self.scratch.qkvg.ptr,
+                                self.scratch.act_xq.ptr, self.scratch.act_ratios.as_mut_ptr(),
+                                self.scratch.act_scales.as_mut_ptr(), self.scratch.act_sums.ptr,
+                                m as i32, m_pad as i32, self.stream.raw);
+                        }
+                    }
+                    ModelBackend::MixedIq(_) => {
+                        let sx32 = self.scratch.iq_sx32.as_ref().unwrap().as_mut_ptr();
+                        let xsum16 = self.scratch.iq_xsum16.as_ref().unwrap().ptr;
+                        glimmer_iq_attn_gate(self.scratch.attn_out.ptr, self.scratch.qkvg.ptr,
+                            self.scratch.act_xq.ptr, sx32, xsum16, m as i32, m_pad as i32, self.stream.raw);
+                    }
+                }
             }))?;
-            let t_wo = time_op(20, Box::new(|| { self.launch_q4tc(&l0.wo, self.scratch.proj_out.ptr, m, m_pad); }))?;
+            let t_wo = time_op(20, Box::new(|| match &self.backend {
+                ModelBackend::Q4Tc(w) => self.launch_mat(&w.layers[0].wo, self.scratch.proj_out.ptr, m, m_pad),
+                ModelBackend::MixedIq(w) => self.launch_iq(&w.layers[0].wo, self.scratch.proj_out.ptr, 6656, m, m_pad),
+            }))?;
             let t_fused_post = time_op(20, Box::new(|| unsafe {
-                glimmer_post_norm_add_rmsnorm_to_q8(self.scratch.proj_out.ptr, l0.post_attn_norm.as_ptr(),
-                    l0.ffn_norm.as_ptr(), self.scratch.residual.ptr, std::ptr::null_mut(),
-                    self.scratch.act_xq.ptr, self.scratch.act_ratios.as_mut_ptr(),
-                    self.scratch.act_scales.as_mut_ptr(), self.scratch.act_sums.ptr,
-                    m as i32, m_pad as i32, 1e-8, 1e-5, self.stream.raw);
+                match &self.backend {
+                    ModelBackend::Q4Tc(w) => {
+                        let l0 = &w.layers[0];
+                        if matches!(l0.qkvg, WeightMat::Qe(_)) {
+                            glimmer_post_norm_add_rmsnorm_to_qe(self.scratch.proj_out.ptr, l0.post_attn_norm_f16.as_ptr(),
+                                l0.ffn_norm_f16.as_ptr(), self.scratch.residual.ptr, std::ptr::null_mut(),
+                                self.scratch.act_xq.ptr, self.scratch.act_ratios.ptr,
+                                self.scratch.act_scales.as_mut_ptr(),
+                                m as i32, m_pad as i32, 1e-8, 1e-5, self.stream.raw);
+                        } else {
+                            glimmer_post_norm_add_rmsnorm_to_q8(self.scratch.proj_out.ptr, l0.post_attn_norm.as_ptr(),
+                                l0.ffn_norm.as_ptr(), self.scratch.residual.ptr, std::ptr::null_mut(),
+                                self.scratch.act_xq.ptr, self.scratch.act_ratios.as_mut_ptr(),
+                                self.scratch.act_scales.as_mut_ptr(), self.scratch.act_sums.ptr,
+                                m as i32, m_pad as i32, 1e-8, 1e-5, self.stream.raw);
+                        }
+                    }
+                    ModelBackend::MixedIq(w) => {
+                        let l0 = &w.layers[0];
+                        let sx32 = self.scratch.iq_sx32.as_ref().unwrap().as_mut_ptr();
+                        let xsum16 = self.scratch.iq_xsum16.as_ref().unwrap().ptr;
+                        glimmer_iq_post_norm_add(self.scratch.proj_out.ptr, l0.post_attn_norm.as_ptr(),
+                            l0.ffn_norm.as_ptr(), self.scratch.residual.ptr, std::ptr::null_mut(),
+                            self.scratch.act_xq.ptr, sx32, xsum16, m as i32, m_pad as i32, 1e-8, 1e-5, self.stream.raw);
+                    }
+                }
             }))?;
-            let t_ffngu = time_op(20, Box::new(|| { self.launch_q4tc(&l0.ffn_gu, self.scratch.ffn_gu.ptr, m, m_pad); }))?;
+            let t_ffngu = time_op(20, Box::new(|| match &self.backend {
+                ModelBackend::Q4Tc(w) => self.launch_mat(&w.layers[0].ffn_gu, self.scratch.ffn_gu.ptr, m, m_pad),
+                ModelBackend::MixedIq(w) => {
+                    let l0 = &w.layers[0];
+                    self.launch_iq(&l0.ffn_gate, self.scratch.ffn_gu.ptr, 39936, m, m_pad);
+                    self.launch_iq(&l0.ffn_up, unsafe { (self.scratch.ffn_gu.ptr as *mut u8).add(19968 * 2) as *mut c_void }, 39936, m, m_pad);
+                }
+            }))?;
             let t_swiglu_q8 = time_op(20, Box::new(|| unsafe {
-                glimmer_swiglu_to_q8(self.scratch.ffn_gu.ptr, self.scratch.act_xq.ptr,
-                    self.scratch.act_ratios.as_mut_ptr(), self.scratch.act_scales.as_mut_ptr(),
-                    self.scratch.act_sums.ptr, m as i32, m_pad as i32, self.stream.raw);
+                match &self.backend {
+                    ModelBackend::Q4Tc(w) => {
+                        if matches!(w.layers[0].qkvg, WeightMat::Qe(_)) {
+                            glimmer_swiglu_to_qe(self.scratch.ffn_gu.ptr, self.scratch.act_xq.ptr,
+                                self.scratch.act_ratios.ptr, self.scratch.act_scales.as_mut_ptr(),
+                                m as i32, m_pad as i32, self.stream.raw);
+                        } else {
+                            glimmer_swiglu_to_q8(self.scratch.ffn_gu.ptr, self.scratch.act_xq.ptr,
+                                self.scratch.act_ratios.as_mut_ptr(), self.scratch.act_scales.as_mut_ptr(),
+                                self.scratch.act_sums.ptr, m as i32, m_pad as i32, self.stream.raw);
+                        }
+                    }
+                    ModelBackend::MixedIq(_) => {
+                        let sx32 = self.scratch.iq_sx32.as_ref().unwrap().as_mut_ptr();
+                        let xsum16 = self.scratch.iq_xsum16.as_ref().unwrap().ptr;
+                        glimmer_iq_swiglu(self.scratch.ffn_gu.ptr, self.scratch.act_xq.ptr,
+                            sx32, xsum16, m as i32, m_pad as i32, self.stream.raw);
+                    }
+                }
             }))?;
-            let t_ffndn = time_op(20, Box::new(|| { self.launch_q4tc(&l0.ffn_down, self.scratch.proj_out.ptr, m, m_pad); }))?;
+            let t_ffndn = time_op(20, Box::new(|| match &self.backend {
+                ModelBackend::Q4Tc(w) => self.launch_mat(&w.layers[0].ffn_down, self.scratch.proj_out.ptr, m, m_pad),
+                ModelBackend::MixedIq(w) => self.launch_iq(&w.layers[0].ffn_down, self.scratch.proj_out.ptr, 6656, m, m_pad),
+            }))?;
             let lr = if m <= 64 { m } else { 1 };
-            let lr_pad = ((lr + 7) / 8) * 8;
-            let t_lmhead = time_op(10, Box::new(|| { self.launch_q4tc(&self.weights.output, self.scratch.logits_raw.ptr, lr, lr_pad); }))?;
+            let lr_pad = lr.div_ceil(8) * 8;
+            let t_lmhead = time_op(10, Box::new(|| match &self.backend {
+                ModelBackend::Q4Tc(w) => self.launch_q4tc(&w.output, self.scratch.logits_raw.ptr, lr, lr_pad),
+                ModelBackend::MixedIq(w) => self.launch_iq(&w.output, self.scratch.logits_raw.ptr, w.output.rows, lr, lr_pad),
+            }))?;
             let t_topk = time_op(10, Box::new(|| unsafe {
                 glimmer_logit_softcap_topk(self.scratch.logits_raw.ptr,
                     self.scratch.topk_tmp_ids.as_mut_ptr(), self.scratch.topk_tmp_vals.as_mut_ptr(),
+                    std::ptr::null_mut(), std::ptr::null_mut(),
                     self.scratch.topk_ids.as_mut_ptr(), self.scratch.topk_vals.as_mut_ptr(),
+                    std::ptr::null_mut(),
                     lr as i32, 202048, MAX_TOPK as i32,
-                    self.weights.cfg.logit_scale, self.weights.cfg.final_logit_softcap, self.stream.raw);
+                    cfg.logit_scale, cfg.final_logit_softcap, self.stream.raw);
             }))?;
-            let _ = l3;
             let mm_tot = 52.0 * (t_qkvg + t_wo + t_ffngu + t_ffndn) + t_lmhead;
             let q8_tot = t_norm_q8 + 104.0 * t_fused_post + 52.0 * (t_gate_q8 + t_swiglu_q8 + t_qkrope);
             let attn_tot = 39.0 * t_attn_swa + 13.0 * t_attn_glb;

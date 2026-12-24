@@ -1,6 +1,7 @@
-//! Compiled Zero-Alloc Muse ATEM Chat Template Renderer + Incremental Message Chunking
-//! + Multi-Segment Schema-Aware `<atem:function_calls>` Parser + Chunk-Safe Streaming State Machine
-//! + Fast Top-64 JSON Grammar Mask.
+//! Compiled Zero-Alloc Muse ATEM Chat Template Renderer + Incremental Message Chunking,
+//! Multi-Segment Schema-Aware `<atem:function_calls>` Parser, Chunk-Safe Streaming State Machine,
+//! and Fast Top-64 JSON Grammar Mask.
+//!
 //! Matches Meta Muse Glimmer 1.5's GGUF `tokenizer.chat_template` without quadratic Jinja stalls.
 
 use base64::Engine as _;
@@ -42,7 +43,7 @@ fn esc_text(value: &str) -> String {
 }
 
 fn esc_header(value: &str) -> String {
-    esc_text(value).replace('\r', " ").replace('\n', " ")
+    esc_text(value).replace(['\r', '\n'], " ")
 }
 
 fn esc_attr(value: &str) -> String {
@@ -539,7 +540,7 @@ pub fn render_muse_chat_chunks(
                     .reasoning_content
                     .as_deref()
                     .filter(|s| !s.is_empty())
-                    .or_else(|| if anth_thinking.is_empty() { None } else { Some(anth_thinking.as_str()) });
+                    .or(if anth_thinking.is_empty() { None } else { Some(anth_thinking.as_str()) });
                 if let Some(rc) = rc_opt {
                     buf.push_str("<|start|>assistant to=self<|message|>");
                     buf.push_str(&esc_text(rc));
@@ -1017,11 +1018,6 @@ pub fn parse_assistant_output_ex(
     }
 }
 
-/// Backward-compatible convenience wrapper for callers without tool schema / req_id.
-pub fn parse_assistant_output(raw: &str, started_in_thinking: bool) -> ParsedAssistantOutput {
-    parse_assistant_output_ex(raw, started_in_thinking, None, 0)
-}
-
 fn extract_xml_attr(tag: &str, attr: &str) -> Option<String> {
     for quote in ['"', '\''] {
         let needle = format!("{}={}", attr, quote);
@@ -1084,10 +1080,6 @@ impl MuseStreamParser {
             reasoning_tokens: 0,
             content_tokens: 0,
         }
-    }
-
-    pub fn current_recipient(&self) -> StreamRecipient {
-        self.recipient
     }
 
     /// Feed one decoded token piece (or arbitrary UTF-8 chunk) and return all safe-to-emit deltas.
@@ -1487,7 +1479,7 @@ mod tests {
 <atem:parameter name=\"opts\">{\"unit\":\"c\"}</atem:parameter>\n\
 </atem:invoke>\n\
 </atem:function_calls><|eot|>";
-        let p = parse_assistant_output(raw, true);
+        let p = parse_assistant_output_ex(raw, true, None, 0);
         assert_eq!(p.reasoning.as_deref(), Some("Thinking step"));
         assert!(p.content.is_empty());
         assert_eq!(p.tool_calls.len(), 1);

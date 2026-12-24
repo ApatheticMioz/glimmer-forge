@@ -102,6 +102,7 @@ impl VisionEncoder {
     pub fn load(path: &Path) -> Result<Self> {
         let t0 = std::time::Instant::now();
         let g = GgufFile::open(path, false)?;
+        crate::iq::validate_mmproj_compat(&g)?;
 
         // Fold temporal Conv3d (v.patch_embd.weight + v.patch_embd.weight.1) for still images!
         // GGUF tensor shape is [14, 14, 3, 1536] -> 1536 rows of 588 F32 values (channel-major: c, py, px)
@@ -163,8 +164,16 @@ impl VisionEncoder {
 
         let stream = Stream::new()?;
         let (free, total) = vram_info()?;
+        const MIN_FREE_AFTER_VIT: usize = 512 * 1024 * 1024;
+        if free < MIN_FREE_AFTER_VIT {
+            bail!(
+                "insufficient VRAM headroom after VisionEncoder load: only {:.2}/{:.2} GiB free (< 0.50 GiB dedicated VRAM guard to prevent WDDM shared-VRAM spillover); free VRAM before loading the vision encoder",
+                free as f64 / (1024.0 * 1024.0 * 1024.0),
+                total as f64 / (1024.0 * 1024.0 * 1024.0),
+            );
+        }
         tracing::info!(
-            "Loaded VisionEncoder (50L ViT-G/14 Q4_1/Q8_0/FP16) in {:.2}s | VRAM used {:.2}/{:.2} GiB (free {:.2} GiB)",
+            "Loaded VisionEncoder (50L ViT-G/14 Q4_1/Q8_0/FP16) in {:.2}s | VRAM used {:.2}/{:.2} GiB (free {:.2} GiB, >= 0.50 GiB WDDM guard OK)",
             t0.elapsed().as_secs_f64(),
             (total - free) as f64 / (1024.0 * 1024.0 * 1024.0),
             total as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -294,8 +303,8 @@ impl VisionEncoder {
         let mut pos_h = Vec::with_capacity(n_patches);
         let mut win_bounds = Vec::with_capacity(n_patches * 2); // int2(beg, end)
 
-        let n_wy = (grid_h + VIT_WIN - 1) / VIT_WIN;
-        let n_wx = (grid_w + VIT_WIN - 1) / VIT_WIN;
+        let n_wy = grid_h.div_ceil(VIT_WIN);
+        let n_wx = grid_w.div_ceil(VIT_WIN);
         for wy in 0..n_wy {
             for wx in 0..n_wx {
                 let beg = sp_perm.len() as i32;

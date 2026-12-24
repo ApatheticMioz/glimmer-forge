@@ -2,7 +2,6 @@ use crate::gguf::GgufFile;
 use anyhow::{anyhow, Result};
 use fancy_regex::Regex;
 use rustc_hash::FxHashMap;
-use std::collections::HashMap;
 use std::sync::Mutex;
 
 /// GPT-2 byte-to-unicode table used by GGUF gpt2/o200k tokenizers.
@@ -22,7 +21,7 @@ fn build_byte_tables() -> ([char; 256], FxHashMap<char, u8>) {
     }
     let mut b2c = ['\0'; 256];
     let mut c2b = FxHashMap::default();
-    for (b, c) in bs.into_iter().zip(cs.into_iter()) {
+    for (b, c) in bs.into_iter().zip(cs) {
         let ch = char::from_u32(c).unwrap();
         b2c[b as usize] = ch;
         c2b.insert(ch, b);
@@ -31,7 +30,6 @@ fn build_byte_tables() -> ([char; 256], FxHashMap<char, u8>) {
 }
 
 pub struct Tokenizer {
-    pub id_to_piece: Vec<String>,
     pub id_to_bytes: Vec<Vec<u8>>,
     pub id_to_str: Vec<String>,
     pub piece_to_id: FxHashMap<String, u32>,
@@ -39,8 +37,6 @@ pub struct Tokenizer {
     pub special_tokens: Vec<(String, u32)>,
     pub is_special: Vec<bool>,
     pub bos_id: u32,
-    pub eos_id: u32,
-    pub eot_id: u32,
     pub ignore_merges: bool,
     b2c: [char; 256],
     pre_re: Regex,
@@ -99,7 +95,7 @@ impl Tokenizer {
             }
         }
         // Longest special token first for greedy match
-        special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        special_tokens.sort_by_key(|t| std::cmp::Reverse(t.0.len()));
 
         let mut merges = FxHashMap::default();
         merges.reserve(merges_arr.len());
@@ -114,16 +110,6 @@ impl Tokenizer {
             .get("tokenizer.ggml.bos_token_id")
             .and_then(|v| v.as_u32())
             .unwrap_or(200000);
-        let eos_id = g
-            .metadata
-            .get("tokenizer.ggml.eos_token_id")
-            .and_then(|v| v.as_u32())
-            .unwrap_or(200001);
-        let eot_id = g
-            .metadata
-            .get("tokenizer.ggml.eot_token_id")
-            .and_then(|v| v.as_u32())
-            .unwrap_or(200008);
         let pre = g
             .metadata
             .get("tokenizer.ggml.pre")
@@ -149,7 +135,6 @@ impl Tokenizer {
             .collect();
 
         Ok(Self {
-            id_to_piece: tokens.to_vec(),
             id_to_bytes,
             id_to_str,
             piece_to_id,
@@ -157,8 +142,6 @@ impl Tokenizer {
             special_tokens,
             is_special,
             bos_id,
-            eos_id,
-            eot_id,
             ignore_merges,
             b2c,
             pre_re,
@@ -339,6 +322,48 @@ impl Tokenizer {
     pub fn piece_id(&self, s: &str) -> Option<u32> {
         self.piece_to_id.get(s).copied()
     }
+
+    #[cfg(test)]
+    pub(crate) fn from_test_pieces(pieces: &[(&str, bool)]) -> Self {
+        let (b2c, c2b) = build_byte_tables();
+        let mut id_to_bytes = Vec::with_capacity(pieces.len());
+        let mut id_to_str = Vec::with_capacity(pieces.len());
+        let mut piece_to_id = FxHashMap::default();
+        let mut is_special = Vec::with_capacity(pieces.len());
+        for (i, &(p, spec)) in pieces.iter().enumerate() {
+            let raw_bytes: Vec<u8> = if spec {
+                p.as_bytes().to_vec()
+            } else {
+                let mut b = Vec::new();
+                for ch in p.chars() {
+                    if let Some(&byte) = c2b.get(&ch) {
+                        b.push(byte);
+                    } else {
+                        let mut tmp = [0u8; 4];
+                        b.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+                    }
+                }
+                b
+            };
+            id_to_str.push(String::from_utf8_lossy(&raw_bytes).into_owned());
+            id_to_bytes.push(raw_bytes);
+            piece_to_id.insert(p.to_string(), i as u32);
+            is_special.push(spec);
+        }
+        Self {
+            id_to_bytes,
+            id_to_str,
+            piece_to_id,
+            merges: FxHashMap::default(),
+            special_tokens: Vec::new(),
+            is_special,
+            bos_id: 0,
+            ignore_merges: false,
+            b2c,
+            pre_re: Regex::new(r".+").unwrap(),
+            prefix_cache: Mutex::new(FxHashMap::default()),
+        }
+    }
 }
 
 #[inline]
@@ -351,5 +376,31 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
     h
 }
 
-#[allow(dead_code)]
-fn _unused(_: HashMap<u32, u32>) {}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_utf8_bpe_bytes_and_lossy_token() {
+        // Rocket emoji 🚀 = UTF-8 bytes [0xF0, 0x9F, 0x9A, 0x80]
+        // In GPT-2 byte-to-unicode, 0x9F -> U+0178 (Ÿ)? No, build dynamically from b2c!
+        let (b2c, _) = build_byte_tables();
+        let half1: String = [0xF0u8, 0x9Fu8].iter().map(|&b| b2c[b as usize]).collect();
+        let half2: String = [0x9Au8, 0x80u8].iter().map(|&b| b2c[b as usize]).collect();
+        let hello: String = b" hello".iter().map(|&b| b2c[b as usize]).collect();
+        let tok = Tokenizer::from_test_pieces(&[
+            (&hello, false),
+            (&half1, false),
+            (&half2, false),
+            ("<|eom|>", true),
+        ]);
+        assert_eq!(tok.decode_token_bytes(0), b" hello");
+        assert_eq!(tok.decode_one(0), " hello");
+        assert_eq!(tok.decode_token_bytes(1), &[0xF0, 0x9F]);
+        assert_eq!(tok.decode_token_bytes(2), &[0x9A, 0x80]);
+        assert!(tok.decode_one(1).contains('\u{FFFD}'));
+        assert!(tok.decode_one(2).contains('\u{FFFD}'));
+        assert_eq!(tok.decode(&[0, 1, 2], false), " hello🚀");
+        assert_eq!(tok.decode_token_bytes(3), b"<|eom|>");
+    }
+}

@@ -112,7 +112,6 @@ pub fn exp_race_draw(dist: &[(u32, f32)], seed: u64, abs_pos: usize) -> (u32, f3
 #[derive(Debug, Clone)]
 pub struct DraftTree {
     pub tokens: Vec<u32>,
-    pub parents: Vec<i32>,          // -1 for root (node 0)
     pub depths: Vec<usize>,         // 0 for root
     pub masks: Vec<u64>,            // bit j set iff node j is ancestor (inclusive)
     pub children: Vec<Vec<usize>>,
@@ -125,28 +124,52 @@ impl DraftTree {
     pub fn from_linear(anchor: u32, draft: &[u32]) -> Self {
         let n = 1 + draft.len();
         let mut tokens = Vec::with_capacity(n);
-        let mut parents = Vec::with_capacity(n);
         let mut depths = Vec::with_capacity(n);
         let mut masks = Vec::with_capacity(n);
         let mut children = vec![Vec::new(); n];
         tokens.push(anchor);
-        parents.push(-1);
         depths.push(0);
         masks.push(1u64);
         for (i, &tok) in draft.iter().enumerate() {
             let idx = i + 1;
             tokens.push(tok);
-            parents.push(i as i32);
             depths.push(idx);
             masks.push(masks[i] | (1u64 << idx));
             children[i].push(idx);
         }
-        Self { tokens, parents, depths, masks, children, drawn: vec![-1; n], odds: vec![Vec::new(); n] }
+        Self { tokens, depths, masks, children, drawn: vec![-1; n], odds: vec![Vec::new(); n] }
     }
 }
 
+static DRAFT_MIN_JOINT_P: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+
+pub fn init_draft_min_joint_p(v: f32) -> anyhow::Result<()> {
+    if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+        anyhow::bail!("invalid --draft-min-joint-p {} (expected finite value in [0.0, 1.0])", v);
+    }
+    let _ = DRAFT_MIN_JOINT_P.set(v);
+    Ok(())
+}
+
+pub fn draft_min_joint_p() -> f32 {
+    *DRAFT_MIN_JOINT_P.get_or_init(|| match std::env::var("GLIMMER_DRAFT_MIN_JOINT_P") {
+        Err(std::env::VarError::NotPresent) => 0.0,
+        Err(e) => panic!("failed reading GLIMMER_DRAFT_MIN_JOINT_P: {}", e),
+        Ok(s) => {
+            let v: f32 = s.trim().parse().unwrap_or_else(|_| {
+                panic!("invalid GLIMMER_DRAFT_MIN_JOINT_P='{}' (expected finite value in [0.0, 1.0])", s)
+            });
+            if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                panic!("invalid GLIMMER_DRAFT_MIN_JOINT_P={} (expected finite value in [0.0, 1.0])", v);
+            }
+            v
+        }
+    })
+}
+
 /// Build an Exact Zero-Entropy (ZE) draft tree from a DFlash-2 bilinear lattice!
-/// Supports NevermindNilas context-aware `grow_128k` tree-size budgeting (8..16 nodes at long ctx).
+/// Supports NevermindNilas context-aware `grow_128k` tree-size budgeting (8..16 nodes at long ctx)
+/// and B6 joint-probability cutoff (`--draft-min-joint-p` / `GLIMMER_DRAFT_MIN_JOINT_P`).
 pub fn build_ze_tree(
     anchor: u32,
     lat: &DraftLattice,
@@ -155,27 +178,65 @@ pub fn build_ze_tree(
     max_nodes: usize,
     ctx_len: usize,
 ) -> DraftTree {
-    static ZE_BETA: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    build_ze_tree_with_cutoff(anchor, lat, abs_pos, params, max_nodes, ctx_len, draft_min_joint_p())
+}
+
+static ZE_BETA: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+
+pub fn init_ze_beta() -> anyhow::Result<f64> {
+    if let Some(&v) = ZE_BETA.get() {
+        return Ok(v);
+    }
+    let val = match std::env::var("GLIMMER_ZE_BETA") {
+        Err(std::env::VarError::NotPresent) => 0.40,
+        Err(e) => anyhow::bail!("failed reading GLIMMER_ZE_BETA: {}", e),
+        Ok(s) => {
+            let v: f64 = s.trim().parse().map_err(|_| {
+                anyhow::anyhow!("invalid GLIMMER_ZE_BETA='{}' (expected finite float > 0)", s)
+            })?;
+            if !v.is_finite() || v <= 0.0 {
+                anyhow::bail!("invalid GLIMMER_ZE_BETA={} (must be finite and > 0)", v);
+            }
+            v
+        }
+    };
+    let _ = ZE_BETA.set(val);
+    Ok(val)
+}
+
+pub fn build_ze_tree_with_cutoff(
+    anchor: u32,
+    lat: &DraftLattice,
+    abs_pos: usize,
+    params: &SampleParams,
+    max_nodes: usize,
+    ctx_len: usize,
+    min_joint_p: f32,
+) -> DraftTree {
     let greedy = params.temperature <= 1e-5;
     let beta = *ZE_BETA.get_or_init(|| {
-        std::env::var("GLIMMER_ZE_BETA")
-            .ok()
-            .and_then(|s| s.parse::<f64>().ok())
-            .filter(|&v| v > 0.0 && v.is_finite())
-            .unwrap_or(0.40)
+        match std::env::var("GLIMMER_ZE_BETA") {
+            Err(std::env::VarError::NotPresent) => 0.40,
+            Err(e) => panic!("failed reading GLIMMER_ZE_BETA: {}", e),
+            Ok(s) => {
+                let v: f64 = s.trim().parse().unwrap_or_else(|_| {
+                    panic!("invalid GLIMMER_ZE_BETA='{}' (expected finite float > 0)", s)
+                });
+                assert!(v.is_finite() && v > 0.0, "invalid GLIMMER_ZE_BETA={} (must be > 0)", v);
+                v
+            }
+        }
     });
     // With Register-Q Q_PER_CTA=16 Shared-KV FlashDecoding, all 16 tree nodes share ONE KV scan even at 1M!
     let _ = ctx_len;
     let cap_nodes = max_nodes.clamp(2, lat.block_len.min(16));
 
     let mut tokens = Vec::with_capacity(cap_nodes);
-    let mut parents = Vec::with_capacity(cap_nodes);
     let mut depths = Vec::with_capacity(cap_nodes);
     let mut masks = Vec::with_capacity(cap_nodes);
     let mut children = Vec::with_capacity(cap_nodes);
 
     tokens.push(anchor);
-    parents.push(-1);
     depths.push(0);
     masks.push(1u64);
     children.push(Vec::new());
@@ -199,59 +260,65 @@ pub fn build_ze_tree(
         for &v in row { if v > mx { mx = v; } }
         let mut q = [0.0f64; DF_TOP_K];
         let mut qsum = 0.0f64;
-        for c in 0..DF_TOP_K {
-            let v = (((row[c] - mx) as f64) * inv_t).exp();
-            q[c] = v;
+        for (qc, &rc) in q.iter_mut().zip(&row[..DF_TOP_K]) {
+            let v = (((rc - mx) as f64) * inv_t).exp();
+            *qc = v;
             qsum += v;
         }
         if qsum <= 0.0 { return; }
         let mut q_max = 0.0f64;
-        for c in 0..DF_TOP_K {
-            q[c] /= qsum;
-            if q[c] > q_max { q_max = q[c]; }
+        for qc in q.iter_mut() {
+            *qc /= qsum;
+            if *qc > q_max { q_max = *qc; }
         }
 
         // Tail truncation matching v0.6.0 spec-tree.cpp (q_min = 0.02 * q_max) without over-pruning valid top-16 choices!
         if !greedy {
             let q_min = 0.02 * q_max;
             let mut z = 0.0f64;
-            for c in 0..DF_TOP_K {
-                if q[c] < q_min { q[c] = 0.0; } else { z += q[c]; }
+            for qc in q.iter_mut() {
+                if *qc < q_min { *qc = 0.0; } else { z += *qc; }
             }
             if z > 0.0 {
-                for c in 0..DF_TOP_K { q[c] /= z; }
+                for qc in q.iter_mut() { *qc /= z; }
             }
         }
 
         let mut lw = [f64::NEG_INFINITY; DF_TOP_K];
         let mut lw_max = f64::NEG_INFINITY;
-        for c in 0..DF_TOP_K {
-            if q[c] <= 1e-7 { continue; }
+        for (c, &qc) in q.iter().enumerate() {
+            if qc <= 1e-7 { continue; }
             let cid = lat.cand_ids[e][c];
             let val = if greedy {
-                q[c].ln()
+                qc.ln()
             } else {
                 let u = exp_race_u(params.seed, abs_pos + e, cid);
-                (beta / q[c]) * u.ln()
+                (beta / qc) * u.ln()
             };
             lw[c] = val;
             if val > lw_max { lw_max = val; }
         }
         if !lw_max.is_finite() { return; }
         let mut lse_sum = 0.0f64;
-        for c in 0..DF_TOP_K {
-            if lw[c].is_finite() { lse_sum += (lw[c] - lw_max).exp(); }
+        for &v in &lw {
+            if v.is_finite() { lse_sum += (v - lw_max).exp(); }
         }
         let lse = lw_max + lse_sum.ln();
-        for c in 0..DF_TOP_K {
-            if lw[c].is_finite() {
-                let reach = parent_reach + (lw[c] - lse);
+        for (c, &v) in lw.iter().enumerate() {
+            if v.is_finite() {
+                let reach = parent_reach + (v - lse);
                 frontier.push((reach, parent_idx, e, c, lat.cand_ids[e][c]));
             }
         }
     };
 
     push_children(0, 0.0, 0, 0, &mut frontier);
+
+    let log_cutoff = if min_joint_p > 0.0 {
+        (min_joint_p as f64).ln()
+    } else {
+        f64::NEG_INFINITY
+    };
 
     while tokens.len() < cap_nodes && !frontier.is_empty() {
         // Pick highest log_reach entry
@@ -260,6 +327,9 @@ pub fn build_ze_tree(
             if frontier[i].0 > frontier[best_i].0 {
                 best_i = i;
             }
+        }
+        if frontier[best_i].0 < log_cutoff && tokens.len() >= 4 && tokens.len() % 4 == 0 {
+            break;
         }
         let (reach, par, _e, c_idx, tok) = frontier.swap_remove(best_i);
 
@@ -270,7 +340,6 @@ pub fn build_ze_tree(
         let idx = tokens.len();
         let d = depths[par] + 1;
         tokens.push(tok);
-        parents.push(par as i32);
         depths.push(d);
         masks.push(masks[par] | (1u64 << idx));
         children.push(Vec::new());
@@ -280,7 +349,7 @@ pub fn build_ze_tree(
     }
 
     let n = tokens.len();
-    DraftTree { tokens, parents, depths, masks, children, drawn: vec![-1; n], odds: vec![Vec::new(); n] }
+    DraftTree { tokens, depths, masks, children, drawn: vec![-1; n], odds: vec![Vec::new(); n] }
 }
 
 /// Exact Zero-Entropy Tree Verification!
@@ -512,6 +581,52 @@ impl SuffixDrafterV5 {
         Self { raw_sam, shadow_sam, cursor: None }
     }
 
+    /// Recent-generation exact suffix lookup over newly generated tokens (since the prompt SAM is static).
+    fn try_recent_gen(history: &[u32], anchor: u32, want_len: usize, min_match: usize) -> Option<Vec<u32>> {
+        let n = history.len();
+        if n < min_match || anchor >= 202048 {
+            return None;
+        }
+        let search_lo = n.saturating_sub(4096);
+        let suffix_k = (min_match - 1).min(16);
+        if suffix_k == 0 || n < suffix_k + 4 {
+            return None;
+        }
+        let tail = &history[n - suffix_k..n];
+        // Scan backwards for the most recent matching span ending in `anchor`, preferring a full `want_len` continuation.
+        let mut best_partial: Option<Vec<u32>> = None;
+        let max_j = n - suffix_k - 4;
+        if max_j >= search_lo + suffix_k {
+            let mut j = max_j;
+            loop {
+                if history[j] == anchor && &history[j - suffix_k..j] == tail {
+                    let cont = j + 1;
+                    let avail = n.saturating_sub(cont).min(want_len);
+                    if avail >= 4 {
+                        let mut out = Vec::with_capacity(avail);
+                        for &t in &history[cont..cont + avail] {
+                            if t >= 202048 {
+                                break;
+                            }
+                            out.push(t);
+                        }
+                        if out.len() == want_len {
+                            return Some(out);
+                        }
+                        if best_partial.is_none() && out.len() >= 4 {
+                            best_partial = Some(out);
+                        }
+                    }
+                }
+                if j == search_lo + suffix_k {
+                    break;
+                }
+                j -= 1;
+            }
+        }
+        best_partial
+    }
+
     /// Try to produce a high-confidence burst (63-tok / 31-tok) or standard (15-tok) draft directly from prompt/shadow/recent history!
     pub fn try_draft(&mut self, history: &[u32], anchor: u32, want_len: usize) -> Option<Vec<u32>> {
         let min_match = if want_len >= 48 { 16 } else if want_len >= 24 { 10 } else { 8 };
@@ -522,6 +637,11 @@ impl SuffixDrafterV5 {
                 return Some(d);
             }
             self.cursor = None;
+        }
+        if let Some(d) = Self::try_recent_gen(history, anchor, want_len, min_match) {
+            if d.len() == want_len {
+                return Some(d);
+            }
         }
         if let Some((_, cont)) = self.raw_sam.query_longest(history, anchor, min_match) {
             let d = self.raw_sam.emit_from(cont, want_len);
@@ -642,5 +762,97 @@ impl SpecGovernor {
         } else if self.ema_committed < 1.75 {
             self.skip_remaining = self.backoff;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn try_recent_gen_numeric_pattern_and_bounds() {
+        // Numeric block pattern repeated in recent generated history
+        let pat: Vec<u32> = (1000..1024).collect();
+        let mut history = Vec::new();
+        history.extend_from_slice(&pat);
+        history.extend_from_slice(&[9991, 9992, 9993]);
+        // Short partial occurrence near the end (only 5 tokens after anchor 1007) should not shadow full match above
+        history.extend_from_slice(&pat[0..8]);
+        history.extend_from_slice(&[7001, 7002, 7003, 7004, 7005]);
+        history.extend_from_slice(&pat[0..7]);
+        let anchor = pat[7];
+
+        let d15 = SuffixDrafterV5::try_recent_gen(&history, anchor, 15, 8)
+            .expect("must find full 15-token continuation from earlier numeric block");
+        assert_eq!(d15.as_slice(), &pat[8..23]);
+
+        // Sentinel boundary must truncate continuation cleanly
+        let mut with_sentinel = pat.clone();
+        with_sentinel[12] = 202048;
+        with_sentinel.extend_from_slice(&pat[0..7]);
+        let partial = SuffixDrafterV5::try_recent_gen(&with_sentinel, pat[7], 15, 8).unwrap();
+        assert_eq!(partial.as_slice(), &pat[8..12]);
+
+        // Short / out-of-vocab anchor edge cases must never panic or underflow
+        assert!(SuffixDrafterV5::try_recent_gen(&[], 1, 15, 8).is_none());
+        assert!(SuffixDrafterV5::try_recent_gen(&pat[..8], pat[7], 15, 8).is_none());
+        assert!(SuffixDrafterV5::try_recent_gen(&history, 202048, 15, 8).is_none());
+    }
+
+    #[test]
+    fn ze_verify_matches_single_token_exp_race() {
+        let params = SampleParams {
+            temperature: 0.8,
+            top_p: 0.95,
+            top_k: 4,
+            min_p: 0.0,
+            seed: 777,
+        };
+        let ids: [i32; 4] = [10, 20, 30, 40];
+        let vals: [f32; 4] = [3.1, 2.5, 1.2, -0.4];
+        let dist = target_dist(&ids, &vals, &params);
+        let abs_pos = 128;
+        let t0 = exp_race_draw(&dist, params.seed, abs_pos).0;
+        let t1 = exp_race_draw(&dist, params.seed, abs_pos + 1).0;
+        let t2 = exp_race_draw(&dist, params.seed, abs_pos + 2).0;
+
+        // Tree matches t0, t1, then mismatches at t2 (child has 999 instead of t2)
+        let tree = DraftTree::from_linear(1, &[t0, t1, 999]);
+        let topk_ids = [10, 20, 30, 40].repeat(4);
+        let topk_vals = [3.1, 2.5, 1.2, -0.4].repeat(4);
+        let (path, accepted, bonus) = verify_ze_tree(&tree, &topk_ids, &topk_vals, 4, abs_pos, &params);
+        assert_eq!(path, vec![0, 1, 2]);
+        assert_eq!(accepted, vec![t0, t1]);
+        assert_eq!(bonus, t2);
+    }
+
+    #[test]
+    fn ze_tree_joint_p_cutoff_snaps_to_multiple_of_4() {
+        let mut lat = DraftLattice {
+            block_len: 16,
+            cand_ids: [[0; 16]; 15],
+            scores: [[[0.0; 16]; 16]; 15],
+        };
+        for e in 0..15 {
+            for c in 0..16 {
+                lat.cand_ids[e][c] = (e * 100 + c + 10) as u32;
+                for row in lat.scores[e].iter_mut() {
+                    // Uniform-ish distribution so joint probability decays below 0.25 by depth 2..3
+                    row[c] = if c < 4 { 0.0 } else { -20.0 };
+                }
+            }
+        }
+        let params = SampleParams {
+            temperature: 1.0,
+            top_p: 0.95,
+            top_k: 16,
+            min_p: 0.0,
+            seed: 42,
+        };
+        let full = build_ze_tree_with_cutoff(1, &lat, 64, &params, 16, 128, 0.0);
+        assert_eq!(full.tokens.len(), 16);
+        let pruned = build_ze_tree_with_cutoff(1, &lat, 64, &params, 16, 128, 0.25);
+        assert!(pruned.tokens.len() < 16);
+        assert!(pruned.tokens.len() >= 4 && pruned.tokens.len().is_multiple_of(4));
     }
 }

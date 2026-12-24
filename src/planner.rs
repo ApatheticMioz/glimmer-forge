@@ -136,15 +136,9 @@ impl DraftEcho {
     fn follow(&mut self, history: &[u32], anchor: u32) {
         let total_len = history.len() + 1;
         let want_base = total_len.saturating_sub(ECHO_WINDOW);
-        let need_reset = if self.text.is_empty() {
-            true
-        } else if want_base > self.base_len + 2048 {
-            true
-        } else if self.base_len > total_len {
-            true
-        } else {
-            false
-        };
+        let need_reset = self.text.is_empty()
+            || want_base > self.base_len + 2048
+            || self.base_len > total_len;
 
         if need_reset {
             self.places.clear();
@@ -279,8 +273,8 @@ impl HybridDraftPlanner {
         } else {
             for k in 0..WIDE {
                 let mut acc = 0.0f64;
-                for j in 0..WIDE {
-                    acc += lat.scores[depth][j][k] as f64;
+                for row in &lat.scores[depth] {
+                    acc += row[k] as f64;
                 }
                 logs[k] = acc / (WIDE as f64);
             }
@@ -412,6 +406,27 @@ impl HybridDraftPlanner {
         floors: [f32; 3],
         history: &[u32],
     ) -> DraftTree {
+        self.build_tree_with_cutoff(
+            anchor,
+            lat,
+            params,
+            max_nodes,
+            floors,
+            history,
+            crate::spec::draft_min_joint_p(),
+        )
+    }
+
+    pub fn build_tree_with_cutoff(
+        &mut self,
+        anchor: u32,
+        lat: &DraftLattice,
+        params: &SampleParams,
+        max_nodes: usize,
+        floors: [f32; 3],
+        history: &[u32],
+        min_joint_p: f32,
+    ) -> DraftTree {
         let most = max_nodes.clamp(2, 32);
         let max_depth = (lat.block_len.saturating_sub(1)).min(ROWS);
         let greedy = params.temperature <= 1e-5;
@@ -420,7 +435,6 @@ impl HybridDraftPlanner {
         self.echo.follow(history, anchor);
 
         let mut tokens: Vec<u32> = Vec::with_capacity(most);
-        let mut parents: Vec<i32> = Vec::with_capacity(most);
         let mut depths: Vec<usize> = Vec::with_capacity(most);
         let mut masks: Vec<u64> = Vec::with_capacity(most);
         let mut children: Vec<Vec<usize>> = Vec::with_capacity(most);
@@ -434,7 +448,6 @@ impl HybridDraftPlanner {
                      reach: f32,
                      planner: &Self,
                      tokens: &mut Vec<u32>,
-                     parents: &mut Vec<i32>,
                      depths: &mut Vec<usize>,
                      masks: &mut Vec<u64>,
                      children: &mut Vec<Vec<usize>>,
@@ -445,7 +458,6 @@ impl HybridDraftPlanner {
             let depth = if parent < 0 { 0 } else { depths[parent as usize] + 1 };
             let mask = if parent < 0 { 1u64 } else { masks[parent as usize] | (1u64 << idx) };
             tokens.push(id);
-            parents.push(parent);
             depths.push(depth);
             masks.push(mask);
             children.push(Vec::new());
@@ -481,7 +493,7 @@ impl HybridDraftPlanner {
 
         plant(
             anchor, -1, 0, 1.0, self,
-            &mut tokens, &mut parents, &mut depths, &mut masks, &mut children, &mut drawn_child, &mut odds, &mut branches,
+            &mut tokens, &mut depths, &mut masks, &mut children, &mut drawn_child, &mut odds, &mut branches,
         );
 
         for count in 1..most {
@@ -497,6 +509,9 @@ impl HybridDraftPlanner {
                 break;
             }
             if count % 8 == 0 && (count / 8) <= 3 && best_worth <= floors[(count / 8) - 1] {
+                break;
+            }
+            if min_joint_p > 0.0 && count >= 4 && count % 4 == 0 && best_worth < min_joint_p {
                 break;
             }
 
@@ -541,13 +556,12 @@ impl HybridDraftPlanner {
             let before = if pick < WIDE { pick as i32 } else { -1 };
             plant(
                 child_id, at as i32, before, child_worth, self,
-                &mut tokens, &mut parents, &mut depths, &mut masks, &mut children, &mut drawn_child, &mut odds, &mut branches,
+                &mut tokens, &mut depths, &mut masks, &mut children, &mut drawn_child, &mut odds, &mut branches,
             );
         }
 
         DraftTree {
             tokens,
-            parents,
             depths,
             masks,
             children,
@@ -674,7 +688,6 @@ mod tests {
             let backup_tok = if drawn_tok == 10 { 20 } else { 10 };
             let tree = DraftTree {
                 tokens: vec![1, drawn_tok, backup_tok],
-                parents: vec![-1, 0, 0],
                 depths: vec![0, 1, 1],
                 masks: vec![1, 3, 5],
                 children: vec![vec![1, 2], vec![], vec![]],
@@ -694,5 +707,33 @@ mod tests {
             let err = (p_obs - p_true as f64).abs();
             assert!(err < 0.005, "token {} mismatch: obs={:.5} true={:.5} err={:.5}", ids[k], p_obs, p_true, err);
         }
+    }
+
+    #[test]
+    fn planner_joint_p_cutoff_stops_on_multiple_of_4() {
+        let mut lat = DraftLattice {
+            block_len: 16,
+            cand_ids: [[0; 16]; 15],
+            scores: [[[0.0; 16]; 16]; 15],
+        };
+        for e in 0..15 {
+            for c in 0..16 {
+                lat.cand_ids[e][c] = (e * 100 + c + 10) as u32;
+                for row in lat.scores[e].iter_mut() {
+                    row[c] = if c < 4 { 0.0 } else { -20.0 };
+                }
+            }
+        }
+        let params = SampleParams {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 16,
+            min_p: 0.0,
+            seed: 42,
+        };
+        let mut planner = HybridDraftPlanner::new(42);
+        let tree = planner.build_tree_with_cutoff(1, &lat, &params, 32, [0.0; 3], &[1], 0.30);
+        assert!(tree.tokens.len() < 32);
+        assert!(tree.tokens.len() >= 4 && tree.tokens.len().is_multiple_of(4));
     }
 }
