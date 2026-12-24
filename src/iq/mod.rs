@@ -584,8 +584,12 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::FileExt;
 
+    #[cfg(windows)]
     const ISTA_GGUF_PATH: &str =
         r"D:\LLM\research\abliteration-issue8\models\ista\Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf";
+    #[cfg(not(windows))]
+    const ISTA_GGUF_PATH: &str =
+        "/mnt/d/LLM/research/abliteration-issue8/models/ista/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf";
 
     fn fill_deterministic_bytes(buf: &mut [u8], seed: u64) {
         let mut s = seed ^ 0x9E37_79B9_7F4A_7C15;
