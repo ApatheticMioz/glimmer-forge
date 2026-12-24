@@ -43,7 +43,6 @@ pub enum BlockKind {
 }
 
 impl BlockKind {
-    #[cfg(test)]
     pub const ALL: [BlockKind; 13] = [
         Self::Q8_0,
         Self::Q2_0,
