@@ -52,35 +52,35 @@ static __device__ __forceinline__ void iq_cp16_pred(uint32_t s_addr, const void*
         "  @!p st.shared.v4.u32 [%0], {0, 0, 0, 0};\n"
         "}\n"
         :: "r"(s_addr), "l"(g_ptr), "r"(static_cast<int>(p))
+        : "memory"
     );
 }
 
 static __device__ __forceinline__ void iq_bar_init(uint64_t* bar, int count) {
     uint32_t a = iq_smem_addr(bar);
-    asm volatile("mbarrier.init.shared.b64 [%0], %1;\n" :: "r"(a), "r"(count));
+    asm volatile("mbarrier.init.shared.b64 [%0], %1;\n" :: "r"(a), "r"(count) : "memory");
 }
 
 static __device__ __forceinline__ void iq_bar_wait(uint64_t* bar, int parity) {
     uint32_t a = iq_smem_addr(bar);
-    asm volatile(
-        "{\n"
-        "  .reg .pred p;\n"
-        "IQ_WAIT_LOOP_%=:\n"
-        "  mbarrier.test_wait.parity.shared.b64 p, [%0], %1;\n"
-        "  @!p bra IQ_WAIT_LOOP_%=;\n"
-        "}\n"
-        :: "r"(a), "r"(parity)
-    );
+    uint32_t ok;
+    do {
+        asm volatile(
+            "{ .reg .pred p; mbarrier.test_wait.parity.shared.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }\n"
+            : "=r"(ok) : "r"(a), "r"(parity) : "memory"
+        );
+    } while (!ok);
 }
 
 static __device__ __forceinline__ void iq_cp_async_bar_arrive(uint64_t* bar) {
     uint32_t a = iq_smem_addr(bar);
-    asm volatile("cp.async.mbarrier.arrive.shared.b64 [%0];\n" :: "r"(a));
+    asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];\n" :: "r"(a) : "memory");
 }
 
 static __device__ __forceinline__ void iq_bar_arrive(uint64_t* bar) {
     uint32_t a = iq_smem_addr(bar);
-    asm volatile("{\n .reg .b64 state;\n mbarrier.arrive.shared.b64 state, [%0];\n}\n" :: "r"(a));
+    [[maybe_unused]] uint64_t state;
+    asm volatile("mbarrier.arrive.shared.b64 %0, [%1];\n" : "=l"(state) : "r"(a) : "memory");
 }
 
 // ============================================================================
