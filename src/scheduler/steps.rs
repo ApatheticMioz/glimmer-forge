@@ -566,6 +566,7 @@ pub(super) fn step_single_spec(
             }
         }
         seq.pos += n_keep;
+        seq.decode_steps += 1;
         metrics.spec_steps_total.fetch_add(1, Ordering::Relaxed);
         metrics.spec_accepted_total.fetch_add(n_keep as u64, Ordering::Relaxed);
         metrics.gen_tokens_total.fetch_add(n_keep as u64, Ordering::Relaxed);
@@ -620,6 +621,7 @@ pub(super) fn step_single_spec(
         seq.df_taps_seeded += 1;
         seq.history.push(seq.anchor);
         seq.pos += 1;
+        seq.decode_steps += 1;
         let nxt = sample_with_guard(&ti, &tv, &seq.params, seq.pos, &seq.json_guard, tok)?;
         seq.anchor = nxt;
         metrics.gen_tokens_total.fetch_add(1, Ordering::Relaxed);
@@ -940,6 +942,7 @@ pub(super) fn step_batched_spec(
             }
         }
         seq.pos += n_keep;
+        seq.decode_steps += 1;
         metrics.spec_steps_total.fetch_add(1, Ordering::Relaxed);
         metrics.spec_accepted_total.fetch_add(n_keep as u64, Ordering::Relaxed);
         metrics.gen_tokens_total.fetch_add(n_keep as u64, Ordering::Relaxed);
@@ -989,6 +992,7 @@ pub(super) fn step_batched_spec(
         }
         seq.history.push(seq.anchor);
         seq.pos += 1;
+        seq.decode_steps += 1;
         let row_ids = &ti[off * MAX_TOPK..(off + 1) * MAX_TOPK];
         let row_vals = &tv[off * MAX_TOPK..(off + 1) * MAX_TOPK];
         let nxt = sample_with_guard(row_ids, row_vals, &seq.params, seq.pos, &seq.json_guard, tok)?;
@@ -1248,6 +1252,7 @@ pub(super) fn step_batched_decode_plain(
             }
             seq.history.push(seq.anchor);
             seq.pos += 1;
+            seq.decode_steps += 1;
             let row_ids = &ti[j * MAX_TOPK..(j + 1) * MAX_TOPK];
             let row_vals = &tv[j * MAX_TOPK..(j + 1) * MAX_TOPK];
             let nxt = sample_with_guard(row_ids, row_vals, &seq.params, seq.pos, &seq.json_guard, tok)?;

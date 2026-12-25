@@ -215,6 +215,8 @@ async fn metrics_handler(State(st): State<Arc<AppState>>) -> Json<Value> {
         "cached_tokens_total": m.cached_tokens_total.load(Ordering::Relaxed),
         "gen_tokens_total": m.gen_tokens_total.load(Ordering::Relaxed),
         "spec_avg_tok_per_step": (avg_acc * 100.0).round() / 100.0,
+        "spec_steps_total": steps,
+        "spec_accepted_total": acc,
         "vram_used_mib": total.saturating_sub(free) / (1024 * 1024),
         "vram_free_mib": free / (1024 * 1024),
     }))
@@ -408,6 +410,7 @@ async fn chat_completions_handler(
                         completion_tokens,
                         ttft_ms,
                         gen_ms,
+                        draft_n_accepted,
                         finish_reason,
                         logprobs: _,
                     } => {
@@ -496,6 +499,7 @@ async fn chat_completions_handler(
                                 "cache_n": cached_tokens,
                                 "prompt_ms": (ttft_ms * 10.0).round() / 10.0,
                                 "predicted_n": completion_tokens,
+                                "draft_n_accepted": draft_n_accepted,
                                 "predicted_ms": (gen_ms * 10.0).round() / 10.0,
                                 "ttft_ms": (ttft_ms * 10.0).round() / 10.0,
                                 "gen_ms": (gen_ms * 10.0).round() / 10.0,
@@ -526,6 +530,7 @@ async fn chat_completions_handler(
         let mut completion_tokens = 0;
         let mut ttft_ms = 0.0;
         let mut gen_ms = 0.0;
+        let mut draft_n_accepted = 0usize;
         let mut finish_reason = "stop".to_string();
         let mut logprobs_out = None;
 
@@ -538,6 +543,7 @@ async fn chat_completions_handler(
                     completion_tokens: gt,
                     ttft_ms: tm,
                     gen_ms: gm,
+                    draft_n_accepted: dna,
                     finish_reason: fr,
                     logprobs: lps,
                 } => {
@@ -546,6 +552,7 @@ async fn chat_completions_handler(
                     completion_tokens = gt;
                     ttft_ms = tm;
                     gen_ms = gm;
+                    draft_n_accepted = dna;
                     finish_reason = fr;
                     logprobs_out = lps;
                     break;
@@ -612,6 +619,7 @@ async fn chat_completions_handler(
                 "cache_n": cached_tokens,
                 "prompt_ms": (ttft_ms * 10.0).round() / 10.0,
                 "predicted_n": completion_tokens,
+                "draft_n_accepted": draft_n_accepted,
                 "predicted_ms": (gen_ms * 10.0).round() / 10.0,
                 "ttft_ms": (ttft_ms * 10.0).round() / 10.0,
                 "gen_ms": (gen_ms * 10.0).round() / 10.0,

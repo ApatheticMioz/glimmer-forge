@@ -51,6 +51,7 @@ pub enum StreamEvent {
         completion_tokens: usize,
         ttft_ms: f64,
         gen_ms: f64,
+        draft_n_accepted: usize,
         finish_reason: String,
         logprobs: Option<Vec<TokenLogprob>>,
     },
@@ -96,6 +97,7 @@ struct ActiveSeq {
     prefill_done: bool,
     anchor: u32,        // Next token to feed on decode step
     gen_tokens: Vec<u32>,
+    decode_steps: usize,
     logprobs_top_n: Option<usize>,
     logprobs: Vec<TokenLogprob>,
     history: Vec<u32>,
@@ -405,6 +407,7 @@ pub fn spawn_scheduler(
                         prefill_done: false,
                         anchor: 0,
                         gen_tokens: Vec::with_capacity(req.max_tokens.min(1024)),
+                        decode_steps: 0,
                         logprobs_top_n: req.logprobs_top_n,
                         logprobs: if req.logprobs_top_n.is_some() {
                             Vec::with_capacity(req.max_tokens.min(1024))
@@ -747,6 +750,7 @@ fn finish_seq(
     let now = Instant::now();
     let ttft_ms = seq.t_first_tok.map(|t| (t - seq.t_submit).as_secs_f64() * 1000.0).unwrap_or(0.0);
     let gen_ms = seq.t_first_tok.map(|t| (now - t).as_secs_f64() * 1000.0).unwrap_or(0.0);
+    let draft_n_accepted = seq.gen_tokens.len().saturating_sub(seq.decode_steps.max(1));
     if !seq.errored {
         let logprobs = if seq.logprobs_top_n.is_some() {
             Some(seq.logprobs)
@@ -759,6 +763,7 @@ fn finish_seq(
             completion_tokens: seq.gen_tokens.len(),
             ttft_ms,
             gen_ms,
+            draft_n_accepted,
             finish_reason: reason.to_string(),
             logprobs,
         });
@@ -851,6 +856,7 @@ mod tests {
             prefill_done: true,
             anchor: 0,
             gen_tokens: Vec::new(),
+            decode_steps: 0,
             logprobs_top_n: Some(1),
             logprobs: Vec::new(),
             history: Vec::new(),
