@@ -3,8 +3,8 @@
 
 use crate::chat::{
     assistant_turn_fingerprint, canonical_assistant_turn_fingerprint, declared_tool_names,
-    parse_assistant_output_ex, render_muse_chat_chunks_with_replay, ChatMessage, MuseStreamParser,
-    RawTurnCache, RawTurnEntry, StreamDelta,
+    parse_assistant_tokens_ex, render_muse_chat_chunks_with_replay, ChatMessage, MuseControlIds,
+    MuseStreamParser, RawTurnCache, RawTurnEntry, StreamDelta,
 };
 use crate::cuda::vram_info;
 use crate::scheduler::{EngineSchedulerHandle, GenRequest, StreamEvent};
@@ -28,6 +28,12 @@ pub struct AppState {
     pub sched: EngineSchedulerHandle,
     pub aliases: Vec<String>,
     pub raw_turn_cache: RwLock<RawTurnCache>,
+    /// Muse control token IDs resolved once from the tokenizer vocab.
+    pub control_ids: MuseControlIds,
+}
+
+fn joined_token_text(tokens: &[(u32, String)]) -> String {
+    tokens.iter().map(|(_, text)| text.as_str()).collect()
 }
 
 fn record_raw_turn(
@@ -420,11 +426,12 @@ async fn chat_completions_handler(
             "{{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{",
             cid, model_id
         );
+        let ctrl_ids = st.control_ids;
         tokio::spawn(async move {
-            let mut raw_buf = String::new();
+            let mut tokens: Vec<(u32, String)> = Vec::new();
             let mut streamed_rc = String::new();
             let mut streamed_content = String::new();
-            let mut parser = MuseStreamParser::new(start_thinking, has_tools);
+            let mut parser = MuseStreamParser::new_with_control_ids(start_thinking, has_tools, ctrl_ids);
             let mut pending_lps: Vec<crate::scheduler::TokenLogprob> = Vec::new();
             let send_delta = |key: &str, val: &str, lps: Option<Vec<crate::scheduler::TokenLogprob>>| -> bool {
                 if let Ok(esc) = serde_json::to_string(val) {
@@ -468,12 +475,12 @@ async fn chat_completions_handler(
                     }
                 };
                 match ev {
-                    StreamEvent::Token { text, logprob, .. } => {
-                        raw_buf.push_str(&text);
+                    StreamEvent::Token { id, text, logprob } => {
+                        tokens.push((id, text.clone()));
                         if let Some(lp) = logprob {
                             pending_lps.push(lp);
                         }
-                        let deltas = parser.push(&text);
+                        let deltas = parser.push_token(id, &text);
                         for d in deltas {
                             let lps = if want_logprobs {
                                 Some(std::mem::take(&mut pending_lps))
@@ -525,8 +532,10 @@ async fn chat_completions_handler(
                                 return;
                             }
                         }
-                        let parsed = parse_assistant_output_ex(
-                            &raw_buf,
+                        let raw_buf = joined_token_text(&tokens);
+                        let parsed = parse_assistant_tokens_ex(
+                            &tokens,
+                            ctrl_ids,
                             start_thinking,
                             tools_owned.as_deref(),
                             req_id,
@@ -633,7 +642,7 @@ async fn chat_completions_handler(
             .keep_alive(KeepAlive::default())
             .into_response()
     } else {
-        let mut raw = String::new();
+        let mut tokens: Vec<(u32, String)> = Vec::new();
         let mut prompt_tokens = 0;
         let mut cached_tokens = 0;
         let mut completion_tokens = 0;
@@ -645,7 +654,7 @@ async fn chat_completions_handler(
 
         while let Some(ev) = rx.recv().await {
             match ev {
-                StreamEvent::Token { text, .. } => raw.push_str(&text),
+                StreamEvent::Token { id, text, .. } => tokens.push((id, text)),
                 StreamEvent::Done {
                     prompt_tokens: pt,
                     cached_tokens: ct,
@@ -677,7 +686,14 @@ async fn chat_completions_handler(
             }
         }
 
-        let parsed = parse_assistant_output_ex(&raw, start_thinking, tools_owned.as_deref(), req_id);
+        let raw = joined_token_text(&tokens);
+        let parsed = parse_assistant_tokens_ex(
+            &tokens,
+            st.control_ids,
+            start_thinking,
+            tools_owned.as_deref(),
+            req_id,
+        );
         if finish_reason != "length" {
             record_raw_turn(
                 &st.raw_turn_cache,
@@ -833,6 +849,7 @@ async fn anthropic_messages_handler(
     if stream_mode {
         let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
         let st_replay = st.clone();
+        let ctrl_ids = st.control_ids;
         tokio::spawn(async move {
             let start_ev = json!({
                 "type": "message_start",
@@ -849,8 +866,8 @@ async fn anthropic_messages_handler(
                 return;
             }
 
-            let mut raw = String::new();
-            let mut parser = MuseStreamParser::new(anth_thinking, has_tools);
+            let mut tokens: Vec<(u32, String)> = Vec::new();
+            let mut parser = MuseStreamParser::new_with_control_ids(anth_thinking, has_tools, ctrl_ids);
             let mut streamed_rc = String::new();
             let mut streamed_content = String::new();
             let mut block_idx: usize = 0;
@@ -946,10 +963,10 @@ async fn anthropic_messages_handler(
                     }
                 };
                 match ev {
-                    StreamEvent::Token { text, .. } => {
-                        raw.push_str(&text);
+                    StreamEvent::Token { id, text, .. } => {
+                        tokens.push((id, text.clone()));
                         if !emit_deltas(
-                            parser.push(&text),
+                            parser.push_token(id, &text),
                             &mut open_block,
                             &mut block_idx,
                             &mut streamed_rc,
@@ -979,8 +996,10 @@ async fn anthropic_messages_handler(
                             let _ = sse_tx.send(Ok(Event::default().event("content_block_stop").data(bstop.to_string())));
                             block_idx += 1;
                         }
-                        let parsed = parse_assistant_output_ex(
-                            &raw,
+                        let raw = joined_token_text(&tokens);
+                        let parsed = parse_assistant_tokens_ex(
+                            &tokens,
+                            ctrl_ids,
                             anth_thinking,
                             tools_owned.as_deref(),
                             req_id,
@@ -1036,7 +1055,7 @@ async fn anthropic_messages_handler(
             .into_response();
     }
 
-    let mut raw = String::new();
+    let mut tokens: Vec<(u32, String)> = Vec::new();
     let mut prompt_tokens = 0;
     let mut cached_tokens = 0;
     let mut completion_tokens = 0;
@@ -1044,7 +1063,7 @@ async fn anthropic_messages_handler(
 
     while let Some(ev) = rx.recv().await {
         match ev {
-            StreamEvent::Token { text, .. } => raw.push_str(&text),
+            StreamEvent::Token { id, text, .. } => tokens.push((id, text)),
             StreamEvent::Done {
                 prompt_tokens: pt,
                 cached_tokens: ct,
@@ -1070,7 +1089,8 @@ async fn anthropic_messages_handler(
         }
     }
 
-    let parsed = parse_assistant_output_ex(&raw, anth_thinking, tools_owned.as_deref(), req_id);
+    let raw = joined_token_text(&tokens);
+    let parsed = parse_assistant_tokens_ex(&tokens, st.control_ids, anth_thinking, tools_owned.as_deref(), req_id);
     if stop_reason != "max_tokens" {
         record_raw_turn(
             &st.raw_turn_cache,

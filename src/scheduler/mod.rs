@@ -11,6 +11,13 @@ use steps::*;
 type PendingRequest = (GenRequest, Vec<u32>, Vec<(usize, Arc<EncodedImage>)>, Instant);
 
 use crate::chat::{FastJsonGuard, PromptPart};
+pub use crate::chat::MuseControlIds;
+
+/// Resolve all Muse channel control IDs once from the tokenizer vocab,
+/// falling back to the GGUF constants when a piece is absent.
+pub fn resolve_muse_control_ids(tok: &Tokenizer) -> MuseControlIds {
+    MuseControlIds::from_tokenizer(tok)
+}
 use crate::dflash::{DFlash2Drafter, DF_RING_CAP, HD_TOK_Q8_BYTES};
 use crate::engine::{GlimmerEngine, KV_GLOBAL_PAGE};
 use crate::ffi::TokenMeta;
@@ -42,6 +49,7 @@ pub struct GenRequest {
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
     Token {
+        id: u32,
         text: String,
         logprob: Option<TokenLogprob>,
     },
@@ -191,9 +199,9 @@ pub fn spawn_scheduler(
 
             let eos = eng.cfg().eos_token_id;
             let eot = eng.cfg().eot_token_id;
-            let eom = tok
-                .piece_id("<|eom|>")
-                .expect("tokenizer missing required <|eom|> special token");
+            // All Muse control IDs resolved once alongside the EOM lookup.
+            let control_ids = resolve_muse_control_ids(&tok);
+            let eom = control_ids.eom.unwrap_or(crate::chat::MUSE_FALLBACK_EOM_ID);
             let img_start_id = tok
                 .piece_id("<|image_start|>")
                 .expect("tokenizer missing required <|image_start|> special token");
@@ -1016,9 +1024,9 @@ mod tests {
         let ev0 = rx.try_recv().unwrap();
         let ev1 = rx.try_recv().unwrap();
         let ev2 = rx.try_recv().unwrap();
-        assert!(matches!(ev0, StreamEvent::Token { logprob: None, .. }));
-        assert!(matches!(ev1, StreamEvent::Token { logprob: None, .. }));
-        assert!(matches!(ev2, StreamEvent::Token { logprob: Some(_), .. }));
+        assert!(matches!(ev0, StreamEvent::Token { id: 2, logprob: None, .. }));
+        assert!(matches!(ev1, StreamEvent::Token { id: 1, logprob: None, .. }));
+        assert!(matches!(ev2, StreamEvent::Token { id: 0, logprob: Some(_), .. }));
 
         // Bad LSE isolates just this seq without panicking
         assert!(emit_seq_token_isolated(&mut seq, &tok, 0, 3, 2, 1, Some((&[0], &[2.0], -1e30))));

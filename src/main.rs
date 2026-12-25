@@ -833,6 +833,7 @@ impl<T> RingBuffer<T> {
             // zero-config auto-binding in Castor and other OpenAI clients; `/v1/chat/completions` &
             // `/v1/messages` continue accepting any requested `model` string such as `qwen4-35b-a3b`).
             let aliases = vec![alias.clone()];
+            let control_ids = chat::MuseControlIds::from_tokenizer(&tok);
             let sched = scheduler::spawn_scheduler(
                 eng,
                 drafter,
@@ -847,6 +848,7 @@ impl<T> RingBuffer<T> {
                 sched,
                 aliases,
                 raw_turn_cache: std::sync::RwLock::new(chat::RawTurnCache::default()),
+                control_ids,
             });
             let addr: std::net::SocketAddr = format!("{}:{}", host, port).parse()?;
             let rt = tokio::runtime::Builder::new_multi_thread()

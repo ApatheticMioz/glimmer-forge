@@ -30,6 +30,74 @@ pub enum PromptPart {
     ImageBytes(Vec<u8>),
 }
 
+const ATEM_CALLS_OPEN: &str = "<atem:function_calls>";
+const ATEM_CALLS_CLOSE: &str = "</atem:function_calls>";
+const ATEM_INVOKE_OPEN: &str = "<atem:invoke";
+const ATEM_INVOKE_CLOSE: &str = "</atem:invoke>";
+const ATEM_PARAM_OPEN: &str = "<atem:parameter";
+const ATEM_PARAM_CLOSE: &str = "</atem:parameter>";
+
+/// GGUF fallback IDs for Muse control pieces, used only when
+/// `tokenizer.piece_id(...)` does not resolve a piece dynamically.
+pub const MUSE_FALLBACK_EOM_ID: u32 = 200007;
+pub const MUSE_FALLBACK_EOT_ID: u32 = 200008;
+pub const MUSE_FALLBACK_START_ID: u32 = 200022;
+pub const MUSE_FALLBACK_MESSAGE_ID: u32 = 200023;
+
+/// Real special-token IDs for Muse channel control pieces.
+///
+/// Channel segmentation (`parse_assistant_tokens_ex`) and streaming routing
+/// (`MuseStreamParser::push_token`) match on these IDs only. A piece whose
+/// *text* looks like a control marker but whose ID differs is ordinary BPE
+/// text and never splits a segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MuseControlIds {
+    pub start: Option<u32>,
+    pub message: Option<u32>,
+    pub eom: Option<u32>,
+    pub eot: Option<u32>,
+}
+
+impl MuseControlIds {
+    /// IDs from the GGUF fallback table above (no tokenizer lookup).
+    pub fn fallback() -> Self {
+        Self {
+            start: Some(MUSE_FALLBACK_START_ID),
+            message: Some(MUSE_FALLBACK_MESSAGE_ID),
+            eom: Some(MUSE_FALLBACK_EOM_ID),
+            eot: Some(MUSE_FALLBACK_EOT_ID),
+        }
+    }
+
+    /// Resolve dynamically through a `piece_id`-style lookup, falling back
+    /// to the GGUF constants when a piece is absent from the vocabulary.
+    pub fn resolve_from_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<u32>,
+    {
+        Self {
+            start: lookup("<|start|>").or(Some(MUSE_FALLBACK_START_ID)),
+            message: lookup("<|message|>").or(Some(MUSE_FALLBACK_MESSAGE_ID)),
+            eom: lookup("<|eom|>").or(Some(MUSE_FALLBACK_EOM_ID)),
+            eot: lookup("<|eot|>").or(Some(MUSE_FALLBACK_EOT_ID)),
+        }
+    }
+
+    /// Resolve all four control pieces from a tokenizer's vocabulary.
+    pub fn from_tokenizer(tok: &crate::tokenizer::Tokenizer) -> Self {
+        Self::resolve_from_lookup(|s| tok.piece_id(s))
+    }
+
+    /// True when `id` is any of the four control IDs.
+    #[allow(dead_code)]
+    pub fn is_control(&self, id: u32) -> bool {
+        self.start == Some(id)
+            || self.message == Some(id)
+            || self.eom == Some(id)
+            || self.eot == Some(id)
+    }
+}
+
 /// Neutralize structural control markers and bare media placeholders in caller-supplied text
 /// (matches Meta Muse Glimmer 1.5 GGUF `esc()` macro so reading source files with `<|eot|>` cannot hijack turns).
 fn esc_text(value: &str) -> String {
@@ -1035,6 +1103,7 @@ fn decode_atem_param_value(raw_val: &str, kind: ParamSchemaKind) -> Value {
     }
 }
 
+#[allow(dead_code)]
 fn strip_segment_control_tokens(s: &str) -> String {
     let mut out = s;
     if let Some(p) = out.find("<|eot|>") {
@@ -1095,6 +1164,78 @@ pub fn declared_tool_names(tools: Option<&[Value]>) -> Vec<String> {
     names
 }
 
+/// Advance past ASCII whitespace starting at byte `i` in `s`.
+fn skip_ascii_ws(s: &str, mut i: usize) -> usize {
+    while i < s.len() && s.as_bytes()[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+/// True when the invoke-close at byte `pos` in `s` is structural: after
+/// optional ASCII whitespace the next thing is another invoke opener, a
+/// calls-close, or end-of-block. Literal closes inside code strings (e.g.
+/// followed by a raw-string terminator) fail this check.
+fn is_structural_invoke_close_at(s: &str, pos: usize) -> bool {
+    let after = skip_ascii_ws(s, pos + ATEM_INVOKE_CLOSE.len());
+    after >= s.len()
+        || s[after..].starts_with(ATEM_INVOKE_OPEN)
+        || s[after..].starts_with(ATEM_CALLS_CLOSE)
+}
+
+/// First structural invoke-close at or after `from`, or `None` when no
+/// candidate is structural (truncated turn: caller recovers to block end,
+/// or falls back to the first candidate for prose-followed closes).
+fn find_structural_invoke_close(block: &str, from: usize) -> Option<usize> {
+    let mut cursor = from.min(block.len());
+    while let Some(rel) = block[cursor..].find(ATEM_INVOKE_CLOSE) {
+        let pos = cursor + rel;
+        if is_structural_invoke_close_at(block, pos) {
+            return Some(pos);
+        }
+        cursor = pos + ATEM_INVOKE_CLOSE.len();
+    }
+    None
+}
+
+/// First structural parameter-close at or after `from` in `inner` (an invoke
+/// interior). A close is structural when, after optional ASCII whitespace,
+/// the next thing is a parameter opener, a *structural* invoke-close, or
+/// end-of-invoke. A close followed by `find(...)`, code, or a literal
+/// invoke-close that is itself non-structural is skipped, so parameter
+/// values containing code keep their full text.
+fn find_structural_param_close(inner: &str, from: usize) -> Option<usize> {
+    let mut cursor = from.min(inner.len());
+    while let Some(rel) = inner[cursor..].find(ATEM_PARAM_CLOSE) {
+        let pos = cursor + rel;
+        let after = skip_ascii_ws(inner, pos + ATEM_PARAM_CLOSE.len());
+        if after >= inner.len() {
+            return Some(pos);
+        }
+        if inner[after..].starts_with(ATEM_PARAM_OPEN) {
+            return Some(pos);
+        }
+        if inner[after..].starts_with(ATEM_INVOKE_CLOSE)
+            && is_structural_invoke_close_at(inner, after)
+        {
+            return Some(pos);
+        }
+        cursor = pos + ATEM_PARAM_CLOSE.len();
+    }
+    None
+}
+
+/// Recipient named by a header buffer accumulated between a real start
+/// control token and the following message control token, or `None` when
+/// the buffer is not an `assistant to=<dest>` header.
+fn recipient_from_header_text(header: &str) -> Option<String> {
+    let dest = header.trim().strip_prefix("assistant to=")?.trim();
+    if dest.is_empty() {
+        None
+    } else {
+        Some(dest.to_string())
+    }
+}
 fn extract_atem_invokes(
     block: &str,
     schema_map: &FxHashMap<(String, String), ParamSchemaKind>,
@@ -1104,7 +1245,7 @@ fn extract_atem_invokes(
     out_calls: &mut Vec<ParsedToolCall>,
 ) {
     let mut cursor = 0usize;
-    while let Some(inv_rel) = block[cursor..].find("<atem:invoke") {
+    while let Some(inv_rel) = block[cursor..].find(ATEM_INVOKE_OPEN) {
         let inv_pos = cursor + inv_rel;
         let tag_end = match block[inv_pos..].find('>') {
             Some(e) => inv_pos + e,
@@ -1115,34 +1256,56 @@ fn extract_atem_invokes(
             &extract_xml_attr(tag_hdr, "name").unwrap_or_default(),
             declared,
         );
-        let close_rel = block[tag_end..]
-            .find("</atem:invoke>")
-            .unwrap_or(block.len() - tag_end);
-        let inner = &block[tag_end + 1..tag_end + close_rel];
+        // Structural invoke-close only; literal closes inside code values
+        // are skipped. Fall back to the first candidate (prose-followed
+        // close) or end-of-block (truncated turn) when none is structural.
+        let close_pos = match find_structural_invoke_close(block, tag_end + 1) {
+            Some(pos) => pos,
+            None => match block[tag_end..].find(ATEM_INVOKE_CLOSE) {
+                Some(rel) => tag_end + rel,
+                None => block.len(),
+            },
+        };
+        let inner = &block[tag_end + 1..close_pos];
 
         let mut args_map = serde_json::Map::new();
         let mut pcur = 0usize;
-        while let Some(p_rel) = inner[pcur..].find("<atem:parameter") {
+        while let Some(p_rel) = inner[pcur..].find(ATEM_PARAM_OPEN) {
             let p_pos = pcur + p_rel;
             let p_tag_end = match inner[p_pos..].find('>') {
                 Some(e) => p_pos + e,
                 None => break,
             };
             let pname = extract_xml_attr(&inner[p_pos..p_tag_end], "name").unwrap_or_default();
-            let p_close = inner[p_tag_end..]
-                .find("</atem:parameter>")
-                .unwrap_or(inner.len() - p_tag_end);
-            // CRITICAL: do NOT trim `raw_val` — Muse's template specifies spaces in string values are preserved!
-            let raw_val = &inner[p_tag_end + 1..p_tag_end + p_close];
-            let kind = schema_map
-                .get(&(name.clone(), pname.clone()))
-                .copied()
-                .unwrap_or(ParamSchemaKind::Any);
-            let jval = decode_atem_param_value(raw_val, kind);
-            if !pname.is_empty() {
-                args_map.insert(pname, jval);
+            match find_structural_param_close(inner, p_tag_end + 1) {
+                Some(p_close) => {
+                    // CRITICAL: do NOT trim `raw_val` - spaces preserved!
+                    let raw_val = &inner[p_tag_end + 1..p_close];
+                    let kind = schema_map
+                        .get(&(name.clone(), pname.clone()))
+                        .copied()
+                        .unwrap_or(ParamSchemaKind::Any);
+                    let jval = decode_atem_param_value(raw_val, kind);
+                    if !pname.is_empty() {
+                        args_map.insert(pname, jval);
+                    }
+                    pcur = (p_close + ATEM_PARAM_CLOSE.len()).min(inner.len());
+                }
+                None => {
+                    // Truncated: last parameter has no closing tag before
+                    // invoke-close / end-of-block. Recover its value.
+                    let raw_val = &inner[p_tag_end + 1..];
+                    let kind = schema_map
+                        .get(&(name.clone(), pname.clone()))
+                        .copied()
+                        .unwrap_or(ParamSchemaKind::Any);
+                    let jval = decode_atem_param_value(raw_val, kind);
+                    if !pname.is_empty() {
+                        args_map.insert(pname, jval);
+                    }
+                    break;
+                }
             }
-            pcur = (p_tag_end + p_close + "</atem:parameter>".len()).min(inner.len());
         }
 
         if !name.is_empty() {
@@ -1159,12 +1322,16 @@ fn extract_atem_invokes(
                     .unwrap_or_else(|_| "{}".to_string()),
             });
         }
-        cursor = (tag_end + close_rel + "</atem:invoke>".len()).min(block.len());
+        cursor = if close_pos < block.len() && block[close_pos..].starts_with(ATEM_INVOKE_CLOSE) {
+            (close_pos + ATEM_INVOKE_CLOSE.len()).min(block.len())
+        } else {
+            block.len()
+        };
     }
 }
 
+
 /// Extract any real `<atem:function_calls>\s*<atem:invoke ...>...</atem:function_calls>` blocks
-/// from a `to=user` / `to=commentary` segment while leaving prose mentions like `` `<atem:function_calls>` `` intact!
 fn split_inline_atem_blocks(
     body: &str,
     has_tools: bool,
@@ -1174,28 +1341,31 @@ fn split_inline_atem_blocks(
     call_idx: &mut usize,
     out_calls: &mut Vec<ParsedToolCall>,
 ) -> String {
-    if !has_tools || !body.contains("<atem:function_calls>") {
+    if !has_tools || !body.contains(ATEM_CALLS_OPEN) {
         return body.to_string();
     }
     let mut clean = String::with_capacity(body.len());
     let mut cursor = 0usize;
-    while let Some(rel) = body[cursor..].find("<atem:function_calls>") {
+    while let Some(rel) = body[cursor..].find(ATEM_CALLS_OPEN) {
         let start = cursor + rel;
-        let after_open = start + "<atem:function_calls>".len();
+        let after_open = start + ATEM_CALLS_OPEN.len();
         let trimmed_after = body[after_open..].trim_start_matches([' ', '\t', '\r', '\n']);
-        if trimmed_after.starts_with("<atem:invoke") {
+        if trimmed_after.starts_with(ATEM_INVOKE_OPEN) {
             clean.push_str(&body[cursor..start]);
-            let (end_content, next_cur) = match body[after_open..].find("</atem:function_calls>") {
+            // Outer block runs to the LAST calls-close in the segment, so a
+            // literal calls-close inside a code/markdown parameter value
+            // cannot truncate the block; end-of-segment if truncated.
+            let (end_content, next_cur) = match body[after_open..].rfind(ATEM_CALLS_CLOSE) {
                 Some(close_rel) => (
                     after_open + close_rel,
-                    after_open + close_rel + "</atem:function_calls>".len(),
+                    after_open + close_rel + ATEM_CALLS_CLOSE.len(),
                 ),
                 None => (body.len(), body.len()),
             };
             extract_atem_invokes(&body[start..end_content], schema_map, declared, req_id, call_idx, out_calls);
             cursor = next_cur;
         } else {
-            // Prose mention of `<atem:function_calls>` (no `<atem:invoke` follows) — keep verbatim!
+            // Prose mention of a calls-open (no invoke follows) - keep verbatim.
             clean.push_str(&body[cursor..after_open]);
             cursor = after_open;
         }
@@ -1204,20 +1374,22 @@ fn split_inline_atem_blocks(
     clean
 }
 
+
 /// Multi-segment, schema-aware parser for Muse Glimmer 1.5 assistant output:
 /// Separates ALL `to=self`, `to=commentary`, `to=user`, and `to=<tool_name>` segments cleanly,
 /// supports parallel tool calls across consecutive `<|eom|><|start|>assistant to=...` segments,
-/// preserves leading/trailing whitespace in string tool params, and never strips prose mentions of `<atem:function_calls>`.
-pub fn parse_assistant_output_ex(
-    raw: &str,
-    started_in_thinking: bool,
-    tools: Option<&[Value]>,
+/// Shared segment-processing core for both the string-based
+/// `parse_assistant_output_ex` and the token-ID-based
+/// `parse_assistant_tokens_ex`. Segment bodies arrive already bounded
+/// (string path strips control substrings; token path dropped control
+/// tokens by ID), so ATEM extraction here never re-splits on text.
+fn parse_segments(
+    segments: Vec<(String, String)>,
+    has_tools: bool,
+    schema_map: &FxHashMap<(String, String), ParamSchemaKind>,
+    declared: &[String],
     req_id: u64,
 ) -> ParsedAssistantOutput {
-    let schema_map = build_param_schema_map(tools);
-    let declared = declared_tool_names(tools);
-    let has_tools = tools.map(|t| !t.is_empty()).unwrap_or(false);
-
     let mut reasoning_parts: Vec<String> = Vec::new();
     let mut content_parts: Vec<String> = Vec::new();
     let mut tool_calls: Vec<ParsedToolCall> = Vec::new();
@@ -1225,67 +1397,14 @@ pub fn parse_assistant_output_ex(
     let mut call_idx = 0usize;
     let mut self_call_idx = 0usize;
 
-    // Fallback for legacy `<think>...</think>` if no Muse `<|start|>assistant to=` transitions exist
-    if started_in_thinking && !raw.contains("<|start|>assistant to=") && raw.contains("</think>") {
-        if let Some(idx) = raw.find("</think>") {
-            let r = strip_segment_control_tokens(raw[..idx].trim_start_matches("<think>"))
-                .trim()
-                .to_string();
-            let b = strip_segment_control_tokens(&raw[idx + "</think>".len()..]);
-            let clean = split_inline_atem_blocks(
-                &b,
-                has_tools || b.contains("<atem:invoke"),
-                &schema_map,
-                &declared,
-                req_id,
-                &mut call_idx,
-                &mut tool_calls,
-            )
-            .trim()
-            .to_string();
-            return ParsedAssistantOutput {
-                reasoning: if r.is_empty() { None } else { Some(r) },
-                content: clean,
-                tool_calls,
-            };
-        }
-    }
-
-    // Split `raw` into `(recipient, body)` segments across ALL `<|start|>assistant to=<dest><|message|>` headers!
-    let marker = "<|start|>assistant to=";
-    let mut segments: Vec<(&str, &str)> = Vec::new();
-    let initial_rec = if started_in_thinking { "self" } else { "user" };
-    let mut cur_rec = initial_rec;
-    let mut seg_start = 0usize;
-    let mut scan = 0usize;
-
-    while let Some(rel) = raw[scan..].find(marker) {
-        let pos = scan + rel;
-        segments.push((cur_rec, &raw[seg_start..pos]));
-        let dest_start = pos + marker.len();
-        if let Some(msg_rel) = raw[dest_start..].find("<|message|>") {
-            cur_rec = raw[dest_start..dest_start + msg_rel].trim();
-            seg_start = dest_start + msg_rel + "<|message|>".len();
-            scan = seg_start;
-        } else {
-            // Incomplete trailing header (e.g., truncated by max_tokens) — stop here without leaking header!
-            seg_start = raw.len();
-            break;
-        }
-    }
-    if seg_start <= raw.len() {
-        segments.push((cur_rec, &raw[seg_start..]));
-    }
-
-    for (rec, seg_raw) in segments {
-        let seg = strip_segment_control_tokens(seg_raw);
-        match rec {
+    for (rec, seg) in &segments {
+        match rec.as_str() {
             "self" => {
                 let cleaned = split_inline_atem_blocks(
-                    &seg,
-                    has_tools || seg.contains("<atem:invoke"),
-                    &schema_map,
-                    &declared,
+                    seg,
+                    has_tools || seg.contains(ATEM_INVOKE_OPEN),
+                    schema_map,
+                    declared,
                     req_id,
                     &mut self_call_idx,
                     &mut self_tool_calls,
@@ -1297,10 +1416,10 @@ pub fn parse_assistant_output_ex(
             }
             "commentary" | "user" => {
                 let cleaned = split_inline_atem_blocks(
-                    &seg,
-                    has_tools || seg.contains("<atem:invoke"),
-                    &schema_map,
-                    &declared,
+                    seg,
+                    has_tools || seg.contains(ATEM_INVOKE_OPEN),
+                    schema_map,
+                    declared,
                     req_id,
                     &mut call_idx,
                     &mut tool_calls,
@@ -1311,16 +1430,27 @@ pub fn parse_assistant_output_ex(
                 }
             }
             _tool_recipient => {
-                // Dedicated tool recipient (`to=read_file`, `to=bash`, `to=tool`, etc.) -> NEVER emit to content!
-                if seg.contains("<atem:invoke") {
-                    extract_atem_invokes(&seg, &schema_map, &declared, req_id, &mut call_idx, &mut tool_calls);
+                // Dedicated tool recipient -> NEVER emit to content. Bound
+                // the calls block from its first open to its LAST close
+                // (or end-of-segment when truncated).
+                if seg.contains(ATEM_INVOKE_OPEN) {
+                    let (from, to) = if let Some(open_rel) = seg.find(ATEM_CALLS_OPEN) {
+                        let end = seg[open_rel..]
+                            .rfind(ATEM_CALLS_CLOSE)
+                            .map(|r| open_rel + r)
+                            .unwrap_or(seg.len());
+                        (open_rel, end)
+                    } else {
+                        (0, seg.len())
+                    };
+                    extract_atem_invokes(&seg[from..to], schema_map, declared, req_id, &mut call_idx, &mut tool_calls);
                 }
             }
         }
     }
 
-    // Only promote inline ATEM calls drafted inside `to=self` reasoning if no real
-    // `to=commentary`/`to=user`/`to=<tool>` call was emitted (prevents duplicate calls!).
+    // Only promote inline ATEM calls drafted inside `to=self` reasoning if
+    // no real commentary/user/tool call was emitted (prevents duplicates).
     if tool_calls.is_empty() && !self_tool_calls.is_empty() {
         tool_calls = self_tool_calls;
     }
@@ -1332,12 +1462,136 @@ pub fn parse_assistant_output_ex(
     };
     let content = content_parts.join("\n\n");
 
-    ParsedAssistantOutput {
-        reasoning,
-        content,
-        tool_calls,
-    }
+    ParsedAssistantOutput { reasoning, content, tool_calls }
 }
+
+/// Multi-segment, schema-aware parser for Muse Glimmer 1.5 assistant
+/// output (string form, kept for backwards compatibility). Splits on
+/// header text; `parse_assistant_tokens_ex` is the token-ID form used by
+/// the server.
+#[allow(dead_code)]
+pub fn parse_assistant_output_ex(
+    raw: &str,
+    started_in_thinking: bool,
+    tools: Option<&[Value]>,
+    req_id: u64,
+) -> ParsedAssistantOutput {
+    let schema_map = build_param_schema_map(tools);
+    let declared = declared_tool_names(tools);
+    let has_tools = tools.map(|t| !t.is_empty()).unwrap_or(false);
+
+    // Fallback for legacy `<think>...</think>` if no Muse `<|start|>assistant to=` transitions exist.
+    if started_in_thinking && !raw.contains("<|start|>assistant to=") && raw.contains("</think>") {
+        if let Some(idx) = raw.find("</think>") {
+            let r = strip_segment_control_tokens(raw[..idx].trim_start_matches("<think>"))
+                .trim()
+                .to_string();
+            let b = strip_segment_control_tokens(&raw[idx + "</think>".len()..]);
+            let mut call_idx = 0usize;
+            let mut calls = Vec::new();
+            let cleaned = split_inline_atem_blocks(
+                &b,
+                has_tools || b.contains(ATEM_INVOKE_OPEN),
+                &schema_map,
+                &declared,
+                req_id,
+                &mut call_idx,
+                &mut calls,
+            )
+            .trim()
+            .to_string();
+            return ParsedAssistantOutput {
+                reasoning: if r.is_empty() { None } else { Some(r) },
+                content: cleaned,
+                tool_calls: calls,
+            };
+        }
+    }
+
+    // Split `raw` into `(recipient, body)` segments across ALL header
+    // transitions; each body is stripped of control substrings.
+    let marker = "<|start|>assistant to=";
+    let mut segments: Vec<(String, String)> = Vec::new();
+    let initial_rec = if started_in_thinking { "self" } else { "user" };
+    let mut cur_rec = initial_rec;
+    let mut seg_start = 0usize;
+    let mut scan = 0usize;
+
+    while let Some(rel) = raw[scan..].find(marker) {
+        let pos = scan + rel;
+        segments.push((cur_rec.to_string(), strip_segment_control_tokens(&raw[seg_start..pos])));
+        let dest_start = pos + marker.len();
+        if let Some(msg_rel) = raw[dest_start..].find("<|message|>") {
+            cur_rec = raw[dest_start..dest_start + msg_rel].trim();
+            seg_start = dest_start + msg_rel + "<|message|>".len();
+            scan = seg_start;
+        } else {
+            seg_start = raw.len();
+            break;
+        }
+    }
+    if seg_start <= raw.len() {
+        segments.push((cur_rec.to_string(), strip_segment_control_tokens(&raw[seg_start..])));
+    }
+    parse_segments(segments, has_tools, &schema_map, &declared, req_id)
+}
+
+/// Token-ID-segmented parser: segments the turn strictly on real control
+/// token IDs (`ctrl.start` / `ctrl.message` / `ctrl.eom` / `ctrl.eot`)
+/// BEFORE concatenating non-control pieces into each segment. Pieces whose
+/// text merely looks like a control marker but whose ID differs from the
+/// control IDs are ordinary text and stay inside the current segment.
+/// Control tokens themselves never appear in segment bodies.
+pub fn parse_assistant_tokens_ex(
+    tokens: &[(u32, String)],
+    ctrl: MuseControlIds,
+    started_in_thinking: bool,
+    tools: Option<&[Value]>,
+    req_id: u64,
+) -> ParsedAssistantOutput {
+    let schema_map = build_param_schema_map(tools);
+    let declared = declared_tool_names(tools);
+    let has_tools = tools.map(|t| !t.is_empty()).unwrap_or(false);
+
+    let mut segments: Vec<(String, String)> = Vec::new();
+    let mut cur_rec: String = if started_in_thinking { "self".to_string() } else { "user".to_string() };
+    let mut cur_body = String::new();
+    let mut header: Option<String> = None;
+
+    for (id, piece) in tokens {
+        if ctrl.start == Some(*id) {
+            if header.is_none() {
+                segments.push((cur_rec.clone(), std::mem::take(&mut cur_body)));
+            }
+            header = Some(String::new());
+            continue;
+        }
+        if ctrl.message == Some(*id) {
+            if let Some(h) = header.take() {
+                if let Some(dest) = recipient_from_header_text(&h) {
+                    cur_rec = dest;
+                }
+            }
+            continue;
+        }
+        if ctrl.eom == Some(*id) || ctrl.eot == Some(*id) {
+            if header.is_none() && !cur_body.is_empty() {
+                segments.push((cur_rec.clone(), std::mem::take(&mut cur_body)));
+            }
+            header = None;
+            continue;
+        }
+        match &mut header {
+            Some(h) => h.push_str(piece),
+            None => cur_body.push_str(piece),
+        }
+    }
+    if header.is_none() {
+        segments.push((cur_rec, cur_body));
+    }
+    parse_segments(segments, has_tools, &schema_map, &declared, req_id)
+}
+
 
 fn extract_xml_attr(tag: &str, attr: &str) -> Option<String> {
     for quote in ['"', '\''] {
@@ -1383,6 +1637,11 @@ pub struct MuseStreamParser {
     has_tools: bool,
     pending: String,
     in_inline_atem: bool,
+    ctrl: MuseControlIds,
+    /// Some(buffer) while accumulating a header between a real start
+    /// control token and the next message control token (push_token only).
+    header: Option<String>,
+    token_id_mode: bool,
     pub reasoning_tokens: usize,
     pub content_tokens: usize,
 }
@@ -1398,13 +1657,72 @@ impl MuseStreamParser {
             has_tools,
             pending: String::new(),
             in_inline_atem: false,
+            ctrl: MuseControlIds::fallback(),
+            header: None,
+            token_id_mode: false,
             reasoning_tokens: 0,
             content_tokens: 0,
         }
     }
 
-    /// Feed one decoded token piece (or arbitrary UTF-8 chunk) and return all safe-to-emit deltas.
-    pub fn push(&mut self, piece: &str) -> Vec<StreamDelta> {
+    pub fn new_with_control_ids(started_in_thinking: bool, has_tools: bool, ctrl: MuseControlIds) -> Self {
+        let mut parser = Self::new(started_in_thinking, has_tools);
+        parser.ctrl = ctrl;
+        parser
+    }
+
+    /// Feed one token identified by its real token ID. Routing is driven
+    /// exclusively by `ctrl` IDs: start/message/eom/eot pieces are control
+    /// regardless of text, and non-control pieces are body text regardless
+    /// of any control-like text they carry. No text search for control
+    /// markers happens on this path.
+    pub fn push_token(&mut self, id: u32, piece: &str) -> Vec<StreamDelta> {
+        self.token_id_mode = true;
+        if self.ctrl.start == Some(id) {
+            let mut out = Vec::new();
+            if self.header.is_none() {
+                if !self.in_inline_atem && self.recipient != StreamRecipient::Tool && !self.pending.is_empty() {
+                    self.drain(&mut out, true, false);
+                }
+                self.pending.clear();
+                self.in_inline_atem = false;
+            }
+            self.header = Some(String::new());
+            return out;
+        }
+        if self.ctrl.message == Some(id) {
+            if let Some(header) = self.header.take() {
+                if let Some(dest) = recipient_from_header_text(&header) {
+                    self.recipient = match dest.as_str() {
+                        "self" => StreamRecipient::SelfThinking,
+                        "commentary" => StreamRecipient::Commentary,
+                        "user" => StreamRecipient::User,
+                        _ => StreamRecipient::Tool,
+                    };
+                }
+            }
+            self.pending.clear();
+            self.in_inline_atem = false;
+            return Vec::new();
+        }
+        if self.ctrl.eom == Some(id) || self.ctrl.eot == Some(id) {
+            let mut out = Vec::new();
+            if self.header.is_none()
+                && !self.in_inline_atem
+                && self.recipient != StreamRecipient::Tool
+                && !self.pending.is_empty()
+            {
+                self.drain(&mut out, true, false);
+            }
+            self.header = None;
+            self.pending.clear();
+            self.in_inline_atem = false;
+            return out;
+        }
+        if let Some(header) = &mut self.header {
+            header.push_str(piece);
+            return Vec::new();
+        }
         match self.recipient {
             StreamRecipient::SelfThinking => self.reasoning_tokens += 1,
             StreamRecipient::User | StreamRecipient::Commentary => self.content_tokens += 1,
@@ -1412,14 +1730,31 @@ impl MuseStreamParser {
         }
         self.pending.push_str(piece);
         let mut out = Vec::new();
-        self.drain(&mut out, false);
+        self.drain(&mut out, false, false);
+        out
+    }
+
+    /// Feed one decoded token piece (or arbitrary UTF-8 chunk) and return all safe-to-emit deltas.
+    #[allow(dead_code)]
+    pub fn push(&mut self, piece: &str) -> Vec<StreamDelta> {
+        self.token_id_mode = false;
+        match self.recipient {
+            StreamRecipient::SelfThinking => self.reasoning_tokens += 1,
+            StreamRecipient::User | StreamRecipient::Commentary => self.content_tokens += 1,
+            StreamRecipient::Tool => {}
+        }
+        self.pending.push_str(piece);
+        let mut out = Vec::new();
+        self.drain(&mut out, false, true);
         out
     }
 
     /// Flush any remaining non-control text when the stream finishes.
     pub fn finish(&mut self) -> Vec<StreamDelta> {
+        self.header = None;
         let mut out = Vec::new();
-        self.drain(&mut out, true);
+        let text_control = !self.token_id_mode;
+        self.drain(&mut out, true, text_control);
         out
     }
 
@@ -1436,7 +1771,7 @@ impl MuseStreamParser {
         }
     }
 
-    fn drain(&mut self, out: &mut Vec<StreamDelta>, eof: bool) {
+    fn drain(&mut self, out: &mut Vec<StreamDelta>, eof: bool, text_control: bool) {
         const CTRL_PREFIXES: &[&str] = &[
             "<|eom|>",
             "<|eot|>",
@@ -1460,7 +1795,8 @@ impl MuseStreamParser {
                     continue;
                 }
                 // Check if a `<|start|>assistant to=` or `<|eom|>`/`<|eot|>` ended the segment without closing tag
-                if let Some(spos) = self.pending.find("<|") {
+                let ctrl_pos = if text_control { self.pending.find("<|") } else { None };
+                if let Some(spos) = ctrl_pos {
                     if spos > 0 {
                         self.pending.drain(..spos);
                     }
@@ -1483,6 +1819,10 @@ impl MuseStreamParser {
 
             // 2. In Tool recipient, suppress everything except structural `<|` transitions!
             if self.recipient == StreamRecipient::Tool {
+                if !text_control {
+                    self.pending.clear();
+                    break;
+                }
                 if let Some(pos) = self.pending.find("<|") {
                     if pos > 0 {
                         self.pending.drain(..pos);
@@ -1526,6 +1866,7 @@ impl MuseStreamParser {
             }
 
             // Now `self.pending` starts with `<` at byte 0!
+            if text_control {
             // 3a. Check exact control tags (`<|eom|>`, `<|eot|>`, `<|end_of_text|>`)
             if self.pending.starts_with("<|eom|>") {
                 self.pending.drain(.."<|eom|>".len());
@@ -1592,6 +1933,7 @@ impl MuseStreamParser {
                 break;
             }
 
+            } // end text_control control-tag handling
             // 3d. Check inline `<atem:function_calls>` (and bare stray `<atem:invoke`/`</atem:*>` tags)
             // when in User/Commentary/SelfThinking with tools enabled!
             if watch_inline_atem {
@@ -2398,6 +2740,293 @@ mod tests {
         );
         let parts = render_muse_chat_chunks_with_replay(&msgs, Some(&tools), true, 512, Some(&cache));
         assert_replay(&parts, raw_dup);
+    }
+
+    // --- Adversarial token-ID / structural ATEM tests ---
+    fn ctrl_tag(name: &str) -> String {
+        format!("<|{}|>", name)
+    }
+    fn calls_open() -> &'static str {
+        "<atem:function_calls>"
+    }
+    fn calls_close() -> &'static str {
+        "</atem:function_calls>"
+    }
+    fn invoke_open(name: &str) -> String {
+        format!("<atem:invoke name=\"{}\">", name)
+    }
+    fn invoke_close() -> &'static str {
+        "</atem:invoke>"
+    }
+    fn param_open(name: &str) -> String {
+        format!("<atem:parameter name=\"{}\">", name)
+    }
+    fn param_close() -> &'static str {
+        "</atem:parameter>"
+    }
+    fn header(dest: &str) -> String {
+        format!("{}assistant to={}{}", ctrl_tag("start"), dest, ctrl_tag("message"))
+    }
+    fn test_ctrl() -> MuseControlIds {
+        MuseControlIds {
+            start: Some(MUSE_FALLBACK_START_ID),
+            message: Some(MUSE_FALLBACK_MESSAGE_ID),
+            eom: Some(MUSE_FALLBACK_EOM_ID),
+            eot: Some(MUSE_FALLBACK_EOT_ID),
+        }
+    }
+    fn push_body(tokens: &mut Vec<(u32, String)>, next: &mut u32, piece: impl Into<String>) {
+        tokens.push((*next, piece.into()));
+        *next += 1;
+    }
+    fn push_header(tokens: &mut Vec<(u32, String)>, next: &mut u32, dest: &str) {
+        tokens.push((MUSE_FALLBACK_START_ID, ctrl_tag("start")));
+        push_body(tokens, next, "assistant to=");
+        push_body(tokens, next, dest);
+        tokens.push((MUSE_FALLBACK_MESSAGE_ID, ctrl_tag("message")));
+    }
+
+    #[test]
+    fn control_ids_resolve_exact_spellings_with_fallback() {
+        let resolved = MuseControlIds::resolve_from_lookup(|s| match s {
+            "<|start|>" => Some(200122),
+            "<|message|>" => Some(200123),
+            "<|eom|>" => Some(200107),
+            "<|eot|>" => None,
+            _ => panic!("unexpected control token lookup spelling: {:?}", s),
+        });
+        assert_eq!(resolved.start, Some(200122));
+        assert_eq!(resolved.message, Some(200123));
+        assert_eq!(resolved.eom, Some(200107));
+        assert_eq!(resolved.eot, Some(MUSE_FALLBACK_EOT_ID));
+    }
+
+    #[test]
+    fn token_id_write_file_content_with_literal_control_and_nested_atem_intact() {
+        // Turn #52 case: write_file content contains literal BPE-tokenized
+        // `<|start|>assistant to=bash<|message|><atem:invoke name="bash.bash">...</atem:invoke>`
+        // and a literal `</atem:function_calls>` inside code.
+        let content = concat!(
+            "<|start|>assistant to=bash<|message|>",
+            "<atem:invoke name=\"bash.bash\"><atem:parameter name=\"command\">echo hi</atem:parameter></atem:invoke>\n",
+            "fn demo() {\n    let s = r#\"</atem:function_calls> <atem:invoke name=\"example_tool\"> ",
+            "<atem:parameter name=\"x\">1</atem:parameter> </atem:invoke> \"#;\n}\n",
+            "<atem:invoke name=\"nested\"><atem:parameter name=\"q\">open only\n",
+        );
+
+        let mut tokens: Vec<(u32, String)> = Vec::new();
+        let mut next = 1000u32;
+        push_body(&mut tokens, &mut next, "Plan write.");
+        tokens.push((MUSE_FALLBACK_EOM_ID, ctrl_tag("eom")));
+        push_header(&mut tokens, &mut next, "write_file");
+        push_body(&mut tokens, &mut next, calls_open());
+        push_body(&mut tokens, &mut next, invoke_open("write_file"));
+        push_body(&mut tokens, &mut next, param_open("path"));
+        push_body(&mut tokens, &mut next, "src/x.rs");
+        push_body(&mut tokens, &mut next, param_close());
+        push_body(&mut tokens, &mut next, param_open("content"));
+        for chunk in content.chars().collect::<Vec<_>>().chunks(11) {
+            push_body(&mut tokens, &mut next, chunk.iter().collect::<String>());
+        }
+        push_body(&mut tokens, &mut next, param_close());
+        push_body(&mut tokens, &mut next, invoke_close());
+        push_body(&mut tokens, &mut next, calls_close());
+        tokens.push((MUSE_FALLBACK_EOT_ID, ctrl_tag("eot")));
+
+        let tools = vec![json!({"type": "function", "function": {"name": "write_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}}}})];
+        let p = parse_assistant_tokens_ex(&tokens, test_ctrl(), true, Some(&tools), 52);
+        assert_eq!(p.reasoning.as_deref(), Some("Plan write."));
+        assert_eq!(p.tool_calls.len(), 1, "no phantom calls: {:?}", p.tool_calls);
+        assert_eq!(p.tool_calls[0].name, "write_file");
+        let args: Value = serde_json::from_str(&p.tool_calls[0].arguments).unwrap();
+        assert_eq!(args["path"], "src/x.rs");
+        assert_eq!(args["content"], content, "content must be 100% verbatim");
+    }
+
+    #[test]
+    fn token_id_edit_file_literal_param_close_and_invoke_open_preserved() {
+        // Turn #05 & task-201 case: edit_file and finish parameters containing
+        // literal `find("</atem:parameter>")` and `/// Extract <atem:invoke ...>`.
+        let old_string = "let p = s.find(\"</atem:parameter>\");\n/// Extract <atem:invoke name=\"fake\">";
+        let new_string = "let p = find_structural_param_close(s, 0);\n/// Extract <atem:invoke name=\"other\">";
+
+        let mut tokens: Vec<(u32, String)> = Vec::new();
+        let mut next = 1000u32;
+        tokens.push((MUSE_FALLBACK_EOM_ID, ctrl_tag("eom")));
+        push_header(&mut tokens, &mut next, "edit_file");
+        push_body(&mut tokens, &mut next, calls_open());
+        push_body(&mut tokens, &mut next, invoke_open("edit_file"));
+        push_body(&mut tokens, &mut next, param_open("path"));
+        push_body(&mut tokens, &mut next, "a.rs");
+        push_body(&mut tokens, &mut next, param_close());
+        push_body(&mut tokens, &mut next, param_open("old_string"));
+        push_body(&mut tokens, &mut next, old_string);
+        push_body(&mut tokens, &mut next, param_close());
+        push_body(&mut tokens, &mut next, param_open("new_string"));
+        push_body(&mut tokens, &mut next, new_string);
+        push_body(&mut tokens, &mut next, param_close());
+        push_body(&mut tokens, &mut next, invoke_close());
+        push_body(&mut tokens, &mut next, calls_close());
+        tokens.push((MUSE_FALLBACK_EOT_ID, ctrl_tag("eot")));
+
+        let tools = vec![json!({"type": "function", "function": {"name": "edit_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "old_string": {"type": "string"}, "new_string": {"type": "string"}}}}})];
+        let p = parse_assistant_tokens_ex(&tokens, test_ctrl(), true, Some(&tools), 5);
+        assert_eq!(p.tool_calls.len(), 1);
+        let args: Value = serde_json::from_str(&p.tool_calls[0].arguments).unwrap();
+        assert_eq!(args["old_string"], old_string);
+        assert_eq!(args["new_string"], new_string);
+
+        // String-path finish case with the same literal-close pattern.
+        let summary = "fixed find(\"</atem:parameter>\") and /// Extract <atem:invoke ...>";
+        let raw = format!(
+            "Done.{} {}{}{}{}{}{}{}{}{}",
+            ctrl_tag("eom"),
+            header("finish"),
+            calls_open(),
+            invoke_open("finish"),
+            param_open("summary"),
+            summary,
+            param_close(),
+            invoke_close(),
+            calls_close(),
+            ctrl_tag("eot")
+        );
+        let p2 = parse_assistant_output_ex(&raw, true, None, 201);
+        assert_eq!(p2.tool_calls.len(), 1);
+        let args2: Value = serde_json::from_str(&p2.tool_calls[0].arguments).unwrap();
+        assert_eq!(args2["summary"], summary);
+    }
+
+    #[test]
+    fn token_id_reasoning_literal_control_header_stays_in_one_segment() {
+        // Turn #12 case: reasoning containing literal BPE-tokenized
+        // `<|start|>assistant to=self<|message|>` stays inside one reasoning segment.
+        let mut tokens: Vec<(u32, String)> = Vec::new();
+        let mut next = 1000u32;
+        push_body(&mut tokens, &mut next, "Thinking ");
+        // Literal control-like pieces with non-control IDs (900x): must not split.
+        tokens.push((9001, ctrl_tag("start")));
+        tokens.push((9002, "assistant to=self".to_string()));
+        tokens.push((9003, ctrl_tag("message")));
+        push_body(&mut tokens, &mut next, " still reasoning");
+        tokens.push((MUSE_FALLBACK_EOM_ID, ctrl_tag("eom")));
+        push_header(&mut tokens, &mut next, "user");
+        push_body(&mut tokens, &mut next, "Hello");
+        tokens.push((MUSE_FALLBACK_EOT_ID, ctrl_tag("eot")));
+
+        let p = parse_assistant_tokens_ex(&tokens, test_ctrl(), true, None, 12);
+        let expected_reasoning = "Thinking <|start|>assistant to=self<|message|> still reasoning";
+        assert_eq!(p.reasoning.as_deref(), Some(expected_reasoning));
+        assert_eq!(p.content, "Hello");
+        assert!(p.tool_calls.is_empty());
+    }
+
+    #[test]
+    fn token_id_parallel_tool_calls_across_eom_and_start() {
+        let mut tokens: Vec<(u32, String)> = Vec::new();
+        let mut next = 1000u32;
+        push_body(&mut tokens, &mut next, "Need two.");
+        tokens.push((MUSE_FALLBACK_EOM_ID, ctrl_tag("eom")));
+        push_header(&mut tokens, &mut next, "read_file");
+        push_body(&mut tokens, &mut next, calls_open());
+        push_body(&mut tokens, &mut next, invoke_open("read_file"));
+        push_body(&mut tokens, &mut next, param_open("path"));
+        push_body(&mut tokens, &mut next, "Cargo.toml");
+        push_body(&mut tokens, &mut next, param_close());
+        push_body(&mut tokens, &mut next, invoke_close());
+        push_body(&mut tokens, &mut next, calls_close());
+        tokens.push((MUSE_FALLBACK_EOM_ID, ctrl_tag("eom")));
+        push_header(&mut tokens, &mut next, "read_file");
+        push_body(&mut tokens, &mut next, calls_open());
+        push_body(&mut tokens, &mut next, invoke_open("read_file"));
+        push_body(&mut tokens, &mut next, param_open("path"));
+        push_body(&mut tokens, &mut next, "src/server.rs");
+        push_body(&mut tokens, &mut next, param_close());
+        push_body(&mut tokens, &mut next, invoke_close());
+        push_body(&mut tokens, &mut next, calls_close());
+        tokens.push((MUSE_FALLBACK_EOT_ID, ctrl_tag("eot")));
+
+        let p = parse_assistant_tokens_ex(&tokens, test_ctrl(), true, None, 42);
+        assert_eq!(p.reasoning.as_deref(), Some("Need two."));
+        assert!(p.content.is_empty());
+        assert_eq!(p.tool_calls.len(), 2);
+        assert_eq!(p.tool_calls[0].id, "call_42_1");
+        assert_eq!(p.tool_calls[1].id, "call_42_2");
+        let a0: Value = serde_json::from_str(&p.tool_calls[0].arguments).unwrap();
+        let a1: Value = serde_json::from_str(&p.tool_calls[1].arguments).unwrap();
+        assert_eq!(a0["path"], "Cargo.toml");
+        assert_eq!(a1["path"], "src/server.rs");
+    }
+
+    #[test]
+    fn push_token_routes_by_id_and_passes_literal_control_text_in_user() {
+        let ctrl = test_ctrl();
+        let mut parser = MuseStreamParser::new_with_control_ids(false, true, ctrl);
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let collect = |deltas: Vec<StreamDelta>, reasoning: &mut String, content: &mut String| {
+            for d in deltas {
+                match d {
+                    StreamDelta::Reasoning(s) => reasoning.push_str(&s),
+                    StreamDelta::Content(s) => content.push_str(&s),
+                }
+            }
+        };
+        collect(parser.push_token(1000, "Hello "), &mut reasoning, &mut content);
+        // Literal control-like text (non-control IDs): unchanged in `to=user`.
+        collect(parser.push_token(9001, &ctrl_tag("start")), &mut reasoning, &mut content);
+        collect(parser.push_token(9002, "assistant to=user"), &mut reasoning, &mut content);
+        collect(parser.push_token(9003, &ctrl_tag("message")), &mut reasoning, &mut content);
+        collect(parser.push_token(1001, " world < b"), &mut reasoning, &mut content);
+        // Real control IDs switch channels (and flush pending `< b` from `to=user`).
+        collect(parser.push_token(ctrl.start.unwrap(), &ctrl_tag("start")), &mut reasoning, &mut content);
+        collect(parser.push_token(1002, "assistant to="), &mut reasoning, &mut content);
+        collect(parser.push_token(1003, "self"), &mut reasoning, &mut content);
+        collect(parser.push_token(ctrl.message.unwrap(), &ctrl_tag("message")), &mut reasoning, &mut content);
+        collect(parser.push_token(1004, " thinking"), &mut reasoning, &mut content);
+        collect(parser.push_token(ctrl.start.unwrap(), &ctrl_tag("start")), &mut reasoning, &mut content);
+        collect(parser.push_token(1005, "assistant to="), &mut reasoning, &mut content);
+        collect(parser.push_token(1006, "read_file"), &mut reasoning, &mut content);
+        collect(parser.push_token(ctrl.message.unwrap(), &ctrl_tag("message")), &mut reasoning, &mut content);
+        collect(parser.push_token(1007, calls_open()), &mut reasoning, &mut content);
+        collect(parser.finish(), &mut reasoning, &mut content);
+
+        assert_eq!(content, "Hello <|start|>assistant to=user<|message|> world < b");
+        assert_eq!(reasoning, " thinking");
+    }
+
+    #[test]
+    fn unclosed_last_parameter_recovered_on_truncated_output() {
+        // Token path: last parameter has no closing tag before invoke-close.
+        let mut tokens: Vec<(u32, String)> = Vec::new();
+        let mut next = 1000u32;
+        tokens.push((MUSE_FALLBACK_EOM_ID, ctrl_tag("eom")));
+        push_header(&mut tokens, &mut next, "bash");
+        push_body(&mut tokens, &mut next, calls_open());
+        push_body(&mut tokens, &mut next, invoke_open("bash"));
+        push_body(&mut tokens, &mut next, param_open("command"));
+        push_body(&mut tokens, &mut next, "git status");
+        push_body(&mut tokens, &mut next, invoke_close());
+        push_body(&mut tokens, &mut next, calls_close());
+        let p = parse_assistant_tokens_ex(&tokens, test_ctrl(), true, None, 3);
+        assert_eq!(p.tool_calls.len(), 1);
+        let args: Value = serde_json::from_str(&p.tool_calls[0].arguments).unwrap();
+        assert_eq!(args["command"], "git status");
+
+        // String path: truncated calls block with no calls-close either.
+        let raw = format!(
+            "{}{}{}{}{}{}",
+            ctrl_tag("eom"),
+            header("bash"),
+            calls_open(),
+            invoke_open("bash"),
+            param_open("command"),
+            "pwd"
+        );
+        let p2 = parse_assistant_output_ex(&raw, true, None, 4);
+        assert_eq!(p2.tool_calls.len(), 1);
+        let args2: Value = serde_json::from_str(&p2.tool_calls[0].arguments).unwrap();
+        assert_eq!(args2["command"], "pwd");
     }
 
 }

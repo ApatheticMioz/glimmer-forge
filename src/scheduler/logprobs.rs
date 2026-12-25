@@ -114,6 +114,7 @@ impl ActiveSeq {
             let piece = tok.decode_one(id);
             self.gen_text.push_str(piece);
             let _ = self.tx.send(StreamEvent::Token {
+                id,
                 text: piece.to_string(),
                 logprob: None,
             });
@@ -126,6 +127,7 @@ impl ActiveSeq {
                 let piece = tok.decode_one(id);
                 self.gen_text.push_str(piece);
                 let _ = self.tx.send(StreamEvent::Token {
+                    id,
                     text: piece.to_string(),
                     logprob: None,
                 });
@@ -155,6 +157,7 @@ impl ActiveSeq {
             self.seen_thinking_switch = true;
         }
         let _ = self.tx.send(StreamEvent::Token {
+            id,
             text: piece.to_string(),
             logprob: lp_opt,
         });
