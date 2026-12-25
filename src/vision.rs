@@ -101,6 +101,17 @@ pub struct VisionEncoder {
 impl VisionEncoder {
     pub fn load(path: &Path) -> Result<Self> {
         let t0 = std::time::Instant::now();
+        // Fail fast BEFORE allocating the ~350 CUDA buffers (~1.87 GiB) if headroom is already
+        // too tight, so a rejected swap never leaves WDDM driver tracking leaks behind!
+        let (free_pre, total_pre) = vram_info()?;
+        const MIN_FREE_BEFORE_VIT: usize = 2_250 * 1024 * 1024;
+        if free_pre < MIN_FREE_BEFORE_VIT {
+            bail!(
+                "insufficient VRAM headroom before VisionEncoder load: only {:.2}/{:.2} GiB free (< 2.20 GiB required before allocating vision encoder weights; free VRAM or swap the DFlash drafter out first)",
+                free_pre as f64 / (1024.0 * 1024.0 * 1024.0),
+                total_pre as f64 / (1024.0 * 1024.0 * 1024.0),
+            );
+        }
         let g = GgufFile::open(path, false)?;
         crate::iq::validate_mmproj_compat(&g)?;
 

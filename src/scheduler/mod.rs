@@ -149,9 +149,10 @@ impl EngineSchedulerHandle {
 
 pub fn spawn_scheduler(
     mut eng: GlimmerEngine,
-    drafter: Option<DFlash2Drafter>,
+    mut drafter: Option<DFlash2Drafter>,
     vision: Option<VisionEncoder>,
     mmproj_swap_path: Option<std::path::PathBuf>,
+    draft_swap_cfg: Option<(std::path::PathBuf, usize)>,
     tok: Arc<Tokenizer>,
     model_name: String,
     mixed_batch_budget: usize,
@@ -227,13 +228,14 @@ pub fn spawn_scheduler(
                 }
             }
 
+            let draft_swap_ref = draft_swap_cfg.as_ref().map(|(p, n)| (p.as_path(), *n));
             loop {
                 // 1. Drain newly arrived requests (block when completely idle -> 0.000 CPU cores!)
                 if active.is_empty() && waiting.is_empty() {
                     match req_rx.blocking_recv() {
                         Some(req) => {
                             let t_sub = Instant::now();
-                            match prepare_request(&req, &tok, vision.as_ref(), mmproj_swap_path.as_deref(), &mut vis_cache, img_start_id, img_end_id) {
+                            match prepare_request(&req, &tok, vision.as_ref(), mmproj_swap_path.as_deref(), draft_swap_ref, &mut drafter, &mut active, &mut free_df, &mut rkv, &mut vis_cache, img_start_id, img_end_id) {
                                 Ok((ptoks, vimgs)) => waiting.push_back((req, ptoks, vimgs, t_sub)),
                                 Err(e) => { let _ = req.tx.send(StreamEvent::Error(format!("{}", e))); }
                             }
@@ -243,7 +245,7 @@ pub fn spawn_scheduler(
                 }
                 while let Ok(req) = req_rx.try_recv() {
                     let t_sub = Instant::now();
-                    match prepare_request(&req, &tok, vision.as_ref(), mmproj_swap_path.as_deref(), &mut vis_cache, img_start_id, img_end_id) {
+                    match prepare_request(&req, &tok, vision.as_ref(), mmproj_swap_path.as_deref(), draft_swap_ref, &mut drafter, &mut active, &mut free_df, &mut rkv, &mut vis_cache, img_start_id, img_end_id) {
                         Ok((ptoks, vimgs)) => waiting.push_back((req, ptoks, vimgs, t_sub)),
                         Err(e) => { let _ = req.tx.send(StreamEvent::Error(format!("{}", e))); }
                     }

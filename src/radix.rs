@@ -154,6 +154,16 @@ impl RadixKvManager {
         }
     }
 
+    /// Clear any cached DFlash-2 ring tap slot bindings on radix snapshots while leaving
+    /// all LLM KV pages and SWA snapshot bytes 100% intact (used around DFlash VRAM swap).
+    pub fn clear_dflash_bindings(&mut self) {
+        for snap in self.swa_snaps.values_mut() {
+            snap.dflash_k = None;
+            snap.dflash_v = None;
+            snap.hidraft_q8 = None;
+        }
+    }
+
     /// Check if an in-flight request is already computing a longer shared prefix (> have + 64).
     pub fn should_defer_for_inflight(&self, tokens: &[u32], have_matched: usize) -> bool {
         if tokens.len() <= have_matched + 64 {
@@ -418,7 +428,10 @@ impl RadixKvManager {
         }
 
         // Snapshot SWA-2048 & DFlash-2 ring tail at `cur_hash` into pageable host RAM (0 WDDM Shared GPU!)
-        if !self.swa_snaps.contains_key(&cur_hash) {
+        // Skip sub-1K-token prefixes: a 33-tok SWA + DFlash ring snapshot is ~94 MiB host RAM, and short
+        // one-shot prompts (e.g. image-boundary + finish checkpoints of 150-600 tok requests) would otherwise
+        // pin up to 24x94 MiB in RSS. Long-context / multi-turn prefixes (>= 1024 tok) keep full caching.
+        if aligned_len >= 1024 && !self.swa_snaps.contains_key(&cur_hash) {
             self.evict_swa_snap_if_full();
             let swa_slot_bytes = 33 * kv.n_swa_layers * KV_SWA_LAYER_BYTES;
             let mut swa_bytes = vec![0u8; swa_slot_bytes];

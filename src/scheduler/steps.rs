@@ -28,6 +28,11 @@ pub(super) fn prepare_request(
     tok: &Tokenizer,
     vision: Option<&VisionEncoder>,
     mmproj_swap_path: Option<&std::path::Path>,
+    draft_swap_cfg: Option<(&std::path::Path, usize)>,
+    drafter: &mut Option<DFlash2Drafter>,
+    active: &mut [ActiveSeq],
+    free_df: &mut Vec<usize>,
+    rkv: &mut RadixKvManager,
     vis_cache: &mut FxHashMap<u64, Arc<EncodedImage>>,
     img_start_id: u32,
     img_end_id: u32,
@@ -62,9 +67,41 @@ pub(super) fn prepare_request(
                     vis_cache.insert(h, e.clone());
                     e
                 } else if let Some(mp) = mmproj_swap_path {
-                    let vis_tmp = VisionEncoder::load(mp)?;
-                    let e = Arc::new(vis_tmp.encode_image_bytes(bytes, 896 * 896)?);
-                    drop(vis_tmp);
+                    // When free VRAM is tight (< 2.45 GiB) and DFlash is resident, temporarily
+                    // drop the drafter (~2.34 GiB) so the vision encoder loads with ample WDDM
+                    // headroom, then reload DFlash after the image is encoded & cached!
+                    let dflash_swap = draft_swap_cfg
+                        .filter(|_| drafter.is_some() && crate::cuda::vram_info().map(|(f, _)| f).unwrap_or(0) < 2_450 * 1024 * 1024);
+                    if let Some((_, dslots)) = dflash_swap {
+                        drop(drafter.take());
+                        for s in active.iter_mut() {
+                            if s.dflash_slot.is_some() {
+                                s.dflash_slot = None;
+                                s.df_ring_start = s.pos;
+                                s.df_taps_seeded = 0;
+                            }
+                            s.hidraft_staged_len = 0;
+                            s.hidraft_pending_bytes = 0;
+                        }
+                        free_df.clear();
+                        free_df.extend((0..dslots).rev());
+                        rkv.clear_dflash_bindings();
+                        tracing::info!(
+                            "VisionSwap: temporarily dropped DFlash drafter ({} slots) to load mmproj with headroom",
+                            dslots
+                        );
+                    }
+                    let encoded = (|| -> Result<Arc<EncodedImage>> {
+                        let vis_tmp = VisionEncoder::load(mp)?;
+                        let e = Arc::new(vis_tmp.encode_image_bytes(bytes, 896 * 896)?);
+                        drop(vis_tmp);
+                        Ok(e)
+                    })();
+                    if let Some((dpath, dslots)) = dflash_swap {
+                        *drafter = Some(DFlash2Drafter::load(dpath, dslots)?);
+                        tracing::info!("VisionSwap: reloaded DFlash drafter ({} slots) after vision encode", dslots);
+                    }
+                    let e = encoded?;
                     if vis_cache.len() >= 16 { vis_cache.clear(); }
                     vis_cache.insert(h, e.clone());
                     e

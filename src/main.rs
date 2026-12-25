@@ -794,11 +794,15 @@ impl<T> RingBuffer<T> {
                     cli.mmproj.display()
                 );
             }
-            let drafter = if !no_draft {
+            let draft_swap_cfg = if !no_draft {
                 let ds = draft_slots.min(cli.max_slots).max(1);
-                Some(DFlash2Drafter::load(&cli.draft, ds)?)
+                Some((cli.draft.clone(), ds))
             } else {
                 None
+            };
+            let drafter = match draft_swap_cfg.as_ref() {
+                Some((path, ds)) => Some(DFlash2Drafter::load(path, *ds)?),
+                None => None,
             };
 
             let vision = if !no_vision && !mmproj_vram_swap {
@@ -832,6 +836,7 @@ impl<T> RingBuffer<T> {
                 drafter,
                 vision,
                 mmproj_swap_path,
+                draft_swap_cfg,
                 std::sync::Arc::new(tok),
                 alias,
                 mixed_batch,
