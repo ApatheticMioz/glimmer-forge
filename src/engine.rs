@@ -932,7 +932,7 @@ impl GlimmerEngine {
                 glimmer_iq_post_norm_add(
                     self.scratch.proj_out.ptr,
                     layer.post_attn_norm.as_ptr(),
-                    layer.ffn_norm.as_ptr(),
+                    if use_iq_w8a8 { std::ptr::null() } else { layer.ffn_norm.as_ptr() },
                     self.scratch.residual.ptr,
                     std::ptr::null_mut(),
                     self.scratch.act_xq.ptr,

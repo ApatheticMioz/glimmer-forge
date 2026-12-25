@@ -300,7 +300,7 @@ __device__ __forceinline__ void zero_tail_token_qe(
     const int warp = tid >> 5, lane = tid & 31;
     const int kc = lane >> 2, c = lane & 3;
     const int mma_lane = (r << 2) | c;
-    for (int g = warp; g < n_groups; g += 8) {
+    for (int g = warp; g < n_groups; g += (blockDim.x >> 5)) {
         if (lane == 0) xs[(size_t)g * m_pad + t] = 0.0f;
         if (M >= 128) {
             if (lane < 16) {

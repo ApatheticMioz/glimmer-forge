@@ -10,6 +10,18 @@
 #include "iq/iq_decode.cuh"
 #include "iq/iq_quant.cuh"
 
+__device__ __forceinline__ int iq_shfl_xor_i32_fast(int v, int lane_mask) {
+    int out;
+    asm("shfl.sync.bfly.b32 %0, %1, %2, 0x1f, 0xffffffff;" : "=r"(out) : "r"(v), "r"(lane_mask));
+    return out;
+}
+
+__device__ __forceinline__ float iq_shfl_xor_f32_fast(float v, int lane_mask) {
+    float out;
+    asm("shfl.sync.bfly.b32 %0, %1, %2, 0x1f, 0xffffffff;" : "=f"(out) : "f"(v), "r"(lane_mask));
+    return out;
+}
+
 // ============================================================================
 // Tier 0: gemv_iq_m1_kernel (M == 1, DP4A, 4-warp split-K, single 16-row tile)
 //   - Replaces the 8-token MMA (7/8 wasted) with per-lane __dp4a partial dots over
@@ -51,8 +63,9 @@ __global__ void gemv_iq_m1_kernel(
         (KIND == IQ_KIND_IQ2_S)   ? 8192 :
         (KIND == IQ_KIND_IQ2_XS)  ? 4096 :
         (KIND == IQ_KIND_IQ2_XXS) ? 2048 : 0;
-    __shared__ uint8_t s_grid[(TBL_BYTES > 0) ? TBL_BYTES : 16];
-    if constexpr (TBL_BYTES > 0) {
+    constexpr bool USE_SMEM_TBL = (TBL_BYTES > 0);
+    __shared__ uint8_t s_grid[USE_SMEM_TBL ? TBL_BYTES : 16];
+    if constexpr (USE_SMEM_TBL) {
         const void* tbl_src = nullptr;
         if constexpr (KIND == IQ_KIND_IQ3_XXS) tbl_src = c_iq3xxs_grid;
         else if constexpr (KIND == IQ_KIND_IQ3_S) tbl_src = c_iq3s_grid;
@@ -74,7 +87,7 @@ __global__ void gemv_iq_m1_kernel(
         #pragma unroll
         for (int k32 = 0; k32 < 8; ++k32) {
             const IqDecodedK32<KIND> dec =
-                decode_k32_codes<KIND, (TBL_BYTES > 0)>(slab, k32, lane, r, c, s_grid);
+                decode_k32_codes<KIND, USE_SMEM_TBL>(slab, k32, lane, r, c, s_grid);
             const int g32 = g * 8 + k32;
             const uint2 xv = __ldg(&xq_u2[static_cast<size_t>(g32) * 4 + c]);
             const float sx = __ldg(&sx32[static_cast<size_t>(g32) * m_pad]);
@@ -96,13 +109,14 @@ __global__ void gemv_iq_m1_kernel(
             // floating-point expression is bitwise identical to the mma.m16n8k32 path
             // (required for exact M=1 vs batched/spec-decode parity).
             if constexpr (SPLIT_SCALE) {
-                #pragma unroll
-                for (int off = 1; off <= 2; off <<= 1) {
-                    lo_r  += __shfl_xor_sync(0xffffffffu, lo_r,  off);
-                    hi_r  += __shfl_xor_sync(0xffffffffu, hi_r,  off);
-                    lo_r8 += __shfl_xor_sync(0xffffffffu, lo_r8, off);
-                    hi_r8 += __shfl_xor_sync(0xffffffffu, hi_r8, off);
-                }
+                lo_r  += iq_shfl_xor_i32_fast(lo_r,  1);
+                lo_r  += iq_shfl_xor_i32_fast(lo_r,  2);
+                hi_r  += iq_shfl_xor_i32_fast(hi_r,  1);
+                hi_r  += iq_shfl_xor_i32_fast(hi_r,  2);
+                lo_r8 += iq_shfl_xor_i32_fast(lo_r8, 1);
+                lo_r8 += iq_shfl_xor_i32_fast(lo_r8, 2);
+                hi_r8 += iq_shfl_xor_i32_fast(hi_r8, 1);
+                hi_r8 += iq_shfl_xor_i32_fast(hi_r8, 2);
                 if constexpr (KIND == IQ_KIND_Q2K) {
                     if (c == 0) {
                         const float sum0 = static_cast<float>(xs0 + xs1);
@@ -130,10 +144,10 @@ __global__ void gemv_iq_m1_kernel(
             } else {
                 int dot_r  = lo_r + hi_r;
                 int dot_r8 = lo_r8 + hi_r8;
-                dot_r  += __shfl_xor_sync(0xffffffffu, dot_r,  1);
-                dot_r  += __shfl_xor_sync(0xffffffffu, dot_r,  2);
-                dot_r8 += __shfl_xor_sync(0xffffffffu, dot_r8, 1);
-                dot_r8 += __shfl_xor_sync(0xffffffffu, dot_r8, 2);
+                dot_r  += iq_shfl_xor_i32_fast(dot_r,  1);
+                dot_r  += iq_shfl_xor_i32_fast(dot_r,  2);
+                dot_r8 += iq_shfl_xor_i32_fast(dot_r8, 1);
+                dot_r8 += iq_shfl_xor_i32_fast(dot_r8, 2);
                 if constexpr (KIND == IQ_KIND_Q4K) {
                     const float sum32 = static_cast<float>(xs0 + xs1 + xs2 + xs3);
                     acc_r  += sx * (dec.s0_r  * static_cast<float>(dot_r)  + dec.m0_r  * sum32);
@@ -173,10 +187,10 @@ __global__ void gemv_iq_m1_kernel(
 }
 
 // ============================================================================
-// Tier 1: gemv_iq_kernel (M <= 4, 4-warp split-K, single 16-row tile per CTA)
+// Tier 1: gemv_iq_kernel (M <= 4, 4-warp split-K, 2 tiles/CTA, s_grid, unrolled k32)
 // ============================================================================
 template <int KIND>
-__global__ void gemv_iq_kernel(
+__global__ void __launch_bounds__(256, 2) gemv_iq_kernel(
     const uint8_t* __restrict__ W,
     int rows, int cols,
     const uint2* __restrict__ xq_u2,
@@ -185,12 +199,12 @@ __global__ void gemv_iq_kernel(
     __half* __restrict__ Y, int y_stride,
     int M, int m_pad
 ) {
-    const int tile = blockIdx.x;
-    const int n_tiles = (rows + 15) >> 4;
-    if (tile >= n_tiles) return;
-
+    const int n_tiles  = (rows + 15) >> 4;
     const int tid      = threadIdx.x;
     const int wid      = tid >> 5;
+    const int tg       = wid >> 2;
+    const int wid4     = wid & 3;
+    const int tile     = blockIdx.x * 2 + tg;
     const int lane     = tid & 31;
     const int r        = lane >> 2;
     const int c        = lane & 3;
@@ -198,57 +212,89 @@ __global__ void gemv_iq_kernel(
     const int slab_b   = iq_slab_bytes(KIND);
     const int total_nt = (M == 1) ? 1 : ((m_pad + 7) >> 3);
 
-    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    constexpr int TBL_BYTES =
+        (KIND == IQ_KIND_IQ3_XXS) ? 1024 :
+        (KIND == IQ_KIND_IQ3_S)   ? 2048 :
+        (KIND == IQ_KIND_IQ2_S)   ? 8192 :
+        (KIND == IQ_KIND_IQ2_XS)  ? 4096 :
+        (KIND == IQ_KIND_IQ2_XXS) ? 2048 : 0;
+    constexpr bool USE_SMEM_TBL = (TBL_BYTES > 0);
+    __shared__ uint8_t s_grid[USE_SMEM_TBL ? TBL_BYTES : 16];
+    if constexpr (USE_SMEM_TBL) {
+        const void* tbl_src = nullptr;
+        if constexpr (KIND == IQ_KIND_IQ3_XXS) tbl_src = c_iq3xxs_grid;
+        else if constexpr (KIND == IQ_KIND_IQ3_S) tbl_src = c_iq3s_grid;
+        else if constexpr (KIND == IQ_KIND_IQ2_S) tbl_src = c_iq2s_grid;
+        else if constexpr (KIND == IQ_KIND_IQ2_XS) tbl_src = c_iq2xs_grid;
+        else if constexpr (KIND == IQ_KIND_IQ2_XXS) tbl_src = c_iq2xxs_grid;
+        constexpr int N16 = TBL_BYTES / 16;
+        for (int i = tid; i < N16; i += 256) {
+            reinterpret_cast<uint4*>(s_grid)[i] = reinterpret_cast<const uint4*>(tbl_src)[i];
+        }
+        __syncthreads();
+    }
 
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
     const int t0 = 2 * c;
     const int t1 = 2 * c + 1;
 
-    for (int g = wid; g < n_groups; g += 4) {
-        const uint8_t* slab = W + (static_cast<size_t>(tile) * n_groups + g) * slab_b;
-        for (int k32 = 0; k32 < 8; ++k32) {
-            const IqDecodedK32<KIND> dec = decode_k32_codes<KIND>(slab, k32, lane, r, c);
-            const int g32 = g * 8 + k32;
+    if (tile < n_tiles) {
+        for (int g = wid4; g < n_groups; g += 4) {
+            const uint8_t* slab = W + (static_cast<size_t>(tile) * n_groups + g) * slab_b;
+            #pragma unroll
+            for (int k32 = 0; k32 < 8; ++k32) {
+                const IqDecodedK32<KIND> dec =
+                    decode_k32_codes<KIND, USE_SMEM_TBL>(slab, k32, lane, r, c, s_grid);
+                const int g32 = g * 8 + k32;
 
-            uint2 xv = make_uint2(0u, 0u);
-            if (M == 1) {
-                if (r == 0) xv = xq_u2[static_cast<size_t>(g32) * 4 + c];
-            } else {
-                if (r < M) xv = xq_u2[(static_cast<size_t>(g32) * total_nt) * 32 + lane];
-            }
+                uint2 xv = make_uint2(0u, 0u);
+                if (M == 1) {
+                    if (r == 0) xv = __ldg(&xq_u2[static_cast<size_t>(g32) * 4 + c]);
+                } else {
+                    if (r < M) xv = __ldg(&xq_u2[(static_cast<size_t>(g32) * total_nt) * 32 + lane]);
+                }
 
-            float sx0 = 0.0f, sx1 = 0.0f;
-            short4 xs0 = make_short4(0, 0, 0, 0), xs1 = make_short4(0, 0, 0, 0);
-            if (t0 < M) {
-                sx0 = sx32[static_cast<size_t>(g32) * m_pad + t0];
-                xs0 = xsum16[static_cast<size_t>(g32) * m_pad + t0];
-            }
-            if (t1 < M) {
-                sx1 = sx32[static_cast<size_t>(g32) * m_pad + t1];
-                xs1 = xsum16[static_cast<size_t>(g32) * m_pad + t1];
-            }
+                float sx0 = 0.0f, sx1 = 0.0f;
+                short4 xs0 = make_short4(0, 0, 0, 0), xs1 = make_short4(0, 0, 0, 0);
+                if (t0 < M) {
+                    sx0 = __ldg(&sx32[static_cast<size_t>(g32) * m_pad + t0]);
+                    const uint2 xsu = __ldg(reinterpret_cast<const uint2*>(xsum16) +
+                                            static_cast<size_t>(g32) * m_pad + t0);
+                    xs0 = *reinterpret_cast<const short4*>(&xsu);
+                }
+                if (t1 < M) {
+                    sx1 = __ldg(&sx32[static_cast<size_t>(g32) * m_pad + t1]);
+                    const uint2 xsu = __ldg(reinterpret_cast<const uint2*>(xsum16) +
+                                            static_cast<size_t>(g32) * m_pad + t1);
+                    xs1 = *reinterpret_cast<const short4*>(&xsu);
+                }
 
-            mma_accum_k32<KIND>(dec, xv.x, xv.y, sx0, sx1, xs0, xs1, acc0, acc1, acc2, acc3);
+                mma_accum_k32<KIND>(dec, xv.x, xv.y, sx0, sx1, xs0, xs1, acc0, acc1, acc2, acc3);
+            }
         }
     }
 
-    __shared__ float s_red[4][16][4];
-    if (c < 2) {
+    __shared__ float s_red[2][4][16][4];
+    if (tile < n_tiles && c < 2) {
         if (t0 < M) {
-            s_red[wid][r][t0]     = acc0;
-            s_red[wid][r + 8][t0] = acc2;
+            s_red[tg][wid4][r][t0]     = acc0;
+            s_red[tg][wid4][r + 8][t0] = acc2;
         }
         if (t1 < M) {
-            s_red[wid][r][t1]     = acc1;
-            s_red[wid][r + 8][t1] = acc3;
+            s_red[tg][wid4][r][t1]     = acc1;
+            s_red[tg][wid4][r + 8][t1] = acc3;
         }
     }
     __syncthreads();
 
-    if (tid < 16) {
-        const int row = tile * 16 + tid;
+    if (tid < 32) {
+        const int tt   = tid >> 4;
+        const int rowi = tid & 15;
+        const int row  = (blockIdx.x * 2 + tt) * 16 + rowi;
         if (row < rows) {
             for (int t = 0; t < M; ++t) {
-                const float sum = s_red[0][tid][t] + s_red[1][tid][t] + s_red[2][tid][t] + s_red[3][tid][t];
+                const float sum = s_red[tt][0][rowi][t] + s_red[tt][1][rowi][t] +
+                                  s_red[tt][2][rowi][t] + s_red[tt][3][rowi][t];
                 Y[static_cast<size_t>(t) * y_stride + row] = __float2half(sum);
             }
         }
@@ -256,10 +302,10 @@ __global__ void gemv_iq_kernel(
 }
 
 // ============================================================================
-// Tier 2: k_iq_warpsplit_kernel (M = 5..32, TN in {1, 2, 3, 4}, 4-warp split-K)
+// Tier 2: k_iq_warpsplit_kernel (M = 5..32, TN in {1, 2, 3, 4}, 2 tiles/CTA, s_grid, unrolled k32)
 // ============================================================================
 template <int KIND, int TN>
-__global__ void k_iq_warpsplit_kernel(
+__global__ void __launch_bounds__(256, 2) k_iq_warpsplit_kernel(
     const uint8_t* __restrict__ W,
     int rows, int cols,
     const uint2* __restrict__ xq_u2,
@@ -268,18 +314,42 @@ __global__ void k_iq_warpsplit_kernel(
     __half* __restrict__ Y, int y_stride,
     int M, int m_pad
 ) {
-    const int tile = blockIdx.x;
-    const int n_tiles = (rows + 15) >> 4;
-    if (tile >= n_tiles) return;
-
+    const int n_tiles  = (rows + 15) >> 4;
     const int tid      = threadIdx.x;
     const int wid      = tid >> 5;
+    const int tg       = wid >> 2;
+    const int wid4     = wid & 3;
+    const int tile     = blockIdx.x * 2 + tg;
     const int lane     = tid & 31;
     const int r        = lane >> 2;
     const int c        = lane & 3;
     const int n_groups = cols >> 8;
     const int slab_b   = iq_slab_bytes(KIND);
     const int total_nt = (m_pad + 7) >> 3;
+
+    constexpr bool UNROLL_K32 = !(KIND == IQ_KIND_Q4K || KIND == IQ_KIND_Q2K ||
+                                  KIND == IQ_KIND_IQ1_S || KIND == IQ_KIND_IQ1_M);
+    constexpr int TBL_BYTES =
+        (KIND == IQ_KIND_IQ3_XXS) ? 1024 :
+        (KIND == IQ_KIND_IQ3_S)   ? 2048 :
+        (KIND == IQ_KIND_IQ2_S)   ? 8192 :
+        (KIND == IQ_KIND_IQ2_XS)  ? 4096 :
+        (KIND == IQ_KIND_IQ2_XXS) ? 2048 : 0;
+    constexpr bool USE_SMEM_TBL = (TBL_BYTES > 0);
+    __shared__ uint8_t s_grid[USE_SMEM_TBL ? TBL_BYTES : 16];
+    if constexpr (USE_SMEM_TBL) {
+        const void* tbl_src = nullptr;
+        if constexpr (KIND == IQ_KIND_IQ3_XXS) tbl_src = c_iq3xxs_grid;
+        else if constexpr (KIND == IQ_KIND_IQ3_S) tbl_src = c_iq3s_grid;
+        else if constexpr (KIND == IQ_KIND_IQ2_S) tbl_src = c_iq2s_grid;
+        else if constexpr (KIND == IQ_KIND_IQ2_XS) tbl_src = c_iq2xs_grid;
+        else if constexpr (KIND == IQ_KIND_IQ2_XXS) tbl_src = c_iq2xxs_grid;
+        constexpr int N16 = TBL_BYTES / 16;
+        for (int i = tid; i < N16; i += 256) {
+            reinterpret_cast<uint4*>(s_grid)[i] = reinterpret_cast<const uint4*>(tbl_src)[i];
+        }
+        __syncthreads();
+    }
 
     float acc[TN][4];
     #pragma unroll
@@ -288,52 +358,64 @@ __global__ void k_iq_warpsplit_kernel(
         acc[nt][2] = 0.0f; acc[nt][3] = 0.0f;
     }
 
-    for (int g = wid; g < n_groups; g += 4) {
-        const uint8_t* slab = W + (static_cast<size_t>(tile) * n_groups + g) * slab_b;
-        for (int k32 = 0; k32 < 8; ++k32) {
-            const IqDecodedK32<KIND> dec = decode_k32_codes<KIND>(slab, k32, lane, r, c);
-            const int g32 = g * 8 + k32;
+    if (tile < n_tiles) {
+        for (int g = wid4; g < n_groups; g += 4) {
+            const uint8_t* slab = W + (static_cast<size_t>(tile) * n_groups + g) * slab_b;
+            #pragma unroll (UNROLL_K32 ? 8 : 1)
+            for (int k32 = 0; k32 < 8; ++k32) {
+                const IqDecodedK32<KIND> dec =
+                    decode_k32_codes<KIND, USE_SMEM_TBL>(slab, k32, lane, r, c, s_grid);
+                const int g32 = g * 8 + k32;
 
-            #pragma unroll
-            for (int nt = 0; nt < TN; ++nt) {
-                const uint2 xv = xq_u2[(static_cast<size_t>(g32) * total_nt + nt) * 32 + lane];
-                const int t0 = nt * 8 + 2 * c;
-                const int t1 = t0 + 1;
-                float sx0 = 0.0f, sx1 = 0.0f;
-                short4 xs0 = make_short4(0, 0, 0, 0), xs1 = make_short4(0, 0, 0, 0);
-                if (t0 < M) {
-                    sx0 = sx32[static_cast<size_t>(g32) * m_pad + t0];
-                    xs0 = xsum16[static_cast<size_t>(g32) * m_pad + t0];
+                #pragma unroll
+                for (int nt = 0; nt < TN; ++nt) {
+                    const uint2 xv = __ldg(&xq_u2[(static_cast<size_t>(g32) * total_nt + nt) * 32 + lane]);
+                    const int t0 = nt * 8 + 2 * c;
+                    const int t1 = t0 + 1;
+                    float sx0 = 0.0f, sx1 = 0.0f;
+                    short4 xs0 = make_short4(0, 0, 0, 0), xs1 = make_short4(0, 0, 0, 0);
+                    if (t0 < M) {
+                        sx0 = __ldg(&sx32[static_cast<size_t>(g32) * m_pad + t0]);
+                        const uint2 xsu = __ldg(reinterpret_cast<const uint2*>(xsum16) +
+                                                static_cast<size_t>(g32) * m_pad + t0);
+                        xs0 = *reinterpret_cast<const short4*>(&xsu);
+                    }
+                    if (t1 < M) {
+                        sx1 = __ldg(&sx32[static_cast<size_t>(g32) * m_pad + t1]);
+                        const uint2 xsu = __ldg(reinterpret_cast<const uint2*>(xsum16) +
+                                                static_cast<size_t>(g32) * m_pad + t1);
+                        xs1 = *reinterpret_cast<const short4*>(&xsu);
+                    }
+                    mma_accum_k32<KIND>(dec, xv.x, xv.y, sx0, sx1, xs0, xs1,
+                                        acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3]);
                 }
-                if (t1 < M) {
-                    sx1 = sx32[static_cast<size_t>(g32) * m_pad + t1];
-                    xs1 = xsum16[static_cast<size_t>(g32) * m_pad + t1];
-                }
-                mma_accum_k32<KIND>(dec, xv.x, xv.y, sx0, sx1, xs0, xs1,
-                                    acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3]);
             }
         }
     }
 
-    __shared__ float s_red[4][16][TN * 8];
-    #pragma unroll
-    for (int nt = 0; nt < TN; ++nt) {
-        const int t0 = nt * 8 + 2 * c;
-        s_red[wid][r][t0]         = acc[nt][0];
-        s_red[wid][r][t0 + 1]     = acc[nt][1];
-        s_red[wid][r + 8][t0]     = acc[nt][2];
-        s_red[wid][r + 8][t0 + 1] = acc[nt][3];
+    __shared__ float s_red[2][4][16][TN * 8];
+    if (tile < n_tiles) {
+        #pragma unroll
+        for (int nt = 0; nt < TN; ++nt) {
+            const int t0 = nt * 8 + 2 * c;
+            s_red[tg][wid4][r][t0]         = acc[nt][0];
+            s_red[tg][wid4][r][t0 + 1]     = acc[nt][1];
+            s_red[tg][wid4][r + 8][t0]     = acc[nt][2];
+            s_red[tg][wid4][r + 8][t0 + 1] = acc[nt][3];
+        }
     }
     __syncthreads();
 
     const int n_cols_m = TN * 8;
-    for (int idx = tid; idx < 16 * n_cols_m; idx += 128) {
-        const int row_in_tile = idx / n_cols_m;
-        const int tok         = idx % n_cols_m;
-        const int row         = tile * 16 + row_in_tile;
+    for (int idx = tid; idx < 32 * n_cols_m; idx += 256) {
+        const int tt          = idx / (16 * n_cols_m);
+        const int rem         = idx - tt * (16 * n_cols_m);
+        const int row_in_tile = rem / n_cols_m;
+        const int tok         = rem - row_in_tile * n_cols_m;
+        const int row         = (blockIdx.x * 2 + tt) * 16 + row_in_tile;
         if (tok < M && row < rows) {
-            const float sum = s_red[0][row_in_tile][tok] + s_red[1][row_in_tile][tok] +
-                              s_red[2][row_in_tile][tok] + s_red[3][row_in_tile][tok];
+            const float sum = s_red[tt][0][row_in_tile][tok] + s_red[tt][1][row_in_tile][tok] +
+                              s_red[tt][2][row_in_tile][tok] + s_red[tt][3][row_in_tile][tok];
             Y[static_cast<size_t>(tok) * y_stride + row] = __float2half(sum);
         }
     }
@@ -533,24 +615,24 @@ static void dispatch_iq_kind(
     __half* Y, int y_stride, int M, int m_pad, cudaStream_t stream
 ) {
     const int n_tiles = (rows + 15) >> 4;
+    const int n_cta2  = (n_tiles + 1) >> 1;
     if (M == 1) {
-        const int n_cta_m1 = (n_tiles + 1) >> 1;
-        gemv_iq_m1_kernel<KIND><<<n_cta_m1, 256, 0, stream>>>(
+        gemv_iq_m1_kernel<KIND><<<n_cta2, 256, 0, stream>>>(
             W, rows, cols, xq_u2, sx32, xsum16, Y, y_stride, m_pad);
     } else if (M <= 4) {
-        gemv_iq_kernel<KIND><<<n_tiles, 128, 0, stream>>>(
+        gemv_iq_kernel<KIND><<<n_cta2, 256, 0, stream>>>(
             W, rows, cols, xq_u2, sx32, xsum16, Y, y_stride, M, m_pad);
     } else if (M <= 8) {
-        k_iq_warpsplit_kernel<KIND, 1><<<n_tiles, 128, 0, stream>>>(
+        k_iq_warpsplit_kernel<KIND, 1><<<n_cta2, 256, 0, stream>>>(
             W, rows, cols, xq_u2, sx32, xsum16, Y, y_stride, M, m_pad);
     } else if (M <= 16) {
-        k_iq_warpsplit_kernel<KIND, 2><<<n_tiles, 128, 0, stream>>>(
+        k_iq_warpsplit_kernel<KIND, 2><<<n_cta2, 256, 0, stream>>>(
             W, rows, cols, xq_u2, sx32, xsum16, Y, y_stride, M, m_pad);
     } else if (M <= 24) {
-        k_iq_warpsplit_kernel<KIND, 3><<<n_tiles, 128, 0, stream>>>(
+        k_iq_warpsplit_kernel<KIND, 3><<<n_cta2, 256, 0, stream>>>(
             W, rows, cols, xq_u2, sx32, xsum16, Y, y_stride, M, m_pad);
     } else if (M <= 32) {
-        k_iq_warpsplit_kernel<KIND, 4><<<n_tiles, 128, 0, stream>>>(
+        k_iq_warpsplit_kernel<KIND, 4><<<n_cta2, 256, 0, stream>>>(
             W, rows, cols, xq_u2, sx32, xsum16, Y, y_stride, M, m_pad);
     } else {
         const int total_nt   = (m_pad + 7) >> 3;
@@ -765,7 +847,7 @@ __device__ __forceinline__ void iq_fwht256_warp(float v[8], int lane) {
         const bool upper = (lane & m) != 0;
         #pragma unroll
         for (int e = 0; e < 8; ++e) {
-            float p = __shfl_xor_sync(0xffffffffu, v[e], m);
+            float p = iq_shfl_xor_f32_fast(v[e], m);
             v[e] = upper ? (p - v[e]) : (v[e] + p);
         }
     }
@@ -774,7 +856,7 @@ __device__ __forceinline__ void iq_fwht256_warp(float v[8], int lane) {
 }
 
 template <int KIND>
-__global__ void __launch_bounds__(256, 1)
+__global__ void __launch_bounds__(256, 3)
 iq_dequant_wht256_to_i8_kernel(
     const uint8_t* __restrict__ W,
     int8_t* __restrict__ W_i8,
@@ -943,7 +1025,7 @@ iq_dequant_wht256_to_i8_kernel(
     }
     __syncthreads();
 
-    // Pass C: coalesced uint2 stores to W_i8
+    // Pass C: streaming uint2 stores to W_i8 (bypass L2 pollute so IQ slabs stay hot!)
     const float inv0 = (s_max0[0] > 0.0f) ? (127.0f / s_max0[0]) : 0.0f;
     const float inv1 = (s_max1[0] > 0.0f) ? (127.0f / s_max1[0]) : 0.0f;
     for (int g = wid; g < n_groups; g += 8) {
@@ -962,7 +1044,7 @@ iq_dequant_wht256_to_i8_kernel(
                         | (static_cast<uint32_t>(static_cast<uint8_t>(iq_clamp_s8(__float2int_rn(f2.y * inv)))) << 8)
                         | (static_cast<uint32_t>(static_cast<uint8_t>(iq_clamp_s8(__float2int_rn(f3.x * inv)))) << 16)
                         | (static_cast<uint32_t>(static_cast<uint8_t>(iq_clamp_s8(__float2int_rn(f3.y * inv)))) << 24);
-            *reinterpret_cast<uint2*>(W_i8 + static_cast<size_t>(row) * cols + off) = make_uint2(p0, p1);
+            __stcs(reinterpret_cast<uint2*>(W_i8 + static_cast<size_t>(row) * cols + off), make_uint2(p0, p1));
         };
         if (row0 < rows) write_row(s_row0, row0, inv0);
         if (row1 < rows) write_row(s_row1, row1, inv1);
@@ -979,7 +1061,8 @@ static void launch_iq_dequant_wht256_kind(
         (KIND == IQ_KIND_IQ2_S)   ? 8192 :
         (KIND == IQ_KIND_IQ2_XS)  ? 4096 :
         (KIND == IQ_KIND_IQ2_XXS) ? 2048 : 0;
-    const size_t smem = static_cast<size_t>(2 * cols) * sizeof(__half) + TBL_BYTES;
+    constexpr bool USE_SMEM_TBL = (TBL_BYTES > 0 && TBL_BYTES <= 8192);
+    const size_t smem = static_cast<size_t>(2 * cols) * sizeof(__half) + (USE_SMEM_TBL ? TBL_BYTES : 0);
     static size_t s_max_smem = 0;
     if (smem > s_max_smem) {
         cudaFuncSetAttribute(

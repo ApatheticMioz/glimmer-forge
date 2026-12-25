@@ -1560,6 +1560,7 @@ __global__ void post_norm_add_rmsnorm_to_qe_kernel(
     const int c  = lane & 3;
     const int total_nt = m_pad >> 3;
     constexpr int GPS = 26;
+    constexpr int NWARPS = 13; // exact 2 groups/warp (0 branches, 2x less regs vs 8 warps!)
 
     if (t >= M) {
         zero_tail_token_qe(t, GPS, total_nt, m_pad, M, xq, xs, sx);
@@ -1570,29 +1571,27 @@ __global__ void post_norm_add_rmsnorm_to_qe_kernel(
     half* rt = residual + (size_t)t * GL_N_EMBD;
     half* td = (tap_dst && t >= tap_t0) ? (tap_dst + (size_t)(t - tap_t0) * (5 * GL_N_EMBD)) : nullptr;
 
-    __shared__ float s_sum[8];
+    __shared__ float s_sum[NWARPS];
     __shared__ float s_inv;
 
-    float v[4][8];
+    float v[2][8];
     float ss = 0.0f;
     #pragma unroll
-    for (int it = 0; it < 4; ++it) {
-        const int g = warp + it * 8;
-        if (g < GPS) {
-            const int k0 = g * 256 + kc * 32 + c * 4;
-            const int k1 = k0 + 16;
-            load_half4(dt + k0, v[it][0], v[it][1], v[it][2], v[it][3]);
-            load_half4(dt + k1, v[it][4], v[it][5], v[it][6], v[it][7]);
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) ss = fmaf(v[it][i], v[it][i], ss);
-        }
+    for (int it = 0; it < 2; ++it) {
+        const int g = warp + it * NWARPS;
+        const int k0 = g * 256 + kc * 32 + c * 4;
+        const int k1 = k0 + 16;
+        load_half4(dt + k0, v[it][0], v[it][1], v[it][2], v[it][3]);
+        load_half4(dt + k1, v[it][4], v[it][5], v[it][6], v[it][7]);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) ss = fmaf(v[it][i], v[it][i], ss);
     }
     ss = warp_reduce_sum(ss);
     if (lane == 0) s_sum[warp] = ss;
     __syncthreads();
 
     if (tid < 32) {
-        float tot = (tid < 8) ? s_sum[tid] : 0.0f;
+        float tot = (tid < NWARPS) ? s_sum[tid] : 0.0f;
         tot = warp_reduce_sum(tot);
         if (tid == 0) s_inv = rsqrtf(tot / (float)GL_N_EMBD + post_eps);
     }
@@ -1601,46 +1600,44 @@ __global__ void post_norm_add_rmsnorm_to_qe_kernel(
 
     float ss2 = 0.0f;
     #pragma unroll
-    for (int it = 0; it < 4; ++it) {
-        const int g = warp + it * 8;
-        if (g < GPS) {
-            const int k0 = g * 256 + kc * 32 + c * 4;
-            const int k1 = k0 + 16;
-            float r0, r1, r2, r3, r4, r5, r6, r7;
-            float pw0, pw1, pw2, pw3, pw4, pw5, pw6, pw7;
-            load_half4(rt + k0, r0, r1, r2, r3);
-            load_half4(rt + k1, r4, r5, r6, r7);
-            load_half4(post_w_f16 + k0, pw0, pw1, pw2, pw3);
-            load_half4(post_w_f16 + k1, pw4, pw5, pw6, pw7);
+    for (int it = 0; it < 2; ++it) {
+        const int g = warp + it * NWARPS;
+        const int k0 = g * 256 + kc * 32 + c * 4;
+        const int k1 = k0 + 16;
+        float r0, r1, r2, r3, r4, r5, r6, r7;
+        float pw0, pw1, pw2, pw3, pw4, pw5, pw6, pw7;
+        load_half4(rt + k0, r0, r1, r2, r3);
+        load_half4(rt + k1, r4, r5, r6, r7);
+        load_half4(post_w_f16 + k0, pw0, pw1, pw2, pw3);
+        load_half4(post_w_f16 + k1, pw4, pw5, pw6, pw7);
 
-            half2 h01 = __floats2half2_rn(r0 + v[it][0] * inv_post * pw0, r1 + v[it][1] * inv_post * pw1);
-            half2 h23 = __floats2half2_rn(r2 + v[it][2] * inv_post * pw2, r3 + v[it][3] * inv_post * pw3);
-            half2 h45 = __floats2half2_rn(r4 + v[it][4] * inv_post * pw4, r5 + v[it][5] * inv_post * pw5);
-            half2 h67 = __floats2half2_rn(r6 + v[it][6] * inv_post * pw6, r7 + v[it][7] * inv_post * pw7);
+        half2 h01 = __floats2half2_rn(r0 + v[it][0] * inv_post * pw0, r1 + v[it][1] * inv_post * pw1);
+        half2 h23 = __floats2half2_rn(r2 + v[it][2] * inv_post * pw2, r3 + v[it][3] * inv_post * pw3);
+        half2 h45 = __floats2half2_rn(r4 + v[it][4] * inv_post * pw4, r5 + v[it][5] * inv_post * pw5);
+        half2 h67 = __floats2half2_rn(r6 + v[it][6] * inv_post * pw6, r7 + v[it][7] * inv_post * pw7);
 
-            uint2 u0 = make_uint2(*reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23));
-            uint2 u1 = make_uint2(*reinterpret_cast<const uint32_t*>(&h45), *reinterpret_cast<const uint32_t*>(&h67));
-            *reinterpret_cast<uint2*>(rt + k0) = u0;
-            *reinterpret_cast<uint2*>(rt + k1) = u1;
-            if (td) {
-                *reinterpret_cast<uint2*>(td + k0) = u0;
-                *reinterpret_cast<uint2*>(td + k1) = u1;
-            }
-
-            float2 f01 = __half22float2(h01), f23 = __half22float2(h23);
-            float2 f45 = __half22float2(h45), f67 = __half22float2(h67);
-            v[it][0] = f01.x; v[it][1] = f01.y; v[it][2] = f23.x; v[it][3] = f23.y;
-            v[it][4] = f45.x; v[it][5] = f45.y; v[it][6] = f67.x; v[it][7] = f67.y;
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) ss2 = fmaf(v[it][i], v[it][i], ss2);
+        uint2 u0 = make_uint2(*reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23));
+        uint2 u1 = make_uint2(*reinterpret_cast<const uint32_t*>(&h45), *reinterpret_cast<const uint32_t*>(&h67));
+        *reinterpret_cast<uint2*>(rt + k0) = u0;
+        *reinterpret_cast<uint2*>(rt + k1) = u1;
+        if (td) {
+            *reinterpret_cast<uint2*>(td + k0) = u0;
+            *reinterpret_cast<uint2*>(td + k1) = u1;
         }
+
+        float2 f01 = __half22float2(h01), f23 = __half22float2(h23);
+        float2 f45 = __half22float2(h45), f67 = __half22float2(h67);
+        v[it][0] = f01.x; v[it][1] = f01.y; v[it][2] = f23.x; v[it][3] = f23.y;
+        v[it][4] = f45.x; v[it][5] = f45.y; v[it][6] = f67.x; v[it][7] = f67.y;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) ss2 = fmaf(v[it][i], v[it][i], ss2);
     }
     ss2 = warp_reduce_sum(ss2);
     if (lane == 0) s_sum[warp] = ss2;
     __syncthreads();
 
     if (tid < 32) {
-        float tot = (tid < 8) ? s_sum[tid] : 0.0f;
+        float tot = (tid < NWARPS) ? s_sum[tid] : 0.0f;
         tot = warp_reduce_sum(tot);
         if (tid == 0) s_inv = rsqrtf(tot / (float)GL_N_EMBD + pre_eps);
     }
@@ -1649,28 +1646,26 @@ __global__ void post_norm_add_rmsnorm_to_qe_kernel(
 
     float am = 0.0f;
     #pragma unroll
-    for (int it = 0; it < 4; ++it) {
-        const int g = warp + it * 8;
-        if (g < GPS) {
-            const int k0 = g * 256 + kc * 32 + c * 4;
-            const int k1 = k0 + 16;
-            float nw0, nw1, nw2, nw3, nw4, nw5, nw6, nw7;
-            load_half4(next_pre_w_f16 + k0, nw0, nw1, nw2, nw3);
-            load_half4(next_pre_w_f16 + k1, nw4, nw5, nw6, nw7);
-            v[it][0] *= inv_pre * nw0; v[it][1] *= inv_pre * nw1;
-            v[it][2] *= inv_pre * nw2; v[it][3] *= inv_pre * nw3;
-            v[it][4] *= inv_pre * nw4; v[it][5] *= inv_pre * nw5;
-            v[it][6] *= inv_pre * nw6; v[it][7] *= inv_pre * nw7;
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) am = fmaxf(am, fabsf(v[it][i]));
-        }
+    for (int it = 0; it < 2; ++it) {
+        const int g = warp + it * NWARPS;
+        const int k0 = g * 256 + kc * 32 + c * 4;
+        const int k1 = k0 + 16;
+        float nw0, nw1, nw2, nw3, nw4, nw5, nw6, nw7;
+        load_half4(next_pre_w_f16 + k0, nw0, nw1, nw2, nw3);
+        load_half4(next_pre_w_f16 + k1, nw4, nw5, nw6, nw7);
+        v[it][0] *= inv_pre * nw0; v[it][1] *= inv_pre * nw1;
+        v[it][2] *= inv_pre * nw2; v[it][3] *= inv_pre * nw3;
+        v[it][4] *= inv_pre * nw4; v[it][5] *= inv_pre * nw5;
+        v[it][6] *= inv_pre * nw6; v[it][7] *= inv_pre * nw7;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) am = fmaxf(am, fabsf(v[it][i]));
     }
     am = warp_reduce_max(am);
     if (lane == 0) s_sum[warp] = am;
     __syncthreads();
 
     if (tid < 32) {
-        float m = (tid < 8) ? s_sum[tid] : 0.0f;
+        float m = (tid < NWARPS) ? s_sum[tid] : 0.0f;
         m = warp_reduce_max(m);
         if (tid == 0) {
             sx[t] = m * (1.0f / 127.0f);
@@ -1681,11 +1676,9 @@ __global__ void post_norm_add_rmsnorm_to_qe_kernel(
 
     const float inv = s_inv;
     #pragma unroll
-    for (int it = 0; it < 4; ++it) {
-        const int g = warp + it * 8;
-        if (g < GPS) {
-            warp_quant_store_group_qe(v[it], inv, g, t, M, total_nt, m_pad, lane, xq, xs);
-        }
+    for (int it = 0; it < 2; ++it) {
+        const int g = warp + it * NWARPS;
+        warp_quant_store_group_qe(v[it], inv, g, t, M, total_nt, m_pad, lane, xq, xs);
     }
 }
 
@@ -1940,7 +1933,7 @@ extern "C" void glimmer_post_norm_add_rmsnorm_to_qe(
     int M, int m_pad, float post_eps, float pre_eps, int tap_t0, cudaStream_t stream
 ) {
     const int gx = (M == 1) ? 1 : m_pad;
-    post_norm_add_rmsnorm_to_qe_kernel<<<gx, 256, 0, stream>>>(
+    post_norm_add_rmsnorm_to_qe_kernel<<<gx, 416, 0, stream>>>(
         (const half*)delta, (const half*)post_w_f16, (const half*)next_pre_w_f16,
         (half*)residual, (half*)tap_dst, (uint2*)xq, (float*)xs, sx,
         M, m_pad, post_eps, pre_eps, tap_t0
