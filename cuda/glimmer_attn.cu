@@ -1851,16 +1851,6 @@ fa8_attention_chunk_kernel(
     }
 }
 
-__global__ void fa8_tile_svmax_reduce_kernel(
-    const float* __restrict__ parts, float* __restrict__ out, int n_tiles
-) {
-    const int hkv = blockIdx.x;
-    for (int t = threadIdx.x; t < n_tiles; t += blockDim.x) {
-        const size_t pbase = (size_t)hkv * n_tiles * 2 + (size_t)t * 2;
-        out[(size_t)hkv * n_tiles + t] = fmaxf(parts[pbase], parts[pbase + 1]);
-    }
-}
-
 __global__ void __launch_bounds__(256)
 fa8_prepare_v2_kernel(
     const uint8_t* __restrict__ kv_pool,
