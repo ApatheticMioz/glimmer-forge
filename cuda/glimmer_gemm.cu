@@ -2698,6 +2698,7 @@ gemm_q4tcqe_prefill_kernel(
             for (int n = 0; n < NT; ++n)
                 f[rr][n][0] = f[rr][n][1] = f[rr][n][2] = f[rr][n][3] = 0.0f;
 
+        #pragma unroll 1
         for (int kg = 0; kg < g_cnt; ++kg) {
             uint32_t d[MR][NT][4];
 
@@ -2771,13 +2772,13 @@ gemm_q4tcqe_prefill_kernel(
                 const int tile = tile0 + rw * MR + rr;
                 const int row0 = tile * 16 + r;
                 const int row1 = row0 + 8;
-                const float gr0 = GRID[row0];
-                const float gr1 = GRID[row1];
+                const float gr0 = __ldg(GRID + row0);
+                const float gr1 = __ldg(GRID + row1);
                 #pragma unroll
                 for (int n = 0; n < NT; ++n) {
                     const int tok0 = (tok_nt0 + tw * NT + n) * 8 + 2 * c;
                     if (tok0 >= m_pad) continue;
-                    const float2 s2 = *reinterpret_cast<const float2*>(&sx[tok0]);
+                    const float2 s2 = __ldg(reinterpret_cast<const float2*>(sx + tok0));
                     if (glu == 1) {
                         const int ffn_col = tile * 8 + r;
                         if (tok0 < M) {
@@ -2829,8 +2830,8 @@ gemm_q4tcqe_prefill_kernel(
                     const int tile = tile0 + rw * MR + rr;
                     const int row0 = tile * 16 + r;
                     const int row1 = row0 + 8;
-                    const float gr0 = GRID[row0];
-                    const float gr1 = GRID[row1];
+                    const float gr0 = __ldg(GRID + row0);
+                    const float gr1 = __ldg(GRID + row1);
                     #pragma unroll
                     for (int n = 0; n < NT; ++n) {
                         const int tok0 = (tok_nt0 + tw * NT + n) * 8 + 2 * c;
@@ -2842,7 +2843,7 @@ gemm_q4tcqe_prefill_kernel(
                             const float4 v = __ldcg(p_ws);
                             acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
                         }
-                        const float2 s2 = *reinterpret_cast<const float2*>(&sx[tok0]);
+                        const float2 s2 = __ldg(reinterpret_cast<const float2*>(sx + tok0));
                         if (glu == 1) {
                             const int ffn_col = tile * 8 + r;
                             if (tok0 < M) {
