@@ -11,6 +11,161 @@
 #include "iq/iq_quant.cuh"
 
 // ============================================================================
+// Tier 0: gemv_iq_m1_kernel (M == 1, DP4A, 4-warp split-K, single 16-row tile)
+//   - Replaces the 8-token MMA (7/8 wasted) with per-lane __dp4a partial dots over
+//     the exact same fragment-major slab layout; only 2 accumulators/lane.
+//   - Arithmetic sign expansion (ksigns_field_to_mask32) removes 7-bit LUT gathers.
+//   - k32 loop fully unrolled so slab-invariant header loads are CSE-hoisted.
+// ============================================================================
+template <int KIND>
+__global__ void gemv_iq_m1_kernel(
+    const uint8_t* __restrict__ W,
+    int rows, int cols,
+    const uint2* __restrict__ xq_u2,
+    const float* __restrict__ sx32,
+    const short4* __restrict__ xsum16,
+    __half* __restrict__ Y, int y_stride, int m_pad
+) {
+    const int tile = blockIdx.x;
+    const int n_tiles = (rows + 15) >> 4;
+    if (tile >= n_tiles) return;
+
+    const int tid      = threadIdx.x;
+    const int wid      = tid >> 5;
+    const int lane     = tid & 31;
+    const int r        = lane >> 2;
+    const int c        = lane & 3;
+    const int n_groups = cols >> 8;
+    const int slab_b   = iq_slab_bytes(KIND);
+
+    constexpr bool SPLIT_SCALE = (KIND == IQ_KIND_Q2K || KIND == IQ_KIND_Q3K ||
+                                  KIND == IQ_KIND_IQ2_XS || KIND == IQ_KIND_IQ2_S ||
+                                  KIND == IQ_KIND_IQ1_M);
+    constexpr bool NEEDS_XS = (KIND == IQ_KIND_Q4K || KIND == IQ_KIND_IQ1_S ||
+                               KIND == IQ_KIND_Q2K || KIND == IQ_KIND_IQ1_M);
+    // Small GGML grid tables cached in shared memory per CTA (replaces divergent L1 gathers).
+    constexpr int TBL_BYTES =
+        (KIND == IQ_KIND_IQ3_XXS) ? 1024 :
+        (KIND == IQ_KIND_IQ3_S)   ? 2048 :
+        (KIND == IQ_KIND_IQ2_S)   ? 8192 :
+        (KIND == IQ_KIND_IQ2_XS)  ? 4096 :
+        (KIND == IQ_KIND_IQ2_XXS) ? 2048 : 0;
+    __shared__ uint8_t s_grid[(TBL_BYTES > 0) ? TBL_BYTES : 16];
+    if constexpr (TBL_BYTES > 0) {
+        const void* tbl_src = nullptr;
+        if constexpr (KIND == IQ_KIND_IQ3_XXS) tbl_src = c_iq3xxs_grid;
+        else if constexpr (KIND == IQ_KIND_IQ3_S) tbl_src = c_iq3s_grid;
+        else if constexpr (KIND == IQ_KIND_IQ2_S) tbl_src = c_iq2s_grid;
+        else if constexpr (KIND == IQ_KIND_IQ2_XS) tbl_src = c_iq2xs_grid;
+        else if constexpr (KIND == IQ_KIND_IQ2_XXS) tbl_src = c_iq2xxs_grid;
+        constexpr int N16 = TBL_BYTES / 16;
+        for (int i = tid; i < N16; i += 128) {
+            reinterpret_cast<uint4*>(s_grid)[i] = reinterpret_cast<const uint4*>(tbl_src)[i];
+        }
+        __syncthreads();
+    }
+
+    float acc_r = 0.0f, acc_r8 = 0.0f;
+
+    for (int g = wid; g < n_groups; g += 4) {
+        const uint8_t* slab = W + (static_cast<size_t>(tile) * n_groups + g) * slab_b;
+        #pragma unroll
+        for (int k32 = 0; k32 < 8; ++k32) {
+            const IqDecodedK32<KIND> dec =
+                decode_k32_codes<KIND, (TBL_BYTES > 0)>(slab, k32, lane, r, c, s_grid);
+            const int g32 = g * 8 + k32;
+            const uint2 xv = __ldg(&xq_u2[static_cast<size_t>(g32) * 4 + c]);
+            const float sx = __ldg(&sx32[static_cast<size_t>(g32) * m_pad]);
+
+            [[maybe_unused]] int xs0 = 0, xs1 = 0, xs2 = 0, xs3 = 0;
+            if constexpr (NEEDS_XS) {
+                const uint2 xsu = __ldg(reinterpret_cast<const uint2*>(xsum16) +
+                                        static_cast<size_t>(g32) * m_pad);
+                const short4 xs = *reinterpret_cast<const short4*>(&xsu);
+                xs0 = xs.x; xs1 = xs.y; xs2 = xs.z; xs3 = xs.w;
+            }
+
+            int lo_r  = __dp4a(static_cast<int>(dec.a0), static_cast<int>(xv.x), 0);
+            int hi_r  = __dp4a(static_cast<int>(dec.a2), static_cast<int>(xv.y), 0);
+            int lo_r8 = __dp4a(static_cast<int>(dec.a1), static_cast<int>(xv.x), 0);
+            int hi_r8 = __dp4a(static_cast<int>(dec.a3), static_cast<int>(xv.y), 0);
+
+            // Integer-reduce the 4 c-lanes BEFORE the float scale multiply, so the
+            // floating-point expression is bitwise identical to the mma.m16n8k32 path
+            // (required for exact M=1 vs batched/spec-decode parity).
+            if constexpr (SPLIT_SCALE) {
+                #pragma unroll
+                for (int off = 1; off <= 2; off <<= 1) {
+                    lo_r  += __shfl_xor_sync(0xffffffffu, lo_r,  off);
+                    hi_r  += __shfl_xor_sync(0xffffffffu, hi_r,  off);
+                    lo_r8 += __shfl_xor_sync(0xffffffffu, lo_r8, off);
+                    hi_r8 += __shfl_xor_sync(0xffffffffu, hi_r8, off);
+                }
+                if constexpr (KIND == IQ_KIND_Q2K) {
+                    if (c == 0) {
+                        const float sum0 = static_cast<float>(xs0 + xs1);
+                        const float sum1 = static_cast<float>(xs2 + xs3);
+                        acc_r  += sx * (dec.s0_r  * static_cast<float>(lo_r)  + dec.m0_r  * sum0 +
+                                        dec.s1_r  * static_cast<float>(hi_r)  + dec.m1_r  * sum1);
+                        acc_r8 += sx * (dec.s0_hi * static_cast<float>(lo_r8) + dec.m0_hi * sum0 +
+                                        dec.s1_hi * static_cast<float>(hi_r8) + dec.m1_hi * sum1);
+                    }
+                } else if constexpr (KIND == IQ_KIND_IQ1_M) {
+                    if (c == 0) {
+                        const float da0 = dec.dlt0_r  * static_cast<float>(xs0) + dec.dlt1_r  * static_cast<float>(xs1);
+                        const float da1 = dec.dlt2_r  * static_cast<float>(xs2) + dec.dlt3_r  * static_cast<float>(xs3);
+                        const float dc0 = dec.dlt0_hi * static_cast<float>(xs0) + dec.dlt1_hi * static_cast<float>(xs1);
+                        const float dc1 = dec.dlt2_hi * static_cast<float>(xs2) + dec.dlt3_hi * static_cast<float>(xs3);
+                        acc_r  += sx * (dec.s0_r  * (static_cast<float>(lo_r)  + da0) +
+                                        dec.s1_r  * (static_cast<float>(hi_r)  + da1));
+                        acc_r8 += sx * (dec.s0_hi * (static_cast<float>(lo_r8) + dc0) +
+                                        dec.s1_hi * (static_cast<float>(hi_r8) + dc1));
+                    }
+                } else {
+                    acc_r  += sx * (dec.s0_r  * static_cast<float>(lo_r)  + dec.s1_r  * static_cast<float>(hi_r));
+                    acc_r8 += sx * (dec.s0_hi * static_cast<float>(lo_r8) + dec.s1_hi * static_cast<float>(hi_r8));
+                }
+            } else {
+                int dot_r  = lo_r + hi_r;
+                int dot_r8 = lo_r8 + hi_r8;
+                dot_r  += __shfl_xor_sync(0xffffffffu, dot_r,  1);
+                dot_r  += __shfl_xor_sync(0xffffffffu, dot_r,  2);
+                dot_r8 += __shfl_xor_sync(0xffffffffu, dot_r8, 1);
+                dot_r8 += __shfl_xor_sync(0xffffffffu, dot_r8, 2);
+                if constexpr (KIND == IQ_KIND_Q4K) {
+                    const float sum32 = static_cast<float>(xs0 + xs1 + xs2 + xs3);
+                    acc_r  += sx * (dec.s0_r  * static_cast<float>(dot_r)  + dec.m0_r  * sum32);
+                    acc_r8 += sx * (dec.s0_hi * static_cast<float>(dot_r8) + dec.m0_hi * sum32);
+                } else if constexpr (KIND == IQ_KIND_IQ1_S) {
+                    const float sum32 = static_cast<float>(xs0 + xs1 + xs2 + xs3);
+                    acc_r  += sx * dec.s0_r  * (static_cast<float>(dot_r)  + dec.m0_r  * sum32);
+                    acc_r8 += sx * dec.s0_hi * (static_cast<float>(dot_r8) + dec.m0_hi * sum32);
+                } else {
+                    acc_r  += sx * dec.s0_r  * static_cast<float>(dot_r);
+                    acc_r8 += sx * dec.s0_hi * static_cast<float>(dot_r8);
+                }
+            }
+        }
+    }
+
+    // 4 warps reduce via shared memory in fixed order wid=0..3 (same as mma path).
+    __shared__ float s_red[4][16];
+    if (c == 0) {
+        s_red[wid][r]     = acc_r;
+        s_red[wid][r + 8] = acc_r8;
+    }
+    __syncthreads();
+
+    if (tid < 16) {
+        const int row = tile * 16 + tid;
+        if (row < rows) {
+            const float sum = s_red[0][tid] + s_red[1][tid] + s_red[2][tid] + s_red[3][tid];
+            Y[row] = __float2half(sum);
+        }
+    }
+}
+
+// ============================================================================
 // Tier 1: gemv_iq_kernel (M <= 4, 4-warp split-K, single 16-row tile per CTA)
 // ============================================================================
 template <int KIND>
@@ -299,23 +454,18 @@ __global__ void __launch_bounds__(288, 1) k_iq_chunk_kernel(
                 iq_cp_async_bar_arrive(&s_bar_prod[st]);
             }
         } else {
-            // 8 consumer warps (RW=4, TW=2 -> MR=2 tiles, NT_W=2 chunks)
-            const int rw = wid >> 1; // 0..3
-            const int tw = wid & 1;  // 0..1
+            // 8 consumer warps: each warp owns 1 row tile (16 rows) x all 4 token-chunks (32 tokens).
+            // Decodes each weight slab ONCE and reuses it across 4 nt (2x less decode than 2x2 split).
+            const int tile = rb_tile_base + wid;
             const int r  = lane >> 2;
             const int c  = lane & 3;
-            const int tile0 = rb_tile_base + rw * 2;
-            const int nt0   = tw * 2;
             const int tok_c_off = 2 * c;
 
-            float acc[2][2][4];
+            float acc[4][4];
             #pragma unroll
-            for (int rr = 0; rr < 2; ++rr) {
-                #pragma unroll
-                for (int nn = 0; nn < 2; ++nn) {
-                    acc[rr][nn][0] = 0.0f; acc[rr][nn][1] = 0.0f;
-                    acc[rr][nn][2] = 0.0f; acc[rr][nn][3] = 0.0f;
-                }
+            for (int nn = 0; nn < 4; ++nn) {
+                acc[nn][0] = 0.0f; acc[nn][1] = 0.0f;
+                acc[nn][2] = 0.0f; acc[nn][3] = 0.0f;
             }
 
             for (int g = 0; g < n_groups; ++g) {
@@ -323,25 +473,20 @@ __global__ void __launch_bounds__(288, 1) k_iq_chunk_kernel(
                 const int cy = g / NS;
                 iq_bar_wait(&s_bar_prod[st], cy & 1);
 
-                #pragma unroll
-                for (int rr = 0; rr < 2; ++rr) {
-                    const int tile = tile0 + rr;
-                    if (tile < n_tiles) {
-                        const uint8_t* slab = W + (static_cast<size_t>(tile) * n_groups + g) * slab_b;
-                        for (int k32 = 0; k32 < 8; ++k32) {
-                            const IqDecodedK32<KIND> dec = decode_k32_codes<KIND>(slab, k32, lane, r, c);
-                            #pragma unroll
-                            for (int nn = 0; nn < 2; ++nn) {
-                                const int nt_smem = nt0 + nn;
-                                const uint2 xv    = s_ring[st].xq[k32][nt_smem][lane];
-                                const int t_smem  = nt_smem * 8 + tok_c_off;
-                                const float sx0   = s_ring[st].sx[k32][t_smem];
-                                const float sx1   = s_ring[st].sx[k32][t_smem + 1];
-                                const short4 xs0  = s_ring[st].xs[k32][t_smem];
-                                const short4 xs1  = s_ring[st].xs[k32][t_smem + 1];
-                                mma_accum_k32<KIND>(dec, xv.x, xv.y, sx0, sx1, xs0, xs1,
-                                                    acc[rr][nn][0], acc[rr][nn][1], acc[rr][nn][2], acc[rr][nn][3]);
-                            }
+                if (tile < n_tiles) {
+                    const uint8_t* slab = W + (static_cast<size_t>(tile) * n_groups + g) * slab_b;
+                    for (int k32 = 0; k32 < 8; ++k32) {
+                        const IqDecodedK32<KIND> dec = decode_k32_codes<KIND>(slab, k32, lane, r, c);
+                        #pragma unroll
+                        for (int nn = 0; nn < 4; ++nn) {
+                            const uint2 xv    = s_ring[st].xq[k32][nn][lane];
+                            const int t_smem  = nn * 8 + tok_c_off;
+                            const float sx0   = s_ring[st].sx[k32][t_smem];
+                            const float sx1   = s_ring[st].sx[k32][t_smem + 1];
+                            const short4 xs0  = s_ring[st].xs[k32][t_smem];
+                            const short4 xs1  = s_ring[st].xs[k32][t_smem + 1];
+                            mma_accum_k32<KIND>(dec, xv.x, xv.y, sx0, sx1, xs0, xs1,
+                                                acc[nn][0], acc[nn][1], acc[nn][2], acc[nn][3]);
                         }
                     }
                 }
@@ -350,24 +495,20 @@ __global__ void __launch_bounds__(288, 1) k_iq_chunk_kernel(
             }
 
             // Epilogue: register -> global Y (guarding rows & M)
-            #pragma unroll
-            for (int rr = 0; rr < 2; ++rr) {
-                const int tile = tile0 + rr;
-                if (tile < n_tiles) {
-                    const int row0 = tile * 16 + r;
-                    const int row1 = row0 + 8;
-                    #pragma unroll
-                    for (int nn = 0; nn < 2; ++nn) {
-                        const int tok0 = mb_tok_base + (nt0 + nn) * 8 + tok_c_off;
-                        const int tok1 = tok0 + 1;
-                        if (tok0 < M) {
-                            if (row0 < rows) Y[static_cast<size_t>(tok0) * y_stride + row0] = __float2half(acc[rr][nn][0]);
-                            if (row1 < rows) Y[static_cast<size_t>(tok0) * y_stride + row1] = __float2half(acc[rr][nn][2]);
-                        }
-                        if (tok1 < M) {
-                            if (row0 < rows) Y[static_cast<size_t>(tok1) * y_stride + row0] = __float2half(acc[rr][nn][1]);
-                            if (row1 < rows) Y[static_cast<size_t>(tok1) * y_stride + row1] = __float2half(acc[rr][nn][3]);
-                        }
+            if (tile < n_tiles) {
+                const int row0 = tile * 16 + r;
+                const int row1 = row0 + 8;
+                #pragma unroll
+                for (int nn = 0; nn < 4; ++nn) {
+                    const int tok0 = mb_tok_base + nn * 8 + tok_c_off;
+                    const int tok1 = tok0 + 1;
+                    if (tok0 < M) {
+                        if (row0 < rows) Y[static_cast<size_t>(tok0) * y_stride + row0] = __float2half(acc[nn][0]);
+                        if (row1 < rows) Y[static_cast<size_t>(tok0) * y_stride + row1] = __float2half(acc[nn][2]);
+                    }
+                    if (tok1 < M) {
+                        if (row0 < rows) Y[static_cast<size_t>(tok1) * y_stride + row0] = __float2half(acc[nn][1]);
+                        if (row1 < rows) Y[static_cast<size_t>(tok1) * y_stride + row1] = __float2half(acc[nn][3]);
                     }
                 }
             }
@@ -385,7 +526,10 @@ static void dispatch_iq_kind(
     __half* Y, int y_stride, int M, int m_pad, cudaStream_t stream
 ) {
     const int n_tiles = (rows + 15) >> 4;
-    if (M <= 4) {
+    if (M == 1) {
+        gemv_iq_m1_kernel<KIND><<<n_tiles, 128, 0, stream>>>(
+            W, rows, cols, xq_u2, sx32, xsum16, Y, y_stride, m_pad);
+    } else if (M <= 4) {
         gemv_iq_kernel<KIND><<<n_tiles, 128, 0, stream>>>(
             W, rows, cols, xq_u2, sx32, xsum16, Y, y_stride, M, m_pad);
     } else if (M <= 8) {

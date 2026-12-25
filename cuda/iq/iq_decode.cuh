@@ -108,6 +108,15 @@ static __device__ __forceinline__ uint32_t apply_sign_mask(uint32_t val, uint32_
     return (val ^ mask) + (mask & 0x01010101u);
 }
 
+// Arithmetic expansion of a 7-bit GGML sign code into a 32-bit byte mask (half=0: low 4
+// signs, half=1: high 4 signs). Matches c_ksigns64[field] >> (half*32) exactly, but
+// replaces a divergent 64-bit L1 gather with popc + bit ops.
+static __device__ __forceinline__ uint32_t ksigns_field_to_mask32(uint32_t field7, uint32_t half) {
+    const uint32_t p = static_cast<uint32_t>(__popc(field7)) & 1u;
+    const uint32_t s = field7 ^ (p << 7);
+    return sign4_to_mask32((s >> (half * 4)) & 0xFu);
+}
+
 static __device__ __forceinline__ uint32_t iq_ldg_u32(const uint32_t* p) {
     return __ldg(p);
 }
@@ -120,12 +129,51 @@ static __device__ __forceinline__ uint32_t iq_ldg_u8(const int8_t* p) {
     return static_cast<uint32_t>(__ldg(reinterpret_cast<const uint8_t*>(p)));
 }
 
+static __device__ __forceinline__ uint32_t iq_lds_u32(const uint32_t* p) {
+    uint32_t v;
+    const uint32_t a = static_cast<uint32_t>(__cvta_generic_to_shared(p));
+    asm("ld.shared.u32 %0, [%1];" : "=r"(v) : "r"(a));
+    return v;
+}
+
+static __device__ __forceinline__ uint64_t iq_lds_u64(const uint64_t* p) {
+    uint64_t v;
+    const uint32_t a = static_cast<uint32_t>(__cvta_generic_to_shared(p));
+    asm("ld.shared.u64 %0, [%1];" : "=l"(v) : "r"(a));
+    return v;
+}
+
+template <bool SHARED>
+static __device__ __forceinline__ uint32_t iq_grid_ld32(
+    const uint32_t* smem_tbl, const uint32_t* glob_tbl, uint32_t idx
+) {
+    if constexpr (SHARED) return iq_lds_u32(smem_tbl + idx);
+    else return iq_ldg_u32(glob_tbl + idx);
+}
+
+// Load ONLY the low/high 32-bit half of a 64-bit table entry (half = c & 1).
+// Same bytes as (uint32_t)(tbl64[idx] >> (half*32)), but half the shared/global width.
+template <bool SHARED>
+static __device__ __forceinline__ uint32_t iq_grid_ld_half32(
+    const uint64_t* smem_tbl, const uint64_t* glob_tbl, uint32_t idx, uint32_t half
+) {
+    const uint32_t word_idx = (idx << 1) | half;
+    if constexpr (SHARED) return iq_lds_u32(reinterpret_cast<const uint32_t*>(smem_tbl) + word_idx);
+    else return iq_ldg_u32(reinterpret_cast<const uint32_t*>(glob_tbl) + word_idx);
+}
+
 static __device__ __forceinline__ uint32_t iq4nl_map4(uint32_t nib4) {
-    const uint32_t b0 = iq_ldg_u8(&c_kvalues_iq4nl[nib4 & 0xFu]);
-    const uint32_t b1 = iq_ldg_u8(&c_kvalues_iq4nl[(nib4 >> 8) & 0xFu]);
-    const uint32_t b2 = iq_ldg_u8(&c_kvalues_iq4nl[(nib4 >> 16) & 0xFu]);
-    const uint32_t b3 = iq_ldg_u8(&c_kvalues_iq4nl[(nib4 >> 24) & 0xFu]);
-    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    // 16-entry IQ4_NL LUT via PRMT.B32 (0 L1 gathers): indices live in the low nibble of each byte.
+    const uint32_t sel = (nib4 & 0xFu) | ((nib4 >> 4) & 0xF0u) |
+                         ((nib4 >> 8) & 0xF00u) | ((nib4 >> 12) & 0xF000u);
+    constexpr uint32_t t0 = 0xBFAD9881u; // -127, -104,  -83,  -65
+    constexpr uint32_t t1 = 0xF6EADDCFu; //  -49,  -35,  -22,  -10
+    constexpr uint32_t t2 = 0x26190D01u; //    1,   13,   25,   38
+    constexpr uint32_t t3 = 0x71594535u; //   53,   69,   89,  113
+    const uint32_t lo = __byte_perm(t0, t1, sel);
+    const uint32_t hi = __byte_perm(t2, t3, sel);
+    const uint32_t mask = 0x3210u | ((sel & 0x8888u) >> 1);
+    return __byte_perm(lo, hi, mask);
 }
 
 static __device__ __forceinline__ void half2_to_floats(uint32_t h2, float& lo, float& hi) {
@@ -146,10 +194,13 @@ struct IqDecodedK32 {
     float dlt0_hi, dlt1_hi, dlt2_hi, dlt3_hi;
 };
 
-template <int KIND>
+template <int KIND, bool SHARED_GRID = false>
 static __device__ __forceinline__ IqDecodedK32<KIND> decode_k32_codes(
-    const uint8_t* __restrict__ slab, int k32, int lane, int r, int c
+    const uint8_t* __restrict__ slab, int k32, int lane, int r, int c,
+    const void* __restrict__ grid_smem = nullptr
 ) {
+    const uint32_t* const smem32 = static_cast<const uint32_t*>(grid_smem);
+    const uint64_t* const smem64 = static_cast<const uint64_t*>(grid_smem);
     IqDecodedK32<KIND> res{};
     if constexpr (KIND == IQ_KIND_Q8_0) {
         const uint2* qs = reinterpret_cast<const uint2*>(slab);
@@ -230,21 +281,21 @@ static __device__ __forceinline__ IqDecodedK32<KIND> decode_k32_codes(
         const uint4 aux = reinterpret_cast<const uint4*>(slab + 32)[k32 * 8 + r];
         const int l0 = c >> 1;
         const int l1 = 2 + (c >> 1);
-        const int half_sh = (c & 1) * 32;
+        [[maybe_unused]] const int half_sh = (c & 1) * 32;
 
-        const uint64_t g0r  = iq_ldg_u64(&c_iq2xxs_grid[(aux.x >> (8 * l0)) & 0xFFu]);
-        const uint64_t s0r  = iq_ldg_u64(&c_ksigns64[(aux.y >> (7 * l0)) & 127u]);
-        const uint64_t g1r  = iq_ldg_u64(&c_iq2xxs_grid[(aux.x >> (8 * l1)) & 0xFFu]);
-        const uint64_t s1r  = iq_ldg_u64(&c_ksigns64[(aux.y >> (7 * l1)) & 127u]);
-        res.a0 = apply_sign_mask(static_cast<uint32_t>(g0r >> half_sh), static_cast<uint32_t>(s0r >> half_sh));
-        res.a2 = apply_sign_mask(static_cast<uint32_t>(g1r >> half_sh), static_cast<uint32_t>(s1r >> half_sh));
+        const uint32_t g0r  = iq_grid_ld_half32<SHARED_GRID>(smem64, c_iq2xxs_grid, (aux.x >> (8 * l0)) & 0xFFu, c & 1);
+        const uint32_t s0r  = ksigns_field_to_mask32((aux.y >> (7 * l0)) & 127u, c & 1);
+        const uint32_t g1r  = iq_grid_ld_half32<SHARED_GRID>(smem64, c_iq2xxs_grid, (aux.x >> (8 * l1)) & 0xFFu, c & 1);
+        const uint32_t s1r  = ksigns_field_to_mask32((aux.y >> (7 * l1)) & 127u, c & 1);
+        res.a0 = apply_sign_mask(g0r, s0r);
+        res.a2 = apply_sign_mask(g1r, s1r);
 
-        const uint64_t g0hi = iq_ldg_u64(&c_iq2xxs_grid[(aux.z >> (8 * l0)) & 0xFFu]);
-        const uint64_t s0hi = iq_ldg_u64(&c_ksigns64[(aux.w >> (7 * l0)) & 127u]);
-        const uint64_t g1hi = iq_ldg_u64(&c_iq2xxs_grid[(aux.z >> (8 * l1)) & 0xFFu]);
-        const uint64_t s1hi = iq_ldg_u64(&c_ksigns64[(aux.w >> (7 * l1)) & 127u]);
-        res.a1 = apply_sign_mask(static_cast<uint32_t>(g0hi >> half_sh), static_cast<uint32_t>(s0hi >> half_sh));
-        res.a3 = apply_sign_mask(static_cast<uint32_t>(g1hi >> half_sh), static_cast<uint32_t>(s1hi >> half_sh));
+        const uint32_t g0hi = iq_grid_ld_half32<SHARED_GRID>(smem64, c_iq2xxs_grid, (aux.z >> (8 * l0)) & 0xFFu, c & 1);
+        const uint32_t s0hi = ksigns_field_to_mask32((aux.w >> (7 * l0)) & 127u, c & 1);
+        const uint32_t g1hi = iq_grid_ld_half32<SHARED_GRID>(smem64, c_iq2xxs_grid, (aux.z >> (8 * l1)) & 0xFFu, c & 1);
+        const uint32_t s1hi = ksigns_field_to_mask32((aux.w >> (7 * l1)) & 127u, c & 1);
+        res.a1 = apply_sign_mask(g0hi, s0hi);
+        res.a3 = apply_sign_mask(g1hi, s1hi);
 
         res.s0_r  = dr * (0.5f + static_cast<float>(aux.y >> 28)) * 0.25f;
         res.s0_hi = dhi * (0.5f + static_cast<float>(aux.w >> 28)) * 0.25f;
@@ -258,19 +309,18 @@ static __device__ __forceinline__ IqDecodedK32<KIND> decode_k32_codes(
         const int sh = c * 8;
         const int l0 = c >> 1;
         const int l1 = 2 + (c >> 1);
-        const int half_sh = (c & 1) * 32;
 
-        const uint32_t g0r  = iq_ldg_u32(&c_iq3xxs_grid[(qs.x >> sh) & 0xFFu]);
-        const uint32_t g1r  = iq_ldg_u32(&c_iq3xxs_grid[(qs.y >> sh) & 0xFFu]);
-        const uint32_t m0r  = static_cast<uint32_t>(iq_ldg_u64(&c_ksigns64[(aux.x >> (7 * l0)) & 127u]) >> half_sh);
-        const uint32_t m1r  = static_cast<uint32_t>(iq_ldg_u64(&c_ksigns64[(aux.x >> (7 * l1)) & 127u]) >> half_sh);
+        const uint32_t g0r  = iq_grid_ld32<SHARED_GRID>(smem32, c_iq3xxs_grid, (qs.x >> sh) & 0xFFu);
+        const uint32_t g1r  = iq_grid_ld32<SHARED_GRID>(smem32, c_iq3xxs_grid, (qs.y >> sh) & 0xFFu);
+        const uint32_t m0r  = ksigns_field_to_mask32((aux.x >> (7 * l0)) & 127u, c & 1);
+        const uint32_t m1r  = ksigns_field_to_mask32((aux.x >> (7 * l1)) & 127u, c & 1);
         res.a0 = apply_sign_mask(g0r, m0r);
         res.a2 = apply_sign_mask(g1r, m1r);
 
-        const uint32_t g0hi = iq_ldg_u32(&c_iq3xxs_grid[(qs.z >> sh) & 0xFFu]);
-        const uint32_t g1hi = iq_ldg_u32(&c_iq3xxs_grid[(qs.w >> sh) & 0xFFu]);
-        const uint32_t m0hi = static_cast<uint32_t>(iq_ldg_u64(&c_ksigns64[(aux.y >> (7 * l0)) & 127u]) >> half_sh);
-        const uint32_t m1hi = static_cast<uint32_t>(iq_ldg_u64(&c_ksigns64[(aux.y >> (7 * l1)) & 127u]) >> half_sh);
+        const uint32_t g0hi = iq_grid_ld32<SHARED_GRID>(smem32, c_iq3xxs_grid, (qs.z >> sh) & 0xFFu);
+        const uint32_t g1hi = iq_grid_ld32<SHARED_GRID>(smem32, c_iq3xxs_grid, (qs.w >> sh) & 0xFFu);
+        const uint32_t m0hi = ksigns_field_to_mask32((aux.y >> (7 * l0)) & 127u, c & 1);
+        const uint32_t m1hi = ksigns_field_to_mask32((aux.y >> (7 * l1)) & 127u, c & 1);
         res.a1 = apply_sign_mask(g0hi, m0hi);
         res.a3 = apply_sign_mask(g1hi, m1hi);
 
@@ -289,15 +339,15 @@ static __device__ __forceinline__ IqDecodedK32<KIND> decode_k32_codes(
         const uint32_t qhhi = (qh >> (16 + (k32 & 1) * 8)) & 0xFFu;
         const int sh = c * 8;
 
-        const uint32_t g0r  = iq_ldg_u32(&c_iq3s_grid[((qs.x >> sh) & 0xFFu) | (((qhr >> c) & 1u) << 8)]);
-        const uint32_t g1r  = iq_ldg_u32(&c_iq3s_grid[((qs.y >> sh) & 0xFFu) | (((qhr >> (4 + c)) & 1u) << 8)]);
+        const uint32_t g0r  = iq_grid_ld32<SHARED_GRID>(smem32, c_iq3s_grid, ((qs.x >> sh) & 0xFFu) | (((qhr >> c) & 1u) << 8));
+        const uint32_t g1r  = iq_grid_ld32<SHARED_GRID>(smem32, c_iq3s_grid, ((qs.y >> sh) & 0xFFu) | (((qhr >> (4 + c)) & 1u) << 8));
         const uint32_t m0r  = sign4_to_mask32((sg.x >> (c * 4)) & 0xFu);
         const uint32_t m1r  = sign4_to_mask32((sg.x >> (16 + c * 4)) & 0xFu);
         res.a0 = apply_sign_mask(g0r, m0r);
         res.a2 = apply_sign_mask(g1r, m1r);
 
-        const uint32_t g0hi = iq_ldg_u32(&c_iq3s_grid[((qs.z >> sh) & 0xFFu) | (((qhhi >> c) & 1u) << 8)]);
-        const uint32_t g1hi = iq_ldg_u32(&c_iq3s_grid[((qs.w >> sh) & 0xFFu) | (((qhhi >> (4 + c)) & 1u) << 8)]);
+        const uint32_t g0hi = iq_grid_ld32<SHARED_GRID>(smem32, c_iq3s_grid, ((qs.z >> sh) & 0xFFu) | (((qhhi >> c) & 1u) << 8));
+        const uint32_t g1hi = iq_grid_ld32<SHARED_GRID>(smem32, c_iq3s_grid, ((qs.w >> sh) & 0xFFu) | (((qhhi >> (4 + c)) & 1u) << 8));
         const uint32_t m0hi = sign4_to_mask32((sg.y >> (c * 4)) & 0xFu);
         const uint32_t m1hi = sign4_to_mask32((sg.y >> (16 + c * 4)) & 0xFu);
         res.a1 = apply_sign_mask(g0hi, m0hi);
@@ -320,17 +370,17 @@ static __device__ __forceinline__ IqDecodedK32<KIND> decode_k32_codes(
 
         const int l0 = c >> 1;
         const int l1 = 2 + (c >> 1);
-        const int half_sh = (c & 1) * 32;
+        [[maybe_unused]] const int half_sh = (c & 1) * 32;
 
         const uint32_t i0r  = ((qs.x >> (8 * l0)) & 0xFFu) | (((qhr >> (3 * l0)) & 7u) << 8);
         const uint32_t i1r  = ((qs.x >> (8 * l1)) & 0xFFu) | (((qhr >> (3 * l1)) & 7u) << 8);
         const uint32_t i0hi = ((qs.y >> (8 * l0)) & 0xFFu) | (((qhhi >> (3 * l0)) & 7u) << 8);
         const uint32_t i1hi = ((qs.y >> (8 * l1)) & 0xFFu) | (((qhhi >> (3 * l1)) & 7u) << 8);
 
-        res.a0 = static_cast<uint32_t>(iq_ldg_u64(&c_iq1s_grid[i0r]) >> half_sh);
-        res.a2 = static_cast<uint32_t>(iq_ldg_u64(&c_iq1s_grid[i1r]) >> half_sh);
-        res.a1 = static_cast<uint32_t>(iq_ldg_u64(&c_iq1s_grid[i0hi]) >> half_sh);
-        res.a3 = static_cast<uint32_t>(iq_ldg_u64(&c_iq1s_grid[i1hi]) >> half_sh);
+        res.a0 = iq_grid_ld_half32<SHARED_GRID>(smem64, c_iq1s_grid, i0r, c & 1);
+        res.a2 = iq_grid_ld_half32<SHARED_GRID>(smem64, c_iq1s_grid, i1r, c & 1);
+        res.a1 = iq_grid_ld_half32<SHARED_GRID>(smem64, c_iq1s_grid, i0hi, c & 1);
+        res.a3 = iq_grid_ld_half32<SHARED_GRID>(smem64, c_iq1s_grid, i1hi, c & 1);
 
         res.s0_r  = dr * static_cast<float>(2 * ((qhr >> 12) & 7u) + 1);
         res.s0_hi = dhi * static_cast<float>(2 * ((qhhi >> 12) & 7u) + 1);
@@ -404,21 +454,21 @@ static __device__ __forceinline__ IqDecodedK32<KIND> decode_k32_codes(
 
         const uint4 qs = reinterpret_cast<const uint4*>(slab + 160)[k32 * 8 + r];
         const int qsh = (c >> 1) * 16;
-        const int half_sh = (c & 1) * 32;
+        [[maybe_unused]] const int half_sh = (c & 1) * 32;
 
         const uint32_t q0r  = (qs.x >> qsh) & 0xFFFFu;
         const uint32_t q1r  = (qs.y >> qsh) & 0xFFFFu;
         const uint32_t q0hi = (qs.z >> qsh) & 0xFFFFu;
         const uint32_t q1hi = (qs.w >> qsh) & 0xFFFFu;
 
-        res.a0 = apply_sign_mask(static_cast<uint32_t>(iq_ldg_u64(&c_iq2xs_grid[q0r & 511u]) >> half_sh),
-                                 static_cast<uint32_t>(iq_ldg_u64(&c_ksigns64[q0r >> 9]) >> half_sh));
-        res.a2 = apply_sign_mask(static_cast<uint32_t>(iq_ldg_u64(&c_iq2xs_grid[q1r & 511u]) >> half_sh),
-                                 static_cast<uint32_t>(iq_ldg_u64(&c_ksigns64[q1r >> 9]) >> half_sh));
-        res.a1 = apply_sign_mask(static_cast<uint32_t>(iq_ldg_u64(&c_iq2xs_grid[q0hi & 511u]) >> half_sh),
-                                 static_cast<uint32_t>(iq_ldg_u64(&c_ksigns64[q0hi >> 9]) >> half_sh));
-        res.a3 = apply_sign_mask(static_cast<uint32_t>(iq_ldg_u64(&c_iq2xs_grid[q1hi & 511u]) >> half_sh),
-                                 static_cast<uint32_t>(iq_ldg_u64(&c_ksigns64[q1hi >> 9]) >> half_sh));
+        res.a0 = apply_sign_mask(iq_grid_ld_half32<SHARED_GRID>(smem64, c_iq2xs_grid, q0r & 511u, c & 1),
+                                 ksigns_field_to_mask32(q0r >> 9, c & 1));
+        res.a2 = apply_sign_mask(iq_grid_ld_half32<SHARED_GRID>(smem64, c_iq2xs_grid, q1r & 511u, c & 1),
+                                 ksigns_field_to_mask32(q1r >> 9, c & 1));
+        res.a1 = apply_sign_mask(iq_grid_ld_half32<SHARED_GRID>(smem64, c_iq2xs_grid, q0hi & 511u, c & 1),
+                                 ksigns_field_to_mask32(q0hi >> 9, c & 1));
+        res.a3 = apply_sign_mask(iq_grid_ld_half32<SHARED_GRID>(smem64, c_iq2xs_grid, q1hi & 511u, c & 1),
+                                 ksigns_field_to_mask32(q1hi >> 9, c & 1));
     } else if constexpr (KIND == IQ_KIND_IQ2_S) {
         const uint32_t d_pair = reinterpret_cast<const uint32_t*>(slab)[r];
         float dr, dhi;
@@ -437,7 +487,7 @@ static __device__ __forceinline__ IqDecodedK32<KIND> decode_k32_codes(
         const uint4 qs_sg = reinterpret_cast<const uint4*>(slab + 288)[k32 * 8 + r];
         const int l0 = c >> 1;
         const int l1 = 2 + (c >> 1);
-        const int half_sh = (c & 1) * 32;
+        [[maybe_unused]] const int half_sh = (c & 1) * 32;
         const int sg_sh0  = 8 * l0 + (c & 1) * 4;
         const int sg_sh1  = 8 * l1 + (c & 1) * 4;
 
@@ -446,13 +496,13 @@ static __device__ __forceinline__ IqDecodedK32<KIND> decode_k32_codes(
         const uint32_t i0hi = ((qs_sg.z >> (8 * l0)) & 0xFFu) | (((qhhi >> (2 * l0)) & 3u) << 8);
         const uint32_t i1hi = ((qs_sg.z >> (8 * l1)) & 0xFFu) | (((qhhi >> (2 * l1)) & 3u) << 8);
 
-        res.a0 = apply_sign_mask(static_cast<uint32_t>(iq_ldg_u64(&c_iq2s_grid[i0r]) >> half_sh),
+        res.a0 = apply_sign_mask(iq_grid_ld_half32<SHARED_GRID>(smem64, c_iq2s_grid, i0r, c & 1),
                                  sign4_to_mask32((qs_sg.y >> sg_sh0) & 0xFu));
-        res.a2 = apply_sign_mask(static_cast<uint32_t>(iq_ldg_u64(&c_iq2s_grid[i1r]) >> half_sh),
+        res.a2 = apply_sign_mask(iq_grid_ld_half32<SHARED_GRID>(smem64, c_iq2s_grid, i1r, c & 1),
                                  sign4_to_mask32((qs_sg.y >> sg_sh1) & 0xFu));
-        res.a1 = apply_sign_mask(static_cast<uint32_t>(iq_ldg_u64(&c_iq2s_grid[i0hi]) >> half_sh),
+        res.a1 = apply_sign_mask(iq_grid_ld_half32<SHARED_GRID>(smem64, c_iq2s_grid, i0hi, c & 1),
                                  sign4_to_mask32((qs_sg.w >> sg_sh0) & 0xFu));
-        res.a3 = apply_sign_mask(static_cast<uint32_t>(iq_ldg_u64(&c_iq2s_grid[i1hi]) >> half_sh),
+        res.a3 = apply_sign_mask(iq_grid_ld_half32<SHARED_GRID>(smem64, c_iq2s_grid, i1hi, c & 1),
                                  sign4_to_mask32((qs_sg.w >> sg_sh1) & 0xFu));
     } else if constexpr (KIND == IQ_KIND_IQ1_M) {
         const uint4 sc_u4 = reinterpret_cast<const uint4*>(slab)[r];
@@ -491,17 +541,17 @@ static __device__ __forceinline__ IqDecodedK32<KIND> decode_k32_codes(
         res.dlt2_hi = (qh1hi & 0x08u) ? -0.125f : 0.125f;
         res.dlt3_hi = (qh1hi & 0x80u) ? -0.125f : 0.125f;
 
-        const int half_sh = (c & 1) * 32;
+        [[maybe_unused]] const int half_sh = (c & 1) * 32;
         const int c_hi = (c >> 1);
         const uint32_t i0r  = ((qs.x >> (8 * c_hi)) & 0xFFu) | (((qh0r << (8 - 4 * c_hi))) & 0x700u);
         const uint32_t i1r  = ((qs.x >> (16 + 8 * c_hi)) & 0xFFu) | (((qh1r << (8 - 4 * c_hi))) & 0x700u);
         const uint32_t i0hi = ((qs.y >> (8 * c_hi)) & 0xFFu) | (((qh0hi << (8 - 4 * c_hi))) & 0x700u);
         const uint32_t i1hi = ((qs.y >> (16 + 8 * c_hi)) & 0xFFu) | (((qh1hi << (8 - 4 * c_hi))) & 0x700u);
 
-        res.a0 = static_cast<uint32_t>(iq_ldg_u64(&c_iq1s_grid[i0r]) >> half_sh);
-        res.a2 = static_cast<uint32_t>(iq_ldg_u64(&c_iq1s_grid[i1r]) >> half_sh);
-        res.a1 = static_cast<uint32_t>(iq_ldg_u64(&c_iq1s_grid[i0hi]) >> half_sh);
-        res.a3 = static_cast<uint32_t>(iq_ldg_u64(&c_iq1s_grid[i1hi]) >> half_sh);
+        res.a0 = iq_grid_ld_half32<SHARED_GRID>(smem64, c_iq1s_grid, i0r, c & 1);
+        res.a2 = iq_grid_ld_half32<SHARED_GRID>(smem64, c_iq1s_grid, i1r, c & 1);
+        res.a1 = iq_grid_ld_half32<SHARED_GRID>(smem64, c_iq1s_grid, i0hi, c & 1);
+        res.a3 = iq_grid_ld_half32<SHARED_GRID>(smem64, c_iq1s_grid, i1hi, c & 1);
     }
     return res;
 }
