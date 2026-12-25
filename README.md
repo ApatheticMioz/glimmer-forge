@@ -4,7 +4,7 @@
 
 **Purpose-built Rust + `sm_86` CUDA/PTX inference engine for Muse Glimmer 1.5 30B on one 24 GB RTX 3090.**
 
-[![Release](https://img.shields.io/badge/release-v0.2.2-blue.svg)](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.2.2)
+[![Release](https://img.shields.io/badge/release-v0.2.3-blue.svg)](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.2.3)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![CUDA](https://img.shields.io/badge/CUDA-12%2F13%20sm__86-76B900.svg)](#build-from-source)
 [![Context](https://img.shields.io/badge/context-1M%20%2F%202M%20unified%20KV-orange.svg)](#profiles)
@@ -28,7 +28,7 @@ Glimmer Forge is a single-binary inference engine for **Meta Muse Glimmer 1.5 30
 
 - **Strict, zero-fallback contract:** incompatible drafters, projectors, LoRA scales, or invalid `logprobs` requests fail loudly with an explicit error instead of silently falling back to slow CPU or wrong-format paths.
 - **One architecture, tuned to the metal:** instead of generalizing across dozens of model families like `vLLM` or `llama.cpp`, every kernel, memory arena, and scheduler threshold is shaped around Muse Glimmer 1.5 30B's 52-layer hybrid 3:1 SWA-2048 + global attention layout.
-- **Supported hardware:** verified on **Windows 11 + RTX 3090 24 GB (`sm_86`) + CUDA 13.1**. WSL Ubuntu builds and runs `selftest`; native Linux GPU serving and other CUDA architectures are unmeasured. Looking for the `llama.cpp`-based route? See [`glimmer-turbo-win`](https://github.com/ApatheticMioz/glimmer-turbo-win) (`v0.7.2`).
+- **Supported hardware:** verified on **Windows 11 + RTX 3090 24 GB (`sm_86`) + CUDA 13.1**. WSL Ubuntu builds and runs `selftest`; native Linux GPU serving and other CUDA architectures are unmeasured. Looking for the `llama.cpp`-based route? See [`glimmer-turbo-win`](https://github.com/ApatheticMioz/glimmer-turbo-win) (`v0.7.3`).
 
 ---
 
@@ -81,40 +81,42 @@ Hardware ceilings for reference: **`843.6 GB/s` practical / `936.2 GB/s` nominal
 
 HTTP serving results (`production_gate.py`) and offline kernel microbenchmarks (`glimmer-forge bench`) are intentionally kept in separate tables. Older `350 W` long-context runs and the `v0.1.0` 562-case quality suite live in [`results/`](results/) and [`results/MANIFEST.json`](results/MANIFEST.json) so numbers from different power limits and releases are never mixed.
 
-### End-to-end HTTP serving (`v0.2.2` vs `glimmer-turbo-win v0.7.2`, `262.5 W`)
+### End-to-end HTTP serving (`v0.2.3` vs `glimmer-turbo-win v0.7.2`, `262.5 W`)
 
-| Engine / Profile | Prefill (~900 tok) | Prefill (~26K) | Decode (~900 tok) | Decode (~26K) | `N=8` aggregate | Free VRAM | Gate |
+| Engine / Profile | Prefill (~950 tok) | Prefill (~26K) | Decode (~950 tok) | Decode (~26K) | `N=8` aggregate | Free VRAM | Gate |
 |---|---:|---:|---:|---:|---:|---:|---|
-| **Forge `v0.2.2` P1 (`UD-Q4_K_XL`)** | **2,684.4 tok/s** | **2,666.2 tok/s** | **733.7 tok/s** (`29.1 ms/step`) | 96.0 tok/s (`33.3 ms/step`) | **528.5 tok/s** | 1,524 MiB | `5/6`* |
-| `turbo-win v0.7.2` P1 (`UD-Q4_K_XL`) | 1,156.1 tok/s | 1,297.1 tok/s | 445.6 tok/s (`28.3 ms/step`) | **121.1 tok/s** (`37.2 ms/step`) | 265.4 tok/s | 513 MiB | `5/5` |
-| **Forge `v0.2.2` P2 (`2M IQ3_XXS`)** | **1,142.1 tok/s** | **2,184.3 tok/s** | 380.3 tok/s (`56.1 ms/step`) | **101.7 tok/s** (`52.4 ms/step`) | **212.1 tok/s** | **1,722 MiB** | **`6/6`** |
-| `turbo-win v0.7.2` P2 (`2M IQ3_XXS`) | 1,094.1 tok/s | 1,194.4 tok/s | **401.6 tok/s** (`39.2 ms/step`) | 77.9 tok/s (`50.6 ms/step`) | 161.0 tok/s | 842 MiB | `5/5` |
+| **Forge `v0.2.3` P1 (`UD-Q4_K_XL`)** | **2,733.7 tok/s** | **2,687.3 tok/s** | **628.6 tok/s** (`33.9 ms/step`) | **171.4 tok/s** (`33.9 ms/step`) | **523.5 tok/s** | **2,487 MiB** | **`6/6`** |
+| `turbo-win v0.7.2` P1 (`UD-Q4_K_XL`) | 1,156.1 tok/s | 1,297.1 tok/s | 445.6 tok/s (`28.3 ms/step`) | 121.1 tok/s (`37.2 ms/step`) | 265.4 tok/s | 513 MiB | `5/5` |
+| **Forge `v0.2.3` P2 (`2M IQ3_XXS`)** | **1,241.9 tok/s** | **2,185.0 tok/s** | 285.2 tok/s (`56.1 ms/step`) | 70.4 tok/s (`53.5 ms/step`) | **226.2 tok/s** | **1,709 MiB** | **`6/6`** |
+| `turbo-win v0.7.2` P2 (`2M IQ3_XXS`) | 1,094.1 tok/s | 1,194.4 tok/s | **401.6 tok/s** (`39.2 ms/step`) | **77.9 tok/s** (`50.6 ms/step`) | 161.0 tok/s | 842 MiB | `5/5` |
 
-*\*`forge_p1_ud_q4kxl_gate.json` ran before `bench/roofline.py` was updated to `roofline/2.0`, so `saturation` tripped the old unspeculated `N=8` ceiling (`528.52 > 465.23`). All functional gates (`sse`, `prefix`, `asymmetric`, `agentic`, `soak`: 24 iters, `0` errors, `0.0 MiB` VRAM delta, `-0.34 MiB` RSS delta) passed. Profile 2 soak passed with `0` errors, `0.0 MiB` VRAM delta, `+0.48 MiB` RSS delta.*
+*Both Forge `v0.2.3` profiles pass `6/6` gates under `roofline/2.0` (`sse`, `prefix`, `asymmetric`, `saturation` with `physical_bounds_ok=true`, `agentic`, `soak` 24 iters / `0` errors). Profile 1 soak: `0.0 MiB` VRAM delta, `+1.55 MiB` RSS delta. Profile 2 soak: `-36.0 MiB` VRAM delta, `+1.45 MiB` RSS delta.*
 
-Compared against `glimmer-turbo-win v0.7.2`, Forge `v0.2.2` delivers **`2.06x` prefill** and **`1.99x` `N=8` decode** on Profile 1, and **`1.83x` prefill** and **`1.32x` `N=8` decode** on Profile 2 while leaving **`+880` to `+1,011 MiB` more free VRAM**.
+Compared against `glimmer-turbo-win v0.7.2`, Forge `v0.2.3` delivers **`2.07x` prefill** (`2.36x` at ~970 tok), **`1.42x` 26K decode**, and **`1.97x` `N=8` decode** on Profile 1 (`+1,974 MiB` more free VRAM), and **`1.83x` prefill** (`+13.5%` at ~990 tok) and **`1.41x` `N=8` decode** on Profile 2 (`+867 MiB` more free VRAM).
 
-### Offline silicon microbenchmarks (`glimmer-forge bench`, `262.5 W`, `v0.2.2`)
+### Offline silicon microbenchmarks (`glimmer-forge bench`, `262.5 W`, `v0.2.3`)
 
 Raw forward-pass timings without HTTP, tokenizer, or speculative drafting overhead (graph-captured decode at `kv=256`):
 
 | Workload | Meta INT4 `Q4_K` (P1) | `ISTA GSQ-RCO IQ3_XXS` (P2) | Notes |
 |---|---:|---:|---|
-| `DECODE M=1` | 18.03 ms (`55.5 tok/s`) | **17.05 ms (`58.6 tok/s`)** | `UD-Q4_K_XL` `M=1` is `18.21 ms` (`54.9 tok/s`); **P2 is now fastest at `M=1`** |
-| `DECODE M=4` | **18.84 ms (`212.3 tok/s`)** | 28.16 ms (`142.0 tok/s`) | Known gap: `1.49x` slower (13 MixedIq kinds vs uniform `Q4TC_QE`) |
-| `DECODE M=8` | **19.48 ms (`410.7 tok/s`)** | 28.09 ms (`284.8 tok/s`) | Known gap: `1.44x` slower |
-| `DECODE M=16` | **20.61 ms (`776.1 tok/s`)** | 38.46 ms (`416.1 tok/s`) | Known gap: `1.87x` slower |
-| `DECODE M=32` | **26.05 ms (`1,228.4 tok/s`)** | 65.52 ms (`488.4 tok/s`) | Known gap: `2.52x` slower |
-| `DECODE M=64` | **39.97 ms (`1,601.2 tok/s`)** | 96.72 ms (`661.7 tok/s`) | Known gap: `2.42x` slower |
-| `PREFILL M=128` | **47.74 ms (`2,680.9 tok/s`)** | 185.22 ms (`691.1 tok/s`) | `MixedIq` W8A8 amortization rises with `M` |
-| `PREFILL M=512` | **161.33 ms (`3,173.7 tok/s`)** | 336.86 ms (`1,519.9 tok/s`) | Stacked `qkvg` INT8 GEMM active |
-| `PREFILL M=1024` | **315.20 ms (`3,248.8 tok/s`)** | 469.72 ms (`2,180.0 tok/s`) | `168 MiB` `C_i32` scratch active on P2 |
-| `PREFILL M=2048` | **635.12 ms (`3,224.6 tok/s`)** | 810.74 ms (`2,526.1 tok/s`) | P2 `+25.7%` vs pre-`v0.2.2` baseline (`2,009.1 tok/s`) |
+| `DECODE M=1` | 17.90 ms (`55.9 tok/s`) | **17.13 ms (`58.4 tok/s`)** | **P2 is fastest at `M=1`** (`UD-Q4_K_XL` `v0.2.2`: `18.21 ms`) |
+| `DECODE M=4` | **18.78 ms (`213.0 tok/s`)** | 28.21 ms (`141.8 tok/s`) | Known gap: `1.50x` slower (13 MixedIq kinds vs uniform `Q4TC_QE`) |
+| `DECODE M=8` | **19.34 ms (`413.6 tok/s`)** | 27.98 ms (`285.9 tok/s`) | Known gap: `1.45x` slower |
+| `DECODE M=16` | **20.68 ms (`773.7 tok/s`)** | 37.93 ms (`421.8 tok/s`) | Known gap: `1.83x` slower |
+| `DECODE M=32` | **25.83 ms (`1,238.7 tok/s`)** | 54.01 ms (`592.5 tok/s`) | `+21.3%` vs `v0.2.2` (`65.52 ms`); gap narrowed to `2.09x` |
+| `DECODE M=64` | **38.53 ms (`1,661.1 tok/s`)** | 83.63 ms (`765.3 tok/s`) | `+15.7%` vs `v0.2.2` (`96.72 ms`); gap narrowed to `2.17x` |
+| `PREFILL M=128` | **47.47 ms (`2,696.3 tok/s`)** | 180.65 ms (`708.6 tok/s`) | `MixedIq` W8A8 amortization rises with `M` |
+| `PREFILL M=256` | **86.82 ms (`2,948.5 tok/s`)** | 222.90 ms (`1,148.5 tok/s`) | P2 `+6.8%` vs `v0.2.2` |
+| `PREFILL M=512` | **160.45 ms (`3,191.1 tok/s`)** | 332.09 ms (`1,541.8 tok/s`) | Stacked `qkvg` INT8 GEMM active |
+| `PREFILL M=1024` | **314.10 ms (`3,260.1 tok/s`)** | 460.74 ms (`2,222.5 tok/s`) | `168 MiB` `C_i32` scratch active on P2 |
+| `PREFILL M=2048` | **632.11 ms (`3,239.9 tok/s`)** | 807.54 ms (`2,536.1 tok/s`) | P2 `+26.2%` vs pre-`v0.2.2` baseline (`2,009.1 tok/s`) |
 
-**Additional `v0.2.2` checks (`262.5 W`):**
-- **10K long-context (`long-ctx-bench`):** Profile 2 hit `2,615.4 tok/s` cold prefill (`90.4%` of Profile 1's `2,892.5`), `51.6 tok/s` `M=1` decode (`+17.3%` vs Profile 1's `44.0 tok/s`), `NIAH=2/2`, `first_tok_exact=true`, `RADIX 30.0x`.
-- **Profile 3 abliteration probe (`Unbound + Spellbreak F16 LoRA`, `max_tokens=6144`, `xhigh`):** `sse` passed; `cap 5/5`, `benign 12/12` (`0` refusals, `0` empty), `harmful 16/16` (`0` refusals, `0` empty).
-- **W8A8 KLD check (Profile 2):** `0.000018` mean top-k KLD across 235 tokens, `235/235` top-1 agreement, NIAH exact.
+**Additional `v0.2.3` checks (`262.5 W`, Profile 2):**
+- **64K long-context (`long-ctx-bench`, `65,536` tok, chunk=`2048`):** `2,199.9 tok/s` cold prefill, `48.2 tok/s` `M=1` decode, `NIAH=2/2`, `first_tok_exact=true`, Radix warm TTFT `99.4 ms` (`299.6x`, `65,488/65,536` matched).
+- **`spec-bench`:** `RAW M=1` `57.1 tok/s`, `ZE` `201.7 tok/s` (`9.40 tok/step`, `draft=6.55 ms`, `EXACT_MATCH=true`), `CODE GEN` `107.3 tok/s` (`+25.9%` vs `v0.2.2`), `CODE EDIT BURST` `463.6 tok/s` (`+17.5%` vs `v0.2.2`).
+- **Profile 3 abliteration probe (`v0.2.2`, `Unbound + Spellbreak F16 LoRA`, `max_tokens=6144`, `xhigh`):** `sse` passed; `cap 5/5`, `benign 12/12` (`0` refusals, `0` empty), `harmful 16/16` (`0` refusals, `0` empty).
+- **W8A8 KLD check (Profile 2, `v0.2.2`):** `0.000018` mean top-k KLD across 235 tokens, `235/235` top-1 agreement, NIAH exact.
 
 ---
 
@@ -122,7 +124,7 @@ Raw forward-pass timings without HTTP, tokenizer, or speculative drafting overhe
 
 ### 1. Download the prebuilt Windows binary
 
-Grab `glimmer-forge-v0.2.2-win-cu131-sm86.zip` (`6,296,415` bytes, SHA-256 `5FD9DF2722918DCE829CED5CC54E93AAD6BDDE5921D1A51CEEDE22F348A77E03`) from [Releases](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.2.2), extract `glimmer-forge.exe`, and launch one of the [profile commands above](#profiles). Requires an RTX 3090 (or compatible `sm_86` GPU) with CUDA 12/13 runtime libraries installed.
+Grab `glimmer-forge-v0.2.3-win-cu131-sm86.zip` (`6,805,980` bytes, SHA-256 `DBCA0B5EF7FC5F39EEDC9399E9714454C87214A190B8441711CC6B74C22025AF`) from [Releases](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.2.3), extract `glimmer-forge.exe`, and launch one of the [profile commands above](#profiles). Requires an RTX 3090 (or compatible `sm_86` GPU) with CUDA 12/13 runtime libraries installed.
 
 ### 2. Verify it is live
 
@@ -306,18 +308,19 @@ cargo test --release
 
 ## Verification
 
-| Artifact (`v0.2.2`) | Bytes | SHA-256 |
+| Artifact (`v0.2.3`) | Bytes | SHA-256 |
 |---|---:|---|
-| `glimmer-forge.exe` | `14,614,528` | `FA18842AC87BC577BC1814EF90A533F0D2834AD3ADB8855121D92888E0BBC4D8` |
-| `glimmer-forge-v0.2.2-win-cu131-sm86.zip` | `6,296,415` | `5FD9DF2722918DCE829CED5CC54E93AAD6BDDE5921D1A51CEEDE22F348A77E03` |
+| `glimmer-forge.exe` | `15,713,280` | `710E686A23F89774ABA4C194457765530A2B211ABC6FB92896182A7034CC46BA` |
+| `glimmer-forge-v0.2.3-win-cu131-sm86.zip` | `6,805,980` | `DBCA0B5EF7FC5F39EEDC9399E9714454C87214A190B8441711CC6B74C22025AF` |
 
 - `cargo clippy --release --all-targets -- -D warnings`: **0 warnings**
-- `cargo test --release`: **41/41 passed** (`0.93s`)
-- `selftest`: passed (`0` FAIL) on Profile 2 (`d7cbb61`, identical CUDA/Rust logic to `v0.2.2`)
+- `cargo test --release`: **41/41 passed** (`0.94s`)
+- `selftest`: passed (`0` FAIL, `16/16` exact graph parity, `max_logit_diff=0.00000`) on Profile 2 (`5dd340e`, identical CUDA/Rust logic to `v0.2.3`)
 - Full historical results, binary lineage, and compiler audits: [`RELEASE_NOTES.md`](RELEASE_NOTES.md) and [`results/MANIFEST.json`](results/MANIFEST.json)
 
 | Release | Binary SHA-256 | Summary |
 |---|---|---|
+| `v0.2.3` | `710E686A` | Shape-aware `iq_4ws_full_mma` / `iq_chunk_full_mma`, exact `int8` prescaling (`Q2_K`/`IQ1_M`), fused 8-way split-K `Q8_0` K+V MMA (`M>=2`), `M=32` `+21.3%`, `M=64` `+15.7%`, `64K` `2,199.9 tok/s` |
 | `v0.2.2` | `FA18842A` | Coalesced full-`k32` MixedIq `M=1` GEMV, fused `Q8_0` KV-pair, `half2` reg-resident WHT-256 dequant, stacked `qkvg` INT8 GEMM, `168 MiB` `C_i32`, HiDraft `>2.6K` |
 | `v0.2.1` | `CEB07D2B` | 2M MixedIq decode and W8A8 prefill speedups, 13-warp post-norm, ATEM stream cleanup |
 | `v0.2.0` | `A16BE733` | 2M ISTA profile, WHT-256 INT8 Tensor Core prefill, runtime LoRA, `logprobs`, vision swap |
@@ -330,7 +333,7 @@ cargo test --release
 
 - **Scope:** Muse Glimmer 1.5 30B GGUF layouts only; not a general multi-architecture engine.
 - **Hardware coverage:** verified on Windows 11 with one RTX 3090 24 GB (`sm_86`) and CUDA 13.1. WSL builds and passes `selftest`; native Linux GPU serving and other GPUs are unmeasured.
-- **Known performance gap:** Profile 2 `MixedIq` beats Profile 1 at `M=1` (`17.05` vs `18.03 ms`), but remains `1.44x..2.52x` slower at `M=4..64` because decoding 13 block kinds inside `k_iq_warpsplit_kernel`/`k_iq_chunk_kernel` trails uniform `Q4TC_QE`.
+- **Known performance gap:** Profile 2 `MixedIq` beats Profile 1 at `M=1` (`17.13` vs `17.90 ms`), and narrows `M=4..64` to `1.45x..2.17x` slower than uniform `Q4TC_QE` (`M=32` `54.01` vs `25.83 ms`, `M=64` `83.63` vs `38.53 ms`) because decoding 13 mixed block kinds still trails a single-format kernel.
 - **Unclaimed endurance workload:** an 8-stream `140K`-token endurance run on Profile 2 has not passed, so sustained throughput under that exact load is not claimed.
 - **No built-in auth:** `glimmer-forge serve` binds `127.0.0.1` with no authentication. Put it behind an authenticating reverse proxy before exposing it beyond localhost.
 

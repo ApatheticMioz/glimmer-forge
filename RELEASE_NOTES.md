@@ -1,36 +1,33 @@
-# Glimmer Forge v0.2.2 Release Notes
+# Glimmer Forge v0.2.3 Release Notes
 
 Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three first-class profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
 
 ## Highlights
 
-- **Profile 2 `M=1` Decode Now Faster Than Profile 1 (`ac1f104`, `a442c6c`):**
-  - Added coalesced 1-thread-per-`k32` decoders (`cuda/iq/iq_decode_full.cuh`) for all 10 `[k32*8+r]` MixedIq kinds (`s_grid` shared memory on `IQ3_S`/`IQ3_XXS`/`IQ2_S`, `__ldg` on `IQ2_XS`/`IQ2_XXS`), hoisted `Q4_K` warpsplit (`M=8` `467 -> 768 GB/s`), and fused 1-launch 8-way split-K `gemv_q8_kv_pair_m1_kernel` for `attn_k` + `attn_v` (`Q8_0` across all 52 layers of `ISTA IQ3_XXS`).
-  - Removed the slow `M <= 4` `full_k32` branch so `M=2..8` route cleanly to `M <= 8`.
-  - Measured at `262.5 W` (RTX 3090 24 GB): `DECODE M=1` (graph) `30.25 -> 17.05 ms` (`58.6 tok/s`, `+56.3%` vs `v0.2.1`'s `37.5 tok/s`), beating both Unsloth `UD-Q4_K_XL` (`18.21 ms`, `54.9 tok/s`) and Meta INT4 (`18.03 ms`, `55.5 tok/s`). At `10K` context, `M=1` decode hit `51.6 tok/s` (`+17.3%` vs Profile 1's `44.0 tok/s`).
-- **Parallel IQ8 Quantization & Single-Pass `half2` Register-Resident WHT-256 Dequant (`1538f06`, `a442c6c`):**
-  - Rebalanced `embd_lookup_bf16_host_rmsnorm_kernel` and `post_norm_add_rmsnorm_to_iq8_kernel` to 13 warps (`416` threads, exact `2` groups/warp), launched `attn_gate`, `swiglu`, and `quant_half` at 1 warp/group to saturate SMs at `M=1`, and skipped 52 redundant `post_norm` IQ8 quantizations after `ffn_down` when `use_iq_w8a8 == true`.
-  - Replaced 3-pass shared-memory `iq_dequant_wht256_to_i8_kernel` with single-pass register-resident `iq_dequant_wht256_h2_reg_kernel` (`-18%..-27%` faster, `0` dynamic `s_row` SMEM), added `s_grid` and `CTA_NT=8` (`33 <= M <= 64`) to `k_iq_chunk_kernel`, and vectorized `w8a8_scale_epilogue_kernel` to `int4/uint2`.
-- **Stacked `qkvg` INT8 GEMM, `168 MiB` `C_i32` Budget, and Long-Prompt HiDraft (`d7cbb61`):**
-  - Added `glimmer_w8a8_iq_qkvg_matmul` (dequants `q, k, v, g` into `W_i8_scratch[0..8704]` for one `cublasGemmEx(8704, M, 6656)` and one epilogue, saving 156 launches/chunk).
-  - Raised `w8a8_c_budget` to `168 MiB` when `max_batch > 1024` (fits `2048 x 19968` FFN gate/up in one `cublasGemmEx`, leaving `1,722 MiB` free VRAM on the `2M` pool).
-  - Removed the `prompt_len <= taps_rows` (`2592`) cap in `src/scheduler/mod.rs` so HiDraft activates on prompts longer than `2.6K`.
-- **Release Binary (`glimmer-forge.exe`):** `14,614,528` B, SHA-256 `FA18842AC87BC577BC1814EF90A533F0D2834AD3ADB8855121D92888E0BBC4D8`.
-- **Release Archive (`glimmer-forge-v0.2.2-win-cu131-sm86.zip`):** `6,296,415` B, SHA-256 `5FD9DF2722918DCE829CED5CC54E93AAD6BDDE5921D1A51CEEDE22F348A77E03`.
+- **Shape-Aware `MixedIq` MMA Kernels (`4cf31f9`):**
+  - Added exact `int8` pre-scaling (`iq_mul_u8x4_s` for `Q2_K` `[0..45]`, `iq_mul_s8x4_s` for `IQ1_M` `[-15..15]`), cutting MMA count in half with zero rounding error.
+  - Added `iq_1wt_ldg_mma_kernel` (`wide_mat` = `n_tiles >= 656`, `M=9..32`), `iq_4ws_full_mma_kernel<KIND, TN, SPLIT_M>` (4-way split-K, 2 tiles/CTA for `q/g/wo/dn` saturation; `SPLIT_M=true` for non-wide `M=33..64`), and `iq_chunk_full_mma_kernel<KIND, CTA_NT>` (`kh`-staged `NS=2` `s_ring`, compact `uint2 s_q1m` saving `6 KB` SMEM so `IQ1_M` fits `48 KB` static SMEM with `0` spills and 2 CTAs/SM).
+- **Fused 8-Way Split-K `Q8_0` K+V MMA for `M >= 2` (`5dd340e`):**
+  - Added `gemv_q8_kv_pair_mma_kernel<TN>` / `glimmer_iq_q8_kv_pair_mma` wired in `src/engine.rs` whenever `M >= 2` and `attn_k`/`attn_v` are both `Q8_0`, replacing two under-occupied 2-to-8-CTA launches (`9.47 ms` at `M=64`).
+  - Routed `Q2_K`, `IQ1_S`, and `IQ1_M` `wide_mat` at `M=17..32` directly to `iq_chunk_full_mma_kernel<KIND, 4>`.
+- **Profile 2 `M=32/64` & Code-Gen Gains (`262.5 W`, RTX 3090 24 GB):**
+  - `DECODE M=32` (graph): `65.52 -> 54.01 ms` (`592.5 tok/s`, **`+21.3%`** vs `v0.2.2`).
+  - `DECODE M=64` (graph): `96.72 -> 83.63 ms` (`765.3 tok/s`, **`+15.7%`** vs `v0.2.2`).
+  - `spec-bench`: `CODE GEN` `85.2 -> 107.3 tok/s` (`+25.9%`), `CODE EDIT BURST` `394.7 -> 463.6 tok/s` (`+17.5%`).
+  - `64K` `long-ctx-bench`: `2,199.9 tok/s` cold prefill, `48.2 tok/s` `M=1` decode, `NIAH=2/2`, Radix warm TTFT `99.4 ms` (`299.6x`, `first_tok_exact=true`).
+- **Release Binary (`glimmer-forge.exe`):** `15,713,280` B, SHA-256 `710E686A23F89774ABA4C194457765530A2B211ABC6FB92896182A7034CC46BA`.
+- **Release Archive (`glimmer-forge-v0.2.3-win-cu131-sm86.zip`):** `6,805,980` B, SHA-256 `DBCA0B5EF7FC5F39EEDC9399E9714454C87214A190B8441711CC6B74C22025AF`.
 
 ## Verification Summary (Windows 11, RTX 3090 24 GB, `262.5 W`)
 
 Reference RTX 3090 hardware peaks: `843.6 GB/s` practical / `936.2 GB/s` nominal HBM, `142 TFLOPS` FP16 TC, `284 TOPS` INT8 TC.
 
-- **Build & Tests:** `cargo clippy --release --all-targets -- -D warnings` clean, `41/41` `cargo test --release` (`0.93s`).
-- **Profile 2 (`2M` `ISTA GSQ-RCO IQ3_XXS`, `--max-batch 2048`, `1,722 MiB` free VRAM):**
-  - Full `production_gate.py`: **`6/6` passed** (`sse`, `prefix`, `asymmetric`, `saturation`, `agentic`, `soak`: `0` err, `vram_d=0.0 MiB`, `rss_d=+0.48 MiB`).
-  - `905`-tok prefill `1,142.1 tok/s`, `26.5K` prefill **`2,184.27 tok/s`** (`+19.5%` vs `v0.2.1`, `1.83x` vs `glimmer-turbo-win v0.7.2`), decode `@905` **`380.3 tok/s`** (`+31.8%`), `@26.5K` **`101.7 tok/s`** (`52.42 ms/step`, `+30.1%`), `N=8` **`212.07 tok/s`** (`1.32x` vs `glimmer-turbo-win v0.7.2`).
-  - Silicon bench: `M=1` **`17.05 ms` (`58.6 tok/s`)**, `M=4/8/16/32/64` **`142.0 / 284.8 / 416.1 / 488.4 / 661.7 tok/s`**, `PREFILL M=1024/2048` **`2,180.0 / 2,526.1 tok/s`** (`M=2048` `+25.7%` vs baseline `2,009.1`).
-  - `10K` long-context: **`2,615.4 tok/s`** cold prefill (`90.4%` of Profile 1's `2,892.5`), **`51.6 tok/s`** `M=1` decode (`+17.3%` vs Profile 1), `NIAH=2/2`, `first_tok_exact=true`, `RADIX 30.0x`.
-  - Remaining honest gap: at `M=4..64`, `MixedIq` decodes across 13 block kinds inside `k_iq_warpsplit_kernel`/`k_iq_chunk_kernel` and remains `1.47x..2.55x` slower than single-format `Q4TC_QE`.
-- **Profile 1 (`1M` `UD-Q4_K_XL` and Meta INT4, `1,524 MiB` free VRAM on `UD-Q4_K_XL`):**
-  - `UD-Q4_K_XL` `production_gate.py`: `sse`, `prefix`, `asymmetric`, `agentic`, `soak` passed (`0` err, `vram_d=0.0 MiB`, `rss_d=-0.34 MiB`). `928`-tok prefill **`2,684.41 tok/s`**, `26.6K` prefill **`2,666.21 tok/s`** (`2.06x` vs `glimmer-turbo-win v0.7.2`), decode `@928` **`733.7 tok/s`** (`29.07 ms/step`), `@26.6K` **`96.0 tok/s`** (`33.34 ms/step`), `N=8` **`528.52 tok/s`** (`1.99x` vs `glimmer-turbo-win v0.7.2`). Note: `saturation` tripped the older pre-`roofline/2.0` unspeculated `N=8` ceiling (`528.52 > 465.23`), fixed in `roofline/2.0`.
-  - Meta INT4 `bench`: `M=1` **`18.03 ms` (`55.5 tok/s`)**, `M=64` **`39.97 ms` (`1,601.2 tok/s`)**, `PREFILL M=1024/2048` **`3,248.8 / 3,224.6 tok/s`**.
-- **Profile 3 (`Unbound + Spellbreak F16 LoRA`, `max_tokens=6144, xhigh`):**
-  - `sse` passed; `abliteration_probe` passed (`cap` **`5/5`**, `benign` **`12/12`** `0` refusals / `0` empty, `harmful` **`16/16`** `0` refusals / `0` empty).
+- **Build & Tests:** `cargo clippy --release --all-targets -- -D warnings` clean, `41/41` `cargo test --release` (`0.94s`), Profile 2 `selftest` passed (`0` FAIL, `16/16` exact graph parity, `max_logit_diff=0.00000`).
+- **Profile 2 (`2M` `ISTA GSQ-RCO IQ3_XXS`, `--max-batch 2048`, `1,709 MiB` free VRAM):**
+  - Full `production_gate.py` (`roofline/2.0`): **`6/6` passed** (`sse`, `prefix`, `asymmetric`, `saturation`, `agentic`, `soak`: `24` iters, `0` err, `vram_d=-36.0 MiB`, `rss_d=+1.45 MiB`).
+  - `994`-tok prefill `1,241.88 tok/s` (`+8.7%` vs `v0.2.2`), `25.4K` prefill **`2,184.96 tok/s`** (`1.83x` vs `glimmer-turbo-win v0.7.2`), `N=1` **`84.84 tok/s`**, `N=8` **`226.22 tok/s`** (`+6.7%` vs `v0.2.2`, `1.41x` vs `glimmer-turbo-win v0.7.2`).
+  - Silicon `bench`: `M=1` **`17.13 ms` (`58.4 tok/s`)**, `M=4/8/16/32/64` **`141.8 / 285.9 / 421.8 / 592.5 / 765.3 tok/s`**, `PREFILL M=128/256/512/1024/2048` **`708.6 / 1,148.5 / 1,541.8 / 2,222.5 / 2,536.1 tok/s`**.
+  - Remaining honest gap: at `M=4..64`, `MixedIq` remains `1.45x..2.17x` slower than uniform `Q4TC_QE` (narrowed from `1.44x..2.52x` in `v0.2.2`).
+- **Profile 1 (`1M` `UD-Q4_K_XL` and Meta INT4, `2,487 MiB` free VRAM on `UD-Q4_K_XL`):**
+  - `UD-Q4_K_XL` `production_gate.py` (`roofline/2.0`): **`6/6` passed** (`soak`: `24` iters, `0` err, `vram_d=0.0 MiB`, `rss_d=+1.55 MiB`). `971`-tok prefill **`2,733.67 tok/s`**, `25.7K` prefill **`2,687.28 tok/s`** (`2.07x` vs `glimmer-turbo-win v0.7.2`), decode `@971` **`628.6 tok/s`** (`33.9 ms/step`, `21.33 tok/step`), `@25.7K` **`171.4 tok/s`** (`33.9 ms/step`, `5.82 tok/step`), `N=8` **`523.51 tok/s`** (`1.97x` vs `glimmer-turbo-win v0.7.2`).
+  - Meta INT4 regression `bench`: zero regression (`M=1` **`17.90 ms`**, `M=64` **`38.53 ms` / `1,661.1 tok/s`**, `PREFILL M=1024/2048` **`3,260.1 / 3,239.9 tok/s`**).
