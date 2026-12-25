@@ -198,7 +198,7 @@ __global__ void post_norm_add_rmsnorm_to_iq8_kernel(
     uint2* __restrict__ xq_u2,
     float* __restrict__ sx32,
     short4* __restrict__ xsum16,
-    int M, int m_pad, float post_eps, float pre_eps
+    int M, int m_pad, float post_eps, float pre_eps, int tap_t0
 ) {
     const int t = blockIdx.x;
     if (t >= M) return;
@@ -264,8 +264,11 @@ __global__ void post_norm_add_rmsnorm_to_iq8_kernel(
 
         iq_store_half4(residual + base + col0, n0);
         iq_store_half4(residual + base + col1, n1);
-        if (tap_dst != nullptr) {
-            const size_t tap_base = static_cast<size_t>(t) * (5 * GL_N_EMBD);
+        const int t = blockIdx.x;
+        if (t >= M) return;
+
+        if (tap_dst != nullptr && t >= tap_t0) {
+            const size_t tap_base = static_cast<size_t>(t - tap_t0) * (5 * GL_N_EMBD);
             iq_store_half4(tap_dst + tap_base + col0, n0);
             iq_store_half4(tap_dst + tap_base + col1, n1);
         }

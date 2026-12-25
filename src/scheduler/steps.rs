@@ -265,6 +265,10 @@ pub(super) fn step_prefill_chunk(
                     eng.stream.raw,
                 )?;
             } else {
+                let keep = chunk.min(eng.scratch.taps_rows);
+                let tap_start = chunk - keep;
+                let positions: Vec<i32> = (seq.pos + tap_start..seq.pos + chunk).map(|i| i as i32).collect();
+                let slots = vec![dslot as i32; keep];
                 df.inject_taps(eng.scratch.taps_buf.ptr, &positions, &slots, eng.stream.raw)?;
             }
             seq.df_taps_seeded += chunk;
@@ -1020,7 +1024,7 @@ pub(super) fn step_batched_short_prefill(
     if !pre_toks.is_empty() {
         let mut off = 0usize;
         while off < pre_toks.len() {
-            let cnt = (pre_toks.len() - off).min(eng.scratch.max_batch);
+            let cnt = (pre_toks.len() - off).min(eng.scratch.max_batch).min(eng.scratch.taps_rows);
             let _ = eng.forward_step_ex(
                 &pre_toks[off..off + cnt],
                 &pre_meta[off..off + cnt],

@@ -1,4 +1,4 @@
-// iq_tables.cuh - GGML constant-memory lookup tables + BlockKind IDs for Profile 2 mixed quants.
+// iq_tables.cuh - GGML read-only global LUTs (L1/__ldg gathered) + BlockKind IDs for Profile 2 mixed quants.
 #pragma once
 #include <stdint.h>
 
@@ -23,9 +23,12 @@ enum IqBlockKind : int {
 };
 
 // ============================================================================
-// Constant-Memory GGML Lookup Tables (~34.8 KB total; well under 64 KB cap)
+// Read-Only Global GGML Lookup Tables (~34.8 KB total; L1/TEX cached via __ldg)
+// NOTE: intentionally NOT __constant__: decode_k32_codes gathers a different
+// LUT entry per lane, and constant-bank (c[3]) divergent loads serialize into
+// up to 32 replay cycles per warp instruction on sm_86.
 // ============================================================================
-static __device__ __constant__ uint64_t c_ksigns64[128] = {
+static __device__ const uint64_t c_ksigns64[128] = {
     0x0000000000000000ULL, 0xff000000000000ffULL, 0xff0000000000ff00ULL, 0x000000000000ffffULL,
     0xff00000000ff0000ULL, 0x0000000000ff00ffULL, 0x0000000000ffff00ULL, 0xff00000000ffffffULL,
     0xff000000ff000000ULL, 0x00000000ff0000ffULL, 0x00000000ff00ff00ULL, 0xff000000ff00ffffULL,
@@ -60,7 +63,7 @@ static __device__ __constant__ uint64_t c_ksigns64[128] = {
     0xffffffffffff0000ULL, 0x00ffffffffff00ffULL, 0x00ffffffffffff00ULL, 0xffffffffffffffffULL,
 };
 
-static __device__ __constant__ uint64_t c_iq2xxs_grid[256] = {
+static __device__ const uint64_t c_iq2xxs_grid[256] = {
     0x0808080808080808ULL, 0x080808080808082bULL, 0x0808080808081919ULL, 0x0808080808082b08ULL,
     0x0808080808082b2bULL, 0x0808080808190819ULL, 0x0808080808191908ULL, 0x08080808082b0808ULL,
     0x08080808082b082bULL, 0x08080808082b2b08ULL, 0x08080808082b2b2bULL, 0x0808080819080819ULL,
@@ -127,7 +130,7 @@ static __device__ __constant__ uint64_t c_iq2xxs_grid[256] = {
     0x2b2b082b08080808ULL, 0x2b2b190808192b08ULL, 0x2b2b2b0819190808ULL, 0x2b2b2b1908081908ULL,
 };
 
-static __device__ __constant__ uint64_t c_iq2xs_grid[512] = {
+static __device__ const uint64_t c_iq2xs_grid[512] = {
     0x0808080808080808ULL, 0x080808080808082bULL, 0x0808080808081919ULL, 0x0808080808082b08ULL,
     0x0808080808082b2bULL, 0x0808080808190819ULL, 0x0808080808191908ULL, 0x080808080819192bULL,
     0x0808080808192b19ULL, 0x08080808082b0808ULL, 0x08080808082b082bULL, 0x08080808082b1919ULL,
@@ -258,7 +261,7 @@ static __device__ __constant__ uint64_t c_iq2xs_grid[512] = {
     0x2b2b2b2b082b2b08ULL, 0x2b2b2b2b082b2b2bULL, 0x2b2b2b2b2b190819ULL, 0x2b2b2b2b2b2b2b2bULL,
 };
 
-static __device__ __constant__ uint64_t c_iq2s_grid[1024] = {
+static __device__ const uint64_t c_iq2s_grid[1024] = {
     0x0808080808080808ULL, 0x080808080808082bULL, 0x0808080808081919ULL, 0x0808080808082b08ULL,
     0x0808080808082b2bULL, 0x0808080808190819ULL, 0x0808080808191908ULL, 0x080808080819192bULL,
     0x0808080808192b19ULL, 0x08080808082b0808ULL, 0x08080808082b082bULL, 0x08080808082b1919ULL,
@@ -517,7 +520,7 @@ static __device__ __constant__ uint64_t c_iq2s_grid[1024] = {
     0x2b2b2b2b082b082bULL, 0x2b2b2b2b082b2b08ULL, 0x2b2b2b2b2b082b08ULL, 0x2b2b2b2b2b2b2b2bULL,
 };
 
-static __device__ __constant__ uint32_t c_iq3xxs_grid[256] = {
+static __device__ const uint32_t c_iq3xxs_grid[256] = {
     0x04040404U, 0x04040414U, 0x04040424U, 0x04040c0cU, 0x04040c1cU, 0x04040c3eU, 0x04041404U, 0x04041414U,
     0x04041c0cU, 0x04042414U, 0x04043e1cU, 0x04043e2cU, 0x040c040cU, 0x040c041cU, 0x040c0c04U, 0x040c0c14U,
     0x040c140cU, 0x040c142cU, 0x040c1c04U, 0x040c1c14U, 0x040c240cU, 0x040c2c24U, 0x040c3e04U, 0x04140404U,
@@ -552,7 +555,7 @@ static __device__ __constant__ uint32_t c_iq3xxs_grid[256] = {
     0x3e1c1c1cU, 0x3e1c3404U, 0x3e24140cU, 0x3e24240cU, 0x3e2c0404U, 0x3e2c0414U, 0x3e2c1424U, 0x3e341c04U,
 };
 
-static __device__ __constant__ uint32_t c_iq3s_grid[512] = {
+static __device__ const uint32_t c_iq3s_grid[512] = {
     0x01010101U, 0x01010103U, 0x01010105U, 0x0101010bU, 0x0101010fU, 0x01010301U, 0x01010303U, 0x01010305U,
     0x01010309U, 0x0101030dU, 0x01010501U, 0x01010503U, 0x0101050bU, 0x01010707U, 0x01010901U, 0x01010905U,
     0x0101090bU, 0x0101090fU, 0x01010b03U, 0x01010b07U, 0x01010d01U, 0x01010d05U, 0x01010f03U, 0x01010f09U,
@@ -619,11 +622,11 @@ static __device__ __constant__ uint32_t c_iq3s_grid[512] = {
     0x0f090307U, 0x0f090501U, 0x0f090b01U, 0x0f0b0505U, 0x0f0b0905U, 0x0f0d0105U, 0x0f0d0703U, 0x0f0f0101U,
 };
 
-static __device__ __constant__ int8_t c_kvalues_iq4nl[16] = {
+static __device__ const int8_t c_kvalues_iq4nl[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
 };
 
-static __device__ __constant__ uint64_t c_iq1s_grid[2048] = {
+static __device__ const uint64_t c_iq1s_grid[2048] = {
     0xffffffffffffffffULL, 0xffffffffffffff01ULL, 0xffffffffffff0000ULL, 0xffffffffffff01ffULL,
     0xffffffffffff0101ULL, 0xffffffffff00ff00ULL, 0xffffffffff000000ULL, 0xffffffffff01ffffULL,
     0xffffffffff01ff01ULL, 0xffffffffff0101ffULL, 0xffffffffff010101ULL, 0xffffffff00ff0000ULL,

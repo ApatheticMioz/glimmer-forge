@@ -1,13 +1,14 @@
 use crate::config::DraftConfig;
 use crate::cuda::{
-    cudaMemcpyAsync, cudaStreamSynchronize, cuda_check, vram_info, DevBuf, GraphExec, PinnedBuf,
-    CUDA_MEMCPY_DEVICE_TO_HOST, CUDA_MEMCPY_HOST_TO_DEVICE,
+    cudaMemcpyAsync, cudaMemsetAsync, cudaStreamSynchronize, cuda_check, vram_info, DevBuf, GraphExec,
+    PinnedBuf, CUDA_MEMCPY_DEVICE_TO_HOST, CUDA_MEMCPY_HOST_TO_DEVICE,
 };
 use crate::engine::{GlimmerEngine, ModelBackend};
 use crate::ffi::*;
-use crate::gguf::GgufFile;
+use crate::gguf::{ggml_type_name, GgufFile};
+use crate::iq::{BlockKind, MixedMatrix};
 use crate::weights::{pack_q4k_stacked_to_tc, Q4TcMatrix};
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use half::f16;
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -28,19 +29,54 @@ pub const HD_PAGE_Q8_BYTES: usize = HD_PAGE * HD_TOK_Q8_BYTES; // 696,320 B = 68
 pub const HD_STAGE_CHUNK_TOKS: usize = 2048; // All 23 far pages (1472) + 512 local = 1984 tokens in 1 transfer!
 pub const HD_MAX_SCORE_PAGES: usize = 32768; // Supports up to 2,097,152 tokens (2M)!
 
+const DFLASH_N_EMBD: usize = 6656;
+const DFLASH_CONV_NGRP: usize = 416;
+// Leading f32 padding for StdQ4K mode so `dflash_conv_side1_add` can be reused as a
+// graph-safe f16 conv-side0 producer (its +2*n_grp / +2*n_embd base offsets then read side0).
+const DFLASH_CONV_DYN_PAD_FLOATS: usize = 2 * DFLASH_CONV_NGRP;
+const DFLASH_CONV_BASE_PAD_FLOATS: usize = 2 * DFLASH_N_EMBD;
+
+/// Q4_K drafter matrix storage, selected once for the whole GGUF (zero fallback):
+/// - `Uniform`: Meta official uniform Q4_K -> native `Q4TcMatrix` + `glimmer_q4tc_matmul`.
+/// - `StdQ4K`: standard non-uniform Q4_K (e.g. ISTA) -> `MixedMatrix(BlockKind::Q4K)` +
+///   `glimmer_iq_quant_half` / `glimmer_iq_matmul` (works with any target model backend).
+pub enum DraftWeightMat {
+    Uniform(Q4TcMatrix),
+    StdQ4K(MixedMatrix),
+}
+
+impl DraftWeightMat {
+    #[inline]
+    pub fn cols(&self) -> usize {
+        match self {
+            Self::Uniform(m) => m.cols,
+            Self::StdQ4K(m) => m.cols,
+        }
+    }
+}
+
+/// Drafter-owned scratch buffers allocated ONLY for standard non-uniform `Q4K` drafters
+/// (zero extra VRAM for Meta uniform `Q4Tc` DFlash!).
+pub struct DraftStdQ4kScratch {
+    pub iq_xq: DevBuf,    // [max_m_pad * max_k] bytes (uint2 IQ8 activation layout)
+    pub iq_sx32: DevBuf,  // [max_m_pad * (max_k / 32)] f32
+    pub iq_xsum16: DevBuf,// [max_m_pad * (max_k / 32)] short4
+    pub conv_tmp: DevBuf, // [max_m * 6656] f16 conv-side0 activation before IQ8 quant
+}
+
 pub struct DraftLayerWeights {
     pub attn_norm: DevBuf,      // [6656] f32
     pub attn_conv_base: DevBuf, // [6656, 2, 2] f32
     pub attn_conv_proj: DevBuf, // [1664, 6656] fp16 (pre-converted from bf16 for 71 TFLOPS TC!)
-    pub qkv: Q4TcMatrix,        // [6144, 6656] = Q(4096) | K(1024) | V(1024)
+    pub qkv: DraftWeightMat,    // [6144, 6656] = Q(4096) | K(1024) | V(1024)
     pub q_norm: DevBuf,         // [128] f32
     pub k_norm: DevBuf,         // [128] f32
-    pub wo: Q4TcMatrix,         // [6656, 4096]
+    pub wo: DraftWeightMat,     // [6656, 4096]
     pub ffn_norm: DevBuf,       // [6656] f32
     pub ffn_conv_base: DevBuf,  // [6656, 2, 2] f32
     pub ffn_conv_proj: DevBuf,  // [1664, 6656] fp16
-    pub ffn_gu: Q4TcMatrix,     // [39936, 6656]
-    pub ffn_down: Q4TcMatrix,   // [6656, 19968]
+    pub ffn_gu: DraftWeightMat, // [39936, 6656]
+    pub ffn_down: DraftWeightMat, // [6656, 19968]
 }
 
 #[derive(Clone)]
@@ -52,9 +88,11 @@ pub struct DraftLattice {
 
 pub struct DFlash2Drafter {
     pub cfg: DraftConfig,
-    pub fc: Q4TcMatrix,             // [6656, 33280]
+    pub std_q4k: bool,              // true -> standard non-uniform Q4_K (IQ matmul path)
+    pub std_scratch: Option<DraftStdQ4kScratch>, // allocated ONLY when std_q4k == true
+    pub fc: DraftWeightMat,         // [6656, 33280]
     pub enc_output_norm: DevBuf,    // [6656] f32
-    pub kv_ctx_all5: Q4TcMatrix,    // FUSED [10240, 6656] = all 5 layers' (K|V) in ONE GEMM!
+    pub kv_ctx_all5: DraftWeightMat,// FUSED [10240, 6656] = all 5 layers' (K|V) in ONE GEMM!
     pub k_norms_all5: DevBuf,       // [5, 128] f32
     pub layers: Vec<DraftLayerWeights>,
     pub output_norm: DevBuf,        // [6656] f32
@@ -112,25 +150,96 @@ fn bf16_bytes_to_f16_devbuf(bytes: &[u8]) -> Result<DevBuf> {
     DevBuf::from_slice(&dst)
 }
 
+fn read_q4k_draft_bytes(g: &GgufFile, name: &str, uniform: bool) -> Result<Vec<u8>> {
+    if uniform {
+        let (_, bytes) = g.tensor_q4k_uniform_bytes(name)?;
+        Ok(bytes)
+    } else {
+        let info = g
+            .tensors
+            .get(name)
+            .ok_or_else(|| anyhow!("missing tensor: {}", name))?;
+        if info.raw_type != 12 {
+            bail!(
+                "DFlash tensor '{}' expected Q4_K (raw_type=12), got {} (raw_type={})",
+                name,
+                ggml_type_name(info.raw_type),
+                info.raw_type
+            );
+        }
+        let (_, bytes) = g.tensor_bytes(name)?;
+        Ok(bytes)
+    }
+}
+
+fn pack_draft_q4k_refs(refs: &[(&[u8], usize)], cols: usize, uniform: bool) -> Result<DraftWeightMat> {
+    if uniform {
+        Ok(DraftWeightMat::Uniform(pack_q4k_stacked_to_tc(refs, cols)?))
+    } else {
+        Ok(DraftWeightMat::StdQ4K(MixedMatrix::from_raw_parts(refs, cols, BlockKind::Q4K)?))
+    }
+}
+
+fn tensor_bf16_bytes(g: &GgufFile, name: &str) -> Result<Vec<u8>> {
+    let info = g
+        .tensors
+        .get(name)
+        .ok_or_else(|| anyhow!("missing tensor: {}", name))?;
+    if info.raw_type != 30 {
+        bail!(
+            "expected BF16 (raw_type=30) for DFlash tensor '{}', got {} (raw_type={})",
+            name,
+            ggml_type_name(info.raw_type),
+            info.raw_type
+        );
+    }
+    let (_, bytes) = g.tensor_bytes(name)?;
+    Ok(bytes)
+}
+
+fn load_conv_base(g: &GgufFile, name: &str, std_q4k: bool) -> Result<DevBuf> {
+    let vals = g.tensor_f32(name)?;
+    if vals.len() != 4 * DFLASH_N_EMBD {
+        bail!(
+            "DFlash conv base '{}' expected {} f32 values, got {}",
+            name,
+            4 * DFLASH_N_EMBD,
+            vals.len()
+        );
+    }
+    if std_q4k {
+        let mut padded = vec![0.0f32; DFLASH_CONV_BASE_PAD_FLOATS + vals.len()];
+        padded[DFLASH_CONV_BASE_PAD_FLOATS..].copy_from_slice(&vals);
+        DevBuf::from_slice(&padded)
+    } else {
+        DevBuf::from_slice(&vals)
+    }
+}
+
 impl DFlash2Drafter {
     pub fn load(path: &Path, max_slots: usize) -> Result<Self> {
         let t0 = std::time::Instant::now();
         let g = GgufFile::open(path, true)?;
-        crate::iq::validate_dflash_uniform_q4k_compat(&g)?;
+        let uniform_q4k = crate::iq::validate_dflash_q4k_compat(&g)?;
+        let std_q4k = !uniform_q4k;
         let cfg = DraftConfig::from_gguf(&g)?;
 
-        let (_, fc_bytes) = g.tensor_q4k_uniform_bytes("fc.weight")?;
-        let fc = pack_q4k_stacked_to_tc(&[(&fc_bytes, cfg.n_embd)], cfg.target_layers.len() * cfg.n_embd)?;
+        let fc_bytes = read_q4k_draft_bytes(&g, "fc.weight", uniform_q4k)?;
+        let fc = pack_draft_q4k_refs(
+            &[(fc_bytes.as_slice(), cfg.n_embd)],
+            cfg.target_layers.len() * cfg.n_embd,
+            uniform_q4k,
+        )?;
         drop(fc_bytes);
         let enc_output_norm = DevBuf::from_slice(&g.tensor_f32("enc.output_norm.weight")?)?;
         let output_norm = DevBuf::from_slice(&g.tensor_f32("output_norm.weight")?)?;
 
-        let (_, sh_bytes) = g.tensor_bytes("selector_hidden.weight")?;
+        let sh_bytes = tensor_bf16_bytes(&g, "selector_hidden.weight")?;
         let selector_hidden = bf16_bytes_to_f16_devbuf(&sh_bytes)?;
         drop(sh_bytes);
 
-        let (_, sp_bytes) = g.tensor_bytes("selector_predecessor.weight")?;
-        let (_, sn_bytes) = g.tensor_bytes("selector_successor.weight")?;
+        let sp_bytes = tensor_bf16_bytes(&g, "selector_predecessor.weight")?;
+        let sn_bytes = tensor_bf16_bytes(&g, "selector_successor.weight")?;
         let sp_vec: Vec<u16> = bytemuck::cast_slice::<u8, u16>(&sp_bytes).to_vec();
         let sn_vec: Vec<u16> = bytemuck::cast_slice::<u8, u16>(&sn_bytes).to_vec();
         drop((sp_bytes, sn_bytes));
@@ -144,49 +253,57 @@ impl DFlash2Drafter {
 
         for il in 0..cfg.n_layer {
             let p = format!("blk.{}", il);
-            let (_, wq) = g.tensor_q4k_uniform_bytes(&format!("{}.attn_q.weight", p))?;
-            let (_, wk) = g.tensor_q4k_uniform_bytes(&format!("{}.attn_k.weight", p))?;
-            let (_, wv) = g.tensor_q4k_uniform_bytes(&format!("{}.attn_v.weight", p))?;
-            let qkv = pack_q4k_stacked_to_tc(&[(&wq, q_dim), (&wk, kv_dim), (&wv, kv_dim)], cfg.n_embd)?;
+            let wq = read_q4k_draft_bytes(&g, &format!("{}.attn_q.weight", p), uniform_q4k)?;
+            let wk = read_q4k_draft_bytes(&g, &format!("{}.attn_k.weight", p), uniform_q4k)?;
+            let wv = read_q4k_draft_bytes(&g, &format!("{}.attn_v.weight", p), uniform_q4k)?;
+            let qkv = pack_draft_q4k_refs(
+                &[(wq.as_slice(), q_dim), (wk.as_slice(), kv_dim), (wv.as_slice(), kv_dim)],
+                cfg.n_embd,
+                uniform_q4k,
+            )?;
             drop(wq);
             kv_all5_owned.push((wk, kv_dim));
             kv_all5_owned.push((wv, kv_dim));
 
-            let (_, wo_b) = g.tensor_q4k_uniform_bytes(&format!("{}.attn_output.weight", p))?;
-            let wo = pack_q4k_stacked_to_tc(&[(&wo_b, cfg.n_embd)], q_dim)?;
+            let wo_b = read_q4k_draft_bytes(&g, &format!("{}.attn_output.weight", p), uniform_q4k)?;
+            let wo = pack_draft_q4k_refs(&[(wo_b.as_slice(), cfg.n_embd)], q_dim, uniform_q4k)?;
             drop(wo_b);
 
-            let (_, fg) = g.tensor_q4k_uniform_bytes(&format!("{}.ffn_gate.weight", p))?;
-            let (_, fu) = g.tensor_q4k_uniform_bytes(&format!("{}.ffn_up.weight", p))?;
-            let ffn_gu = pack_q4k_stacked_to_tc(&[(&fg, cfg.n_ff), (&fu, cfg.n_ff)], cfg.n_embd)?;
+            let fg = read_q4k_draft_bytes(&g, &format!("{}.ffn_gate.weight", p), uniform_q4k)?;
+            let fu = read_q4k_draft_bytes(&g, &format!("{}.ffn_up.weight", p), uniform_q4k)?;
+            let ffn_gu = pack_draft_q4k_refs(
+                &[(fg.as_slice(), cfg.n_ff), (fu.as_slice(), cfg.n_ff)],
+                cfg.n_embd,
+                uniform_q4k,
+            )?;
             drop((fg, fu));
 
-            let (_, fd) = g.tensor_q4k_uniform_bytes(&format!("{}.ffn_down.weight", p))?;
-            let ffn_down = pack_q4k_stacked_to_tc(&[(&fd, cfg.n_embd)], cfg.n_ff)?;
+            let fd = read_q4k_draft_bytes(&g, &format!("{}.ffn_down.weight", p), uniform_q4k)?;
+            let ffn_down = pack_draft_q4k_refs(&[(fd.as_slice(), cfg.n_embd)], cfg.n_ff, uniform_q4k)?;
             drop(fd);
 
-            let (_, acp) = g.tensor_bytes(&format!("{}.attn_conv_proj.weight", p))?;
-            let (_, fcp) = g.tensor_bytes(&format!("{}.ffn_conv_proj.weight", p))?;
+            let acp = tensor_bf16_bytes(&g, &format!("{}.attn_conv_proj.weight", p))?;
+            let fcp = tensor_bf16_bytes(&g, &format!("{}.ffn_conv_proj.weight", p))?;
             let kn_vec = g.tensor_f32(&format!("{}.attn_k_norm.weight", p))?;
             k_norms_flat.extend_from_slice(&kn_vec);
 
             layers.push(DraftLayerWeights {
                 attn_norm: DevBuf::from_slice(&g.tensor_f32(&format!("{}.attn_norm.weight", p))?)?,
-                attn_conv_base: DevBuf::from_slice(&g.tensor_f32(&format!("{}.attn_conv_base", p))?)?,
+                attn_conv_base: load_conv_base(&g, &format!("{}.attn_conv_base", p), std_q4k)?,
                 attn_conv_proj: bf16_bytes_to_f16_devbuf(&acp)?,
                 qkv,
                 q_norm: DevBuf::from_slice(&g.tensor_f32(&format!("{}.attn_q_norm.weight", p))?)?,
                 k_norm: DevBuf::from_slice(&kn_vec)?,
                 wo,
                 ffn_norm: DevBuf::from_slice(&g.tensor_f32(&format!("{}.ffn_norm.weight", p))?)?,
-                ffn_conv_base: DevBuf::from_slice(&g.tensor_f32(&format!("{}.ffn_conv_base", p))?)?,
+                ffn_conv_base: load_conv_base(&g, &format!("{}.ffn_conv_base", p), std_q4k)?,
                 ffn_conv_proj: bf16_bytes_to_f16_devbuf(&fcp)?,
                 ffn_gu,
                 ffn_down,
             });
         }
         let kv_all5_parts: Vec<(&[u8], usize)> = kv_all5_owned.iter().map(|(v, r)| (v.as_slice(), *r)).collect();
-        let kv_ctx_all5 = pack_q4k_stacked_to_tc(&kv_all5_parts, cfg.n_embd)?;
+        let kv_ctx_all5 = pack_draft_q4k_refs(&kv_all5_parts, cfg.n_embd, uniform_q4k)?;
         drop(kv_all5_owned);
         let k_norms_all5 = DevBuf::from_slice(&k_norms_flat)?;
         drop(g);
@@ -198,6 +315,20 @@ impl DFlash2Drafter {
         let max_m = 64usize;
         let max_m_pad = 64usize;
         let max_nt = max_m_pad / 8;
+        let dyn_pad_floats = if std_q4k { DFLASH_CONV_DYN_PAD_FLOATS } else { 0 };
+
+        // Allocate IQ8 activation scratch ONLY for standard non-uniform Q4_K drafters.
+        let std_scratch = if std_q4k {
+            let max_k = fc.cols().max(cfg.n_ff).max(cfg.n_embd);
+            Some(DraftStdQ4kScratch {
+                iq_xq: DevBuf::alloc(max_m_pad * max_k)?,
+                iq_sx32: DevBuf::alloc(max_m_pad * (max_k / 32) * 4)?,
+                iq_xsum16: DevBuf::alloc(max_m_pad * (max_k / 32) * 8)?,
+                conv_tmp: DevBuf::alloc(max_m * DFLASH_N_EMBD * 2)?,
+            })
+        } else {
+            None
+        };
 
         // Place selector_prev/next strictly on GPU (207 MiB -> 0.03 ms GPU lattice; zero CPU fallback)
         let selector_prev_dev = DevBuf::from_slice(&sp_vec)?;
@@ -205,6 +336,8 @@ impl DFlash2Drafter {
 
         let drafter = Self {
             cfg,
+            std_q4k,
+            std_scratch,
             fc,
             enc_output_norm,
             kv_ctx_all5,
@@ -226,7 +359,7 @@ impl DFlash2Drafter {
             path_dev: DevBuf::alloc(max_m * 4)?,
             hidden: DevBuf::alloc(max_m * 6656 * 2)?,
             norm_buf: DevBuf::alloc(max_m * 6656 * 2)?,
-            dyn_buf: DevBuf::alloc(max_m * 1664 * 4)?,
+            dyn_buf: DevBuf::alloc((dyn_pad_floats + max_m * 1664) * 4)?,
             qkv_buf: DevBuf::alloc(max_m * 10240 * 2)?,
             attn_part_o: DevBuf::alloc(max_m * 10 * 32 * 128 * 4)?,
             attn_part_l: DevBuf::alloc(max_m * 10 * 32 * 4)?,
@@ -263,8 +396,9 @@ impl DFlash2Drafter {
             );
         }
         tracing::info!(
-            "Loaded DFlash2Drafter (5L, {} ring slots, fused 5L ctx KV, FP16 TC conv) in {:.2}s | VRAM used {:.2}/{:.2} GiB (free {:.2} GiB, >= 0.75 GiB WDDM guard OK)",
+            "Loaded DFlash2Drafter (5L, {} ring slots, {}, fused 5L ctx KV, FP16 TC conv) in {:.2}s | VRAM used {:.2}/{:.2} GiB (free {:.2} GiB, >= 0.75 GiB WDDM guard OK)",
             max_slots,
+            if std_q4k { "StdQ4K IQ MatMul" } else { "Uniform Q4TC" },
             t0.elapsed().as_secs_f64(),
             (total - free) as f64 / (1024.0 * 1024.0 * 1024.0),
             total as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -282,6 +416,152 @@ impl DFlash2Drafter {
                 y_ptr, m as i32, mat.rows as i32, mat.cols as i32,
                 mat.slabs as i32, mat.groups_per_slab as i32, m_pad as i32, stream,
             );
+        }
+    }
+
+    #[inline]
+    fn std_scratch(&self) -> &DraftStdQ4kScratch {
+        self.std_scratch
+            .as_ref()
+            .expect("StdQ4K DFlash scratch must be allocated when std_q4k == true")
+    }
+
+    #[inline]
+    fn dyn_data_ptr(&self) -> *mut f32 {
+        let pad = if self.std_q4k { DFLASH_CONV_DYN_PAD_FLOATS } else { 0 };
+        unsafe { (self.dyn_buf.ptr as *mut f32).add(pad) }
+    }
+
+    #[inline]
+    fn conv_base_data_ptr(&self, buf: &DevBuf) -> *const f32 {
+        let pad = if self.std_q4k { DFLASH_CONV_BASE_PAD_FLOATS } else { 0 };
+        unsafe { (buf.ptr as *const f32).add(pad) }
+    }
+
+    #[inline]
+    fn quant_std_iq_half(&self, x: *const c_void, cols: usize, m: usize, m_pad: usize, stream: *mut c_void) {
+        let s = self.std_scratch();
+        unsafe {
+            glimmer_iq_quant_half(
+                x,
+                s.iq_xq.ptr,
+                s.iq_sx32.as_mut_ptr(),
+                s.iq_xsum16.ptr,
+                m as i32,
+                cols as i32,
+                m_pad as i32,
+                stream,
+            );
+        }
+    }
+
+    #[inline]
+    fn quant_std_iq_rmsnorm(
+        &self,
+        x: *const c_void,
+        weight: *const f32,
+        cols: usize,
+        m: usize,
+        m_pad: usize,
+        eps: f32,
+        stream: *mut c_void,
+    ) {
+        let s = self.std_scratch();
+        unsafe {
+            glimmer_iq_rmsnorm_only(
+                x,
+                weight,
+                s.iq_xq.ptr,
+                s.iq_sx32.as_mut_ptr(),
+                s.iq_xsum16.ptr,
+                m as i32,
+                cols as i32,
+                m_pad as i32,
+                eps,
+                stream,
+            );
+        }
+    }
+
+    #[inline]
+    fn swiglu_std_iq(&self, gu: *const c_void, m: usize, m_pad: usize, stream: *mut c_void) {
+        let s = self.std_scratch();
+        unsafe {
+            glimmer_iq_swiglu(
+                gu,
+                s.iq_xq.ptr,
+                s.iq_sx32.as_mut_ptr(),
+                s.iq_xsum16.ptr,
+                m as i32,
+                m_pad as i32,
+                stream,
+            );
+        }
+    }
+
+    /// StdQ4K conv-side0 -> f16: reuses the graph-safe `glimmer_dflash_conv_side1_add` kernel
+    /// with padded dyn/base pointers so its side1 offsets read the side0 weights/deltas, then
+    /// quantizes the f16 result to IQ8 for `glimmer_iq_matmul`.
+    fn conv_side0_std_and_quant(
+        &self,
+        h_in: *const c_void,
+        conv_base: &DevBuf,
+        m: usize,
+        m_pad: usize,
+        block_len: usize,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let s = self.std_scratch();
+        let nbytes = m * DFLASH_N_EMBD * 2;
+        unsafe {
+            cuda_check(
+                cudaMemsetAsync(s.conv_tmp.ptr, 0, nbytes, stream),
+                "dflash std conv_side0 tmp zero",
+            )?;
+            glimmer_dflash_conv_side1_add(
+                h_in,
+                self.dyn_buf.ptr as *const f32,
+                conv_base.ptr as *const f32,
+                s.conv_tmp.ptr,
+                m as i32,
+                block_len as i32,
+                stream,
+            );
+        }
+        self.quant_std_iq_half(s.conv_tmp.ptr, DFLASH_N_EMBD, m, m_pad, stream);
+        Ok(())
+    }
+
+    #[inline]
+    fn launch_draft_mat(
+        &self,
+        mat: &DraftWeightMat,
+        y_ptr: *mut c_void,
+        m: usize,
+        m_pad: usize,
+        stream: *mut c_void,
+    ) {
+        match mat {
+            DraftWeightMat::Uniform(tc) => self.launch_q4tc(tc, y_ptr, m, m_pad, stream),
+            DraftWeightMat::StdQ4K(mix) => {
+                let s = self.std_scratch();
+                unsafe {
+                    glimmer_iq_matmul(
+                        mix.data.ptr,
+                        mix.rows as i32,
+                        mix.cols as i32,
+                        mix.kind as i32,
+                        s.iq_xq.ptr,
+                        s.iq_sx32.as_ptr(),
+                        s.iq_xsum16.ptr,
+                        y_ptr,
+                        mix.rows as i32,
+                        m as i32,
+                        m_pad as i32,
+                        stream,
+                    );
+                }
+            }
         }
     }
 
@@ -316,20 +596,40 @@ impl DFlash2Drafter {
             let src = unsafe { (taps_ptr as *const u8).add(off * 33280 * 2) as *const c_void };
 
             unsafe {
-                glimmer_quant_half_to_q8(
-                    src, self.act_xq.ptr, self.act_ratios.as_mut_ptr(),
-                    self.act_scales.as_mut_ptr(), self.act_sums.ptr,
-                    chunk as i32, 33280, 5, 26, m_pad as i32, stream,
-                );
-                self.launch_q4tc(&self.fc, self.hidden.ptr, chunk, m_pad, stream);
-                glimmer_rmsnorm_to_q8(
-                    self.hidden.ptr, self.enc_output_norm.as_ptr(),
-                    self.act_xq.ptr, self.act_ratios.as_mut_ptr(),
-                    self.act_scales.as_mut_ptr(), self.act_sums.ptr,
-                    chunk as i32, m_pad as i32, self.cfg.rms_eps, stream,
-                );
-                // ONE GEMM for ALL 5 draft layers!
-                self.launch_q4tc(&self.kv_ctx_all5, self.qkv_buf.ptr, chunk, m_pad, stream);
+                match &self.fc {
+                    DraftWeightMat::Uniform(tc) => {
+                        glimmer_quant_half_to_q8(
+                            src, self.act_xq.ptr, self.act_ratios.as_mut_ptr(),
+                            self.act_scales.as_mut_ptr(), self.act_sums.ptr,
+                            chunk as i32, 33280, 5, 26, m_pad as i32, stream,
+                        );
+                        self.launch_q4tc(tc, self.hidden.ptr, chunk, m_pad, stream);
+                    }
+                    DraftWeightMat::StdQ4K(_) => {
+                        self.quant_std_iq_half(src, 33280, chunk, m_pad, stream);
+                        self.launch_draft_mat(&self.fc, self.hidden.ptr, chunk, m_pad, stream);
+                    }
+                }
+                match &self.kv_ctx_all5 {
+                    DraftWeightMat::Uniform(tc) => {
+                        glimmer_rmsnorm_to_q8(
+                            self.hidden.ptr, self.enc_output_norm.as_ptr(),
+                            self.act_xq.ptr, self.act_ratios.as_mut_ptr(),
+                            self.act_scales.as_mut_ptr(), self.act_sums.ptr,
+                            chunk as i32, m_pad as i32, self.cfg.rms_eps, stream,
+                        );
+                        // ONE GEMM for ALL 5 draft layers!
+                        self.launch_q4tc(tc, self.qkv_buf.ptr, chunk, m_pad, stream);
+                    }
+                    DraftWeightMat::StdQ4K(_) => {
+                        self.quant_std_iq_rmsnorm(
+                            self.hidden.ptr, self.enc_output_norm.as_ptr(),
+                            DFLASH_N_EMBD, chunk, m_pad, self.cfg.rms_eps, stream,
+                        );
+                        // ONE GEMM for ALL 5 draft layers!
+                        self.launch_draft_mat(&self.kv_ctx_all5, self.qkv_buf.ptr, chunk, m_pad, stream);
+                    }
+                }
                 if write_ring {
                     glimmer_dflash_ctx_kv_store_all5(
                         self.qkv_buf.ptr,
@@ -694,6 +994,8 @@ impl DFlash2Drafter {
         let m = batch_size * block_len;
         let m_pad = m.div_ceil(8) * 8;
         let kq_scale = 1.0f32 / (self.cfg.head_dim as f32).sqrt();
+        let std_q4k = self.std_q4k;
+        let dyn_data = self.dyn_data_ptr();
 
         unsafe {
             match &eng.backend {
@@ -726,15 +1028,21 @@ impl DFlash2Drafter {
                     m as i32, self.cfg.rms_eps, stream,
                 );
                 glimmer_dflash_f16_gemm(
-                    layer.attn_conv_proj.ptr, self.norm_buf.ptr, self.dyn_buf.as_mut_ptr(),
+                    layer.attn_conv_proj.ptr, self.norm_buf.ptr, dyn_data,
                     m as i32, 1664, 6656, stream,
                 );
-                glimmer_dflash_conv_side0_to_q8(
-                    self.norm_buf.ptr, self.dyn_buf.as_ptr(), layer.attn_conv_base.as_ptr(),
-                    self.act_xq.ptr, self.act_ratios.as_mut_ptr(), self.act_scales.as_mut_ptr(), self.act_sums.ptr,
-                    m as i32, m_pad as i32, block_len as i32, stream,
-                );
-                self.launch_q4tc(&layer.qkv, self.qkv_buf.ptr, m, m_pad, stream);
+                if std_q4k {
+                    self.conv_side0_std_and_quant(
+                        self.norm_buf.ptr, &layer.attn_conv_base, m, m_pad, block_len, stream,
+                    )?;
+                } else {
+                    glimmer_dflash_conv_side0_to_q8(
+                        self.norm_buf.ptr, dyn_data, self.conv_base_data_ptr(&layer.attn_conv_base),
+                        self.act_xq.ptr, self.act_ratios.as_mut_ptr(), self.act_scales.as_mut_ptr(), self.act_sums.ptr,
+                        m as i32, m_pad as i32, block_len as i32, stream,
+                    );
+                }
+                self.launch_draft_mat(&layer.qkv, self.qkv_buf.ptr, m, m_pad, stream);
 
                 glimmer_dflash_noise_qk_rope(
                     self.qkv_buf.ptr, layer.q_norm.as_ptr(), layer.k_norm.as_ptr(),
@@ -748,15 +1056,19 @@ impl DFlash2Drafter {
                     self.attn_out.ptr, m as i32, block_len as i32, il as i32, kq_scale, stream,
                 );
 
-                glimmer_quant_half_to_q8(
-                    self.attn_out.ptr, self.act_xq.ptr, self.act_ratios.as_mut_ptr(),
-                    self.act_scales.as_mut_ptr(), self.act_sums.ptr,
-                    m as i32, 4096, 1, 16, m_pad as i32, stream,
-                );
-                self.launch_q4tc(&layer.wo, self.proj_out.ptr, m, m_pad, stream);
+                if std_q4k {
+                    self.quant_std_iq_half(self.attn_out.ptr, 4096, m, m_pad, stream);
+                } else {
+                    glimmer_quant_half_to_q8(
+                        self.attn_out.ptr, self.act_xq.ptr, self.act_ratios.as_mut_ptr(),
+                        self.act_scales.as_mut_ptr(), self.act_sums.ptr,
+                        m as i32, 4096, 1, 16, m_pad as i32, stream,
+                    );
+                }
+                self.launch_draft_mat(&layer.wo, self.proj_out.ptr, m, m_pad, stream);
 
                 glimmer_dflash_conv_side1_add(
-                    self.proj_out.ptr, self.dyn_buf.as_ptr(), layer.attn_conv_base.as_ptr(),
+                    self.proj_out.ptr, dyn_data, self.conv_base_data_ptr(&layer.attn_conv_base),
                     self.hidden.ptr, m as i32, block_len as i32, stream,
                 );
 
@@ -765,24 +1077,34 @@ impl DFlash2Drafter {
                     m as i32, self.cfg.rms_eps, stream,
                 );
                 glimmer_dflash_f16_gemm(
-                    layer.ffn_conv_proj.ptr, self.norm_buf.ptr, self.dyn_buf.as_mut_ptr(),
+                    layer.ffn_conv_proj.ptr, self.norm_buf.ptr, dyn_data,
                     m as i32, 1664, 6656, stream,
                 );
-                glimmer_dflash_conv_side0_to_q8(
-                    self.norm_buf.ptr, self.dyn_buf.as_ptr(), layer.ffn_conv_base.as_ptr(),
-                    self.act_xq.ptr, self.act_ratios.as_mut_ptr(), self.act_scales.as_mut_ptr(), self.act_sums.ptr,
-                    m as i32, m_pad as i32, block_len as i32, stream,
-                );
-                self.launch_q4tc(&layer.ffn_gu, self.ffn_gu.ptr, m, m_pad, stream);
+                if std_q4k {
+                    self.conv_side0_std_and_quant(
+                        self.norm_buf.ptr, &layer.ffn_conv_base, m, m_pad, block_len, stream,
+                    )?;
+                } else {
+                    glimmer_dflash_conv_side0_to_q8(
+                        self.norm_buf.ptr, dyn_data, self.conv_base_data_ptr(&layer.ffn_conv_base),
+                        self.act_xq.ptr, self.act_ratios.as_mut_ptr(), self.act_scales.as_mut_ptr(), self.act_sums.ptr,
+                        m as i32, m_pad as i32, block_len as i32, stream,
+                    );
+                }
+                self.launch_draft_mat(&layer.ffn_gu, self.ffn_gu.ptr, m, m_pad, stream);
 
-                glimmer_swiglu_to_q8(
-                    self.ffn_gu.ptr, self.act_xq.ptr, self.act_ratios.as_mut_ptr(),
-                    self.act_scales.as_mut_ptr(), self.act_sums.ptr, m as i32, m_pad as i32, stream,
-                );
-                self.launch_q4tc(&layer.ffn_down, self.proj_out.ptr, m, m_pad, stream);
+                if std_q4k {
+                    self.swiglu_std_iq(self.ffn_gu.ptr, m, m_pad, stream);
+                } else {
+                    glimmer_swiglu_to_q8(
+                        self.ffn_gu.ptr, self.act_xq.ptr, self.act_ratios.as_mut_ptr(),
+                        self.act_scales.as_mut_ptr(), self.act_sums.ptr, m as i32, m_pad as i32, stream,
+                    );
+                }
+                self.launch_draft_mat(&layer.ffn_down, self.proj_out.ptr, m, m_pad, stream);
 
                 glimmer_dflash_conv_side1_add(
-                    self.proj_out.ptr, self.dyn_buf.as_ptr(), layer.ffn_conv_base.as_ptr(),
+                    self.proj_out.ptr, dyn_data, self.conv_base_data_ptr(&layer.ffn_conv_base),
                     self.hidden.ptr, m as i32, block_len as i32, stream,
                 );
             }

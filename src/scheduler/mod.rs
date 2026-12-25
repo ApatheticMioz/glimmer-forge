@@ -180,6 +180,9 @@ pub fn spawn_scheduler(
             let mut active: Vec<ActiveSeq> = Vec::new();
             let mut free_swa: Vec<usize> = (0..eng.kv.max_swa_slots).rev().collect();
             let max_df_slots = drafter.as_ref().map(|d| d.max_slots).unwrap_or(0);
+            let mixed_batch_budget = mixed_batch_budget
+                .min(eng.scratch.max_batch)
+                .min(eng.scratch.taps_rows);
             let mut free_df: Vec<usize> = (0..max_df_slots).rev().collect();
             let mut vis_cache: FxHashMap<u64, Arc<EncodedImage>> = FxHashMap::default();
 
@@ -353,7 +356,8 @@ pub fn spawn_scheduler(
                         None
                     };
                     let prompt_len = ptoks.len();
-                    let hidraft_allow = std::env::var("GLIMMER_HIDRAFT").ok().as_deref() != Some("0");
+                    let hidraft_allow = std::env::var("GLIMMER_HIDRAFT").ok().as_deref() != Some("0")
+                        && prompt_len <= eng.scratch.taps_rows;
                     let cur_hd_bytes: usize = active.iter().map(|s| s.hidraft_tail.capacity()).sum();
                     let need_hd_bytes = prompt_len.saturating_add(1024).saturating_mul(HD_TOK_Q8_BYTES);
                     let (hidraft_enabled, hidraft_base, hidraft_tail) = if let Some(hd_arc) = hd_restored {

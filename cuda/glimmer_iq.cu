@@ -452,7 +452,7 @@ void glimmer_iq_post_norm_add(
     void* xq,
     float* sx32,
     void* xsum16,
-    int M, int m_pad, float post_eps, float pre_eps, cudaStream_t stream
+    int M, int m_pad, float post_eps, float pre_eps, int tap_t0, cudaStream_t stream
 ) {
     if (M <= 0) return;
     post_norm_add_rmsnorm_to_iq8_kernel<<<M, 256, 0, stream>>>(
@@ -464,7 +464,7 @@ void glimmer_iq_post_norm_add(
         reinterpret_cast<uint2*>(xq),
         sx32,
         reinterpret_cast<short4*>(xsum16),
-        M, m_pad, post_eps, pre_eps
+        M, m_pad, post_eps, pre_eps, tap_t0
     );
 }
 

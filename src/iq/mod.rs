@@ -13,7 +13,6 @@ use crate::config::ModelConfig;
 use crate::cuda::{cuda_check, vram_info, DevBuf};
 use crate::gguf::{ggml_type_name, GgufFile};
 use anyhow::{anyhow, bail, Context, Result};
-#[cfg(test)]
 use half::f16;
 #[cfg(test)]
 use std::path::Path;
@@ -231,7 +230,14 @@ pub struct MixedMatrix {
 
 impl MixedMatrix {
     pub fn from_raw(raw: &[u8], rows: usize, cols: usize, kind: BlockKind) -> Result<Self> {
-        let packed = pack_mixed_stacked(&[(raw, rows)], cols, kind)?;
+        Self::from_raw_parts(&[(raw, rows)], cols, kind)
+    }
+
+    /// Repack one or more vertically stacked native-format tensors (e.g. fused QKV/FFN-GU)
+    /// into one fragment-major IQ slab matrix without host re-layout.
+    pub fn from_raw_parts(parts: &[(&[u8], usize)], cols: usize, kind: BlockKind) -> Result<Self> {
+        let rows: usize = parts.iter().map(|(_, r)| *r).sum();
+        let packed = pack_mixed_stacked(parts, cols, kind)?;
         let data = DevBuf::from_slice(&packed)?;
         Ok(Self {
             rows,
@@ -299,21 +305,126 @@ fn check_f32_tensor(g: &GgufFile, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Reject incompatible companion GGUFs loudly (non-uniform DFlash Q4_K, Q8_0-only mmproj).
-pub fn validate_dflash_uniform_q4k_compat(g: &GgufFile) -> Result<()> {
+#[inline]
+fn q4k_subblock_scale_min(scales: &[u8; 12], j: usize) -> (u8, u8) {
+    if j < 4 {
+        (scales[j] & 63, scales[j + 4] & 63)
+    } else {
+        (
+            (scales[j + 4] & 0x0F) | ((scales[j - 4] >> 6) << 4),
+            (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4),
+        )
+    }
+}
+
+/// Validate a DFlash-2 drafter GGUF and report its `Q4_K` matrix layout:
+/// - `Ok(true)`: every `Q4_K` tensor uses uniform group-256 blocks (`Q4TcMatrix` fast path).
+/// - `Ok(false)`: every `Q4_K` tensor is valid standard non-uniform `Q4_K` (`MixedMatrix` IQ path).
+/// - `Err(_)`: unsupported tensor types, malformed shapes/byte sizes, or non-finite block headers.
+pub fn validate_dflash_q4k_compat(g: &GgufFile) -> Result<bool> {
+    let mut saw_q4k = false;
+    let mut all_uniform = true;
     for (name, info) in &g.tensors {
-        if info.raw_type == 12 {
-            g.tensor_q4k_uniform_bytes(name).map_err(|e| {
-                anyhow!(
-                    "incompatible DFlash Q4_K tensor '{}' (use Meta official dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf): {}",
+        match info.raw_type {
+            // F32 norms / conv bases and BF16 conv projections / selector tables.
+            0 | 30 => {}
+            12 => {
+                saw_q4k = true;
+                let cols = *info.dims.first().unwrap_or(&0);
+                let rows = *info.dims.get(1).unwrap_or(&1);
+                if cols == 0 || !cols.is_multiple_of(IQ_GROUP) || rows == 0 || !rows.is_multiple_of(IQ_TILE) {
+                    bail!(
+                        "malformed DFlash Q4_K tensor '{}': dims {:?} (require cols % {} == 0 and rows % {} == 0)",
+                        name,
+                        info.dims,
+                        IQ_GROUP,
+                        IQ_TILE
+                    );
+                }
+                if info.dims.iter().skip(2).any(|&d| d != 1) {
+                    bail!("malformed DFlash Q4_K tensor '{}': unexpected dims {:?}", name, info.dims);
+                }
+                let expected_bytes = rows * (cols / IQ_GROUP) * Q4K_BLOCK_BYTES;
+                if info.nbytes != expected_bytes {
+                    bail!(
+                        "malformed DFlash Q4_K tensor '{}': byte size {} != expected {} (rows={}, cols={})",
+                        name,
+                        info.nbytes,
+                        expected_bytes,
+                        rows,
+                        cols
+                    );
+                }
+                let (_, bytes) = g.tensor_bytes(name)?;
+                if bytes.len() != expected_bytes || !bytes.len().is_multiple_of(Q4K_BLOCK_BYTES) {
+                    bail!(
+                        "malformed DFlash Q4_K tensor '{}': actual byte length {} != expected {}",
+                        name,
+                        bytes.len(),
+                        expected_bytes
+                    );
+                }
+                let (blocks, _) = bytes.as_chunks::<Q4K_BLOCK_BYTES>();
+                let n_blocks = blocks.len();
+                // Fail loudly on any non-finite f16 block header across the whole tensor.
+                for (bi, blk) in blocks.iter().enumerate() {
+                    let d_bits = u16::from_le_bytes([blk[0], blk[1]]);
+                    let dm_bits = u16::from_le_bytes([blk[2], blk[3]]);
+                    if (d_bits & 0x7C00) == 0x7C00 || (dm_bits & 0x7C00) == 0x7C00 {
+                        bail!(
+                            "tensor '{}' has non-finite Q4_K block header at super-block {}: d={}, dmin={}",
+                            name,
+                            bi,
+                            f16::from_bits(d_bits).to_f32(),
+                            f16::from_bits(dm_bits).to_f32()
+                        );
+                    }
+                }
+                if all_uniform && n_blocks > 0 {
+                    let block_is_uniform = |blk: &[u8]| -> bool {
+                        let d = f16::from_bits(u16::from_le_bytes([blk[0], blk[1]])).to_f32();
+                        let dmin = f16::from_bits(u16::from_le_bytes([blk[2], blk[3]])).to_f32();
+                        if d == 0.0 && dmin == 0.0 {
+                            return true;
+                        }
+                        let scales: &[u8; 12] = blk[4..16].try_into().unwrap();
+                        let (sc0, m0) = q4k_subblock_scale_min(scales, 0);
+                        (1..8).all(|j| {
+                            let (scj, mj) = q4k_subblock_scale_min(scales, j);
+                            !(d != 0.0 && scj != sc0) && !(dmin != 0.0 && mj != m0)
+                        })
+                    };
+                    let step = (n_blocks / 1024).max(1);
+                    let mut bi = 0usize;
+                    while bi < n_blocks {
+                        if !block_is_uniform(&blocks[bi]) {
+                            all_uniform = false;
+                            break;
+                        }
+                        bi += step;
+                    }
+                    if all_uniform && !(n_blocks - 1).is_multiple_of(step) && !block_is_uniform(&blocks[n_blocks - 1]) {
+                        all_uniform = false;
+                    }
+                }
+            }
+            other => {
+                bail!(
+                    "unsupported DFlash drafter tensor '{}' type {} (raw_type={}); expected Q4_K (12), F32 (0), or BF16 (30)",
                     name,
-                    e
-                )
-            })?;
+                    ggml_type_name(other),
+                    other
+                );
+            }
         }
     }
-    Ok(())
+    if !saw_q4k {
+        bail!("DFlash drafter GGUF contains no Q4_K matrices");
+    }
+    Ok(all_uniform)
 }
+
+const Q4K_BLOCK_BYTES: usize = 144;
 
 pub fn validate_mmproj_compat(g: &GgufFile) -> Result<()> {
     let has_q8_only = g.tensors.values().any(|t| t.raw_type == 8)
@@ -887,36 +998,85 @@ mod tests {
 
         let gf = GgufFile::open(&p, false).unwrap();
         assert!(validate_mmproj_compat(&gf).is_err());
+        assert!(
+            validate_dflash_q4k_compat(&gf).is_err(),
+            "Q8_0-only DFlash tensor types must be rejected loudly"
+        );
         assert!(BlockKind::from_raw_type(306).is_none());
+        drop(gf);
 
-        // Non-uniform Q4_K DFlash tensor must be rejected loudly.
-        let mut pd = std::env::temp_dir();
-        pd.push(format!("glimmer_iq_rej_dflash_{}.gguf", std::process::id()));
-        let _gd = Guard(pd.clone());
-        let mut hd = Vec::new();
-        hd.extend_from_slice(b"GGUF");
-        hd.extend_from_slice(&3u32.to_le_bytes());
-        hd.extend_from_slice(&1u64.to_le_bytes());
-        hd.extend_from_slice(&0u64.to_le_bytes());
-        let tname = "blk.0.attn_q.weight";
-        hd.extend_from_slice(&(tname.len() as u64).to_le_bytes());
-        hd.extend_from_slice(tname.as_bytes());
-        hd.extend_from_slice(&1u32.to_le_bytes());
-        hd.extend_from_slice(&256u64.to_le_bytes());
-        hd.extend_from_slice(&12u32.to_le_bytes());
-        hd.extend_from_slice(&0u64.to_le_bytes());
-        while hd.len() % 32 != 0 {
-            hd.push(0);
+        let write_q4k_dflash = |tag: &str, rows: usize, nonuniform: bool, nan_header: bool| -> (std::path::PathBuf, Guard) {
+            let mut pd = std::env::temp_dir();
+            pd.push(format!("glimmer_iq_dflash_{}_{}.gguf", tag, std::process::id()));
+            let guard = Guard(pd.clone());
+            let mut hd = Vec::new();
+            hd.extend_from_slice(b"GGUF");
+            hd.extend_from_slice(&3u32.to_le_bytes());
+            hd.extend_from_slice(&1u64.to_le_bytes());
+            hd.extend_from_slice(&0u64.to_le_bytes());
+            let tname = "blk.0.attn_q.weight";
+            hd.extend_from_slice(&(tname.len() as u64).to_le_bytes());
+            hd.extend_from_slice(tname.as_bytes());
+            hd.extend_from_slice(&2u32.to_le_bytes());
+            hd.extend_from_slice(&256u64.to_le_bytes());
+            hd.extend_from_slice(&(rows as u64).to_le_bytes());
+            hd.extend_from_slice(&12u32.to_le_bytes());
+            hd.extend_from_slice(&0u64.to_le_bytes());
+            while hd.len() % 32 != 0 {
+                hd.push(0);
+            }
+            let mut fd = std::fs::File::create(&pd).unwrap();
+            fd.write_all(&hd).unwrap();
+            for _ in 0..rows {
+                let mut blk = vec![0u8; 144];
+                let d = if nan_header { f16::from_f32(f32::NAN) } else { f16::from_f32(0.0625) };
+                blk[0..2].copy_from_slice(&d.to_le_bytes());
+                blk[2..4].copy_from_slice(&f16::from_f32(0.015625).to_le_bytes());
+                if nonuniform {
+                    // Non-uniform sub-block scales/mins (standard ISTA Q4_K_M style).
+                    blk[4..16].copy_from_slice(&[3, 19, 41, 63, 5, 22, 44, 60, 0x3A, 0x71, 0xC5, 0x9E]);
+                } else {
+                    // Uniform across all 8 sub-blocks: scale=3, min=5.
+                    blk[4..16].copy_from_slice(&[3, 3, 3, 3, 5, 5, 5, 5, 0x53, 0x53, 0x53, 0x53]);
+                }
+                fd.write_all(&blk).unwrap();
+            }
+            drop(fd);
+            (pd, guard)
+        };
+
+        // Meta-style uniform Q4_K DFlash -> Q4Tc fast path (`Ok(true)`).
+        {
+            let (path, _guard) = write_q4k_dflash("uniform", 16, false, false);
+            let g = GgufFile::open(&path, false).unwrap();
+            assert!(
+                validate_dflash_q4k_compat(&g).unwrap(),
+                "uniform Meta-style DFlash Q4_K must select the Q4Tc fast path"
+            );
         }
-        let mut blk = vec![0u8; 144];
-        blk[0..2].copy_from_slice(&f16::from_f32(0.0625).to_le_bytes());
-        blk[2..4].copy_from_slice(&f16::from_f32(0.015625).to_le_bytes());
-        blk[4..16].copy_from_slice(&[3, 19, 41, 63, 5, 22, 44, 60, 0x3A, 0x71, 0xC5, 0x9E]);
-        let mut fd = std::fs::File::create(&pd).unwrap();
-        fd.write_all(&hd).unwrap();
-        fd.write_all(&blk).unwrap();
-        drop(fd);
-        let gd = GgufFile::open(&pd, false).unwrap();
-        assert!(validate_dflash_uniform_q4k_compat(&gd).is_err());
+
+        // ISTA-style standard non-uniform Q4_K DFlash -> MixedMatrix IQ path (`Ok(false)`).
+        {
+            let (path, _guard) = write_q4k_dflash("nonuniform", 16, true, false);
+            let g = GgufFile::open(&path, false).unwrap();
+            assert!(
+                !validate_dflash_q4k_compat(&g).unwrap(),
+                "standard non-uniform ISTA-style DFlash Q4_K must be accepted via MixedMatrix IQ path"
+            );
+        }
+
+        // Corrupt non-finite header must fail loudly.
+        {
+            let (path, _guard) = write_q4k_dflash("nan", 16, false, true);
+            let g = GgufFile::open(&path, false).unwrap();
+            assert!(validate_dflash_q4k_compat(&g).is_err());
+        }
+
+        // Malformed Q4_K shape (rows=1 is not a multiple of 16) must fail loudly, even if non-uniform.
+        {
+            let (path, _guard) = write_q4k_dflash("badshape", 1, true, false);
+            let g = GgufFile::open(&path, false).unwrap();
+            assert!(validate_dflash_q4k_compat(&g).is_err());
+        }
     }
 }
