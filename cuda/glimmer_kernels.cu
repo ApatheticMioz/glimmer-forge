@@ -269,8 +269,8 @@ __global__ void post_norm_add_kernel(
         if (g < 26) {
             const int k0 = g * 256 + kc * 32 + c * 4;
             const int k1 = k0 + 16;
-            load_half4(dt + k0, d[it][0], d[it][1], d[it][2], d[it][3]);
-            load_half4(dt + k1, d[it][4], d[it][5], d[it][6], d[it][7]);
+            load_half4_cs(dt + k0, d[it][0], d[it][1], d[it][2], d[it][3]);
+            load_half4_cs(dt + k1, d[it][4], d[it][5], d[it][6], d[it][7]);
             #pragma unroll
             for (int i = 0; i < 8; ++i) ss = fmaf(d[it][i], d[it][i], ss);
         }
@@ -293,8 +293,8 @@ __global__ void post_norm_add_kernel(
             const int k0 = g * 256 + kc * 32 + c * 4;
             const int k1 = k0 + 16;
             float r0, r1, r2, r3, r4, r5, r6, r7;
-            load_half4(rt + k0, r0, r1, r2, r3);
-            load_half4(rt + k1, r4, r5, r6, r7);
+            load_half4_cs(rt + k0, r0, r1, r2, r3);
+            load_half4_cs(rt + k1, r4, r5, r6, r7);
             float4 pw0 = *reinterpret_cast<const float4*>(post_w + k0);
             float4 pw1 = *reinterpret_cast<const float4*>(post_w + k1);
             store_half4(rt + k0, r0 + d[it][0]*inv*pw0.x, r1 + d[it][1]*inv*pw0.y,
@@ -319,7 +319,7 @@ __global__ void post_norm_add_rmsnorm_to_q8_kernel(
     float* __restrict__ ratios,
     float* __restrict__ scales,
     uint2* __restrict__ sums,
-    int M, int m_pad, float post_eps, float pre_eps
+    int M, int m_pad, float post_eps, float pre_eps, int tap_t0
 ) {
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
@@ -337,8 +337,9 @@ __global__ void post_norm_add_rmsnorm_to_q8_kernel(
 
     const half* dt = delta + (size_t)t * GL_N_EMBD;
     half* rt = residual + (size_t)t * GL_N_EMBD;
-    // Tap destination has stride 5 * GL_N_EMBD (33280) so [t, tap_slot, 6656] is contiguous [M, 33280]!
-    half* td = tap_dst ? (tap_dst + (size_t)t * (5 * GL_N_EMBD)) : nullptr;
+    // Tap destination has stride 5 * GL_N_EMBD; only rows t >= tap_t0 are compacted into
+    // rows [0, taps_rows) so the ring-cap-sized tap buffer never overflows on large chunks.
+    half* td = (tap_dst && t >= tap_t0) ? (tap_dst + (size_t)(t - tap_t0) * (5 * GL_N_EMBD)) : nullptr;
 
     __shared__ float s_sum[8];
     __shared__ float gamax[32];
@@ -353,8 +354,8 @@ __global__ void post_norm_add_rmsnorm_to_q8_kernel(
         if (g < GPS) {
             const int k0 = g * 256 + kc * 32 + c * 4;
             const int k1 = k0 + 16;
-            load_half4(dt + k0, v[it][0], v[it][1], v[it][2], v[it][3]);
-            load_half4(dt + k1, v[it][4], v[it][5], v[it][6], v[it][7]);
+            load_half4_cs(dt + k0, v[it][0], v[it][1], v[it][2], v[it][3]);
+            load_half4_cs(dt + k1, v[it][4], v[it][5], v[it][6], v[it][7]);
             #pragma unroll
             for (int i = 0; i < 8; ++i) ss = fmaf(v[it][i], v[it][i], ss);
         }
@@ -380,8 +381,8 @@ __global__ void post_norm_add_rmsnorm_to_q8_kernel(
             const int k0 = g * 256 + kc * 32 + c * 4;
             const int k1 = k0 + 16;
             float r0, r1, r2, r3, r4, r5, r6, r7;
-            load_half4(rt + k0, r0, r1, r2, r3);
-            load_half4(rt + k1, r4, r5, r6, r7);
+            load_half4_cs(rt + k0, r0, r1, r2, r3);
+            load_half4_cs(rt + k1, r4, r5, r6, r7);
             float4 pw0 = *reinterpret_cast<const float4*>(post_w + k0);
             float4 pw1 = *reinterpret_cast<const float4*>(post_w + k1);
 
@@ -392,8 +393,8 @@ __global__ void post_norm_add_rmsnorm_to_q8_kernel(
 
             uint2 u0 = make_uint2(*reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23));
             uint2 u1 = make_uint2(*reinterpret_cast<const uint32_t*>(&h45), *reinterpret_cast<const uint32_t*>(&h67));
-            *reinterpret_cast<uint2*>(rt + k0) = u0;
-            *reinterpret_cast<uint2*>(rt + k1) = u1;
+            stg_cs_u2(rt + k0, u0);
+            stg_cs_u2(rt + k1, u1);
             if (td) {
                 *reinterpret_cast<uint2*>(td + k0) = u0;
                 *reinterpret_cast<uint2*>(td + k1) = u1;
@@ -504,10 +505,10 @@ __global__ void attn_gate_mul_to_q8_kernel(
         const int k1 = k0 + 16;
         float a0, a1, a2, a3, a4, a5, a6, a7;
         float g0, g1, g2, g3, g4, g5, g6, g7;
-        load_half4(at + k0, a0, a1, a2, a3);
-        load_half4(at + k1, a4, a5, a6, a7);
-        load_half4(gt + k0, g0, g1, g2, g3);
-        load_half4(gt + k1, g4, g5, g6, g7);
+        load_half4_cs(at + k0, a0, a1, a2, a3);
+        load_half4_cs(at + k1, a4, a5, a6, a7);
+        load_half4_cs(gt + k0, g0, g1, g2, g3);
+        load_half4_cs(gt + k1, g4, g5, g6, g7);
         v[idx][0] = a0 / (1.0f + __expf(-g0));
         v[idx][1] = a1 / (1.0f + __expf(-g1));
         v[idx][2] = a2 / (1.0f + __expf(-g2));
@@ -589,10 +590,10 @@ __global__ void swiglu_to_q8g256_kernel(
             const int k1 = k0 + 16;
             float g0, g1, g2, g3, g4, g5, g6, g7;
             float u0, u1, u2, u3, u4, u5, u6, u7;
-            load_half4(g_ptr + k0, g0, g1, g2, g3);
-            load_half4(g_ptr + k1, g4, g5, g6, g7);
-            load_half4(u_ptr + k0, u0, u1, u2, u3);
-            load_half4(u_ptr + k1, u4, u5, u6, u7);
+            load_half4_cs(g_ptr + k0, g0, g1, g2, g3);
+            load_half4_cs(g_ptr + k1, g4, g5, g6, g7);
+            load_half4_cs(u_ptr + k0, u0, u1, u2, u3);
+            load_half4_cs(u_ptr + k1, u4, u5, u6, u7);
             v[it][0] = (g0 / (1.0f + __expf(-g0))) * u0;
             v[it][1] = (g1 / (1.0f + __expf(-g1))) * u1;
             v[it][2] = (g2 / (1.0f + __expf(-g2))) * u2;
@@ -637,6 +638,65 @@ __global__ void swiglu_to_q8g256_kernel(
 // ============================================================================
 // 7. Fused QK-Norm + Interleaved NORM RoPE (SWA only) + Paged KV Store
 // ============================================================================
+// Fast Q path: one warp per Q head (2 half2 pairs per lane), no shared memory / barriers.
+// 8 warps (8 heads) per CTA -> grid (M, 4) instead of 32 separate 64-thread CTAs per token.
+__global__ void __launch_bounds__(256)
+qk_norm_rope_q_fast_kernel(
+    const half* __restrict__ qkvg,
+    const float* __restrict__ q_norm_w,
+    const TokenMeta* __restrict__ meta,
+    half* __restrict__ q_out,
+    int M, int is_swa, float rope_base, float rms_eps, const float2* __restrict__ rope_tab
+) {
+    const int t = blockIdx.x;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    if (t >= M) return;
+    // Each warp owns 4 consecutive Q heads; norm weights & per-token RoPE are loaded once.
+    const float4 w = reinterpret_cast<const float4*>(q_norm_w)[lane];
+    float s0 = 0.0f, c0 = 0.0f, s1 = 0.0f, c1 = 0.0f;
+    if (is_swa) {
+        if (rope_tab) {
+            const float4 sc = reinterpret_cast<const float4*>(rope_tab + (size_t)t * 64)[lane];
+            s0 = sc.x; c0 = sc.y; s1 = sc.z; c1 = sc.w;
+        } else {
+            const int pos = meta[t].pos;
+            glimmer_rope_sincos(pos, 2 * lane, rope_base, s0, c0);
+            glimmer_rope_sincos(pos, 2 * lane + 1, rope_base, s1, c1);
+        }
+    }
+    #pragma unroll
+    for (int hh = 0; hh < 4; ++hh) {
+        const int head = warp * 4 + hh;
+        const half* row = qkvg + (size_t)t * GL_QKVG_DIM + (size_t)head * GL_HEAD_DIM;
+        const uint2 raw = reinterpret_cast<const uint2*>(row)[lane];
+        const float2 a01 = __half22float2(*reinterpret_cast<const half2*>(&raw.x));
+        const float2 a23 = __half22float2(*reinterpret_cast<const half2*>(&raw.y));
+        float x0 = a01.x, x1 = a01.y, x2 = a23.x, x3 = a23.y;
+        float ss = x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3;
+        ss = warp_reduce_sum(ss);
+        const float inv = rsqrtf(ss * (1.0f / 128.0f) + rms_eps);
+        x0 = x0 * inv * w.x;
+        x1 = x1 * inv * w.y;
+        x2 = x2 * inv * w.z;
+        x3 = x3 * inv * w.w;
+
+        if (is_swa) {
+            const float rx0 = x0 * c0 - x1 * s0;
+            const float rx1 = x0 * s0 + x1 * c0;
+            const float rx2 = x2 * c1 - x3 * s1;
+            const float rx3 = x2 * s1 + x3 * c1;
+            x0 = rx0; x1 = rx1; x2 = rx2; x3 = rx3;
+        }
+        const half2 h01 = __floats2half2_rn(x0, x1);
+        const half2 h23 = __floats2half2_rn(x2, x3);
+        uint2 out;
+        out.x = *reinterpret_cast<const uint32_t*>(&h01);
+        out.y = *reinterpret_cast<const uint32_t*>(&h23);
+        reinterpret_cast<uint2*>(q_out + ((size_t)t * GL_N_HEAD + head) * GL_HEAD_DIM)[lane] = out;
+    }
+}
+
 __global__ void qk_norm_rope_kv_store_kernel(
     const half* __restrict__ qkvg,
     const float* __restrict__ q_norm_w,
@@ -646,10 +706,11 @@ __global__ void qk_norm_rope_kv_store_kernel(
     half* __restrict__ q_out,
     uint8_t* __restrict__ kv_pool,
     int M, int is_swa, int layer_idx_in_pool, int n_layers_in_pool,
-    float rope_base, float rms_eps
+    float rope_base, float rms_eps, const float2* __restrict__ rope_tab,
+    int item_off
 ) {
     const int t = blockIdx.x;
-    const int item = blockIdx.y;
+    const int item = blockIdx.y + item_off;
     const int tid = threadIdx.x;
     if (t >= M) return;
 
@@ -672,7 +733,12 @@ __global__ void qk_norm_rope_kv_store_kernel(
 
         if (is_swa) {
             float s, c;
-            glimmer_rope_sincos(pos, tid, rope_base, s, c);
+            if (rope_tab) {
+                const float2 sc = rope_tab[(size_t)t * 64 + tid];
+                s = sc.x; c = sc.y;
+            } else {
+                glimmer_rope_sincos(pos, tid, rope_base, s, c);
+            }
             float rx0 = x0 * c - x1 * s;
             float rx1 = x0 * s + x1 * c;
             x0 = rx0;
@@ -699,7 +765,12 @@ __global__ void qk_norm_rope_kv_store_kernel(
 
         if (is_swa) {
             float s, c;
-            glimmer_rope_sincos(pos, tid, rope_base, s, c);
+            if (rope_tab) {
+                const float2 sc = rope_tab[(size_t)t * 64 + tid];
+                s = sc.x; c = sc.y;
+            } else {
+                glimmer_rope_sincos(pos, tid, rope_base, s, c);
+            }
             float rk0 = k0 * c - k1 * s;
             float rk1 = k0 * s + k1 * c;
             k0 = rk0;
@@ -1247,12 +1318,12 @@ extern "C" void glimmer_post_norm_add_rmsnorm_to_q8(
     const void* delta, const float* post_w, const float* next_pre_w,
     void* residual, void* tap_dst,
     void* xq, float* ratios, float* scales, void* sums,
-    int M, int m_pad, float post_eps, float pre_eps, cudaStream_t stream
+    int M, int m_pad, float post_eps, float pre_eps, int tap_t0, cudaStream_t stream
 ) {
     const int gx = (M == 1) ? 1 : m_pad;
     post_norm_add_rmsnorm_to_q8_kernel<<<gx, 256, 0, stream>>>(
         (const half*)delta, post_w, next_pre_w, (half*)residual, (half*)tap_dst,
-        (uint2*)xq, ratios, scales, (uint2*)sums, M, m_pad, post_eps, pre_eps
+        (uint2*)xq, ratios, scales, (uint2*)sums, M, m_pad, post_eps, pre_eps, tap_t0
     );
 }
 
@@ -1284,7 +1355,7 @@ extern "C" void glimmer_swiglu_to_q8(
 __global__ void quant_half_to_qe_kernel(
     const half* __restrict__ X,
     uint2* __restrict__ xq,
-    int32_t* __restrict__ xs,
+    float* __restrict__ xs,
     float* __restrict__ sx,
     int M, int K, int m_pad
 ) {
@@ -1298,7 +1369,7 @@ __global__ void quant_half_to_qe_kernel(
     const int n_groups = K >> 8;
 
     if (t >= M) {
-        zero_tail_token_qe(t, n_groups, total_nt, m_pad, xq, xs, sx);
+        zero_tail_token_qe(t, n_groups, total_nt, m_pad, M, xq, xs, sx);
         return;
     }
 
@@ -1380,7 +1451,7 @@ __global__ void rmsnorm_to_qe_kernel(
     const half* __restrict__ X,
     const half* __restrict__ weight_f16,
     uint2* __restrict__ xq,
-    int32_t* __restrict__ xs,
+    float* __restrict__ xs,
     float* __restrict__ sx,
     int M, int m_pad, float eps
 ) {
@@ -1394,7 +1465,7 @@ __global__ void rmsnorm_to_qe_kernel(
     constexpr int GPS = 26;
 
     if (t >= M) {
-        zero_tail_token_qe(t, GPS, total_nt, m_pad, xq, xs, sx);
+        zero_tail_token_qe(t, GPS, total_nt, m_pad, M, xq, xs, sx);
         return;
     }
 
@@ -1477,9 +1548,9 @@ __global__ void post_norm_add_rmsnorm_to_qe_kernel(
     half* __restrict__ residual,
     half* __restrict__ tap_dst,
     uint2* __restrict__ xq,
-    int32_t* __restrict__ xs,
+    float* __restrict__ xs,
     float* __restrict__ sx,
-    int M, int m_pad, float post_eps, float pre_eps
+    int M, int m_pad, float post_eps, float pre_eps, int tap_t0
 ) {
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
@@ -1491,13 +1562,13 @@ __global__ void post_norm_add_rmsnorm_to_qe_kernel(
     constexpr int GPS = 26;
 
     if (t >= M) {
-        zero_tail_token_qe(t, GPS, total_nt, m_pad, xq, xs, sx);
+        zero_tail_token_qe(t, GPS, total_nt, m_pad, M, xq, xs, sx);
         return;
     }
 
     const half* dt = delta + (size_t)t * GL_N_EMBD;
     half* rt = residual + (size_t)t * GL_N_EMBD;
-    half* td = tap_dst ? (tap_dst + (size_t)t * (5 * GL_N_EMBD)) : nullptr;
+    half* td = (tap_dst && t >= tap_t0) ? (tap_dst + (size_t)(t - tap_t0) * (5 * GL_N_EMBD)) : nullptr;
 
     __shared__ float s_sum[8];
     __shared__ float s_inv;
@@ -1510,8 +1581,8 @@ __global__ void post_norm_add_rmsnorm_to_qe_kernel(
         if (g < GPS) {
             const int k0 = g * 256 + kc * 32 + c * 4;
             const int k1 = k0 + 16;
-            load_half4(dt + k0, v[it][0], v[it][1], v[it][2], v[it][3]);
-            load_half4(dt + k1, v[it][4], v[it][5], v[it][6], v[it][7]);
+            load_half4_cs(dt + k0, v[it][0], v[it][1], v[it][2], v[it][3]);
+            load_half4_cs(dt + k1, v[it][4], v[it][5], v[it][6], v[it][7]);
             #pragma unroll
             for (int i = 0; i < 8; ++i) ss = fmaf(v[it][i], v[it][i], ss);
         }
@@ -1537,8 +1608,8 @@ __global__ void post_norm_add_rmsnorm_to_qe_kernel(
             const int k1 = k0 + 16;
             float r0, r1, r2, r3, r4, r5, r6, r7;
             float pw0, pw1, pw2, pw3, pw4, pw5, pw6, pw7;
-            load_half4(rt + k0, r0, r1, r2, r3);
-            load_half4(rt + k1, r4, r5, r6, r7);
+            load_half4_cs(rt + k0, r0, r1, r2, r3);
+            load_half4_cs(rt + k1, r4, r5, r6, r7);
             load_half4(post_w_f16 + k0, pw0, pw1, pw2, pw3);
             load_half4(post_w_f16 + k1, pw4, pw5, pw6, pw7);
 
@@ -1549,8 +1620,8 @@ __global__ void post_norm_add_rmsnorm_to_qe_kernel(
 
             uint2 u0 = make_uint2(*reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23));
             uint2 u1 = make_uint2(*reinterpret_cast<const uint32_t*>(&h45), *reinterpret_cast<const uint32_t*>(&h67));
-            *reinterpret_cast<uint2*>(rt + k0) = u0;
-            *reinterpret_cast<uint2*>(rt + k1) = u1;
+            stg_cs_u2(rt + k0, u0);
+            stg_cs_u2(rt + k1, u1);
             if (td) {
                 *reinterpret_cast<uint2*>(td + k0) = u0;
                 *reinterpret_cast<uint2*>(td + k1) = u1;
@@ -1622,7 +1693,7 @@ __global__ void attn_gate_mul_to_qe_kernel(
     const half* __restrict__ attn_out,
     const half* __restrict__ qkvg,
     uint2* __restrict__ xq,
-    int32_t* __restrict__ xs,
+    float* __restrict__ xs,
     float* __restrict__ sx,
     int M, int m_pad
 ) {
@@ -1636,7 +1707,7 @@ __global__ void attn_gate_mul_to_qe_kernel(
     constexpr int GPS = 16;
 
     if (t >= M) {
-        zero_tail_token_qe(t, GPS, total_nt, m_pad, xq, xs, sx);
+        zero_tail_token_qe(t, GPS, total_nt, m_pad, M, xq, xs, sx);
         return;
     }
 
@@ -1655,10 +1726,10 @@ __global__ void attn_gate_mul_to_qe_kernel(
         const int k1 = k0 + 16;
         float a0, a1, a2, a3, a4, a5, a6, a7;
         float g0, g1, g2, g3, g4, g5, g6, g7;
-        load_half4(at + k0, a0, a1, a2, a3);
-        load_half4(at + k1, a4, a5, a6, a7);
-        load_half4(gt + k0, g0, g1, g2, g3);
-        load_half4(gt + k1, g4, g5, g6, g7);
+        load_half4_cs(at + k0, a0, a1, a2, a3);
+        load_half4_cs(at + k1, a4, a5, a6, a7);
+        load_half4_cs(gt + k0, g0, g1, g2, g3);
+        load_half4_cs(gt + k1, g4, g5, g6, g7);
         v[idx][0] = a0 / (1.0f + __expf(-g0));
         v[idx][1] = a1 / (1.0f + __expf(-g1));
         v[idx][2] = a2 / (1.0f + __expf(-g2));
@@ -1695,7 +1766,7 @@ __global__ void attn_gate_mul_to_qe_kernel(
 __global__ void swiglu_to_qe_kernel(
     const half* __restrict__ gu,
     uint2* __restrict__ xq,
-    int32_t* __restrict__ xs,
+    float* __restrict__ xs,
     float* __restrict__ sx,
     int M, int m_pad
 ) {
@@ -1709,27 +1780,27 @@ __global__ void swiglu_to_qe_kernel(
     constexpr int GPS = 78;
 
     if (t >= M) {
-        zero_tail_token_qe(t, GPS, total_nt, m_pad, xq, xs, sx);
+        if (tid < 256) zero_tail_token_qe(t, GPS, total_nt, m_pad, M, xq, xs, sx);
         return;
     }
 
     extern __shared__ half s_swiglu[];
-    __shared__ float s_max[8];
+    __shared__ float s_max[16];
     __shared__ float s_inv;
 
     const half* g_ptr = gu + (size_t)t * GL_GU_DIM;
     const half* u_ptr = g_ptr + GL_N_FF;
 
     float am = 0.0f;
-    for (int g = warp; g < GPS; g += 8) {
+    for (int g = warp; g < GPS; g += 16) {
         const int k0 = g * 256 + kc * 32 + c * 4;
         const int k1 = k0 + 16;
         float g0, g1, g2, g3, g4, g5, g6, g7;
         float u0, u1, u2, u3, u4, u5, u6, u7;
-        load_half4(g_ptr + k0, g0, g1, g2, g3);
-        load_half4(g_ptr + k1, g4, g5, g6, g7);
-        load_half4(u_ptr + k0, u0, u1, u2, u3);
-        load_half4(u_ptr + k1, u4, u5, u6, u7);
+        load_half4_cs(g_ptr + k0, g0, g1, g2, g3);
+        load_half4_cs(g_ptr + k1, g4, g5, g6, g7);
+        load_half4_cs(u_ptr + k0, u0, u1, u2, u3);
+        load_half4_cs(u_ptr + k1, u4, u5, u6, u7);
         float y0 = (g0 / (1.0f + __expf(-g0))) * u0;
         float y1 = (g1 / (1.0f + __expf(-g1))) * u1;
         float y2 = (g2 / (1.0f + __expf(-g2))) * u2;
@@ -1748,7 +1819,7 @@ __global__ void swiglu_to_qe_kernel(
     __syncthreads();
 
     if (tid < 32) {
-        float m = (tid < 8) ? s_max[tid] : 0.0f;
+        float m = (tid < 16) ? s_max[tid] : 0.0f;
         m = warp_reduce_max(m);
         if (tid == 0) {
             sx[t] = m * (1.0f / 127.0f);
@@ -1758,7 +1829,7 @@ __global__ void swiglu_to_qe_kernel(
     __syncthreads();
 
     const float inv = s_inv;
-    for (int g = warp; g < GPS; g += 8) {
+    for (int g = warp; g < GPS; g += 16) {
         const int k0 = g * 256 + kc * 32 + c * 4;
         const int k1 = k0 + 16;
         float v[8];
@@ -1768,13 +1839,87 @@ __global__ void swiglu_to_qe_kernel(
     }
 }
 
+__global__ void gated_to_qe_kernel(
+    const half* __restrict__ gated,
+    uint2* __restrict__ xq,
+    float* __restrict__ xs,
+    float* __restrict__ sx,
+    int M, int m_pad
+) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int kc = lane >> 2;
+    const int c  = lane & 3;
+    const int total_nt = m_pad >> 3;
+    constexpr int GPS = 78;
+
+    if (t >= M) {
+        if (tid < 256) zero_tail_token_qe(t, GPS, total_nt, m_pad, M, xq, xs, sx);
+        return;
+    }
+
+    extern __shared__ half s_gated[];
+    __shared__ float s_max[16];
+    __shared__ float s_inv;
+
+    const half* g_ptr = gated + (size_t)t * GL_N_FF;
+    float am = 0.0f;
+    for (int g = warp; g < GPS; g += 16) {
+        const int k0 = g * 256 + kc * 32 + c * 4;
+        const int k1 = k0 + 16;
+        float y0, y1, y2, y3, y4, y5, y6, y7;
+        load_half4_cs(g_ptr + k0, y0, y1, y2, y3);
+        load_half4_cs(g_ptr + k1, y4, y5, y6, y7);
+        store_half4(s_gated + k0, y0, y1, y2, y3);
+        store_half4(s_gated + k1, y4, y5, y6, y7);
+        am = fmaxf(am, fmaxf(fmaxf(fabsf(y0), fabsf(y1)), fmaxf(fabsf(y2), fabsf(y3))));
+        am = fmaxf(am, fmaxf(fmaxf(fabsf(y4), fabsf(y5)), fmaxf(fabsf(y6), fabsf(y7))));
+    }
+    am = warp_reduce_max(am);
+    if (lane == 0) s_max[warp] = am;
+    __syncthreads();
+
+    if (tid < 32) {
+        float m = (tid < 16) ? s_max[tid] : 0.0f;
+        m = warp_reduce_max(m);
+        if (tid == 0) {
+            sx[t] = m * (1.0f / 127.0f);
+            s_inv = (m > 0.0f) ? (127.0f / m) : 0.0f;
+        }
+    }
+    __syncthreads();
+
+    const float inv = s_inv;
+    for (int g = warp; g < GPS; g += 16) {
+        const int k0 = g * 256 + kc * 32 + c * 4;
+        const int k1 = k0 + 16;
+        float v[8];
+        load_half4(s_gated + k0, v[0], v[1], v[2], v[3]);
+        load_half4(s_gated + k1, v[4], v[5], v[6], v[7]);
+        warp_quant_store_group_qe(v, inv, g, t, M, total_nt, m_pad, lane, xq, xs);
+    }
+}
+
+extern "C" void glimmer_swiglu_gated_to_qe(
+    const void* gated, void* xq, void* xs, float* sx,
+    int M, int m_pad, cudaStream_t stream
+) {
+    const int gx = (M == 1) ? 1 : m_pad;
+    const size_t smem = (size_t)GL_N_FF * sizeof(half);
+    gated_to_qe_kernel<<<gx, 512, smem, stream>>>(
+        (const half*)gated, (uint2*)xq, (float*)xs, sx, M, m_pad
+    );
+}
+
 extern "C" void glimmer_quant_half_to_qe(
     const void* x, void* xq, void* xs, float* sx,
     int M, int K, int m_pad, cudaStream_t stream
 ) {
     const int gx = (M == 1) ? 1 : m_pad;
     quant_half_to_qe_kernel<<<gx, 256, 0, stream>>>(
-        (const half*)x, (uint2*)xq, (int32_t*)xs, sx, M, K, m_pad
+        (const half*)x, (uint2*)xq, (float*)xs, sx, M, K, m_pad
     );
 }
 
@@ -1784,7 +1929,7 @@ extern "C" void glimmer_rmsnorm_to_qe(
 ) {
     const int gx = (M == 1) ? 1 : m_pad;
     rmsnorm_to_qe_kernel<<<gx, 256, 0, stream>>>(
-        (const half*)x, (const half*)weight_f16, (uint2*)xq, (int32_t*)xs, sx, M, m_pad, eps
+        (const half*)x, (const half*)weight_f16, (uint2*)xq, (float*)xs, sx, M, m_pad, eps
     );
 }
 
@@ -1792,13 +1937,13 @@ extern "C" void glimmer_post_norm_add_rmsnorm_to_qe(
     const void* delta, const void* post_w_f16, const void* next_pre_w_f16,
     void* residual, void* tap_dst,
     void* xq, void* xs, float* sx,
-    int M, int m_pad, float post_eps, float pre_eps, cudaStream_t stream
+    int M, int m_pad, float post_eps, float pre_eps, int tap_t0, cudaStream_t stream
 ) {
     const int gx = (M == 1) ? 1 : m_pad;
     post_norm_add_rmsnorm_to_qe_kernel<<<gx, 256, 0, stream>>>(
         (const half*)delta, (const half*)post_w_f16, (const half*)next_pre_w_f16,
-        (half*)residual, (half*)tap_dst, (uint2*)xq, (int32_t*)xs, sx,
-        M, m_pad, post_eps, pre_eps
+        (half*)residual, (half*)tap_dst, (uint2*)xq, (float*)xs, sx,
+        M, m_pad, post_eps, pre_eps, tap_t0
     );
 }
 
@@ -1809,7 +1954,7 @@ extern "C" void glimmer_attn_gate_to_qe(
 ) {
     const int gx = (M == 1) ? 1 : m_pad;
     attn_gate_mul_to_qe_kernel<<<gx, 256, 0, stream>>>(
-        (const half*)attn_out, (const half*)qkvg, (uint2*)xq, (int32_t*)xs, sx, M, m_pad
+        (const half*)attn_out, (const half*)qkvg, (uint2*)xq, (float*)xs, sx, M, m_pad
     );
 }
 
@@ -1819,8 +1964,8 @@ extern "C" void glimmer_swiglu_to_qe(
 ) {
     const int gx = (M == 1) ? 1 : m_pad;
     const size_t smem = (size_t)GL_N_FF * sizeof(half);
-    swiglu_to_qe_kernel<<<gx, 256, smem, stream>>>(
-        (const half*)gu, (uint2*)xq, (int32_t*)xs, sx, M, m_pad
+    swiglu_to_qe_kernel<<<gx, 512, smem, stream>>>(
+        (const half*)gu, (uint2*)xq, (float*)xs, sx, M, m_pad
     );
 }
 
@@ -1831,11 +1976,59 @@ extern "C" void glimmer_qk_norm_rope_kv_store(
     int M, int is_swa, int layer_idx_in_pool, int n_layers_in_pool,
     float rope_base, float rms_eps, cudaStream_t stream
 ) {
-    dim3 grid(M, GL_N_HEAD + GL_N_HEAD_KV);
+    dim3 qgrid(M);
+    qk_norm_rope_q_fast_kernel<<<qgrid, 256, 0, stream>>>(
+        (const half*)qkvg, q_norm_w, (const TokenMeta*)meta, (half*)q_out,
+        M, is_swa, rope_base, rms_eps, nullptr
+    );
+    dim3 grid(M, GL_N_HEAD_KV);
     qk_norm_rope_kv_store_kernel<<<grid, 64, 0, stream>>>(
         (const half*)qkvg, q_norm_w, k_norm_w, (const TokenMeta*)meta, page_tbl,
         (half*)q_out, (uint8_t*)kv_pool,
-        M, is_swa, layer_idx_in_pool, n_layers_in_pool, rope_base, rms_eps
+        M, is_swa, layer_idx_in_pool, n_layers_in_pool, rope_base, rms_eps, nullptr, GL_N_HEAD
+    );
+}
+
+extern "C" void glimmer_qk_norm_rope_kv_store_tab(
+    const void* qkvg, const float* q_norm_w, const float* k_norm_w,
+    const void* meta, const int32_t* page_tbl, void* q_out, void* kv_pool,
+    int M, int is_swa, int layer_idx_in_pool, int n_layers_in_pool,
+    float rope_base, float rms_eps, const void* rope_tab, cudaStream_t stream
+) {
+    dim3 qgrid(M);
+    qk_norm_rope_q_fast_kernel<<<qgrid, 256, 0, stream>>>(
+        (const half*)qkvg, q_norm_w, (const TokenMeta*)meta, (half*)q_out,
+        M, is_swa, rope_base, rms_eps, (const float2*)rope_tab
+    );
+    dim3 grid(M, GL_N_HEAD_KV);
+    qk_norm_rope_kv_store_kernel<<<grid, 64, 0, stream>>>(
+        (const half*)qkvg, q_norm_w, k_norm_w, (const TokenMeta*)meta, page_tbl,
+        (half*)q_out, (uint8_t*)kv_pool,
+        M, is_swa, layer_idx_in_pool, n_layers_in_pool, rope_base, rms_eps, (const float2*)rope_tab, GL_N_HEAD
+    );
+}
+
+__global__ void precompute_rope_kernel(
+    const TokenMeta* __restrict__ meta,
+    float2* __restrict__ rope_tab,
+    int M, float rope_base
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= M * 64) return;
+    const int t = idx >> 6;
+    const int pair = idx & 63;
+    float s, c;
+    glimmer_rope_sincos(meta[t].pos, pair, rope_base, s, c);
+    rope_tab[idx] = make_float2(s, c);
+}
+
+extern "C" void glimmer_precompute_rope(
+    const void* meta, void* rope_tab, int M, float rope_base, cudaStream_t stream
+) {
+    const int total = M * 64;
+    const int grid = (total + 255) / 256;
+    precompute_rope_kernel<<<grid, 256, 0, stream>>>(
+        (const TokenMeta*)meta, (float2*)rope_tab, M, rope_base
     );
 }
 

@@ -281,6 +281,14 @@ pub fn pack_q4k_stacked_to_qe_host(
     parts: &[(&[u8], usize)],
     cols: usize,
 ) -> Result<(Vec<u8>, Vec<u16>, Vec<f32>)> {
+    pack_q4k_stacked_to_qe_host_mode(parts, cols, false)
+}
+
+fn pack_q4k_stacked_to_qe_host_mode(
+    parts: &[(&[u8], usize)],
+    cols: usize,
+    interleave_glu: bool,
+) -> Result<(Vec<u8>, Vec<u16>, Vec<f32>)> {
     if !cols.is_multiple_of(GROUP) {
         bail!("cols {} not divisible by {}", cols, GROUP);
     }
@@ -293,9 +301,26 @@ pub fn pack_q4k_stacked_to_qe_host(
     let row_bytes = n_groups * 144;
 
     let mut row_map = Vec::with_capacity(total_rows);
-    for (pi, &(_, nrows)) in parts.iter().enumerate() {
-        for r in 0..nrows {
-            row_map.push((pi, r));
+    if interleave_glu {
+        if parts.len() != 2 || parts[0].1 != parts[1].1 || !parts[0].1.is_multiple_of(8) {
+            bail!("interleaved GLU pack requires two equal row counts divisible by 8");
+        }
+        for tile in 0..(total_rows / TILE) {
+            for r in 0..8 {
+                row_map.push((0, tile * 8 + r));
+            }
+            for r in 0..8 {
+                row_map.push((1, tile * 8 + r));
+            }
+        }
+        if row_map.len() != total_rows {
+            bail!("interleaved GLU row map size mismatch");
+        }
+    } else {
+        for (pi, &(_, nrows)) in parts.iter().enumerate() {
+            for r in 0..nrows {
+                row_map.push((pi, r));
+            }
         }
     }
 
@@ -440,6 +465,18 @@ pub fn pack_q4k_stacked_to_qe(parts: &[(&[u8], usize)], cols: usize) -> Result<Q
     })
 }
 
+pub fn pack_q4k_glu_to_qe(parts: &[(&[u8], usize)], cols: usize) -> Result<Q4TcQeMatrix> {
+    let total_rows: usize = parts.iter().map(|(_, r)| *r).sum();
+    let (w_host, os_host, grid_host) = pack_q4k_stacked_to_qe_host_mode(parts, cols, true)?;
+    Ok(Q4TcQeMatrix {
+        rows: total_rows,
+        cols,
+        w: DevBuf::from_slice(&w_host)?,
+        os: DevBuf::from_slice(&os_host)?,
+        grid: DevBuf::from_slice(&grid_host)?,
+    })
+}
+
 pub fn pack_q4k_stacked_to_mat(parts: &[(&[u8], usize)], cols: usize, use_qe: bool) -> Result<WeightMat> {
     if use_qe {
         Ok(WeightMat::Qe(pack_q4k_stacked_to_qe(parts, cols)?))
@@ -553,11 +590,18 @@ impl TargetWeights {
 
             let fgate = read_q4k_uniform(g, &format!("{}.ffn_gate.weight", p))?;
             let fup = read_q4k_uniform(g, &format!("{}.ffn_up.weight", p))?;
-            let ffn_gu = pack_q4k_stacked_to_mat(
-                &[(&fgate, cfg.n_ff), (&fup, cfg.n_ff)],
-                cfg.n_embd,
-                use_qe,
-            )?;
+            let ffn_gu = if use_qe {
+                WeightMat::Qe(pack_q4k_glu_to_qe(
+                    &[(&fgate, cfg.n_ff), (&fup, cfg.n_ff)],
+                    cfg.n_embd,
+                )?)
+            } else {
+                pack_q4k_stacked_to_mat(
+                    &[(&fgate, cfg.n_ff), (&fup, cfg.n_ff)],
+                    cfg.n_embd,
+                    false,
+                )?
+            };
             drop((fgate, fup));
 
             let fdn = read_q4k_uniform(g, &format!("{}.ffn_down.weight", p))?;

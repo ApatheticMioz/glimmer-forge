@@ -71,17 +71,16 @@ gemv_q4g256_dp4a_kernel(
             DP4A_WORD(q3.x, x3.x); DP4A_WORD(q3.y, x3.y); DP4A_WORD(q3.z, x3.z); DP4A_WORD(q3.w, x3.w);
             #undef DP4A_WORD
 
+            d0 += __shfl_xor_sync(0xffffffffu, d0, 2);
+            d0 += __shfl_xor_sync(0xffffffffu, d0, 1);
+            d1 += __shfl_xor_sync(0xffffffffu, d1, 2);
+            d1 += __shfl_xor_sync(0xffffffffu, d1, 1);
             const uint32_t sp = S[tile_s_base + (size_t)g * 8];
             const float2 sf = __half22float2(*reinterpret_cast<const half2*>(&sp));
             const float rg = ratios[(size_t)g * m_pad];
-            f0 = fmaf((float)d0 * rg, sf.x, f0);
-            f1 = fmaf((float)d1 * rg, sf.y, f1);
+            f0 = fmaf((float)d0, __fmul_rn(rg, sf.x), f0);
+            f1 = fmaf((float)d1, __fmul_rn(rg, sf.y), f1);
         }
-
-        f0 += __shfl_xor_sync(0xffffffffu, f0, 2);
-        f0 += __shfl_xor_sync(0xffffffffu, f0, 1);
-        f1 += __shfl_xor_sync(0xffffffffu, f1, 2);
-        f1 += __shfl_xor_sync(0xffffffffu, f1, 1);
 
         float z0 = 0.0f, z1 = 0.0f, z2 = 0.0f, z3 = 0.0f;
         const int n_kh = (gps + 15) >> 4;
@@ -214,10 +213,10 @@ gemm_q4g256_tc_smallm_kernel(
                 const float2 rg = (tok0 < m_pad)
                     ? *reinterpret_cast<const float2*>(&ratios[(size_t)g * m_pad + tok0])
                     : make_float2(0.0f, 0.0f);
-                f_acc[tt][0] = fmaf((__int_as_float(d[tt][0]) - MAGIC_F) * rg.x, sf.x, f_acc[tt][0]);
-                f_acc[tt][1] = fmaf((__int_as_float(d[tt][1]) - MAGIC_F) * rg.y, sf.x, f_acc[tt][1]);
-                f_acc[tt][2] = fmaf((__int_as_float(d[tt][2]) - MAGIC_F) * rg.x, sf.y, f_acc[tt][2]);
-                f_acc[tt][3] = fmaf((__int_as_float(d[tt][3]) - MAGIC_F) * rg.y, sf.y, f_acc[tt][3]);
+                f_acc[tt][0] = fmaf(__int_as_float(d[tt][0]) - MAGIC_F, __fmul_rn(rg.x, sf.x), f_acc[tt][0]);
+                f_acc[tt][1] = fmaf(__int_as_float(d[tt][1]) - MAGIC_F, __fmul_rn(rg.y, sf.x), f_acc[tt][1]);
+                f_acc[tt][2] = fmaf(__int_as_float(d[tt][2]) - MAGIC_F, __fmul_rn(rg.x, sf.y), f_acc[tt][2]);
+                f_acc[tt][3] = fmaf(__int_as_float(d[tt][3]) - MAGIC_F, __fmul_rn(rg.y, sf.y), f_acc[tt][3]);
             }
         }
 
@@ -463,10 +462,10 @@ gemm_q4g256_tc_kernel(
                     const float df1 = __int_as_float(d[tt][1]) - MAGIC_F;
                     const float df2 = __int_as_float(d[tt][2]) - MAGIC_F;
                     const float df3 = __int_as_float(d[tt][3]) - MAGIC_F;
-                    f_acc[st][tt][0] = fmaf(df0 * rg0[tt], sf.x, f_acc[st][tt][0]);
-                    f_acc[st][tt][1] = fmaf(df1 * rg1[tt], sf.x, f_acc[st][tt][1]);
-                    f_acc[st][tt][2] = fmaf(df2 * rg0[tt], sf.y, f_acc[st][tt][2]);
-                    f_acc[st][tt][3] = fmaf(df3 * rg1[tt], sf.y, f_acc[st][tt][3]);
+                    f_acc[st][tt][0] = fmaf(df0, __fmul_rn(rg0[tt], sf.x), f_acc[st][tt][0]);
+                    f_acc[st][tt][1] = fmaf(df1, __fmul_rn(rg1[tt], sf.x), f_acc[st][tt][1]);
+                    f_acc[st][tt][2] = fmaf(df2, __fmul_rn(rg0[tt], sf.y), f_acc[st][tt][2]);
+                    f_acc[st][tt][3] = fmaf(df3, __fmul_rn(rg1[tt], sf.y), f_acc[st][tt][3]);
                 }
             }
             if (g + 2 < g_end) __syncthreads();
@@ -678,10 +677,10 @@ gemm_q4g256_tc_prefill_kernel(
                     const int tok0 = (nt_base + tt) * 8 + 2 * c;
                     const float rg0 = (tok0 < m_pad)     ? ratios[(size_t)g * m_pad + tok0]     : 0.0f;
                     const float rg1 = (tok0 + 1 < m_pad) ? ratios[(size_t)g * m_pad + tok0 + 1] : 0.0f;
-                    f_acc[tt][0] = fmaf((__int_as_float(d[tt][0]) - MAGIC_F) * rg0, sf.x, f_acc[tt][0]);
-                    f_acc[tt][1] = fmaf((__int_as_float(d[tt][1]) - MAGIC_F) * rg1, sf.x, f_acc[tt][1]);
-                    f_acc[tt][2] = fmaf((__int_as_float(d[tt][2]) - MAGIC_F) * rg0, sf.y, f_acc[tt][2]);
-                    f_acc[tt][3] = fmaf((__int_as_float(d[tt][3]) - MAGIC_F) * rg1, sf.y, f_acc[tt][3]);
+                    f_acc[tt][0] = fmaf(__int_as_float(d[tt][0]) - MAGIC_F, __fmul_rn(rg0, sf.x), f_acc[tt][0]);
+                    f_acc[tt][1] = fmaf(__int_as_float(d[tt][1]) - MAGIC_F, __fmul_rn(rg1, sf.x), f_acc[tt][1]);
+                    f_acc[tt][2] = fmaf(__int_as_float(d[tt][2]) - MAGIC_F, __fmul_rn(rg0, sf.y), f_acc[tt][2]);
+                    f_acc[tt][3] = fmaf(__int_as_float(d[tt][3]) - MAGIC_F, __fmul_rn(rg1, sf.y), f_acc[tt][3]);
                 }
             }
             __syncthreads();
@@ -944,10 +943,10 @@ gemm_q4g256_tc_fast_kernel(
                     const float2 rg = (tok0 < m_pad)
                         ? *reinterpret_cast<const float2*>(&ratios[(size_t)g * m_pad + tok0])
                         : make_float2(0.0f, 0.0f);
-                    f_acc[tt][0] = fmaf(__int_as_float(d[tt][0]) - MAGIC_F, rg.x * sf.x, f_acc[tt][0]);
-                    f_acc[tt][1] = fmaf(__int_as_float(d[tt][1]) - MAGIC_F, rg.y * sf.x, f_acc[tt][1]);
-                    f_acc[tt][2] = fmaf(__int_as_float(d[tt][2]) - MAGIC_F, rg.x * sf.y, f_acc[tt][2]);
-                    f_acc[tt][3] = fmaf(__int_as_float(d[tt][3]) - MAGIC_F, rg.y * sf.y, f_acc[tt][3]);
+                    f_acc[tt][0] = fmaf(__int_as_float(d[tt][0]) - MAGIC_F, __fmul_rn(rg.x, sf.x), f_acc[tt][0]);
+                    f_acc[tt][1] = fmaf(__int_as_float(d[tt][1]) - MAGIC_F, __fmul_rn(rg.y, sf.x), f_acc[tt][1]);
+                    f_acc[tt][2] = fmaf(__int_as_float(d[tt][2]) - MAGIC_F, __fmul_rn(rg.x, sf.y), f_acc[tt][2]);
+                    f_acc[tt][3] = fmaf(__int_as_float(d[tt][3]) - MAGIC_F, __fmul_rn(rg.y, sf.y), f_acc[tt][3]);
                 }
             }
             if constexpr (!DB) {
@@ -1105,11 +1104,15 @@ gemv_q4g256_dp4a_warpsplit_kernel(
                 WS_DP4A(q3.x, x3.x); WS_DP4A(q3.y, x3.y); WS_DP4A(q3.z, x3.z); WS_DP4A(q3.w, x3.w);
                 #undef WS_DP4A
 
+                d0 += __shfl_xor_sync(0xffffffffu, d0, 2);
+                d0 += __shfl_xor_sync(0xffffffffu, d0, 1);
+                d1 += __shfl_xor_sync(0xffffffffu, d1, 2);
+                d1 += __shfl_xor_sync(0xffffffffu, d1, 1);
                 const uint32_t sp = S[tile_s_base + (size_t)g * 8];
                 const float2 sf = __half22float2(*reinterpret_cast<const half2*>(&sp));
                 const float rg = ratios[(size_t)g * m_pad];
-                f0 = fmaf((float)d0 * rg, sf.x, f0);
-                f1 = fmaf((float)d1 * rg, sf.y, f1);
+                f0 = fmaf((float)d0, __fmul_rn(rg, sf.x), f0);
+                f1 = fmaf((float)d1, __fmul_rn(rg, sf.y), f1);
             }
         }
         s_part[warp][lane] = make_float2(f0, f1);
@@ -1122,10 +1125,6 @@ gemv_q4g256_dp4a_warpsplit_kernel(
                 f0 += p.x;
                 f1 += p.y;
             }
-            f0 += __shfl_xor_sync(0xffffffffu, f0, 2);
-            f0 += __shfl_xor_sync(0xffffffffu, f0, 1);
-            f1 += __shfl_xor_sync(0xffffffffu, f1, 2);
-            f1 += __shfl_xor_sync(0xffffffffu, f1, 1);
 
             float z0 = 0.0f, z1 = 0.0f, z2 = 0.0f, z3 = 0.0f;
             const size_t sum_slab_base = (size_t)slab * (size_t)(m_pad / 8) * 64;
@@ -1254,10 +1253,10 @@ gemm_q4g256_tc_warpsplit_kernel(
                 for (int tt = 0; tt < TN; ++tt) {
                     const int tok0 = tt * 8 + 2 * c;
                     const float2 rg = *reinterpret_cast<const float2*>(&ratios[(size_t)g * m_pad + tok0]);
-                    f_acc[tt][0] = fmaf(__int_as_float(d[tt][0]) - MAGIC_F, rg.x * sf.x, f_acc[tt][0]);
-                    f_acc[tt][1] = fmaf(__int_as_float(d[tt][1]) - MAGIC_F, rg.y * sf.x, f_acc[tt][1]);
-                    f_acc[tt][2] = fmaf(__int_as_float(d[tt][2]) - MAGIC_F, rg.x * sf.y, f_acc[tt][2]);
-                    f_acc[tt][3] = fmaf(__int_as_float(d[tt][3]) - MAGIC_F, rg.y * sf.y, f_acc[tt][3]);
+                    f_acc[tt][0] = fmaf(__int_as_float(d[tt][0]) - MAGIC_F, __fmul_rn(rg.x, sf.x), f_acc[tt][0]);
+                    f_acc[tt][1] = fmaf(__int_as_float(d[tt][1]) - MAGIC_F, __fmul_rn(rg.y, sf.x), f_acc[tt][1]);
+                    f_acc[tt][2] = fmaf(__int_as_float(d[tt][2]) - MAGIC_F, __fmul_rn(rg.x, sf.y), f_acc[tt][2]);
+                    f_acc[tt][3] = fmaf(__int_as_float(d[tt][3]) - MAGIC_F, __fmul_rn(rg.y, sf.y), f_acc[tt][3]);
                 }
             }
         }
@@ -1414,12 +1413,12 @@ __device__ __forceinline__ void chunk_cp16_pred(uint32_t s, const void* g, bool 
 __device__ __forceinline__ uint4 chunk_lds4(uint32_t s) {
     uint4 v;
     asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];\n"
-        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(s) : "memory");
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(s));
     return v;
 }
 __device__ __forceinline__ uint2 chunk_lds2(uint32_t s) {
     uint2 v;
-    asm volatile("ld.shared.v2.u32 {%0,%1}, [%2];\n" : "=r"(v.x), "=r"(v.y) : "r"(s) : "memory");
+    asm volatile("ld.shared.v2.u32 {%0,%1}, [%2];\n" : "=r"(v.x), "=r"(v.y) : "r"(s));
     return v;
 }
 __device__ __forceinline__ void chunk_bar_init(uint32_t a, int n) {
@@ -1435,6 +1434,11 @@ __device__ __forceinline__ void chunk_bar_wait(uint32_t a, uint32_t par) {
 __device__ __forceinline__ void chunk_bar_arrive(uint32_t a) {
     [[maybe_unused]] unsigned long long z;
     asm volatile("mbarrier.arrive.shared.b64 %0, [%1];\n" : "=l"(z) : "r"(a) : "memory");
+}
+__device__ __forceinline__ void chunk_bar_arrive_lane0(uint32_t a, int lane) {
+    [[maybe_unused]] unsigned long long z;
+    asm volatile("{ .reg .pred p; setp.eq.u32 p, %2, 0; @p mbarrier.arrive.shared.b64 %0, [%1]; }\n"
+        : "=l"(z) : "r"(a), "r"(lane) : "memory");
 }
 __device__ __forceinline__ void chunk_bar_sent(uint32_t a) {
     asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];\n" :: "r"(a) : "memory");
@@ -1618,10 +1622,10 @@ gemm_q4g256_tc_chunk_kernel(
                     const float2 sf = __half22float2(*reinterpret_cast<const half2*>(&sp[rr]));
                     #pragma unroll
                     for (int n = 0; n < NT; ++n) {
-                        f_acc[rr][n][0] = fmaf(__int_as_float(d[rr][n][0]) - MAGIC_F, rg[n].x * sf.x, f_acc[rr][n][0]);
-                        f_acc[rr][n][1] = fmaf(__int_as_float(d[rr][n][1]) - MAGIC_F, rg[n].y * sf.x, f_acc[rr][n][1]);
-                        f_acc[rr][n][2] = fmaf(__int_as_float(d[rr][n][2]) - MAGIC_F, rg[n].x * sf.y, f_acc[rr][n][2]);
-                        f_acc[rr][n][3] = fmaf(__int_as_float(d[rr][n][3]) - MAGIC_F, rg[n].y * sf.y, f_acc[rr][n][3]);
+                        f_acc[rr][n][0] = fmaf(__int_as_float(d[rr][n][0]) - MAGIC_F, __fmul_rn(rg[n].x, sf.x), f_acc[rr][n][0]);
+                        f_acc[rr][n][1] = fmaf(__int_as_float(d[rr][n][1]) - MAGIC_F, __fmul_rn(rg[n].y, sf.x), f_acc[rr][n][1]);
+                        f_acc[rr][n][2] = fmaf(__int_as_float(d[rr][n][2]) - MAGIC_F, __fmul_rn(rg[n].x, sf.y), f_acc[rr][n][2]);
+                        f_acc[rr][n][3] = fmaf(__int_as_float(d[rr][n][3]) - MAGIC_F, __fmul_rn(rg[n].y, sf.y), f_acc[rr][n][3]);
                     }
                 }
             }
@@ -1984,6 +1988,46 @@ static constexpr float    QE_MAGIC_F = 12582912.0f;
 __device__ __forceinline__ uint32_t qe_term_u32(int mma_d, int xsum, float o, float sog) {
     return __float_as_uint(fmaf(fmaf((float)xsum, o, (float)mma_d), sog, QE_MAGIC_F));
 }
+__device__ __forceinline__ uint32_t qe_term_f32(int mma_d, float xsum, float o, float sog) {
+    return __float_as_uint(fmaf(fmaf(xsum, o, (float)mma_d), sog, QE_MAGIC_F));
+}
+
+__device__ __forceinline__ half qe_glu_half(uint32_t fg, float grg, float sxg, uint32_t fu, float gru, float sxu) {
+    const float g = (float)(int32_t)fg * (grg * sxg);
+    const float u = (float)(int32_t)fu * (gru * sxu);
+    const half gh = __float2half(g), uh = __float2half(u);
+    const float gf = __half2float(gh), uf = __half2float(uh);
+    return __float2half((gf / (1.0f + __expf(-gf))) * uf);
+}
+
+__device__ __forceinline__ half qe_glu_half_f(float fg, float grg, float sxg, float fu, float gru, float sxu) {
+    const float g = fg * (grg * sxg);
+    const float u = fu * (gru * sxu);
+    const half gh = __float2half(g), uh = __float2half(u);
+    const float gf = __half2float(gh), uf = __half2float(uh);
+    return __float2half((gf / (1.0f + __expf(-gf))) * uf);
+}
+
+__device__ __forceinline__ void qe_glu_split_store_f(
+    half* __restrict__ Y, int tok, int rows, int ffn_col,
+    float fg, float grg, float sxg, float fu, float gru, float sxu
+) {
+    const int up_off = rows >> 1;
+    Y[(size_t)tok * rows + ffn_col]          = __float2half(fg * (grg * sxg));
+    Y[(size_t)tok * rows + up_off + ffn_col] = __float2half(fu * (gru * sxu));
+}
+
+// Deinterleaved GLU write for LoRA-capable ffn_gu: standard [M, 2*n_ff] layout (gate rows
+// [0,n_ff), up rows [n_ff,2*n_ff)) identical to a non-interleaved pack so LoRA row slices
+// apply directly and glimmer_swiglu_to_qe produces the exact same gated activations.
+__device__ __forceinline__ void qe_glu_split_store(
+    half* __restrict__ Y, int tok, int rows, int ffn_col,
+    uint32_t fg, float grg, float sxg, uint32_t fu, float gru, float sxu
+) {
+    const int up_off = rows >> 1;
+    Y[(size_t)tok * rows + ffn_col]          = __float2half((float)(int32_t)fg * (grg * sxg));
+    Y[(size_t)tok * rows + up_off + ffn_col] = __float2half((float)(int32_t)fu * (gru * sxu));
+}
 
 template <int WARPS>
 __global__ void __launch_bounds__(WARPS * 32)
@@ -1992,10 +2036,10 @@ gemv_q4tcqe_dp4a_kernel(
     const uint2* __restrict__ OS,
     const float* __restrict__ GRID,
     const uint4* __restrict__ xq_m1,
-    const int32_t* __restrict__ xs,
+    const float* __restrict__ xs,
     const float* __restrict__ sx,
     half* __restrict__ Y,
-    int rows, int n_groups, int m_pad
+    int rows, int n_groups, int m_pad, int glu
 ) {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -2050,17 +2094,23 @@ gemv_q4tcqe_dp4a_kernel(
             const uint2 osv = OS[tile_os_base + (size_t)g * 8];
             const float2 os0 = __half22float2(*reinterpret_cast<const half2*>(&osv.x));
             const float2 os1 = __half22float2(*reinterpret_cast<const half2*>(&osv.y));
-            const int xsv = xs[(size_t)g * m_pad];
-            f0 += qe_term_u32(d0, xsv, os0.x, os0.y);
-            f1 += qe_term_u32(d1, xsv, os1.x, os1.y);
+            const float xsv = xs[(size_t)g * m_pad];
+            f0 += qe_term_f32(d0, xsv, os0.x, os0.y);
+            f1 += qe_term_f32(d1, xsv, os1.x, os1.y);
         }
     }
 
     if (c == 0) {
         const float tok_sc = sx[0];
         const int base_row = tile * 16 + r;
-        Y[base_row]     = __float2half((float)(int32_t)f0 * (GRID[base_row]     * tok_sc));
-        Y[base_row + 8] = __float2half((float)(int32_t)f1 * (GRID[base_row + 8] * tok_sc));
+        if (glu == 1) {
+            Y[tile * 8 + r] = qe_glu_half(f0, GRID[base_row], tok_sc, f1, GRID[base_row + 8], tok_sc);
+        } else if (glu == 2) {
+            qe_glu_split_store(Y, 0, rows, tile * 8 + r, f0, GRID[base_row], tok_sc, f1, GRID[base_row + 8], tok_sc);
+        } else {
+            Y[base_row]     = __float2half((float)(int32_t)f0 * (GRID[base_row]     * tok_sc));
+            Y[base_row + 8] = __float2half((float)(int32_t)f1 * (GRID[base_row + 8] * tok_sc));
+        }
     }
 }
 
@@ -2071,7 +2121,7 @@ gemv_q4tcqe_dp4a_warpsplit_kernel(
     const uint2* __restrict__ OS,
     const float* __restrict__ GRID,
     const uint4* __restrict__ xq_m1,
-    const int32_t* __restrict__ xs,
+    const float* __restrict__ xs,
     const float* __restrict__ sx,
     half* __restrict__ Y,
     int rows, int n_groups, int m_pad
@@ -2133,9 +2183,9 @@ gemv_q4tcqe_dp4a_warpsplit_kernel(
                 const uint2 osv = OS[tile_os_base + (size_t)g * 8];
                 const float2 os0 = __half22float2(*reinterpret_cast<const half2*>(&osv.x));
                 const float2 os1 = __half22float2(*reinterpret_cast<const half2*>(&osv.y));
-                const int xsv = xs[(size_t)g * m_pad];
-                f0 += qe_term_u32(d0, xsv, os0.x, os0.y);
-                f1 += qe_term_u32(d1, xsv, os1.x, os1.y);
+                const float xsv = xs[(size_t)g * m_pad];
+                f0 += qe_term_f32(d0, xsv, os0.x, os0.y);
+                f1 += qe_term_f32(d1, xsv, os1.x, os1.y);
             }
         }
     }
@@ -2163,10 +2213,10 @@ gemm_q4tcqe_tc_warpsplit_kernel(
     const uint2* __restrict__ OS,
     const float* __restrict__ GRID,
     const uint2* __restrict__ xq,
-    const int32_t* __restrict__ xs,
+    const float* __restrict__ xs,
     const float* __restrict__ sx,
     half* __restrict__ Y,
-    int M, int rows, int n_groups, int m_pad
+    int M, int rows, int n_groups, int m_pad, int glu
 ) {
     __shared__ uint4 s_part[NWARPS][TN][32];
     const int tid  = threadIdx.x;
@@ -2239,11 +2289,11 @@ gemm_q4tcqe_tc_warpsplit_kernel(
             #pragma unroll
             for (int tt = 0; tt < TN; ++tt) {
                 const int tok0 = tt * 8 + 2 * c;
-                const int2 xsv = *reinterpret_cast<const int2*>(&xs[(size_t)g * m_pad + tok0]);
-                f[tt][0] += qe_term_u32(d[tt][0], xsv.x, os0.x, os0.y);
-                f[tt][1] += qe_term_u32(d[tt][1], xsv.y, os0.x, os0.y);
-                f[tt][2] += qe_term_u32(d[tt][2], xsv.x, os1.x, os1.y);
-                f[tt][3] += qe_term_u32(d[tt][3], xsv.y, os1.x, os1.y);
+                const float2 xsv = *reinterpret_cast<const float2*>(&xs[(size_t)g * m_pad + tok0]);
+                f[tt][0] += qe_term_f32(d[tt][0], xsv.x, os0.x, os0.y);
+                f[tt][1] += qe_term_f32(d[tt][1], xsv.y, os0.x, os0.y);
+                f[tt][2] += qe_term_f32(d[tt][2], xsv.x, os1.x, os1.y);
+                f[tt][3] += qe_term_f32(d[tt][3], xsv.y, os1.x, os1.y);
             }
         }
     }
@@ -2272,13 +2322,31 @@ gemm_q4tcqe_tc_warpsplit_kernel(
         for (int tt = 0; tt < TN; ++tt) {
             const int tok0 = tt * 8 + 2 * c;
             const float2 s2 = *reinterpret_cast<const float2*>(&sx[tok0]);
-            if (tok0 < M) {
-                Y[(size_t)tok0 * rows + row0] = __float2half((float)(int32_t)f[tt][0] * (gr0 * s2.x));
-                Y[(size_t)tok0 * rows + row1] = __float2half((float)(int32_t)f[tt][2] * (gr1 * s2.x));
-            }
-            if (tok0 + 1 < M) {
-                Y[(size_t)(tok0 + 1) * rows + row0] = __float2half((float)(int32_t)f[tt][1] * (gr0 * s2.y));
-                Y[(size_t)(tok0 + 1) * rows + row1] = __float2half((float)(int32_t)f[tt][3] * (gr1 * s2.y));
+            if (glu == 1) {
+                const int ffn_col = tile * 8 + r;
+                if (tok0 < M) {
+                    Y[(size_t)tok0 * GL_N_FF + ffn_col] = qe_glu_half(f[tt][0], gr0, s2.x, f[tt][2], gr1, s2.x);
+                }
+                if (tok0 + 1 < M) {
+                    Y[(size_t)(tok0 + 1) * GL_N_FF + ffn_col] = qe_glu_half(f[tt][1], gr0, s2.y, f[tt][3], gr1, s2.y);
+                }
+            } else if (glu == 2) {
+                const int ffn_col = tile * 8 + r;
+                if (tok0 < M) {
+                    qe_glu_split_store(Y, tok0, rows, ffn_col, f[tt][0], gr0, s2.x, f[tt][2], gr1, s2.x);
+                }
+                if (tok0 + 1 < M) {
+                    qe_glu_split_store(Y, tok0 + 1, rows, ffn_col, f[tt][1], gr0, s2.y, f[tt][3], gr1, s2.y);
+                }
+            } else {
+                if (tok0 < M) {
+                    Y[(size_t)tok0 * rows + row0] = __float2half((float)(int32_t)f[tt][0] * (gr0 * s2.x));
+                    Y[(size_t)tok0 * rows + row1] = __float2half((float)(int32_t)f[tt][2] * (gr1 * s2.x));
+                }
+                if (tok0 + 1 < M) {
+                    Y[(size_t)(tok0 + 1) * rows + row0] = __float2half((float)(int32_t)f[tt][1] * (gr0 * s2.y));
+                    Y[(size_t)(tok0 + 1) * rows + row1] = __float2half((float)(int32_t)f[tt][3] * (gr1 * s2.y));
+                }
             }
         }
     }
@@ -2291,10 +2359,10 @@ gemm_q4tcqe_tc_fast_kernel(
     const uint2* __restrict__ OS,
     const float* __restrict__ GRID,
     const uint2* __restrict__ xq,
-    const int32_t* __restrict__ xs,
+    const float* __restrict__ xs,
     const float* __restrict__ sx,
     half* __restrict__ Y,
-    int M, int rows, int n_groups, int m_pad
+    int M, int rows, int n_groups, int m_pad, int glu
 ) {
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
@@ -2326,7 +2394,16 @@ gemm_q4tcqe_tc_fast_kernel(
             const int tt = rem % TN;
             const int kc = rem / TN;
             const int nt = nt_base + tt;
-            smem_x[kc][tt][l] = (nt < total_nt) ? xq[xq_g_base + (size_t)nt * 256 + kc * 32 + l] : make_uint2(0, 0);
+            if (M >= 128) {
+                if (nt < total_nt) {
+                    const uint4 q = reinterpret_cast<const uint4*>(xq)[((size_t)g * total_nt + nt) * 128 + (kc >> 1) * 32 + l];
+                    smem_x[kc][tt][l] = (kc & 1) ? make_uint2(q.z, q.w) : make_uint2(q.x, q.y);
+                } else {
+                    smem_x[kc][tt][l] = make_uint2(0, 0);
+                }
+            } else {
+                smem_x[kc][tt][l] = (nt < total_nt) ? xq[xq_g_base + (size_t)nt * 256 + kc * 32 + l] : make_uint2(0, 0);
+            }
         }
         __syncthreads();
 
@@ -2369,13 +2446,13 @@ gemm_q4tcqe_tc_fast_kernel(
             #pragma unroll
             for (int tt = 0; tt < TN; ++tt) {
                 const int tok0 = (nt_base + tt) * 8 + 2 * c;
-                const int2 xsv = (tok0 < m_pad)
-                    ? *reinterpret_cast<const int2*>(&xs[(size_t)g * m_pad + tok0])
-                    : make_int2(0, 0);
-                f[tt][0] += qe_term_u32(d[tt][0], xsv.x, os0.x, os0.y);
-                f[tt][1] += qe_term_u32(d[tt][1], xsv.y, os0.x, os0.y);
-                f[tt][2] += qe_term_u32(d[tt][2], xsv.x, os1.x, os1.y);
-                f[tt][3] += qe_term_u32(d[tt][3], xsv.y, os1.x, os1.y);
+                const float2 xsv = (tok0 < m_pad)
+                    ? *reinterpret_cast<const float2*>(&xs[(size_t)g * m_pad + tok0])
+                    : make_float2(0.0f, 0.0f);
+                f[tt][0] += qe_term_f32(d[tt][0], xsv.x, os0.x, os0.y);
+                f[tt][1] += qe_term_f32(d[tt][1], xsv.y, os0.x, os0.y);
+                f[tt][2] += qe_term_f32(d[tt][2], xsv.x, os1.x, os1.y);
+                f[tt][3] += qe_term_f32(d[tt][3], xsv.y, os1.x, os1.y);
             }
         }
         __syncthreads();
@@ -2391,54 +2468,120 @@ gemm_q4tcqe_tc_fast_kernel(
             const int tok0 = (nt_base + tt) * 8 + 2 * c;
             if (tok0 >= m_pad) continue;
             const float2 s2 = *reinterpret_cast<const float2*>(&sx[tok0]);
-            if (tok0 < M) {
-                Y[(size_t)tok0 * rows + row0] = __float2half((float)(int32_t)f[tt][0] * (gr0 * s2.x));
-                Y[(size_t)tok0 * rows + row1] = __float2half((float)(int32_t)f[tt][2] * (gr1 * s2.x));
-            }
-            if (tok0 + 1 < M) {
-                Y[(size_t)(tok0 + 1) * rows + row0] = __float2half((float)(int32_t)f[tt][1] * (gr0 * s2.y));
-                Y[(size_t)(tok0 + 1) * rows + row1] = __float2half((float)(int32_t)f[tt][3] * (gr1 * s2.y));
+            if (glu == 1) {
+                const int ffn_col = tile * 8 + r;
+                if (tok0 < M) {
+                    Y[(size_t)tok0 * GL_N_FF + ffn_col] = qe_glu_half(f[tt][0], gr0, s2.x, f[tt][2], gr1, s2.x);
+                }
+                if (tok0 + 1 < M) {
+                    Y[(size_t)(tok0 + 1) * GL_N_FF + ffn_col] = qe_glu_half(f[tt][1], gr0, s2.y, f[tt][3], gr1, s2.y);
+                }
+            } else if (glu == 2) {
+                const int ffn_col = tile * 8 + r;
+                if (tok0 < M) {
+                    qe_glu_split_store(Y, tok0, rows, ffn_col, f[tt][0], gr0, s2.x, f[tt][2], gr1, s2.x);
+                }
+                if (tok0 + 1 < M) {
+                    qe_glu_split_store(Y, tok0 + 1, rows, ffn_col, f[tt][1], gr0, s2.y, f[tt][3], gr1, s2.y);
+                }
+            } else {
+                if (tok0 < M) {
+                    Y[(size_t)tok0 * rows + row0] = __float2half((float)(int32_t)f[tt][0] * (gr0 * s2.x));
+                    Y[(size_t)tok0 * rows + row1] = __float2half((float)(int32_t)f[tt][2] * (gr1 * s2.x));
+                }
+                if (tok0 + 1 < M) {
+                    Y[(size_t)(tok0 + 1) * rows + row0] = __float2half((float)(int32_t)f[tt][1] * (gr0 * s2.y));
+                    Y[(size_t)(tok0 + 1) * rows + row1] = __float2half((float)(int32_t)f[tt][3] * (gr1 * s2.y));
+                }
             }
         }
     }
 }
 
-template <int RW, int TW, int MR, int NT>
+// ============================================================================
+// QEngine-style Persistent Prefill Kernel (sm_86)
+//   - 128x128 token/row tile: RW=4 row-warps x TW=2 token-warps, per warp MR=2 row tiles x NT=8 token groups
+//   - 7-stage cp.async.cg ring (64 columns/stage) + mbarriers full/empty, 0 __syncthreads() in group loop
+//   - Activation layout: uint4 [g][nt][4 k4][32 lanes] = two k32 B fragments per LDS.128
+//   - Per-group scale/offset + activation sums staged via cp.async into a 4-slot SMEM record ring
+//   - Precomputed rolling loader pointers (no address recomputation per stage)
+//   - QEngine rgrp L2 unit order (groups of rgrp row blocks, token blocks outer)
+// ============================================================================
+__device__ __forceinline__ uint32_t qe_term_magic(uint32_t d, float xsum, float o, float sog) {
+    return __float_as_uint(fmaf(fmaf(xsum, o, __uint_as_float(d) - QE_MAGIC_F), sog, QE_MAGIC_F));
+}
+
+// Magic-biased mma.m16n8k32.s8.s8: first k32 chunk loads the magic bias directly through the
+// C operand (no per-group 64-register d init MOVs); subsequent chunks accumulate in place.
+__device__ __forceinline__ void qe_mma_magic_s8(
+    uint32_t &d0, uint32_t &d1, uint32_t &d2, uint32_t &d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1, bool first, uint32_t magic
+) {
+    if (first) {
+        asm(
+            "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+            "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%10,%10,%10};\n"
+            : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(magic)
+        );
+    } else {
+        asm(
+            "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+            "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+            : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+        );
+    }
+}
+
+template <int RW, int TW, int MR, int NT, int NS>
 __global__ void __launch_bounds__(256, 1)
-gemm_q4tcqe_chunk_kernel(
+gemm_q4tcqe_prefill_kernel(
     const uint4* __restrict__ W,
     const uint2* __restrict__ OS,
     const float* __restrict__ GRID,
-    const uint2* __restrict__ xq,
-    const int32_t* __restrict__ xs,
+    const uint4* __restrict__ xq4,
+    const float* __restrict__ xs,
     const float* __restrict__ sx,
     half* __restrict__ Y,
     int M, int rows, int n_groups, int m_pad,
     unsigned* __restrict__ ticket, unsigned* __restrict__ flags, int32_t* __restrict__ ws,
-    int n_units, int full_units, int rem_units, int k_q, int total_work,
-    int nrb, int ntb, int stay
+    int n_units, int full_units, int k_q, int total_work,
+    int nrb, int ntb, int rgrp, int glu
 ) {
-    static_assert(RW * TW == 8 && TW * NT == 8, "Chunk CTA must be 8 warps x 64 tokens");
+    static_assert(RW * TW == 8, "prefill CTA must be 8 warps");
     constexpr int CTA_TILES = RW * MR;
-    constexpr int WB = CTA_TILES * 512;
-    constexpr int XB = 8 * 512;
+    constexpr int ROWS = CTA_TILES * 16;
+    constexpr int TOK = TW * NT * 8;
+    constexpr int NTC = TOK / 8;
+    constexpr int WB = ROWS * 32;
+    constexpr int XB = TOK * 64;
     constexpr int ST = WB + XB;
-    constexpr int NS = 8;
+    constexpr int RB = ROWS * 4 + TOK * 4;
+    constexpr int NRW = ROWS * 4 / 16;
+    constexpr int NRX = TOK * 4 / 16;
+    constexpr int NW = (WB / 16 + 255) / 256;
+    constexpr int NX = (XB / 16 + 255) / 256;
+    static_assert(NRW + NRX <= 256, "record copy threads exceed block");
 
     extern __shared__ __align__(128) char sm[];
-    const int tid  = threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int rw   = warp / TW;
-    const int tw   = warp % TW;
-    const int r    = lane >> 2;
-    const int c    = lane & 3;
-    const uint32_t s0    = chunk_smem_addr(sm);
-    const uint32_t full  = s0 + NS * ST;
+    const uint32_t s0 = chunk_smem_addr(sm);
+    const uint32_t full = s0 + NS * ST;
     const uint32_t empty = full + NS * 8;
+    const uint32_t rec = empty + NS * 8;
 
     __shared__ int s_work;
     __shared__ unsigned s_arr;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int rw = warp / TW;
+    const int tw = warp % TW;
+    const int r = lane >> 2;
+    const int c = lane & 3;
+    const int total_nt = m_pad >> 3;
+
     for (;;) {
         if (tid == 0) s_work = (int)atomicInc(ticket, (unsigned)(total_work + gridDim.x - 1));
         __syncthreads();
@@ -2462,14 +2605,13 @@ gemm_q4tcqe_chunk_kernel(
             g_end = ((piece + 1) * n_groups) / k_q;
         }
 
-        const int grp = unit / (stay * nrb);
-        const int gsz = (stay < ntb - grp * stay) ? stay : (ntb - grp * stay);
-        const int ix = unit - grp * stay * nrb;
-        const int row_blk = ix / gsz;
-        const int tok_blk = grp * stay + ix % gsz;
-        const int total_nt = m_pad >> 3;
-        const int tok_nt0 = tok_blk * 8;
+        const int grp = unit / (rgrp * ntb);
+        const int gsz = (rgrp < nrb - grp * rgrp) ? rgrp : (nrb - grp * rgrp);
+        const int ix = unit - grp * rgrp * ntb;
+        const int row_blk = grp * rgrp + ix % gsz;
+        const int tok_blk = ix / gsz;
         const int tile0 = row_blk * CTA_TILES;
+        const int tok_nt0 = tok_blk * NTC;
 
         if (tid == 0) {
             for (int i = 0; i < NS; ++i) {
@@ -2482,111 +2624,143 @@ gemm_q4tcqe_chunk_kernel(
         const int g_cnt = g_end - g_beg;
         const int NK = g_cnt * 4;
         int ii = 0, is = 0, ci = 0, cs = 0;
-        auto issue = [&](int k) {
+
+        const uint4* wp[NW];
+        #pragma unroll
+        for (int u = 0; u < NW; ++u) {
+            const int idx = tid + u * 256;
+            const int tl = idx >> 5, ln = idx & 31;
+            wp[u] = W + ((size_t)(tile0 + tl) * n_groups + g_beg) * 128 + ln;
+        }
+        const uint4* xp[NX];
+        bool xok[NX];
+        #pragma unroll
+        for (int u = 0; u < NX; ++u) {
+            const int idx = tid + u * 256;
+            const int nt_l = idx >> 5, ln = idx & 31;
+            const int nt = tok_nt0 + nt_l;
+            xok[u] = (nt < total_nt);
+            xp[u] = xok[u] ? (xq4 + ((size_t)g_beg * total_nt + nt) * 128 + ln) : xq4;
+        }
+        int iss_kg = 0;
+        const size_t xg_step = (size_t)total_nt * 128 - 96;
+
+        auto issue = [&](int k4) {
             if (is) chunk_bar_wait(empty + ii * 8, (is - 1) & 1);
             const uint32_t d = s0 + ii * ST;
-            const int g = g_beg + (k >> 2), k4 = k & 3;
             #pragma unroll
-            for (int u = 0; u < CTA_TILES / 8; ++u) {
+            for (int u = 0; u < NW; ++u) {
                 const int idx = tid + u * 256;
-                const int tl = idx >> 5, ln = idx & 31;
-                const uint4* src = W + (((size_t)(tile0 + tl) * n_groups + g) * 4 + k4) * 32 + ln;
-                chunk_cp16_pred(d + idx * 16, src, true);
+                chunk_cp16_pred(d + idx * 16, wp[u], true);
             }
-            {
-                const int nt_l = tid >> 5, j = tid & 31;
-                const int kc2 = j >> 4, l2 = (j & 15) * 2;
-                const int nt = tok_nt0 + nt_l;
-                const bool nt_ok = (nt < total_nt);
-                const uint2* src = nt_ok ? (xq + ((size_t)g * total_nt + nt) * 256 + (2 * k4 + kc2) * 32 + l2) : xq;
-                chunk_cp16_pred(d + WB + nt_l * 512 + kc2 * 256 + l2 * 8, src, nt_ok);
+            #pragma unroll
+            for (int u = 0; u < NX; ++u) {
+                const int idx = tid + u * 256;
+                chunk_cp16_pred(d + WB + idx * 16, xp[u], xok[u]);
+            }
+            if (k4 == 0) {
+                const int g = g_beg + iss_kg;
+                const uint32_t rbase = rec + (iss_kg & 3) * RB;
+                if (tid < NRW) {
+                    const int tl = tid >> 2, part = tid & 3;
+                    const uint2* src = OS + ((size_t)(tile0 + tl) * n_groups + g) * 8 + part * 2;
+                    chunk_cp16_pred(rbase + tid * 16, src, true);
+                } else if (tid < NRW + NRX) {
+                    const int j = tid - NRW;
+                    const int tok_abs = tok_blk * TOK + j * 4;
+                    const bool ok = (tok_abs < m_pad);
+                    const float* src = ok ? (xs + (size_t)g * m_pad + tok_abs) : xs;
+                    chunk_cp16_pred(rbase + NRW * 16 + j * 16, src, ok);
+                }
+                iss_kg++;
             }
             chunk_bar_sent(full + ii * 8);
             if (++ii == NS) { ii = 0; is++; }
+            #pragma unroll
+            for (int u = 0; u < NW; ++u) wp[u] += 32;
+            if (k4 == 3) {
+                #pragma unroll
+                for (int u = 0; u < NX; ++u) xp[u] += xg_step;
+            } else {
+                #pragma unroll
+                for (int u = 0; u < NX; ++u) xp[u] += 32;
+            }
         };
 
         const int k_pref = ((NS - 1) < NK) ? (NS - 1) : NK;
-        for (int k = 0; k < k_pref; ++k) issue(k);
+        for (int k = 0; k < k_pref; ++k) issue(k & 3);
+        int k_issued = k_pref;
 
-        uint32_t f[MR][NT][4];
-        const uint32_t init_f = (uint32_t)(-(int64_t)g_cnt * (int64_t)QE_MAGIC_U);
+        float f[MR][NT][4];
         #pragma unroll
         for (int rr = 0; rr < MR; ++rr)
             #pragma unroll
             for (int n = 0; n < NT; ++n)
-                f[rr][n][0] = f[rr][n][1] = f[rr][n][2] = f[rr][n][3] = init_f;
+                f[rr][n][0] = f[rr][n][1] = f[rr][n][2] = f[rr][n][3] = 0.0f;
 
         for (int kg = 0; kg < g_cnt; ++kg) {
-            const int g = g_beg + kg;
-            uint2 osv[MR];
-            #pragma unroll
-            for (int rr = 0; rr < MR; ++rr)
-                osv[rr] = OS[((size_t)(tile0 + rw * MR + rr) * n_groups + g) * 8 + r];
-            int2 xsv[NT];
-            #pragma unroll
-            for (int n = 0; n < NT; ++n) {
-                const int tok0 = (tok_nt0 + tw * NT + n) * 8 + 2 * c;
-                xsv[n] = (tok0 < m_pad)
-                    ? *reinterpret_cast<const int2*>(&xs[(size_t)g * m_pad + tok0])
-                    : make_int2(0, 0);
-            }
-
-            int d[MR][NT][4];
-            #pragma unroll
-            for (int rr = 0; rr < MR; ++rr)
-                #pragma unroll
-                for (int n = 0; n < NT; ++n)
-                    d[rr][n][0] = d[rr][n][1] = d[rr][n][2] = d[rr][n][3] = 0;
+            uint32_t d[MR][NT][4];
 
             #pragma unroll
             for (int k4 = 0; k4 < 4; ++k4) {
                 chunk_bar_wait(full + ci * 8, cs & 1);
                 const uint32_t so = ci * ST;
-                uint4 w[MR];
+                uint32_t a0[MR][4], a1[MR][4];
                 #pragma unroll
-                for (int rr = 0; rr < MR; ++rr)
-                    w[rr] = chunk_lds4(s0 + so + (rw * MR + rr) * 512 + lane * 16);
-                #pragma unroll
-                for (int h = 0; h < 2; ++h) {
-                    uint2 bv[NT];
-                    #pragma unroll
-                    for (int n = 0; n < NT; ++n) {
-                        const int nt_l = tw * NT + n;
-                        bv[n] = chunk_lds2(s0 + so + WB + nt_l * 512 + h * 256 + lane * 8);
-                    }
-                    #pragma unroll
-                    for (int rr = 0; rr < MR; ++rr) {
-                        const uint32_t wl = (h == 0) ? w[rr].x : w[rr].z;
-                        const uint32_t wh = (h == 0) ? w[rr].y : w[rr].w;
-                        uint32_t a0 = wl & 0x0F0F0F0Fu, a1 = wl & 0xF0F0F0F0u;
-                        uint32_t a2 = wh & 0x0F0F0F0Fu, a3 = wh & 0xF0F0F0F0u;
-                        #pragma unroll
-                        for (int n = 0; n < NT; ++n) {
-                            asm volatile(
-                                "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
-                                "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
-                                : "+r"(d[rr][n][0]), "+r"(d[rr][n][1]), "+r"(d[rr][n][2]), "+r"(d[rr][n][3])
-                                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(bv[n].x), "r"(bv[n].y)
-                            );
-                        }
-                    }
+                for (int rr = 0; rr < MR; ++rr) {
+                    const uint4 w = chunk_lds4(s0 + so + (rw * MR + rr) * 512 + lane * 16);
+                    a0[rr][0] = w.x & 0x0F0F0F0Fu; a0[rr][1] = w.x & 0xF0F0F0F0u;
+                    a0[rr][2] = w.y & 0x0F0F0F0Fu; a0[rr][3] = w.y & 0xF0F0F0F0u;
+                    a1[rr][0] = w.z & 0x0F0F0F0Fu; a1[rr][1] = w.z & 0xF0F0F0F0u;
+                    a1[rr][2] = w.w & 0x0F0F0F0Fu; a1[rr][3] = w.w & 0xF0F0F0F0u;
                 }
-                if (lane == 0) chunk_bar_arrive(empty + ci * 8);
-                if (++ci == NS) { ci = 0; cs++; }
-                const int next_k = kg * 4 + k4 + NS - 1;
-                if (next_k < NK) issue(next_k);
-            }
-
-            #pragma unroll
-            for (int rr = 0; rr < MR; ++rr) {
-                const float2 os0 = __half22float2(*reinterpret_cast<const half2*>(&osv[rr].x));
-                const float2 os1 = __half22float2(*reinterpret_cast<const half2*>(&osv[rr].y));
+                uint4 bv_cur = chunk_lds4(s0 + so + WB + (tw * NT + 0) * 512 + lane * 16);
                 #pragma unroll
                 for (int n = 0; n < NT; ++n) {
-                    f[rr][n][0] += qe_term_u32(d[rr][n][0], xsv[n].x, os0.x, os0.y);
-                    f[rr][n][1] += qe_term_u32(d[rr][n][1], xsv[n].y, os0.x, os0.y);
-                    f[rr][n][2] += qe_term_u32(d[rr][n][2], xsv[n].x, os1.x, os1.y);
-                    f[rr][n][3] += qe_term_u32(d[rr][n][3], xsv[n].y, os1.x, os1.y);
+                    uint4 bv = bv_cur;
+                    if (n + 1 < NT) {
+                        bv_cur = chunk_lds4(s0 + so + WB + (tw * NT + n + 1) * 512 + lane * 16);
+                    }
+                    const bool first_k = (k4 == 0);
+                    const uint32_t magic_u = QE_MAGIC_U;
+                    #pragma unroll
+                    for (int rr = 0; rr < MR; ++rr) {
+                        qe_mma_magic_s8(
+                            d[rr][n][0], d[rr][n][1], d[rr][n][2], d[rr][n][3],
+                            a0[rr][0], a0[rr][1], a0[rr][2], a0[rr][3], bv.x, bv.y, first_k, magic_u
+                        );
+                        qe_mma_magic_s8(
+                            d[rr][n][0], d[rr][n][1], d[rr][n][2], d[rr][n][3],
+                            a1[rr][0], a1[rr][1], a1[rr][2], a1[rr][3], bv.z, bv.w, false, magic_u
+                        );
+                    }
+                }
+                chunk_bar_arrive_lane0(empty + ci * 8, lane);
+                if (++ci == NS) { ci = 0; cs++; }
+                if (k_issued < NK) { issue((k4 + NS - 1) & 3); ++k_issued; }
+            }
+
+            const uint32_t rbase = rec + (kg & 3) * RB;
+            float xv0[NT], xv1[NT];
+            #pragma unroll
+            for (int n = 0; n < NT; ++n) {
+                const int rel = (tw * NT + n) * 8 + 2 * c;
+                const uint2 q = chunk_lds2(rbase + ROWS * 4 + rel * 4);
+                xv0[n] = __uint_as_float(q.x);
+                xv1[n] = __uint_as_float(q.y);
+            }
+            #pragma unroll
+            for (int rr = 0; rr < MR; ++rr) {
+                const uint2 osv = chunk_lds2(rbase + (rw * MR + rr) * 64 + r * 8);
+                const float2 os0 = __half22float2(*reinterpret_cast<const half2*>(&osv.x));
+                const float2 os1 = __half22float2(*reinterpret_cast<const half2*>(&osv.y));
+                #pragma unroll
+                for (int n = 0; n < NT; ++n) {
+                    const float x0 = xv0[n], x1 = xv1[n];
+                    f[rr][n][0] = fmaf(fmaf(x0, os0.x, __uint_as_float(d[rr][n][0]) - QE_MAGIC_F), os0.y, f[rr][n][0]);
+                    f[rr][n][1] = fmaf(fmaf(x1, os0.x, __uint_as_float(d[rr][n][1]) - QE_MAGIC_F), os0.y, f[rr][n][1]);
+                    f[rr][n][2] = fmaf(fmaf(x0, os1.x, __uint_as_float(d[rr][n][2]) - QE_MAGIC_F), os1.y, f[rr][n][2]);
+                    f[rr][n][3] = fmaf(fmaf(x1, os1.x, __uint_as_float(d[rr][n][3]) - QE_MAGIC_F), os1.y, f[rr][n][3]);
                 }
             }
         }
@@ -2604,33 +2778,52 @@ gemm_q4tcqe_chunk_kernel(
                     const int tok0 = (tok_nt0 + tw * NT + n) * 8 + 2 * c;
                     if (tok0 >= m_pad) continue;
                     const float2 s2 = *reinterpret_cast<const float2*>(&sx[tok0]);
-                    if (tok0 < M) {
-                        Y[(size_t)tok0 * rows + row0] = __float2half((float)(int32_t)f[rr][n][0] * (gr0 * s2.x));
-                        Y[(size_t)tok0 * rows + row1] = __float2half((float)(int32_t)f[rr][n][2] * (gr1 * s2.x));
-                    }
-                    if (tok0 + 1 < M) {
-                        Y[(size_t)(tok0 + 1) * rows + row0] = __float2half((float)(int32_t)f[rr][n][1] * (gr0 * s2.y));
-                        Y[(size_t)(tok0 + 1) * rows + row1] = __float2half((float)(int32_t)f[rr][n][3] * (gr1 * s2.y));
+                    if (glu == 1) {
+                        const int ffn_col = tile * 8 + r;
+                        if (tok0 < M) {
+                            Y[(size_t)tok0 * GL_N_FF + ffn_col] = qe_glu_half_f(f[rr][n][0], gr0, s2.x, f[rr][n][2], gr1, s2.x);
+                        }
+                        if (tok0 + 1 < M) {
+                            Y[(size_t)(tok0 + 1) * GL_N_FF + ffn_col] = qe_glu_half_f(f[rr][n][1], gr0, s2.y, f[rr][n][3], gr1, s2.y);
+                        }
+                    } else if (glu == 2) {
+                        const int ffn_col = tile * 8 + r;
+                        if (tok0 < M) {
+                            qe_glu_split_store_f(Y, tok0, rows, ffn_col, f[rr][n][0], gr0, s2.x, f[rr][n][2], gr1, s2.x);
+                        }
+                        if (tok0 + 1 < M) {
+                            qe_glu_split_store_f(Y, tok0 + 1, rows, ffn_col, f[rr][n][1], gr0, s2.y, f[rr][n][3], gr1, s2.y);
+                        }
+                    } else {
+                        if (tok0 < M) {
+                            Y[(size_t)tok0 * rows + row0] = __float2half(f[rr][n][0] * (gr0 * s2.x));
+                            Y[(size_t)tok0 * rows + row1] = __float2half(f[rr][n][2] * (gr1 * s2.x));
+                        }
+                        if (tok0 + 1 < M) {
+                            Y[(size_t)(tok0 + 1) * rows + row0] = __float2half(f[rr][n][1] * (gr0 * s2.y));
+                            Y[(size_t)(tok0 + 1) * rows + row1] = __float2half(f[rr][n][3] * (gr1 * s2.y));
+                        }
                     }
                 }
             }
         } else {
-            int32_t* my_ws = ws + ((size_t)k_idx * 256 + tid) * (MR * NT * 4);
+            // Coalesced float4 workspace: [piece][MR*NT][256 threads] float4 (64 KB per piece)
+            constexpr int NELEM = MR * NT;
+            float4* ws4 = reinterpret_cast<float4*>(ws);
             #pragma unroll
             for (int rr = 0; rr < MR; ++rr)
                 #pragma unroll
                 for (int n = 0; n < NT; ++n) {
-                    const int off = (rr * NT + n) * 4;
-                    my_ws[off + 0] = (int32_t)f[rr][n][0];
-                    my_ws[off + 1] = (int32_t)f[rr][n][1];
-                    my_ws[off + 2] = (int32_t)f[rr][n][2];
-                    my_ws[off + 3] = (int32_t)f[rr][n][3];
+                    const int elem = rr * NT + n;
+                    ws4[((size_t)k_idx * NELEM + elem) * 256 + tid] =
+                        make_float4(f[rr][n][0], f[rr][n][1], f[rr][n][2], f[rr][n][3]);
                 }
             __threadfence();
             __syncthreads();
             if (tid == 0) s_arr = atomicInc(&flags[tail_i], (unsigned)(k_q - 1));
             __syncthreads();
             if (s_arr == (unsigned)(k_q - 1)) {
+                __threadfence();
                 #pragma unroll
                 for (int rr = 0; rr < MR; ++rr) {
                     const int tile = tile0 + rw * MR + rr;
@@ -2642,23 +2835,39 @@ gemm_q4tcqe_chunk_kernel(
                     for (int n = 0; n < NT; ++n) {
                         const int tok0 = (tok_nt0 + tw * NT + n) * 8 + 2 * c;
                         if (tok0 >= m_pad) continue;
-                        const int off = (rr * NT + n) * 4;
-                        int32_t s0_i = 0, s1_i = 0, s2_i = 0, s3_i = 0;
+                        const int elem = rr * NT + n;
+                        float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                         for (int p = 0; p < k_q; ++p) {
-                            const int32_t* p_ws = ws + ((size_t)(tail_i * k_q + p) * 256 + tid) * (MR * NT * 4);
-                            s0_i += p_ws[off + 0];
-                            s1_i += p_ws[off + 1];
-                            s2_i += p_ws[off + 2];
-                            s3_i += p_ws[off + 3];
+                            const float4* p_ws = ws4 + ((size_t)(tail_i * k_q + p) * NELEM + elem) * 256 + tid;
+                            const float4 v = __ldcg(p_ws);
+                            acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
                         }
                         const float2 s2 = *reinterpret_cast<const float2*>(&sx[tok0]);
-                        if (tok0 < M) {
-                            Y[(size_t)tok0 * rows + row0] = __float2half((float)s0_i * (gr0 * s2.x));
-                            Y[(size_t)tok0 * rows + row1] = __float2half((float)s2_i * (gr1 * s2.x));
-                        }
-                        if (tok0 + 1 < M) {
-                            Y[(size_t)(tok0 + 1) * rows + row0] = __float2half((float)s1_i * (gr0 * s2.y));
-                            Y[(size_t)(tok0 + 1) * rows + row1] = __float2half((float)s3_i * (gr1 * s2.y));
+                        if (glu == 1) {
+                            const int ffn_col = tile * 8 + r;
+                            if (tok0 < M) {
+                                Y[(size_t)tok0 * GL_N_FF + ffn_col] = qe_glu_half_f(acc.x, gr0, s2.x, acc.z, gr1, s2.x);
+                            }
+                            if (tok0 + 1 < M) {
+                                Y[(size_t)(tok0 + 1) * GL_N_FF + ffn_col] = qe_glu_half_f(acc.y, gr0, s2.y, acc.w, gr1, s2.y);
+                            }
+                        } else if (glu == 2) {
+                            const int ffn_col = tile * 8 + r;
+                            if (tok0 < M) {
+                                qe_glu_split_store_f(Y, tok0, rows, ffn_col, acc.x, gr0, s2.x, acc.z, gr1, s2.x);
+                            }
+                            if (tok0 + 1 < M) {
+                                qe_glu_split_store_f(Y, tok0 + 1, rows, ffn_col, acc.y, gr0, s2.y, acc.w, gr1, s2.y);
+                            }
+                        } else {
+                            if (tok0 < M) {
+                                Y[(size_t)tok0 * rows + row0] = __float2half(acc.x * (gr0 * s2.x));
+                                Y[(size_t)tok0 * rows + row1] = __float2half(acc.z * (gr1 * s2.x));
+                            }
+                            if (tok0 + 1 < M) {
+                                Y[(size_t)(tok0 + 1) * rows + row0] = __float2half(acc.y * (gr0 * s2.y));
+                                Y[(size_t)(tok0 + 1) * rows + row1] = __float2half(acc.w * (gr1 * s2.y));
+                            }
                         }
                     }
                 }
@@ -2683,13 +2892,37 @@ extern "C" void glimmer_q4tcqe_init(cudaStream_t stream) {
         g_qe_sms = (sms > 0) ? sms : 82;
     }
     if (!g_qe_attr) {
-        constexpr int CTA_TILES = 16;
-        constexpr int ST = CTA_TILES * 512 + 8 * 512;
-        constexpr int SMEM_BYTES = 8 * ST + 16 + 2 * 8 * 8;
-        q4tc_check_cuda(
-            cudaFuncSetAttribute(gemm_q4tcqe_chunk_kernel<4, 2, 4, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES),
-            "cudaFuncSetAttribute(gemm_q4tcqe_chunk_kernel)"
-        );
+        {
+            constexpr int RW = 4, TW = 2, MR = 2, NT = 8, NS = 7;
+            constexpr int CTA_TILES = RW * MR;
+            constexpr int ROWS = CTA_TILES * 16;
+            constexpr int TOK = TW * NT * 8;
+            constexpr int ST = ROWS * 32 + TOK * 64;
+            constexpr int RB = ROWS * 4 + TOK * 4;
+            constexpr int SMEM_BYTES = NS * ST + 2 * NS * 8 + 4 * RB;
+            q4tc_check_cuda(
+                cudaFuncSetAttribute(gemm_q4tcqe_prefill_kernel<RW, TW, MR, NT, NS>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES),
+                "cudaFuncSetAttribute(gemm_q4tcqe_prefill_kernel)"
+            );
+            q4tc_check_cuda(
+                cudaFuncSetAttribute(gemm_q4tcqe_prefill_kernel<RW, TW, MR, NT, NS>, cudaFuncAttributePreferredSharedMemoryCarveout, 100),
+                "cudaFuncSetAttribute(carveout gemm_prefill)"
+            );
+            constexpr int RW2 = 4, TW2 = 2, MR2 = 4, NT2 = 4, NS2 = 7;
+            constexpr int ROWS2 = RW2 * MR2 * 16;
+            constexpr int TOK2 = TW2 * NT2 * 8;
+            constexpr int ST2 = ROWS2 * 32 + TOK2 * 64;
+            constexpr int RB2 = ROWS2 * 4 + TOK2 * 4;
+            constexpr int SMEM2 = NS2 * ST2 + 2 * NS2 * 8 + 4 * RB2;
+            q4tc_check_cuda(
+                cudaFuncSetAttribute(gemm_q4tcqe_prefill_kernel<RW2, TW2, MR2, NT2, NS2>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM2),
+                "cudaFuncSetAttribute(prefill256)"
+            );
+            q4tc_check_cuda(
+                cudaFuncSetAttribute(gemm_q4tcqe_prefill_kernel<RW2, TW2, MR2, NT2, NS2>, cudaFuncAttributePreferredSharedMemoryCarveout, 100),
+                "cudaFuncSetAttribute(carveout prefill256)"
+            );
+        }
         g_qe_attr = true;
     }
     if (!g_qe_ticket) {
@@ -2701,26 +2934,27 @@ extern "C" void glimmer_q4tcqe_init(cudaStream_t stream) {
         q4tc_check_cuda(cudaMemsetAsync(g_qe_flags, 0, (size_t)g_qe_sms * sizeof(unsigned), stream), "cudaMemsetAsync(g_qe_flags)");
     }
     if (!g_qe_ws) {
-        const size_t ws_bytes = (size_t)g_qe_sms * 256 * 64 * sizeof(int32_t);
+        // 512 K-slice workspace slots (64 KB each = 32 MiB) so wave-tail splitting can cover rem*k <= 512
+        const size_t ws_bytes = (size_t)512 * 256 * 64 * sizeof(int32_t);
         q4tc_check_cuda(cudaMalloc(&g_qe_ws, ws_bytes), "cudaMalloc(g_qe_ws)");
     }
 }
 
-extern "C" void glimmer_q4tcqe_matmul(
+static void q4tcqe_matmul_impl(
     const void* W, const void* OS, const void* GRID,
     const void* xq, const void* xs, const float* sx,
     void* Y,
     int M, int rows, int cols, int m_pad,
-    cudaStream_t stream
+    cudaStream_t stream, int glu
 ) {
     const int n_groups = cols / GL_GROUP;
     const int n_tiles  = rows / 16;
 
     if (M == 1) {
-        if (n_tiles <= 600) {
+        if (n_tiles <= 600 && glu == 0) {
             gemv_q4tcqe_dp4a_warpsplit_kernel<4><<<n_tiles, 128, 0, stream>>>(
                 (const uint4*)W, (const uint2*)OS, (const float*)GRID,
-                (const uint4*)xq, (const int32_t*)xs, sx, (half*)Y,
+                (const uint4*)xq, (const float*)xs, sx, (half*)Y,
                 rows, n_groups, m_pad
             );
         } else {
@@ -2728,8 +2962,8 @@ extern "C" void glimmer_q4tcqe_matmul(
             const int grid = (n_tiles + WARPS - 1) / WARPS;
             gemv_q4tcqe_dp4a_kernel<WARPS><<<grid, WARPS * 32, 0, stream>>>(
                 (const uint4*)W, (const uint2*)OS, (const float*)GRID,
-                (const uint4*)xq, (const int32_t*)xs, sx, (half*)Y,
-                rows, n_groups, m_pad
+                (const uint4*)xq, (const float*)xs, sx, (half*)Y,
+                rows, n_groups, m_pad, glu
             );
         }
         q4tc_check_cuda(cudaGetLastError(), "gemv_q4tcqe launch");
@@ -2739,21 +2973,28 @@ extern "C" void glimmer_q4tcqe_matmul(
     const int total_nt = m_pad / 8;
     if (total_nt <= 4) {
         if (n_tiles <= 600) {
-            if (total_nt == 1)      gemm_q4tcqe_tc_warpsplit_kernel<4, 1><<<n_tiles, 128, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint2*)xq, (const int32_t*)xs, sx, (half*)Y, M, rows, n_groups, m_pad);
-            else if (total_nt == 2) gemm_q4tcqe_tc_warpsplit_kernel<4, 2><<<n_tiles, 128, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint2*)xq, (const int32_t*)xs, sx, (half*)Y, M, rows, n_groups, m_pad);
-            else if (total_nt == 3) gemm_q4tcqe_tc_warpsplit_kernel<4, 3><<<n_tiles, 128, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint2*)xq, (const int32_t*)xs, sx, (half*)Y, M, rows, n_groups, m_pad);
-            else                    gemm_q4tcqe_tc_warpsplit_kernel<4, 4><<<n_tiles, 128, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint2*)xq, (const int32_t*)xs, sx, (half*)Y, M, rows, n_groups, m_pad);
+            if (total_nt == 1)      gemm_q4tcqe_tc_warpsplit_kernel<4, 1><<<n_tiles, 128, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint2*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
+            else if (total_nt == 2) gemm_q4tcqe_tc_warpsplit_kernel<4, 2><<<n_tiles, 128, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint2*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
+            else if (total_nt == 3) gemm_q4tcqe_tc_warpsplit_kernel<4, 3><<<n_tiles, 128, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint2*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
+            else                    gemm_q4tcqe_tc_warpsplit_kernel<4, 4><<<n_tiles, 128, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint2*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
         } else {
-            if (total_nt == 1)      { constexpr int W0=4,T0=1; dim3 g((total_nt+T0-1)/T0,(n_tiles+W0-1)/W0); gemm_q4tcqe_tc_fast_kernel<W0,T0><<<g,W0*32,0,stream>>>((const uint4*)W,(const uint2*)OS,(const float*)GRID,(const uint2*)xq,(const int32_t*)xs,sx,(half*)Y,M,rows,n_groups,m_pad); }
-            else if (total_nt == 2) { constexpr int W0=4,T0=2; dim3 g((total_nt+T0-1)/T0,(n_tiles+W0-1)/W0); gemm_q4tcqe_tc_fast_kernel<W0,T0><<<g,W0*32,0,stream>>>((const uint4*)W,(const uint2*)OS,(const float*)GRID,(const uint2*)xq,(const int32_t*)xs,sx,(half*)Y,M,rows,n_groups,m_pad); }
-            else if (total_nt == 3) { constexpr int W0=4,T0=3; dim3 g((total_nt+T0-1)/T0,(n_tiles+W0-1)/W0); gemm_q4tcqe_tc_fast_kernel<W0,T0><<<g,W0*32,0,stream>>>((const uint4*)W,(const uint2*)OS,(const float*)GRID,(const uint2*)xq,(const int32_t*)xs,sx,(half*)Y,M,rows,n_groups,m_pad); }
-            else                    { constexpr int W0=4,T0=4; dim3 g((total_nt+T0-1)/T0,(n_tiles+W0-1)/W0); gemm_q4tcqe_tc_fast_kernel<W0,T0><<<g,W0*32,0,stream>>>((const uint4*)W,(const uint2*)OS,(const float*)GRID,(const uint2*)xq,(const int32_t*)xs,sx,(half*)Y,M,rows,n_groups,m_pad); }
+            if (total_nt == 1)      { constexpr int W0=4,T0=1; dim3 g((total_nt+T0-1)/T0,(n_tiles+W0-1)/W0); gemm_q4tcqe_tc_fast_kernel<W0,T0><<<g,W0*32,0,stream>>>((const uint4*)W,(const uint2*)OS,(const float*)GRID,(const uint2*)xq,(const float*)xs,sx,(half*)Y,M,rows,n_groups,m_pad,glu); }
+            else if (total_nt == 2) { constexpr int W0=4,T0=2; dim3 g((total_nt+T0-1)/T0,(n_tiles+W0-1)/W0); gemm_q4tcqe_tc_fast_kernel<W0,T0><<<g,W0*32,0,stream>>>((const uint4*)W,(const uint2*)OS,(const float*)GRID,(const uint2*)xq,(const float*)xs,sx,(half*)Y,M,rows,n_groups,m_pad,glu); }
+            else if (total_nt == 3) { constexpr int W0=4,T0=3; dim3 g((total_nt+T0-1)/T0,(n_tiles+W0-1)/W0); gemm_q4tcqe_tc_fast_kernel<W0,T0><<<g,W0*32,0,stream>>>((const uint4*)W,(const uint2*)OS,(const float*)GRID,(const uint2*)xq,(const float*)xs,sx,(half*)Y,M,rows,n_groups,m_pad,glu); }
+            else                    { constexpr int W0=4,T0=4; dim3 g((total_nt+T0-1)/T0,(n_tiles+W0-1)/W0); gemm_q4tcqe_tc_fast_kernel<W0,T0><<<g,W0*32,0,stream>>>((const uint4*)W,(const uint2*)OS,(const float*)GRID,(const uint2*)xq,(const float*)xs,sx,(half*)Y,M,rows,n_groups,m_pad,glu); }
         }
         q4tc_check_cuda(cudaGetLastError(), "gemm_q4tcqe smallm launch");
         return;
     }
 
-    if (M >= 128 && (rows % 256 == 0)) {
+    static int qe_geom = -1;
+    if (qe_geom < 0) {
+        const char* e = getenv("GLIMMER_QE_GEOM");
+        qe_geom = (e && e[0] == '2') ? 256 : 128;
+    }
+    const bool use_geom256 = (qe_geom == 256);
+    const bool use_chunk = (M >= 128) && ((rows % (use_geom256 ? 256 : 128)) == 0);
+    if (use_chunk) {
         if (!g_qe_ticket || !g_qe_flags || !g_qe_ws) {
             cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
             cudaError_t ce = cudaStreamIsCapturing(stream, &cap);
@@ -2762,34 +3003,77 @@ extern "C" void glimmer_q4tcqe_matmul(
             }
             glimmer_q4tcqe_init(stream);
         }
-        constexpr int CTA_TILES = 16;
-        constexpr int ST = CTA_TILES * 512 + 8 * 512;
-        constexpr int SMEM_BYTES = 8 * ST + 16 + 2 * 8 * 8;
-        const int nrb = n_tiles / CTA_TILES;
-        const int ntb = (total_nt + 7) / 8;
+        const bool use256 = use_geom256;
+        const int rows_sel = use256 ? 256 : 128;
+        const int ntc_sel = use256 ? 8 : 16;
+        const int ntb = (total_nt + ntc_sel - 1) / ntc_sel;
+        const int max_k = ((n_groups / 2) < 16) ? (n_groups / 2) : 16;
+        const int cta_tiles_sel = use256 ? 16 : 8;
+        const int nrb = n_tiles / cta_tiles_sel;
         const int n_units = nrb * ntb;
         const int rem = n_units % g_qe_sms;
         int k_q = 1;
-        if (rem > 0) {
-            int q = g_qe_sms / rem;
-            if (q > 8) q = 8;
-            if (q >= 2 && n_groups >= q * 2) k_q = q;
+        if (rem > 0 && max_k >= 2) {
+            const int full_rounds = (n_units - rem) / g_qe_sms;
+            const double full_cost = (double)full_rounds * (double)n_groups;
+            double best_cost = full_cost + (double)n_groups;   // k = 1
+            for (int k = 2; k <= max_k; ++k) {
+                if (rem * k > 512) break;
+                const int piece_waves = (rem * k + g_qe_sms - 1) / g_qe_sms;
+                const double piece_groups = (double)((n_groups + k - 1) / k) + 4.0;
+                const double cost = full_cost + (double)piece_waves * piece_groups;
+                if (cost < best_cost - 1e-9) {
+                    best_cost = cost;
+                    k_q = k;
+                }
+            }
         }
-        const int full_units = (k_q > 1) ? (n_units - rem) : n_units;
-        const int total_work = full_units + ((k_q > 1) ? (rem * k_q) : 0);
+        static int qe_kq_env = -2, qe_rgrp_env = -2;
+        if (qe_kq_env == -2) {
+            const char* e = getenv("GLIMMER_QE_KQ");
+            qe_kq_env = (e && e[0]) ? atoi(e) : -1;
+            const char* r = getenv("GLIMMER_QE_RGRP");
+            qe_rgrp_env = (r && r[0]) ? atoi(r) : -1;
+        }
+        if (qe_kq_env > 0 && rem > 0 && qe_kq_env <= 16) k_q = qe_kq_env;
+        const int tail_cnt = (k_q > 1) ? rem : 0;
+        const int full_units = n_units - tail_cnt;
+        const int total_work = full_units + tail_cnt * k_q;
         const int grid = (total_work < g_qe_sms) ? total_work : g_qe_sms;
-        const int fit = (int)(3500000ULL / ((size_t)64 * (size_t)cols));
-        const int stay = (fit >= 4 && fit < ntb) ? fit : ntb;
-
-        gemm_q4tcqe_chunk_kernel<4, 2, 4, 4><<<grid, 256, SMEM_BYTES, stream>>>(
-            (const uint4*)W, (const uint2*)OS, (const float*)GRID,
-            (const uint2*)xq, (const int32_t*)xs, sx, (half*)Y,
-            M, rows, n_groups, m_pad,
-            g_qe_ticket, g_qe_flags, g_qe_ws,
-            n_units, full_units, rem, k_q, total_work,
-            nrb, ntb, stay
-        );
-        q4tc_check_cuda(cudaGetLastError(), "gemm_q4tcqe_chunk_kernel launch");
+        int rgrp = (int)((3u << 20) / ((size_t)rows_sel * (size_t)cols / 2));
+        if (qe_rgrp_env > 0) rgrp = qe_rgrp_env;
+        if (use256) {
+            constexpr int RW = 4, TW = 2, MR = 4, NT = 4, NS = 7;
+            constexpr int ROWS = RW * MR * 16;
+            constexpr int TOK = TW * NT * 8;
+            constexpr int ST = ROWS * 32 + TOK * 64;
+            constexpr int RB = ROWS * 4 + TOK * 4;
+            constexpr int SMEM_BYTES = NS * ST + 2 * NS * 8 + 4 * RB;
+            gemm_q4tcqe_prefill_kernel<RW, TW, MR, NT, NS><<<grid, 256, SMEM_BYTES, stream>>>(
+                (const uint4*)W, (const uint2*)OS, (const float*)GRID,
+                (const uint4*)xq, (const float*)xs, sx, (half*)Y,
+                M, rows, n_groups, m_pad,
+                g_qe_ticket, g_qe_flags, g_qe_ws,
+                n_units, full_units, k_q, total_work,
+                nrb, ntb, rgrp, glu
+            );
+        } else {
+            constexpr int RW = 4, TW = 2, MR = 2, NT = 8, NS = 7;
+            constexpr int ROWS = RW * MR * 16;
+            constexpr int TOK = TW * NT * 8;
+            constexpr int ST = ROWS * 32 + TOK * 64;
+            constexpr int RB = ROWS * 4 + TOK * 4;
+            constexpr int SMEM_BYTES = NS * ST + 2 * NS * 8 + 4 * RB;
+            gemm_q4tcqe_prefill_kernel<RW, TW, MR, NT, NS><<<grid, 256, SMEM_BYTES, stream>>>(
+                (const uint4*)W, (const uint2*)OS, (const float*)GRID,
+                (const uint4*)xq, (const float*)xs, sx, (half*)Y,
+                M, rows, n_groups, m_pad,
+                g_qe_ticket, g_qe_flags, g_qe_ws,
+                n_units, full_units, k_q, total_work,
+                nrb, ntb, rgrp, glu
+            );
+        }
+        q4tc_check_cuda(cudaGetLastError(), "gemm_q4tcqe_prefill_kernel launch");
         return;
     }
 
@@ -2799,16 +3083,16 @@ extern "C" void glimmer_q4tcqe_matmul(
             dim3 g((total_nt + T0 - 1) / T0, (n_tiles + W0 - 1) / W0);
             gemm_q4tcqe_tc_fast_kernel<W0, T0><<<g, W0 * 32, 0, stream>>>(
                 (const uint4*)W, (const uint2*)OS, (const float*)GRID,
-                (const uint2*)xq, (const int32_t*)xs, sx, (half*)Y,
-                M, rows, n_groups, m_pad
+                (const uint2*)xq, (const float*)xs, sx, (half*)Y,
+                M, rows, n_groups, m_pad, glu
             );
         } else {
             constexpr int W0 = 8, T0 = 8;
             dim3 g((total_nt + T0 - 1) / T0, (n_tiles + W0 - 1) / W0);
             gemm_q4tcqe_tc_fast_kernel<W0, T0><<<g, W0 * 32, 0, stream>>>(
                 (const uint4*)W, (const uint2*)OS, (const float*)GRID,
-                (const uint2*)xq, (const int32_t*)xs, sx, (half*)Y,
-                M, rows, n_groups, m_pad
+                (const uint2*)xq, (const float*)xs, sx, (half*)Y,
+                M, rows, n_groups, m_pad, glu
             );
         }
     } else {
@@ -2816,9 +3100,40 @@ extern "C" void glimmer_q4tcqe_matmul(
         dim3 g((total_nt + T0 - 1) / T0, (n_tiles + W0 - 1) / W0);
         gemm_q4tcqe_tc_fast_kernel<W0, T0><<<g, W0 * 32, 0, stream>>>(
             (const uint4*)W, (const uint2*)OS, (const float*)GRID,
-            (const uint2*)xq, (const int32_t*)xs, sx, (half*)Y,
-            M, rows, n_groups, m_pad
+            (const uint2*)xq, (const float*)xs, sx, (half*)Y,
+            M, rows, n_groups, m_pad, glu
         );
     }
     q4tc_check_cuda(cudaGetLastError(), "gemm_q4tcqe_tc_fast_kernel launch");
+}
+
+extern "C" void glimmer_q4tcqe_matmul(
+    const void* W, const void* OS, const void* GRID,
+    const void* xq, const void* xs, const float* sx,
+    void* Y,
+    int M, int rows, int cols, int m_pad,
+    cudaStream_t stream
+) {
+    q4tcqe_matmul_impl(W, OS, GRID, xq, xs, sx, Y, M, rows, cols, m_pad, stream, 0);
+}
+
+extern "C" void glimmer_q4tcqe_matmul_glu(
+    const void* W, const void* OS, const void* GRID,
+    const void* xq, const void* xs, const float* sx,
+    void* Y,
+    int M, int rows, int cols, int m_pad,
+    cudaStream_t stream
+) {
+    q4tcqe_matmul_impl(W, OS, GRID, xq, xs, sx, Y, M, rows, cols, m_pad, stream, 1);
+}
+
+// Deinterleaved split-GLU output (standard [M, 2*n_ff] layout) for LoRA-enabled ffn_gu.
+extern "C" void glimmer_q4tcqe_matmul_glu_split(
+    const void* W, const void* OS, const void* GRID,
+    const void* xq, const void* xs, const float* sx,
+    void* Y,
+    int M, int rows, int cols, int m_pad,
+    cudaStream_t stream
+) {
+    q4tcqe_matmul_impl(W, OS, GRID, xq, xs, sx, Y, M, rows, cols, m_pad, stream, 2);
 }

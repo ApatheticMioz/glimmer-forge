@@ -142,6 +142,29 @@ __device__ __forceinline__ void store_half4(half* ptr, float f0, float f1, float
     *reinterpret_cast<uint2*>(ptr) = v;
 }
 
+__device__ __forceinline__ uint2 ldg_cs_u2(const void* ptr) {
+    uint2 v;
+    asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(ptr));
+    return v;
+}
+__device__ __forceinline__ void stg_cs_u2(void* ptr, uint2 v) {
+    asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};" :: "l"(ptr), "r"(v.x), "r"(v.y));
+}
+__device__ __forceinline__ void load_half4_cs(const half* ptr, float& f0, float& f1, float& f2, float& f3) {
+    uint2 v = ldg_cs_u2(ptr);
+    float2 a = __half22float2(*reinterpret_cast<const half2*>(&v.x));
+    float2 b = __half22float2(*reinterpret_cast<const half2*>(&v.y));
+    f0 = a.x; f1 = a.y; f2 = b.x; f3 = b.y;
+}
+__device__ __forceinline__ void store_half4_cs(half* ptr, float f0, float f1, float f2, float f3) {
+    half2 a = __floats2half2_rn(f0, f1);
+    half2 b = __floats2half2_rn(f2, f3);
+    uint2 v;
+    v.x = *reinterpret_cast<const uint32_t*>(&a);
+    v.y = *reinterpret_cast<const uint32_t*>(&b);
+    stg_cs_u2(ptr, v);
+}
+
 __device__ __forceinline__ void warp_quant_store_group(
     const float v[8], float am, float sam,
     int g, int lg, int t, int M, int total_nt, int m_pad, int lane,
@@ -238,7 +261,7 @@ __device__ __forceinline__ void warp_quant_store_group_qe(
     const float v[8], float inv,
     int g, int t, int M, int total_nt, int m_pad, int lane,
     uint2* __restrict__ xq,
-    int32_t* __restrict__ xs
+    float* __restrict__ xs
 ) {
     int q0 = (int)clamp_s8(__float2int_rn(v[0] * inv));
     int q1 = (int)clamp_s8(__float2int_rn(v[1] * inv));
@@ -262,6 +285,17 @@ __device__ __forceinline__ void warp_quant_store_group_qe(
     const int c  = lane & 3;
     if (M == 1) {
         xq[(size_t)g * 32 + c * 8 + kc] = make_uint2(b0, b1);
+    } else if (M >= 128) {
+        // QE prefill layout: uint4 [g][nt][4 k4][32 mma_lanes], lane holds two k32 B fragments
+        const uint32_t o0 = __shfl_xor_sync(0xffffffffu, b0, 4);
+        const uint32_t o1 = __shfl_xor_sync(0xffffffffu, b1, 4);
+        if ((kc & 1) == 0) {
+            const int nt = t >> 3;
+            const int r  = t & 7;
+            const int mma_lane = (r << 2) | c;
+            reinterpret_cast<uint4*>(xq)[(((size_t)g * total_nt + nt) * 4 + (kc >> 1)) * 32 + mma_lane] =
+                make_uint4(b0, b1, o0, o1);
+        }
     } else {
         const int nt = t >> 3;
         const int r  = t & 7;
@@ -275,13 +309,13 @@ __device__ __forceinline__ void warp_quant_store_group_qe(
         s += __shfl_xor_sync(0xffffffffu, s, off);
     }
     if (lane == 0) {
-        xs[(size_t)g * m_pad + t] = s;
+        xs[(size_t)g * m_pad + t] = (float)s;
     }
 }
 
 __device__ __forceinline__ void zero_tail_token_qe(
-    int t, int n_groups, int total_nt, int m_pad,
-    uint2* __restrict__ xq, int32_t* __restrict__ xs, float* __restrict__ sx
+    int t, int n_groups, int total_nt, int m_pad, int M,
+    uint2* __restrict__ xq, float* __restrict__ xs, float* __restrict__ sx
 ) {
     const int tid = threadIdx.x;
     if (tid == 0) sx[t] = 0.0f;
@@ -290,7 +324,15 @@ __device__ __forceinline__ void zero_tail_token_qe(
     const int kc = lane >> 2, c = lane & 3;
     const int mma_lane = (r << 2) | c;
     for (int g = warp; g < n_groups; g += 8) {
-        if (lane == 0) xs[(size_t)g * m_pad + t] = 0;
-        xq[((size_t)g * total_nt + nt) * 256 + kc * 32 + mma_lane] = make_uint2(0, 0);
+        if (lane == 0) xs[(size_t)g * m_pad + t] = 0.0f;
+        if (M >= 128) {
+            if (lane < 16) {
+                const int k4 = lane >> 2, c2 = lane & 3;
+                const int ml = (r << 2) | c2;
+                reinterpret_cast<uint4*>(xq)[(((size_t)g * total_nt + nt) * 4 + k4) * 32 + ml] = make_uint4(0, 0, 0, 0);
+            }
+        } else {
+            xq[((size_t)g * total_nt + nt) * 256 + kc * 32 + mma_lane] = make_uint2(0, 0);
+        }
     }
 }

@@ -79,6 +79,7 @@ extern "C" {
         m_pad: c_int,
         post_eps: f32,
         pre_eps: f32,
+        tap_t0: c_int,
         stream: CudaStream,
     );
 
@@ -122,6 +123,32 @@ extern "C" {
         stream: CudaStream,
     );
 
+    pub fn glimmer_qk_norm_rope_kv_store_tab(
+        qkvg: *const c_void,
+        q_norm_w: *const f32,
+        k_norm_w: *const f32,
+        meta: *const c_void,
+        page_tbl: *const i32,
+        q_out: *mut c_void,
+        kv_pool: *mut c_void,
+        m: c_int,
+        is_swa: c_int,
+        layer_idx_in_pool: c_int,
+        n_layers_in_pool: c_int,
+        rope_base: f32,
+        rms_eps: f32,
+        rope_tab: *const c_void,
+        stream: CudaStream,
+    );
+
+    pub fn glimmer_precompute_rope(
+        meta: *const c_void,
+        rope_tab: *mut c_void,
+        m: c_int,
+        rope_base: f32,
+        stream: CudaStream,
+    );
+
     pub fn glimmer_swa_commit_stage(
         swa_stage: *const c_void,
         swa_pool: *mut c_void,
@@ -146,6 +173,46 @@ extern "C" {
         cols: c_int,
         n_slabs: c_int,
         gps: c_int,
+        m_pad: c_int,
+        stream: CudaStream,
+    );
+
+    pub fn glimmer_q4tcqe_matmul_glu(
+        w: *const c_void,
+        os: *const c_void,
+        grid: *const c_void,
+        xq: *const c_void,
+        xs: *const c_void,
+        sx: *const f32,
+        y: *mut c_void,
+        m: c_int,
+        rows: c_int,
+        cols: c_int,
+        m_pad: c_int,
+        stream: CudaStream,
+    );
+
+    pub fn glimmer_q4tcqe_matmul_glu_split(
+        w: *const c_void,
+        os: *const c_void,
+        grid: *const c_void,
+        xq: *const c_void,
+        xs: *const c_void,
+        sx: *const f32,
+        y: *mut c_void,
+        m: c_int,
+        rows: c_int,
+        cols: c_int,
+        m_pad: c_int,
+        stream: CudaStream,
+    );
+
+    pub fn glimmer_swiglu_gated_to_qe(
+        gated: *const c_void,
+        xq: *mut c_void,
+        xs: *mut c_void,
+        sx: *mut f32,
+        m: c_int,
         m_pad: c_int,
         stream: CudaStream,
     );
@@ -257,6 +324,7 @@ extern "C" {
         m_pad: c_int,
         post_eps: f32,
         pre_eps: f32,
+        tap_t0: c_int,
         stream: CudaStream,
     );
 
@@ -387,6 +455,7 @@ extern "C" {
         m_pad: c_int,
         post_eps: f32,
         pre_eps: f32,
+        tap_t0: c_int,
         stream: CudaStream,
     );
 

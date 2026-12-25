@@ -131,6 +131,17 @@ pub struct ScratchArena {
     pub tokens_dev: DevBuf,   // [max_batch] i32
     pub meta_dev: DevBuf,     // [max_batch] TokenMeta
     pub page_tbl_dev: DevBuf, // [65536] i32
+    // Double-buffered eager-prefill input staging (pinned H2D + device slots)
+    pub tokens_dev_b: DevBuf,
+    pub meta_dev_b: DevBuf,
+    pub page_tbl_dev_b: DevBuf,
+    pub tokens_pin: PinnedBuf,
+    pub meta_pin: PinnedBuf,
+    pub page_tbl_pin: PinnedBuf,
+    pub tokens_pin_b: PinnedBuf,
+    pub meta_pin_b: PinnedBuf,
+    pub page_tbl_pin_b: PinnedBuf,
+    pub active_slot: std::sync::atomic::AtomicU8,
     pub residual: DevBuf,     // [max_batch, 6656] half
     pub qkvg: DevBuf,         // [max_batch, 8704] half
     pub q_buf: DevBuf,        // [max_batch, 4096] half
@@ -146,6 +157,7 @@ pub struct ScratchArena {
     pub part_o: DevBuf,       // [max_splits_total, 32, 128] f32
     pub part_l: DevBuf,       // [max_splits_total, 32, 2] f32
     pub fa8_scratch: DevBuf,  // 8.5 MiB (K8 4M + V8 4M + SK/SV 256K)
+    pub rope_tab: DevBuf,     // [max_batch, 64] float2 precomputed RoPE sin/cos
     // Logits & Top-K output (sized for up to 64 output rows at once)
     pub max_logit_rows: usize,
     pub logits_raw: DevBuf,    // [max_logit_rows, 202048] half
@@ -159,8 +171,10 @@ pub struct ScratchArena {
     pub topk_ids_host: PinnedBuf,  // 16 KB pinned D2H staging (0 MB WDDM impact!)
     pub topk_vals_host: PinnedBuf, // 16 KB pinned D2H staging
     pub topk_lse_host: Option<PinnedBuf>, // lazily allocated 256 B pinned D2H staging for full-vocab LSE
-    // Tap capture buffer for DFlash-2 (5 layers x max_logit_rows x 6656 half)
+    // Tap capture buffer for DFlash-2 (5 layers x taps_rows x 6656 half); rows compacted to
+    // the tail of large prefill chunks (DF_RING_CAP=2592 is the only history the ring keeps).
     pub taps_buf: DevBuf,
+    pub taps_rows: usize,
     // Profile 2 (MixedIq) per-k32 activation metadata (allocated ONLY when is_mixed == true -> 0 bytes for Profile 1!)
     pub iq_sx32: Option<DevBuf>,         // [624][max_m_pad] f32 (~2.55 MiB @ 1024)
     pub iq_xsum16: Option<DevBuf>,       // [624][max_m_pad] short4 (~5.11 MiB @ 1024)
@@ -178,8 +192,9 @@ impl ScratchArena {
         let max_m_pad = max_batch.div_ceil(8) * 8;
         let max_nt = max_m_pad / 8;
         let max_splits = 256usize;
-        // Size part_o/part_l for >= 2048 (M*n_splits) so M=16 hits exact n_splits=82 (2.00 full waves on 82 SMs!)
-        let max_splits_total = (max_batch + 384).max(2048);
+        // Size part_o/part_l for >= 2048 (M*n_splits) so M=16 hits exact n_splits=82 (2.00 full waves on 82 SMs!).
+        // +2048 rows of slack beyond max_batch guarantees >=512 fa8_v2 K-slice workspace slices ((slack*32)/128).
+        let max_splits_total = (max_batch + 2048).max(2048);
 
         let (iq_sx32, iq_xsum16) = if is_mixed {
             (
@@ -190,12 +205,27 @@ impl ScratchArena {
             (None, None)
         };
 
+        let ptbl_bytes = page_tbl_cap.max(131072) * 4;
+        let tok_bytes = max_batch * 4;
+        let meta_bytes = max_batch * std::mem::size_of::<TokenMeta>();
+        const TAP_ROWS_CAP: usize = 2592; // == DFlash DF_RING_CAP
+        let taps_rows = max_batch.min(TAP_ROWS_CAP);
         let arena = Self {
             max_batch,
             max_splits,
-            tokens_dev: DevBuf::alloc(max_batch * 4)?,
-            meta_dev: DevBuf::alloc(max_batch * std::mem::size_of::<TokenMeta>())?,
-            page_tbl_dev: DevBuf::alloc(page_tbl_cap.max(131072) * 4)?,
+            tokens_dev: DevBuf::alloc(tok_bytes)?,
+            meta_dev: DevBuf::alloc(meta_bytes)?,
+            page_tbl_dev: DevBuf::alloc(ptbl_bytes)?,
+            tokens_dev_b: DevBuf::alloc(tok_bytes)?,
+            meta_dev_b: DevBuf::alloc(meta_bytes)?,
+            page_tbl_dev_b: DevBuf::alloc(ptbl_bytes)?,
+            tokens_pin: PinnedBuf::alloc(tok_bytes)?,
+            meta_pin: PinnedBuf::alloc(meta_bytes)?,
+            page_tbl_pin: PinnedBuf::alloc(ptbl_bytes)?,
+            tokens_pin_b: PinnedBuf::alloc(tok_bytes)?,
+            meta_pin_b: PinnedBuf::alloc(meta_bytes)?,
+            page_tbl_pin_b: PinnedBuf::alloc(ptbl_bytes)?,
+            active_slot: std::sync::atomic::AtomicU8::new(0),
             residual: DevBuf::alloc(max_batch * 6656 * 2)?,
             qkvg: DevBuf::alloc(max_batch * 8704 * 2)?,
             q_buf: DevBuf::alloc(max_batch * 4096 * 2)?,
@@ -209,6 +239,7 @@ impl ScratchArena {
             part_o: DevBuf::alloc(max_splits_total * 32 * 128 * 4)?,
             part_l: DevBuf::alloc(max_splits_total * 32 * 2 * 4)?,
             fa8_scratch: DevBuf::alloc(18 * 1024 * 1024)?,
+            rope_tab: DevBuf::alloc(max_batch * 64 * 8)?,
             max_logit_rows,
             logits_raw: DevBuf::alloc(max_logit_rows * 202048 * 2)?,
             topk_tmp_ids: DevBuf::alloc(max_logit_rows * 64 * MAX_TOPK * 4)?,
@@ -221,7 +252,8 @@ impl ScratchArena {
             topk_ids_host: PinnedBuf::alloc(max_logit_rows * MAX_TOPK * 4)?,
             topk_vals_host: PinnedBuf::alloc(max_logit_rows * MAX_TOPK * 4)?,
             topk_lse_host: None,
-            taps_buf: DevBuf::alloc(max_batch * 5 * 6656 * 2)?,
+            taps_buf: DevBuf::alloc(taps_rows * 5 * 6656 * 2)?,
+            taps_rows,
             iq_sx32,
             iq_xsum16,
             w8a8_w_i8: None,
@@ -286,6 +318,63 @@ impl ScratchArena {
             self.topk_lse_tmp_sum = Some(DevBuf::alloc(rows * 64 * 4)?);
             self.topk_lse = Some(DevBuf::alloc(rows * 4)?);
             self.topk_lse_host = Some(PinnedBuf::alloc(rows * 4)?);
+        }
+        Ok(())
+    }
+
+    pub fn set_active_slot(&self, slot: u8) {
+        self.active_slot.store(slot, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn active_slot(&self) -> u8 {
+        self.active_slot.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn cur_tokens_ptr(&self) -> *const i32 {
+        let b = if self.active_slot() == 1 { &self.tokens_dev_b } else { &self.tokens_dev };
+        b.ptr as *const i32
+    }
+
+    pub fn cur_meta_ptr(&self) -> *const c_void {
+        let b = if self.active_slot() == 1 { &self.meta_dev_b } else { &self.meta_dev };
+        b.ptr
+    }
+
+    pub fn cur_page_tbl_ptr(&self) -> *const i32 {
+        let b = if self.active_slot() == 1 { &self.page_tbl_dev_b } else { &self.page_tbl_dev };
+        b.ptr as *const i32
+    }
+
+    pub fn stage_inputs_async(
+        &mut self,
+        slot: u8,
+        tokens: &[u8],
+        meta: &[u8],
+        page_tbl: &[u8],
+        stream: *mut c_void,
+    ) -> Result<()> {
+        if slot == 0 {
+            self.tokens_pin.copy_from_bytes(tokens)?;
+            self.meta_pin.copy_from_bytes(meta)?;
+            if !page_tbl.is_empty() {
+                self.page_tbl_pin.copy_from_bytes(page_tbl)?;
+            }
+            self.tokens_dev.copy_from_pinned_async(&self.tokens_pin, tokens.len(), stream)?;
+            self.meta_dev.copy_from_pinned_async(&self.meta_pin, meta.len(), stream)?;
+            if !page_tbl.is_empty() {
+                self.page_tbl_dev.copy_from_pinned_async(&self.page_tbl_pin, page_tbl.len(), stream)?;
+            }
+        } else {
+            self.tokens_pin_b.copy_from_bytes(tokens)?;
+            self.meta_pin_b.copy_from_bytes(meta)?;
+            if !page_tbl.is_empty() {
+                self.page_tbl_pin_b.copy_from_bytes(page_tbl)?;
+            }
+            self.tokens_dev_b.copy_from_pinned_async(&self.tokens_pin_b, tokens.len(), stream)?;
+            self.meta_dev_b.copy_from_pinned_async(&self.meta_pin_b, meta.len(), stream)?;
+            if !page_tbl.is_empty() {
+                self.page_tbl_dev_b.copy_from_pinned_async(&self.page_tbl_pin_b, page_tbl.len(), stream)?;
+            }
         }
         Ok(())
     }
@@ -378,6 +467,9 @@ pub struct GlimmerEngine {
     pub stream: Stream,
     pub graphs: HashMap<(usize, usize, bool, i32, bool), GraphExec>, // (M, kv_bucket, capture_taps, kv_group_size, need_lse)
     pub last_topk_lse: Vec<f32>,
+    pub pf_slot: u8,
+    pub pf_used: [bool; 2],
+    pub pf_ev: [Option<Event>; 2],
 }
 
 impl GlimmerEngine {
@@ -423,6 +515,9 @@ impl GlimmerEngine {
             stream,
             graphs: HashMap::new(),
             last_topk_lse: Vec::new(),
+            pf_slot: 0,
+            pf_used: [false, false],
+            pf_ev: [None, None],
         })
     }
 
@@ -481,6 +576,52 @@ impl GlimmerEngine {
         match mat {
             WeightMat::Qe(q) => unsafe {
                 glimmer_q4tcqe_matmul(
+                    q.w.ptr,
+                    q.os.ptr,
+                    q.grid.ptr,
+                    self.scratch.act_xq.ptr,
+                    self.scratch.act_ratios.ptr,
+                    self.scratch.act_scales.as_ptr(),
+                    y_ptr,
+                    m as i32,
+                    q.rows as i32,
+                    q.cols as i32,
+                    m_pad as i32,
+                    self.stream.raw,
+                );
+            },
+            WeightMat::Legacy(t) => self.launch_q4tc(t, y_ptr, m, m_pad),
+        }
+    }
+
+    #[inline]
+    fn launch_mat_glu(&self, mat: &WeightMat, y_ptr: *mut c_void, m: usize, m_pad: usize) {
+        match mat {
+            WeightMat::Qe(q) => unsafe {
+                glimmer_q4tcqe_matmul_glu(
+                    q.w.ptr,
+                    q.os.ptr,
+                    q.grid.ptr,
+                    self.scratch.act_xq.ptr,
+                    self.scratch.act_ratios.ptr,
+                    self.scratch.act_scales.as_ptr(),
+                    y_ptr,
+                    m as i32,
+                    q.rows as i32,
+                    q.cols as i32,
+                    m_pad as i32,
+                    self.stream.raw,
+                );
+            },
+            WeightMat::Legacy(t) => self.launch_q4tc(t, y_ptr, m, m_pad),
+        }
+    }
+
+    #[inline]
+    fn launch_mat_glu_split(&self, mat: &WeightMat, y_ptr: *mut c_void, m: usize, m_pad: usize) {
+        match mat {
+            WeightMat::Qe(q) => unsafe {
+                glimmer_q4tcqe_matmul_glu_split(
                     q.w.ptr,
                     q.os.ptr,
                     q.grid.ptr,
@@ -618,11 +759,12 @@ impl GlimmerEngine {
         let kv_dim = cfg.n_head_kv * cfg.head_dim;
         let qkvg_stride = q_dim * 2 + kv_dim * 2;
         let gu_stride = cfg.n_ff * 2;
+        let tap_t0 = (m - m.min(self.scratch.taps_rows)) as i32;
 
         unsafe {
             glimmer_iq_embd_rmsnorm(
                 mixed.tok_embd_bf16.dev_ptr,
-                self.scratch.tokens_dev.as_ptr(),
+                self.scratch.cur_tokens_ptr(),
                 vis_embds_ptr,
                 mixed.layers[0].attn_norm.as_ptr(),
                 self.scratch.residual.ptr,
@@ -672,8 +814,8 @@ impl GlimmerEngine {
                     self.scratch.qkvg.ptr,
                     layer.q_norm.as_ptr(),
                     layer.k_norm.as_ptr(),
-                    self.scratch.meta_dev.ptr,
-                    self.scratch.page_tbl_dev.as_ptr(),
+                    self.scratch.cur_meta_ptr(),
+                    self.scratch.cur_page_tbl_ptr(),
                     self.scratch.q_buf.ptr,
                     store_pool_ptr,
                     m as i32,
@@ -688,8 +830,8 @@ impl GlimmerEngine {
                 glimmer_paged_attn(
                     self.scratch.q_buf.ptr,
                     pool_ptr,
-                    self.scratch.page_tbl_dev.as_ptr(),
-                    self.scratch.meta_dev.ptr,
+                    self.scratch.cur_page_tbl_ptr(),
+                    self.scratch.cur_meta_ptr(),
                     self.scratch.part_o.as_mut_ptr(),
                     self.scratch.part_l.as_mut_ptr(),
                     self.scratch.fa8_scratch.ptr,
@@ -711,7 +853,7 @@ impl GlimmerEngine {
                     glimmer_swa_commit_stage(
                         self.scratch.fa8_scratch.ptr,
                         self.kv.swa_pool.ptr,
-                        self.scratch.meta_dev.ptr,
+                        self.scratch.cur_meta_ptr(),
                         m as i32,
                         pool_lidx as i32,
                         n_pool_layers as i32,
@@ -745,6 +887,7 @@ impl GlimmerEngine {
                     m_pad as i32,
                     cfg.post_norm_eps,
                     cfg.rms_eps,
+                    tap_t0,
                     self.stream.raw,
                 );
 
@@ -792,6 +935,7 @@ impl GlimmerEngine {
                         m_pad as i32,
                         cfg.post_norm_eps,
                         cfg.rms_eps,
+                        tap_t0,
                         self.stream.raw,
                     );
                 } else if logit_rows == m {
@@ -808,6 +952,7 @@ impl GlimmerEngine {
                         m_pad as i32,
                         cfg.post_norm_eps,
                         cfg.rms_eps,
+                        tap_t0,
                         self.stream.raw,
                     );
                 } else if !tap_dst.is_null() {
@@ -824,6 +969,7 @@ impl GlimmerEngine {
                         m_pad as i32,
                         cfg.post_norm_eps,
                         cfg.rms_eps,
+                        tap_t0,
                         self.stream.raw,
                     );
                 } else {
@@ -909,6 +1055,8 @@ impl GlimmerEngine {
         let m_pad = m.div_ceil(8) * 8;
         let kq_scale = 1.0f32 / (cfg.head_dim as f32).sqrt();
         let max_splits_now = (self.scratch.max_batch.max(2048) / m.max(1)).clamp(1, self.scratch.max_splits);
+        let tap_t0 = (m - m.min(self.scratch.taps_rows)) as i32;
+        let skip_attn = std::env::var_os("GLIMMER_PROF_SKIP_ATTN").is_some();
         let use_w8a8 = m >= 768 && self.scratch.w8a8_w_i8.is_some();
         let use_qe = matches!(weights.layers[0].qkvg, WeightMat::Qe(_));
         if use_w8a8 && use_qe {
@@ -916,11 +1064,18 @@ impl GlimmerEngine {
         }
 
         unsafe {
+            glimmer_precompute_rope(
+                self.scratch.cur_meta_ptr(),
+                self.scratch.rope_tab.ptr,
+                m as i32,
+                cfg.rope_freq_base,
+                self.stream.raw,
+            );
             // 1. Token (or Vision) embedding + unit RMSNorm
             glimmer_embd_lookup_rmsnorm(
                 weights.tok_embd.qs.ptr,
                 weights.tok_embd.sm.ptr,
-                self.scratch.tokens_dev.as_ptr(),
+                self.scratch.cur_tokens_ptr(),
                 vis_embds_ptr,
                 self.scratch.residual.ptr,
                 m as i32,
@@ -1009,12 +1164,12 @@ impl GlimmerEngine {
                 };
                 let store_swa_mode = if use_swa_stage { 2 } else if layer.is_swa { 1 } else { 0 };
 
-                glimmer_qk_norm_rope_kv_store(
+                glimmer_qk_norm_rope_kv_store_tab(
                     self.scratch.qkvg.ptr,
                     layer.q_norm.as_ptr(),
                     layer.k_norm.as_ptr(),
-                    self.scratch.meta_dev.ptr,
-                    self.scratch.page_tbl_dev.as_ptr(),
+                    self.scratch.cur_meta_ptr(),
+                    self.scratch.cur_page_tbl_ptr(),
                     self.scratch.q_buf.ptr,
                     store_pool_ptr,
                     m as i32,
@@ -1023,6 +1178,7 @@ impl GlimmerEngine {
                     n_pool_layers as i32,
                     cfg.rope_freq_base,
                     cfg.rms_eps,
+                    self.scratch.rope_tab.ptr,
                     self.stream.raw,
                 );
 
@@ -1030,7 +1186,7 @@ impl GlimmerEngine {
                 if !layer.is_swa && pool_lidx == 6 {
                     glimmer_hidraft_tap_q(
                         self.scratch.q_buf.ptr,
-                        self.scratch.meta_dev.ptr,
+                        self.scratch.cur_meta_ptr(),
                         self.kv.hidraft_q_ring.ptr,
                         self.kv.hidraft_q_pos.as_mut_ptr(),
                         self.kv.hidraft_q_tmp.ptr,
@@ -1042,11 +1198,12 @@ impl GlimmerEngine {
                 let has_wo_lora = self.lora.as_ref().is_some_and(|l| !l.layers[il].wo.is_empty());
                 if !use_w8a8 && !has_wo_lora {
                     if use_qe {
+                        if !skip_attn {
                         glimmer_paged_attn_gate_qe(
                             self.scratch.q_buf.ptr,
                             pool_ptr,
-                            self.scratch.page_tbl_dev.as_ptr(),
-                            self.scratch.meta_dev.ptr,
+                            self.scratch.cur_page_tbl_ptr(),
+                            self.scratch.cur_meta_ptr(),
                             self.scratch.part_o.as_mut_ptr(),
                             self.scratch.part_l.as_mut_ptr(),
                             self.scratch.fa8_scratch.ptr,
@@ -1068,12 +1225,13 @@ impl GlimmerEngine {
                             kq_scale,
                             self.stream.raw,
                         );
+                        }
                     } else {
                         glimmer_paged_attn_gate_q8(
                             self.scratch.q_buf.ptr,
                             pool_ptr,
-                            self.scratch.page_tbl_dev.as_ptr(),
-                            self.scratch.meta_dev.ptr,
+                            self.scratch.cur_page_tbl_ptr(),
+                            self.scratch.cur_meta_ptr(),
                             self.scratch.part_o.as_mut_ptr(),
                             self.scratch.part_l.as_mut_ptr(),
                             self.scratch.fa8_scratch.ptr,
@@ -1101,8 +1259,8 @@ impl GlimmerEngine {
                     glimmer_paged_attn(
                         self.scratch.q_buf.ptr,
                         pool_ptr,
-                        self.scratch.page_tbl_dev.as_ptr(),
-                        self.scratch.meta_dev.ptr,
+                        self.scratch.cur_page_tbl_ptr(),
+                        self.scratch.cur_meta_ptr(),
                         self.scratch.part_o.as_mut_ptr(),
                         self.scratch.part_l.as_mut_ptr(),
                         self.scratch.fa8_scratch.ptr,
@@ -1125,7 +1283,7 @@ impl GlimmerEngine {
                     glimmer_swa_commit_stage(
                         self.scratch.fa8_scratch.ptr,
                         self.kv.swa_pool.ptr,
-                        self.scratch.meta_dev.ptr,
+                        self.scratch.cur_meta_ptr(),
                         m as i32,
                         pool_lidx as i32,
                         n_pool_layers as i32,
@@ -1261,6 +1419,7 @@ impl GlimmerEngine {
                             m_pad as i32,
                             cfg.post_norm_eps,
                             cfg.rms_eps,
+                            tap_t0,
                             self.stream.raw,
                         );
                     } else {
@@ -1278,11 +1437,27 @@ impl GlimmerEngine {
                             m_pad as i32,
                             cfg.post_norm_eps,
                             cfg.rms_eps,
+                            tap_t0,
                             self.stream.raw,
                         );
                     }
 
-                    self.launch_mat(&layer.ffn_gu, self.scratch.ffn_gu.ptr, m, m_pad);
+                    let gu_lora = self
+                        .lora
+                        .as_ref()
+                        .is_some_and(|l| !l.layers[il].ffn_gu.is_empty());
+                    let down_lora = self
+                        .lora
+                        .as_ref()
+                        .is_some_and(|l| !l.layers[il].ffn_down.is_empty());
+                    let split_gu = use_qe && (gu_lora || down_lora);
+                    if split_gu {
+                        self.launch_mat_glu_split(&layer.ffn_gu, self.scratch.ffn_gu.ptr, m, m_pad);
+                    } else if use_qe {
+                        self.launch_mat_glu(&layer.ffn_gu, self.scratch.ffn_gu.ptr, m, m_pad);
+                    } else {
+                        self.launch_mat(&layer.ffn_gu, self.scratch.ffn_gu.ptr, m, m_pad);
+                    }
                     if let Some(ref lora) = self.lora {
                         let ll = &lora.layers[il];
                         if !ll.ffn_gu.is_empty() {
@@ -1299,8 +1474,19 @@ impl GlimmerEngine {
                         }
                     }
 
-                    if use_qe {
+                    if split_gu {
+                        // ffn_gu holds standard [M, 2*n_ff] gate|up after split-GLU GEMM (+ LoRA).
                         glimmer_swiglu_to_qe(
+                            self.scratch.ffn_gu.ptr,
+                            self.scratch.act_xq.ptr,
+                            self.scratch.act_ratios.ptr,
+                            self.scratch.act_scales.as_mut_ptr(),
+                            m as i32,
+                            m_pad as i32,
+                            self.stream.raw,
+                        );
+                    } else if use_qe {
+                        glimmer_swiglu_gated_to_qe(
                             self.scratch.ffn_gu.ptr,
                             self.scratch.act_xq.ptr,
                             self.scratch.act_ratios.ptr,
@@ -1367,6 +1553,7 @@ impl GlimmerEngine {
                             m_pad as i32,
                             cfg.post_norm_eps,
                             cfg.rms_eps,
+                            tap_t0,
                             self.stream.raw,
                         );
                     } else {
@@ -1384,6 +1571,7 @@ impl GlimmerEngine {
                             m_pad as i32,
                             cfg.post_norm_eps,
                             cfg.rms_eps,
+                            tap_t0,
                             self.stream.raw,
                         );
                     }
@@ -1402,6 +1590,7 @@ impl GlimmerEngine {
                         m_pad as i32,
                         cfg.post_norm_eps,
                         cfg.rms_eps,
+                        tap_t0,
                         self.stream.raw,
                     );
                 } else {
@@ -1421,6 +1610,7 @@ impl GlimmerEngine {
                             m_pad as i32,
                             cfg.post_norm_eps,
                             cfg.rms_eps,
+                            tap_t0,
                             self.stream.raw,
                         );
                     } else {
@@ -1491,6 +1681,7 @@ impl GlimmerEngine {
     }
 
     fn enqueue_forward(&self, m: usize, max_kv_len: usize, logit_rows: usize) -> Result<()> {
+        self.scratch.set_active_slot(0);
         self.enqueue_forward_with_taps(m, max_kv_len, logit_rows, false, m >= 16, 0, 0, 1, std::ptr::null(), false)
     }
 
@@ -1564,22 +1755,42 @@ impl GlimmerEngine {
         };
         let vis_ptr = vis_buf.as_ref().map(|b| b.ptr as *const c_void).unwrap_or(std::ptr::null());
 
-        self.scratch
-            .tokens_dev
-            .copy_from_host_async(bytemuck::cast_slice(tokens), self.stream.raw)?;
-        self.scratch
-            .meta_dev
-            .copy_from_host_async(bytemuck::cast_slice(meta), self.stream.raw)?;
-        if !page_table.is_empty() {
-            self.scratch
-                .page_tbl_dev
-                .copy_from_host_async(bytemuck::cast_slice(page_table), self.stream.raw)?;
-        }
-
         let (is_causal_prefill, page_off_prefill, stage_pos0) = Self::detect_causal_prefill(meta);
         let kv_group_size = if is_causal_prefill { 1 } else { Self::detect_kv_group_size(meta) };
+        let decode_graph_path = use_graph && m <= 64 && logit_rows == m && !is_causal_prefill && vis_ptr.is_null();
+        let eager_slot: u8;
+        if decode_graph_path {
+            self.scratch.set_active_slot(0);
+            self.scratch
+                .tokens_dev
+                .copy_from_host_async(bytemuck::cast_slice(tokens), self.stream.raw)?;
+            self.scratch
+                .meta_dev
+                .copy_from_host_async(bytemuck::cast_slice(meta), self.stream.raw)?;
+            if !page_table.is_empty() {
+                self.scratch
+                    .page_tbl_dev
+                    .copy_from_host_async(bytemuck::cast_slice(page_table), self.stream.raw)?;
+            }
+            eager_slot = 0;
+        } else {
+            eager_slot = self.pf_slot;
+            if self.pf_used[eager_slot as usize] {
+                if let Some(ev) = &self.pf_ev[eager_slot as usize] {
+                    ev.synchronize()?;
+                }
+            }
+            self.scratch.set_active_slot(eager_slot);
+            self.scratch.stage_inputs_async(
+                eager_slot,
+                bytemuck::cast_slice(tokens),
+                bytemuck::cast_slice(meta),
+                bytemuck::cast_slice(page_table),
+                self.stream.raw,
+            )?;
+        }
 
-        if use_graph && m <= 64 && logit_rows == m && !is_causal_prefill && vis_ptr.is_null() {
+        if decode_graph_path {
             // Lean kv_bucket keeps n_splits minimal for short ctx (M=1=18.7ms, N=64=1,386 tok/s!)
             // while clamping >=16K to 16384 so 16K..1M shares ONE graph with zero re-compile stalls!
             let kv_bucket = if max_kv_len < 512 {
@@ -1613,6 +1824,14 @@ impl GlimmerEngine {
             self.enqueue_forward_with_taps(
                 m, max_kv_len, logit_rows, capture_taps, is_causal_prefill, page_off_prefill, stage_pos0, kv_group_size, vis_ptr, need_lse,
             )?;
+            if !decode_graph_path {
+                if self.pf_ev[eager_slot as usize].is_none() {
+                    self.pf_ev[eager_slot as usize] = Some(Event::new(false)?);
+                }
+                self.pf_ev[eager_slot as usize].as_ref().unwrap().record(self.stream.raw)?;
+                self.pf_used[eager_slot as usize] = true;
+                self.pf_slot = eager_slot ^ 1;
+            }
         }
 
         if logit_rows == 0 {
@@ -1833,7 +2052,7 @@ impl GlimmerEngine {
 
         // 3. Per-op micro-breakdown at M=1, M=16, M=64, M=512 (layer 0 SWA + layer 3 Global + lm_head)
         println!("\n--- PER-OP GPU BREAKDOWN (ms scaled to 52 layers + lm_head) ---");
-        for &(m, kv) in &[(1usize, 256usize), (16, 256), (64, 256), (512, 512)] {
+        for &(m, kv) in &[(1usize, 256usize), (16, 256), (64, 256), (512, 512), (1024, 1024)] {
             if m > self.scratch.max_batch { continue; }
             let m_pad = m.div_ceil(8) * 8;
             let tokens = vec![100i32; m];
@@ -1949,13 +2168,13 @@ impl GlimmerEngine {
                                 l0.ffn_norm_f16.as_ptr(), self.scratch.residual.ptr, std::ptr::null_mut(),
                                 self.scratch.act_xq.ptr, self.scratch.act_ratios.ptr,
                                 self.scratch.act_scales.as_mut_ptr(),
-                                m as i32, m_pad as i32, 1e-8, 1e-5, self.stream.raw);
+                                m as i32, m_pad as i32, 1e-8, 1e-5, 0, self.stream.raw);
                         } else {
                             glimmer_post_norm_add_rmsnorm_to_q8(self.scratch.proj_out.ptr, l0.post_attn_norm.as_ptr(),
                                 l0.ffn_norm.as_ptr(), self.scratch.residual.ptr, std::ptr::null_mut(),
                                 self.scratch.act_xq.ptr, self.scratch.act_ratios.as_mut_ptr(),
                                 self.scratch.act_scales.as_mut_ptr(), self.scratch.act_sums.ptr,
-                                m as i32, m_pad as i32, 1e-8, 1e-5, self.stream.raw);
+                                m as i32, m_pad as i32, 1e-8, 1e-5, 0, self.stream.raw);
                         }
                     }
                     ModelBackend::MixedIq(w) => {
@@ -1964,7 +2183,7 @@ impl GlimmerEngine {
                         let xsum16 = self.scratch.iq_xsum16.as_ref().unwrap().ptr;
                         glimmer_iq_post_norm_add(self.scratch.proj_out.ptr, l0.post_attn_norm.as_ptr(),
                             l0.ffn_norm.as_ptr(), self.scratch.residual.ptr, std::ptr::null_mut(),
-                            self.scratch.act_xq.ptr, sx32, xsum16, m as i32, m_pad as i32, 1e-8, 1e-5, self.stream.raw);
+                            self.scratch.act_xq.ptr, sx32, xsum16, m as i32, m_pad as i32, 1e-8, 1e-5, 0, self.stream.raw);
                     }
                 }
             }))?;

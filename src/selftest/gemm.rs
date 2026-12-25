@@ -917,7 +917,7 @@ pub(crate) fn run_gemm_section(
                 let y_dev = DevBuf::alloc(m * rows * 2)?;
                 unsafe {
                     glimmer_iq_post_norm_add(delta_dev.ptr, pw_dev.as_ptr(), npw_dev.as_ptr(), res_dev.ptr, std::ptr::null_mut(),
-                        xq.ptr, sx.as_mut_ptr(), xsum.ptr, m as i32, m_pad as i32, 1e-8, 1e-5, eng.stream.raw);
+                        xq.ptr, sx.as_mut_ptr(), xsum.ptr, m as i32, m_pad as i32, 1e-8, 1e-5, 0, eng.stream.raw);
                     glimmer_iq_matmul(mat.data.ptr, rows as i32, cols as i32, mat.kind as i32, xq.ptr, sx.as_ptr(), xsum.ptr,
                         y_dev.ptr, rows as i32, m as i32, m_pad as i32, eng.stream.raw);
                 }

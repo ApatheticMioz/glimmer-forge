@@ -33,6 +33,7 @@ extern "C" {
     pub fn cudaEventCreateWithFlags(event: *mut CudaEvent, flags: u32) -> c_int;
     pub fn cudaEventDestroy(event: CudaEvent) -> c_int;
     pub fn cudaEventRecord(event: CudaEvent, stream: CudaStream) -> c_int;
+    pub fn cudaEventSynchronize(event: CudaEvent) -> c_int;
     pub fn cudaEventElapsedTime(ms: *mut f32, start: CudaEvent, end: CudaEvent) -> c_int;
     pub fn cudaStreamBeginCapture(stream: CudaStream, mode: c_int) -> c_int;
     pub fn cudaStreamEndCapture(stream: CudaStream, graph: *mut CudaGraph) -> c_int;
@@ -142,6 +143,29 @@ impl DevBuf {
         )
     }
 
+    pub fn copy_from_pinned_async(
+        &self,
+        pin: &PinnedBuf,
+        bytes: usize,
+        stream: CudaStream,
+    ) -> Result<()> {
+        if bytes > self.bytes || bytes > pin.bytes {
+            bail!("H2D pinned async overflow: {} > min({}, {})", bytes, self.bytes, pin.bytes);
+        }
+        cuda_check(
+            unsafe {
+                cudaMemcpyAsync(
+                    self.ptr,
+                    pin.ptr as *const c_void,
+                    bytes,
+                    CUDA_MEMCPY_HOST_TO_DEVICE,
+                    stream,
+                )
+            },
+            "cudaMemcpyAsync pinned H2D",
+        )
+    }
+
     pub fn copy_to_host(&self, dst: &mut [u8]) -> Result<()> {
         if dst.len() > self.bytes {
             bail!("D2H overflow: {} > {}", dst.len(), self.bytes);
@@ -202,6 +226,16 @@ impl PinnedBuf {
 
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.bytes) }
+    }
+
+    pub fn copy_from_bytes(&mut self, data: &[u8]) -> Result<()> {
+        if data.len() > self.bytes {
+            bail!("pinned copy overflow: {} > {}", data.len(), self.bytes);
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(data.as_ptr(), self.ptr, data.len());
+        }
+        Ok(())
     }
 }
 
@@ -264,6 +298,10 @@ impl Event {
 
     pub fn record(&self, stream: CudaStream) -> Result<()> {
         cuda_check(unsafe { cudaEventRecord(self.raw, stream) }, "cudaEventRecord")
+    }
+
+    pub fn synchronize(&self) -> Result<()> {
+        cuda_check(unsafe { cudaEventSynchronize(self.raw) }, "cudaEventSynchronize")
     }
 
     pub fn elapsed_ms(&self, end: &Event) -> Result<f32> {

@@ -117,6 +117,9 @@ fn main() {
             "-Xptxas",
             "-v",
         ]);
+        if cu.ends_with("glimmer_gemm.cu") || cu.ends_with("glimmer_attn.cu") {
+            cmd.args(["-Xptxas", "--register-usage-level=6"]);
+        }
         if is_windows {
             cmd.args(["-Xcompiler", "/O2 /MD /EHsc /W3"]);
         } else {
