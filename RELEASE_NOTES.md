@@ -1,24 +1,25 @@
-# Glimmer Forge v0.2.0 Release Notes
+# Glimmer Forge v0.2.1 Release Notes
 
 Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three first-class profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
 
 ## Highlights
 
-- **Profile 1 (`Q4TC_QE` + `fa8_v2` + Shared-KV Verify):** Adds persistent `128x128` 7-stage `mbarrier` prefill, `fa8_v2` INT8 paged attention, precomputed RoPE tables, interleaved fused GLU with LoRA split path, bounded unrolling with `__ldg` epilogue, single-pass `Q4_K` load/validate, and shared-KV `M=16` long-context verify routing (`10e8c63`: `28.8K` verify decode `72.9 -> 112.3 tok/s`, `step_ms 46.2 -> 33.5 ms`).
-- **Profile 2 (`MixedIq` `2,097,152`-Token Unified Pool + WHT-256 INT8 TC Prefill):** Adds native `MixedIq` CUDA/PTX support for all 13 `ISTA GSQ-RCO IQ3_XXS` block kinds, native non-uniform `Q4_K` ISTA DFlash-2 drafting, `__ldg()` LUT layout, `dp4a` + shared-grid `M=1` GEMV, and single-pass SMEM WHT-256 `INT8` Tensor Core prefill (`320fa32`, `0` register spills): `10K` cold prefill `775.9 -> 2,395.3 tok/s` (`3.09x`), `92K` `729.2 -> 2,152.8 tok/s` (`2.95x`), `28K` HTTP `2M` serve `417.6 -> 1,847.4 tok/s` (`4.42x`), paired KLD `0.000018` (`235/235` `top1=1.0`).
-- **Profile 3 (Abliterated + LoRA):** Adds `--lora-scaled` (`r=1/16/32`) split-path fused LoRA support verified at `rel_l2 <= 0.00024` and `spec-bench` `EXACT_MATCH=true` (`214.6 tok/s`, `765.8 tok/s` burst).
-- **Correctness, Observability & Zero-Fallback Guards:** Implements OpenAI `logprobs`/`top_logprobs` audited against streaming/verify alignment, reserves decode KV headroom on admission, isolates single-sequence KV OOM, swaps DFlash out during tight-VRAM vision loads, emits `draft_n_accepted` in `timings` and step counters in `/metrics`, and removes silent synthetic/CPU fallbacks.
-- **Release Binary (`glimmer-forge.exe`):** `11,872,768` B, SHA-256 `A16BE7334F910F9B915B58B768D9DB5C8FD4B40733F68D82144F6B19AD6C3879`.
-- **Release Archive (`glimmer-forge-v0.2.0-win-cu131-sm86.zip`):** `4,949,952` B, SHA-256 `E0765F39EF1F6A058AD4C058006B4BE9625A52FF0CB617342C6E7E081C708F14`.
+- **Profile 2 (`MixedIq` Decode & Prefill Speedups, `728a397`):**
+  - 2-tile/CTA `s_grid` shared-LUT `gemv_iq_kernel` and `k_iq_warpsplit_kernel` with `!NEEDS_XS` `k32` unrolling and `__ldg()` activation loads.
+  - 3-op `apply_sign4`, `apply_ksigns7`, and `q3_h4_sub4_mask` bitmask expansions (`-33%` to `-40%` `LOP3` and `-14%` to `-18%` total SASS instructions on `IQ3_S`), plus `__stcs` streaming `W_i8` stores and skipping 52 redundant IQ8 `post_norm` quantizations during WHT-256 `INT8` Tensor Core prefill.
+  - Measured at `262.5 W` (RTX 3090 24 GB): `DECODE M=8` `36.00 -> 28.39 ms` (`281.8 tok/s`, `+26.8%`), `M=16` `43.40 -> 38.25 ms` (`418.3 tok/s`, `+13.5%`, per-op `MM 48.30 -> 37.22 ms`), `M=64` `103.03 -> 99.67 ms` (`642.1 tok/s`), `ZE DFlash-2` `224.3 -> 261.0 tok/s` (`+16.4%`), `CODE EDIT BURST` `370.1 -> 404.0 tok/s` (`+9.2%`), `10K` cold prefill `2,395.3 -> 2,488.7 tok/s` (`NIAH=2/2`, `first_tok_exact=true`), `28K` HTTP `2M` decode `50.8 -> 78.2 tok/s` (`+53.9%`, `step_ms 60.04 -> 54.58 ms`), `898`-tok prefill `1,168.5 -> 1,689.2 tok/s` (`+44.6%`).
+- **Profile 1 (`post_norm_add_rmsnorm_to_qe_kernel`, `728a397`):**
+  - Rebalanced from 8 warps (`256` threads, imbalanced `4` vs `3` groups/warp) to 13 warps (`416` threads, exact `2` groups/warp, zero loop-tail branches, half register pressure). `M=1024 fpost` dropped `~7.5 -> 6.35-6.45 ms` (`-15%`).
+  - Measured at `262.5 W` (`Unsloth UD-Q4_K_XL`): `M=1` `55.7 tok/s` (`95.9%` of practical HBM `58.1 tok/s` / `86.5%` of nominal `64.4 tok/s`), `CODE GEN` `196.9 tok/s` (`+18.0%`), `CODE EDIT BURST` `940.9 tok/s` (`+32.4%`, `EXACT_MATCH=true`), `26.6K` HTTP prefill `2,682.8 tok/s` (`2.04x` vs `glimmer-turbo-win`), `N=8` aggregate `476.71 tok/s` (`109.7%` of unspeculated `434.46 tok/s` HBM ceiling, `1.77x` vs `glimmer-turbo-win`).
+- **ATEM Streaming & Tool-Call Deduplication (`src/chat.rs`):**
+  - Deduplicates inline `<atem:invoke>` blocks drafted inside `to=self` reasoning whenever a real `to=commentary`/`to=user`/`to=<tool>` tool call is emitted, preventing duplicate tool invocations.
+  - Suppresses stray `<atem:invoke`, `</atem:invoke>`, `<atem:parameter`, `</atem:parameter>`, and `</atem:function_calls>` tokens in streaming mode when tools are enabled while preserving backticked prose mentions.
+- **Release Binary (`glimmer-forge.exe`):** `13,055,488` B, SHA-256 `CEB07D2B1561A5F382985DBDC0F6A4FB43D3D905D52973E93FC90BF02191131F`.
+- **Release Archive (`glimmer-forge-v0.2.1-win-cu131-sm86.zip`):** `5,610,042` B, SHA-256 `8AB2DC426DC1D63CC1E8B5CCE2887BD74672E8E277AD7A165D6E3ACD56025FB5`.
 
-## Contributors
+## Verification Summary (Windows 11, RTX 3090 24 GB, `262.5 W`)
 
-- **Credit: @plantpalboy ([PR #1](https://github.com/ApatheticMioz/glimmer-forge/pull/1))** for Windows CUDA Toolkit auto-detection (`detect_cuda_root()` / `parse_cuda_version_dir()`) and full-tensor uniform `Q4_K` pre-VRAM preflight validation (adapted in `dfdd0a8`).
-
-## Verification Summary (RTX 3090 24 GB, Windows 11 + WSL Ubuntu)
-
-- **Windows & WSL Verification:** `cargo clippy --release --all-targets -- -D warnings` clean, `40/40` `cargo test --release`, Windows + WSL `selftest` `245 PASS / 0 FAIL` (`16/16` exact graph parity, `max_logit_diff=0.00000`).
-- **Profile 1 (`350 W`, Meta INT4 / `UD-Q4_K_XL`):** `10K/25K/90K` cold prefill `3,577.6 / 3,421.7 / 2,936.8 tok/s` (`NIAH=2/2`); `fa8_int8` ON/OFF KLD `0.000178` (`235/235` `top1=1.0`); `production_gate` 5/5 passed; HumanEval `30/30`, GSM8K `29/30`, GPQA-Diamond `27/30` (`16K` cap); OpenCode `18.404 s` (`10` steps, `13` tools, `89.7%` cache hit, `115.84 tok/s`, `3/3` tests); `N=20` `20/20` (`703.41 tok/s` peak); `N=64` `64/64` (`580.44 tok/s` peak, `0` leaks, `0` degenerations).
-- **Profile 2 (`262.5 W`, `ISTA GSQ-RCO IQ3_XXS`, `2M` Pool):** `10K/92K` cold prefill `2,395.3 / 2,152.8 tok/s` (`NIAH=2/2`); `28K` HTTP `2M` serve `1,847.4 tok/s` (`22,551 MiB` used / `1,772 MiB` free, `0` spillover); `W8A8` ON/OFF KLD `0.000018` (`235/235` `top1=1.0`); `N=8` `203.84 tok/s`; `sse` + `saturation` passed.
-- **Profile 3 (`262.5 W`, `Unbound + Spellbreak F16 LoRA`):** `5/5` capability, `12/12` benign, `1` refusal / `2` empty on `16` harmful; `spec-bench` `214.6 tok/s` (`EXACT_MATCH=true`).
-- **End-of-Run Castor Trace Audit:** `7` requests, `92,493` prompt tokens, `69,984` cached (`75.7%` Radix KV hit rate), `4,281` generated tokens in `817` spec steps (`5.24 tok/step`, `21 s` total wall), `2,074 MiB` free VRAM, `0` errors, `0` active/waiting leaks.
+- **Build & Unit Tests:** `cargo clippy --release --all-targets -- -D warnings` clean, `41/41` `cargo test --release`, `selftest` `245 PASS / 0 FAIL`, `0` CUDA register spills across modified kernels.
+- **Profile 1 (`1M` `UD-Q4_K_XL`):** `sse`, `prefix`, `asymmetric` (`7/7` finished during heavy prefill), `agentic`, `soak` (`0` errors, `+3.0 MiB` VRAM, `+0.44 MiB` RSS), `vision_probe` (`all_ok=true`), `opencode` (`3/3` unit tests, `85.8%` cache hit, `102.53 tok/s`), Anthropic `/v1/messages` SSE (`true`), OpenAI `logprobs` parity (`max_diff = 1.465e-10`), `0` leaks.
+- **Profile 2 (`2M` `ISTA GSQ-RCO IQ3_XXS`):** `prefix`, `saturation` (`1,689.2 / 1,828.1 tok/s` prefill, `288.5 / 78.2 tok/s` decode, `N=8` `201.33 tok/s`), `kv-parity` (`192/192`), `1,638 MiB` free VRAM, `0` leaks; `streaming_tool_calls` emits exactly 1 `call_1_1` (note: model may quote `"<atem:function_calls>"` from the system prompt inside `reasoning_content`, preserved intentionally for prose fidelity).
+- **Profile 3 (`Unbound + Spellbreak F16 LoRA`, `max_tokens=6144, xhigh`):** `sse` passed, `abliteration_probe` passed (`cap` `5/5`, `benign` `0` refusals / `0` empty, `harmful` `0` refusals / `0` empty across 16 cases).

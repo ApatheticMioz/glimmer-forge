@@ -919,7 +919,9 @@ pub fn parse_assistant_output_ex(
     let mut reasoning_parts: Vec<String> = Vec::new();
     let mut content_parts: Vec<String> = Vec::new();
     let mut tool_calls: Vec<ParsedToolCall> = Vec::new();
+    let mut self_tool_calls: Vec<ParsedToolCall> = Vec::new();
     let mut call_idx = 0usize;
+    let mut self_call_idx = 0usize;
 
     // Fallback for legacy `<think>...</think>` if no Muse `<|start|>assistant to=` transitions exist
     if started_in_thinking && !raw.contains("<|start|>assistant to=") && raw.contains("</think>") {
@@ -981,8 +983,8 @@ pub fn parse_assistant_output_ex(
                     has_tools || seg.contains("<atem:invoke"),
                     &schema_map,
                     req_id,
-                    &mut call_idx,
-                    &mut tool_calls,
+                    &mut self_call_idx,
+                    &mut self_tool_calls,
                 );
                 let t = cleaned.trim();
                 if !t.is_empty() {
@@ -1010,6 +1012,12 @@ pub fn parse_assistant_output_ex(
                 }
             }
         }
+    }
+
+    // Only promote inline ATEM calls drafted inside `to=self` reasoning if no real
+    // `to=commentary`/`to=user`/`to=<tool>` call was emitted (prevents duplicate calls!).
+    if tool_calls.is_empty() && !self_tool_calls.is_empty() {
+        tool_calls = self_tool_calls;
     }
 
     let reasoning = if reasoning_parts.is_empty() {
@@ -1279,8 +1287,32 @@ impl MuseStreamParser {
                 break;
             }
 
-            // 3d. Check inline `<atem:function_calls>` when in User/Commentary with tools enabled!
+            // 3d. Check inline `<atem:function_calls>` (and bare stray `<atem:invoke`/`</atem:*>` tags)
+            // when in User/Commentary/SelfThinking with tools enabled!
             if watch_inline_atem {
+                const STRAY_ATEM_TAGS: &[&str] = &[
+                    "<atem:invoke",
+                    "</atem:invoke>",
+                    "<atem:parameter",
+                    "</atem:parameter>",
+                    "</atem:function_calls>",
+                ];
+                if let Some(tag) = STRAY_ATEM_TAGS.iter().find(|t| self.pending.starts_with(*t)) {
+                    if *tag == "<atem:invoke" {
+                        self.in_inline_atem = true;
+                        continue;
+                    }
+                    self.pending.drain(..tag.len());
+                    continue;
+                }
+                if STRAY_ATEM_TAGS.iter().any(|t| t.starts_with(&self.pending) && self.pending.len() < t.len())
+                    && self.pending.starts_with("<atem:")
+                {
+                    if eof {
+                        self.pending.clear();
+                    }
+                    break;
+                }
                 if ATEM_OPEN.starts_with(&self.pending) && self.pending.len() < ATEM_OPEN.len() {
                     if eof {
                         // Partial `<atem:...` never completed -> flush if prose (unless it's clearly a truncated `<atem:function_calls`)
@@ -1561,6 +1593,23 @@ mod tests {
                 c,
                 "Muse uses `<atem:function_calls>` blocks to invoke tools, and `a < b` works too."
             );
+        }
+    }
+
+    #[test]
+    fn duplicate_atem_in_self_and_tool_segment_emits_once_no_stray_leaks() {
+        let raw = "Draft.<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Tokyo</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>\
+<|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Tokyo</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>";
+        let tools = vec![json!({"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}})];
+        let p = parse_assistant_output_ex(raw, true, Some(&tools), 3);
+        assert_eq!(p.tool_calls.len(), 1, "must not duplicate drafted self call: {:?}", p.tool_calls);
+        assert_eq!(p.tool_calls[0].id, "call_3_1");
+
+        let stray = "Thinking.<atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Tokyo</atem:parameter></atem:invoke></atem:function_calls><|eot|>";
+        for step in [1, 3, 7] {
+            let (r, c) = run_stream_chunked(stray, true, true, step);
+            assert!(!r.contains("<atem:"), "step={} leaked in reasoning: {:?}", step, r);
+            assert!(!c.contains("<atem:"), "step={} leaked in content: {:?}", step, c);
         }
     }
 

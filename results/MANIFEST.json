@@ -1,22 +1,21 @@
 {
   "engine": "Glimmer Forge (glimmer-forge)",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "repository": "https://github.com/ApatheticMioz/glimmer-forge",
-  "hardware": "NVIDIA GeForce RTX 3090 24 GB (sm_86, 262.5 W / 350 W), Windows 11 + WSL Ubuntu, CUDA 13.1, MSVC 19.44",
+  "hardware": "NVIDIA GeForce RTX 3090 24 GB (sm_86, 262.5 W / 350 W), Windows 11, CUDA 13.1, MSVC 19.44",
   "locked_binary": {
     "filename": "glimmer-forge.exe",
-    "sha256": "A16BE7334F910F9B915B58B768D9DB5C8FD4B40733F68D82144F6B19AD6C3879",
-    "size_bytes": 11872768,
-    "archive": "glimmer-forge-v0.2.0-win-cu131-sm86.zip",
-    "archive_sha256": "E0765F39EF1F6A058AD4C058006B4BE9625A52FF0CB617342C6E7E081C708F14",
-    "archive_bytes": 4949952,
+    "sha256": "CEB07D2B1561A5F382985DBDC0F6A4FB43D3D905D52973E93FC90BF02191131F",
+    "size_bytes": 13055488,
+    "archive": "glimmer-forge-v0.2.1-win-cu131-sm86.zip",
+    "archive_sha256": "8AB2DC426DC1D63CC1E8B5CCE2887BD74672E8E277AD7A165D6E3ACD56025FB5",
+    "archive_bytes": 5610042,
     "compiler_warnings": 0,
-    "unit_tests": "40/40 passed (cargo test --release)",
+    "unit_tests": "41/41 passed (cargo test --release)",
     "selftest": "245 PASS / 0 FAIL, 16/16 exact graph parity (max_logit_diff=0.00000)",
-    "wsl_verification": "Linux release build + cargo test --release + selftest PASS (16/16 exact graph parity)",
-    "cuda_spill_audit": "0 spill stores / 0 spill loads / 0 stack frames across modified glimmer_attn.cu, glimmer_iq.cu, glimmer_w8a8.cu, glimmer_gemm.cu"
+    "cuda_spill_audit": "0 spill stores / 0 spill loads / 0 stack frames across glimmer_iq.cu, glimmer_kernels.cu, glimmer_attn.cu, glimmer_w8a8.cu, glimmer_gemm.cu"
   },
-  "build_lineage_note": "v0.1.0 RC1 (1EE2ED85) -> RC2 (0844328F) -> RC3 (191B0409) -> RC4 (9906E753) -> v0.1.0 (8F783026) -> v0.1.1 (8CC25386) kept cuda/*.cu frozen. v0.2.0 (A16BE733) upgrades CUDA prefill/attention/IQ/W8A8 kernels (QEngine-style 128x128 prefill, fa8_v2 INT8 paged attention, shared-KV M=16 long-context verify, Profile 2 MixedIq 2M with WHT-256 INT8 TC prefill, Profile 3 split-path fused LoRA), adds Seppia-audited OpenAI logprobs/top_logprobs, zero-fallback guards, and adapts PR #1 (@plantpalboy).",
+  "build_lineage_note": "v0.1.0 RC1 (1EE2ED85) -> RC2 (0844328F) -> RC3 (191B0409) -> RC4 (9906E753) -> v0.1.0 (8F783026) -> v0.1.1 (8CC25386) -> v0.2.0 (A16BE733) -> v0.2.1 (CEB07D2B). v0.2.1 adds 2-tile/CTA s_grid warpsplit with !NEEDS_XS k32 unrolling, 3-op apply_sign4/apply_ksigns7/q3_h4_sub4_mask bitmasks, streaming __stcs W_i8 stores, 13-warp balanced post_norm_add_rmsnorm_to_qe_kernel, removes 52 redundant W8A8 IQ8 post-norm passes, deduplicates drafted to=self inline ATEM tool calls when real tool calls exist, and suppresses stray <atem:invoke>/</atem:*> tags in streaming.",
   "evidence_files": [
     {
       "file": "suite1_core_9906.json",

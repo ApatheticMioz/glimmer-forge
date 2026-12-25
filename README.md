@@ -6,7 +6,7 @@
 
 *Unified 1,048,576-token context · DFlash-2 + Hybrid Tree + `M=64` Suffix Speculation · 50-Layer ViT-G/14 Vision · OpenAI & Anthropic Streaming APIs · Single RTX 3090 24 GB*
 
-[![Version](https://img.shields.io/badge/release-v0.2.0-blue.svg)](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.2.0)
+[![Version](https://img.shields.io/badge/release-v0.2.1-blue.svg)](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.2.1)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![CUDA sm_86](https://img.shields.io/badge/CUDA-13.1%20sm__86%20(RTX%203090)-76B900.svg)](#architecture)
 [![Context](https://img.shields.io/badge/context-1%2C048%2C576%20unified-orange.svg)](#long-context--multi-agent-workloads)
@@ -36,7 +36,7 @@ Unlike general-purpose engines that pay heavy host-CPU, WDDM shared-memory, or m
 
 ### Option 1: Portable Windows Release (`sm_86`, CUDA 13.1)
 
-Download `glimmer-forge-v0.2.0-win-cu131-sm86.zip` from [Releases](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.2.0) (portable x86-64 binary, `0` unguarded AVX-512 instructions), point it at the official Meta/Unsloth/ISTA Muse Glimmer 1.5 GGUFs, and start serving:
+Download `glimmer-forge-v0.2.1-win-cu131-sm86.zip` from [Releases](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.2.1) (portable x86-64 binary, `0` unguarded AVX-512 instructions), point it at the official Meta/Unsloth/ISTA Muse Glimmer 1.5 GGUFs, and start serving:
 
 ```powershell
 .\glimmer-forge.exe `
@@ -241,19 +241,19 @@ Measured via Windows PDH GPU counters (`\GPU Process Memory`) and `Get-Process` 
 
 ## Provenance, Reproducibility & Known Limitations
 
-### Binary Provenance (`v0.2.0`)
+### Binary Provenance (`v0.2.1`)
 
-Latest release binary **`glimmer-forge.exe` (`v0.2.0`)** SHA-256 (`11,872,768 B`):
+Latest release binary **`glimmer-forge.exe` (`v0.2.1`)** SHA-256 (`13,055,488 B`):
 ```text
-A16BE7334F910F9B915B58B768D9DB5C8FD4B40733F68D82144F6B19AD6C3879
+CEB07D2B1561A5F382985DBDC0F6A4FB43D3D905D52973E93FC90BF02191131F
 ```
 
-Release archive **`glimmer-forge-v0.2.0-win-cu131-sm86.zip`** SHA-256 (`4,949,952 B`):
+Release archive **`glimmer-forge-v0.2.1-win-cu131-sm86.zip`** SHA-256 (`5,610,042 B`):
 ```text
-E0765F39EF1F6A058AD4C058006B4BE9625A52FF0CB617342C6E7E081C708F14
+8AB2DC426DC1D63CC1E8B5CCE2887BD74672E8E277AD7A165D6E3ACD56025FB5
 ```
 
-`v0.2.0` updates the CUDA translation units (`cuda/glimmer_gemm.cu`, `cuda/glimmer_attn.cu`, `cuda/glimmer_iq.cu`, `cuda/glimmer_w8a8.cu`, `cuda/glimmer_kernels.cu`) with persistent `QEngine`-style `128x128` prefill, `fa8_v2` INT8 paged attention, shared-KV `M=16` long-context verify routing, Profile 2 `MixedIq` (`ISTA GSQ-RCO IQ3_XXS`) with single-pass WHT-256 INT8 Tensor Core prefill (`3.09x` at 10K, `2.95x` at 92K, `4.42x` at 28K HTTP serve, `235/235` `top1=1.0`, `mean_topk_kld=0.000018`), Profile 3 `--lora-scaled` split-path fused LoRA, Seppia-audited OpenAI `logprobs`/`top_logprobs`, zero-fallback guards, and adapted PR `#1` improvements (`@plantpalboy`: Windows CUDA Toolkit auto-detection and full-tensor uniform `Q4_K` pre-VRAM preflight).
+`v0.2.1` adds 2-tile/CTA `s_grid` shared-LUT warpsplit with `!NEEDS_XS` `k32` unrolling, 3-op `apply_sign4`/`apply_ksigns7`/`q3_h4_sub4_mask` bitmasks (`-33%` to `-40%` `LOP3`), streaming `__stcs` `W_i8` stores, 13-warp balanced `post_norm_add_rmsnorm_to_qe_kernel`, skips 52 redundant W8A8 IQ8 post-norm passes, deduplicates drafted `to=self` inline ATEM tool calls when real tool calls exist, and suppresses stray `<atem:invoke`/`</atem:*>` tags in streaming.
 
 Prior `v0.1.1` binary **`glimmer-forge.exe`** SHA-256:
 ```text
@@ -262,7 +262,8 @@ Prior `v0.1.1` binary **`glimmer-forge.exe`** SHA-256:
 
 | Build Snapshot | SHA-256 (short) | Suites Verified Directly on This Binary |
 |---|---|---|
-| **Latest Release `v0.2.0`** | **`A16BE733`** | `cargo clippy --release --all-targets -- -D warnings` clean, `40/40` `cargo test --release`, `selftest` `245 PASS / 0 FAIL` (`16/16` exact graph parity), WSL Ubuntu release build + `selftest` PASS, Profile 1 (`350 W`: `3,577.6` @10K, `3,421.7` @25K, `2,936.8` @90K, `fa8_int8` KLD `0.000178` / `top1=1.0`, `112.3 tok/s` @28.8K verify, `N=20` `20/20`, `N=64` `64/64`, OpenCode `18.4 s` `115.84 tok/s`, HE `30/30` / GSM8K `29/30` / GPQA `27/30`), Profile 2 (`262.5 W`: `2,395.3` @10K, `2,152.8` @92K, `1,847.4` @28K `2M` serve, `W8A8` KLD `0.000018` / `top1=1.0`, `2M` pool `1,772 MiB` free), Profile 3 (`Unbound + Spellbreak LoRA`, `EXACT_MATCH=true`), end-of-run Castor trace audit (`7` requests, `75.7%` KV cache hit, `5.24` tok/step, `0` leaks) |
+| **Latest Release `v0.2.1`** | **`CEB07D2B`** | `41/41` `cargo test --release`, `selftest` `245 PASS / 0 FAIL`, `0` spills; Profile 1 (`262.5 W`: `M=1` `55.7 tok/s` / `95.9%` prac HBM, `CODE GEN 196.9`, `BURST 940.9`, `26.6K` prefill `2,682.8`, `N=8` `476.71` / `109.7%` unspeculated HBM, `logprobs` `1.465e-10`, `vision` `all_ok`, `opencode` `3/3`, `soak` `0` err); Profile 2 (`262.5 W` `2M`: `M=8` `281.8` `+26.8%`, `M=16` `418.3` `+13.5%`, `ZE 261.0` `+16.4%`, `10K` prefill `2,488.7`, `28K` decode `78.2` `+53.9%`, `N=8` `201.33`, `1,638 MiB` free); Profile 3 (`Unbound + Spellbreak LoRA`, `6144` cap: `0/16` refusals, `0/16` empty) |
+| Prior Release `v0.2.0` | `A16BE733` | `cargo clippy --release --all-targets -- -D warnings` clean, `40/40` `cargo test --release`, `selftest` `245 PASS / 0 FAIL` (`16/16` exact graph parity), WSL Ubuntu release build + `selftest` PASS, Profile 1 (`350 W`: `3,577.6` @10K, `3,421.7` @25K, `2,936.8` @90K, `fa8_int8` KLD `0.000178` / `top1=1.0`, `112.3 tok/s` @28.8K verify, `N=20` `20/20`, `N=64` `64/64`, OpenCode `18.4 s` `115.84 tok/s`, HE `30/30` / GSM8K `29/30` / GPQA `27/30`), Profile 2 (`262.5 W`: `2,395.3` @10K, `2,152.8` @92K, `1,847.4` @28K `2M` serve, `W8A8` KLD `0.000018` / `top1=1.0`, `2M` pool `1,772 MiB` free), Profile 3 (`Unbound + Spellbreak LoRA`, `EXACT_MATCH=true`), end-of-run Castor trace audit (`7` requests, `75.7%` KV cache hit, `5.24` tok/step, `0` leaks) |
 | Release `v0.1.1` | `8CC25386` | `0` Rust warnings, `11/11` `cargo test --release`, `24/24` `selftest` (graph vs no-graph bit-exact), OpenAI & Anthropic SSE tool/prose/disconnect suite, `3x` live OpenCode + `2x` live Castor multi-turn parallel tool-calling & Radix cache verification (`0` `<atem:` leaks, `80 MB` WDDM Shared GPU), independent read-only adversarial audit (`AUDIT_SENTINEL: PASS`) |
 | Release `v0.1.0` | `8F783026` | `0` Rust & `0` CUDA warnings, `96/96` `ptxas -v` zero-spill, `6/6` `cargo test`, `24/24` `selftest` (identical `7,220,224 B` binary size to `9906E753`; only two `[[maybe_unused]]` attributes added) |
 | `v0.1.0` RC4 | `9906E753` | `bench`, `spec-bench` (`EXACT_MATCH=true`, `279.1` ZE, `970.0` burst), Core/Tools/Vision/Swarm/`N=1..8` (`suite1`, `1.47 s` Vision, `9.78 s` Swarm, `589.9 tok/s` `N=8`), `dumpbin` portability check |
