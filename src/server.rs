@@ -2,7 +2,8 @@
 //! + Anthropic (`/v1/messages`) HTTP/SSE + `/health` (`/v1/health`) + `/metrics` Server (Axum)!
 
 use crate::chat::{
-    parse_assistant_output_ex, render_muse_chat_chunks, ChatMessage, MuseStreamParser, StreamDelta,
+    assistant_turn_fingerprint, parse_assistant_output_ex, render_muse_chat_chunks_with_replay,
+    ChatMessage, MuseStreamParser, RawTurnCache, RawTurnEntry, StreamDelta,
 };
 use crate::cuda::vram_info;
 use crate::scheduler::{EngineSchedulerHandle, GenRequest, StreamEvent};
@@ -19,12 +20,56 @@ use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use tokio::sync::mpsc;
 
 pub struct AppState {
     pub sched: EngineSchedulerHandle,
     pub aliases: Vec<String>,
+    pub raw_turn_cache: RwLock<RawTurnCache>,
+}
+
+fn record_raw_turn(
+    cache: &RwLock<RawTurnCache>,
+    started_in_thinking: bool,
+    raw: &str,
+    streamed_rc: Option<&str>,
+    streamed_content: Option<&str>,
+    parsed: &crate::chat::ParsedAssistantOutput,
+) {
+    let raw_clean = raw
+        .trim_end_matches("<|eot|>")
+        .trim_end_matches("<|eom|>")
+        .trim_end_matches("<|end_of_text|>");
+    if raw_clean.is_empty() || raw_clean.len() > crate::chat::RAW_TURN_CACHE_MAX_ENTRY_BYTES {
+        return;
+    }
+    let fp_calls: Vec<(String, String)> = parsed
+        .tool_calls
+        .iter()
+        .map(|tc| (tc.name.clone(), tc.arguments.clone()))
+        .collect();
+    let entry = RawTurnEntry {
+        started_in_thinking,
+        raw: raw_clean.to_string(),
+    };
+    let mut keys = Vec::with_capacity(2);
+    keys.push(assistant_turn_fingerprint(
+        parsed.reasoning.as_deref().unwrap_or(""),
+        &parsed.content,
+        &fp_calls,
+    ));
+    if let (Some(src), Some(sc)) = (streamed_rc, streamed_content) {
+        let sk = assistant_turn_fingerprint(src, sc, &fp_calls);
+        if sk != keys[0] {
+            keys.push(sk);
+        }
+    }
+    if let Ok(mut guard) = cache.write() {
+        for k in keys {
+            guard.insert(k, entry.clone());
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -310,12 +355,16 @@ async fn chat_completions_handler(
     let tools_owned = req.tools;
     let has_tools = tools_owned.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
 
-    let prompt_parts = render_muse_chat_chunks(
-        &req.messages,
-        tools_owned.as_deref(),
-        start_thinking,
-        strength,
-    );
+    let prompt_parts = {
+        let rc_guard = st.raw_turn_cache.read().ok();
+        render_muse_chat_chunks_with_replay(
+            &req.messages,
+            tools_owned.as_deref(),
+            start_thinking,
+            strength,
+            rc_guard.as_deref(),
+        )
+    };
     let max_tokens = req.max_completion_tokens.or(req.max_tokens).unwrap_or(8192);
     let stop_strings = parse_stops(&req.stop);
     let stream_mode = req.stream.unwrap_or(false);
@@ -342,12 +391,15 @@ async fn chat_completions_handler(
 
     if stream_mode {
         let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
+        let st_replay = st.clone();
         let sse_prefix = format!(
             "{{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{",
             cid, model_id
         );
         tokio::spawn(async move {
             let mut raw_buf = String::new();
+            let mut streamed_rc = String::new();
+            let mut streamed_content = String::new();
             let mut parser = MuseStreamParser::new(start_thinking, has_tools);
             let mut pending_lps: Vec<crate::scheduler::TokenLogprob> = Vec::new();
             let send_delta = |key: &str, val: &str, lps: Option<Vec<crate::scheduler::TokenLogprob>>| -> bool {
@@ -405,8 +457,14 @@ async fn chat_completions_handler(
                                 None
                             };
                             let ok = match d {
-                                StreamDelta::Reasoning(s) => send_delta("reasoning_content", &s, lps),
-                                StreamDelta::Content(s) => send_delta("content", &s, lps),
+                                StreamDelta::Reasoning(s) => {
+                                    streamed_rc.push_str(&s);
+                                    send_delta("reasoning_content", &s, lps)
+                                }
+                                StreamDelta::Content(s) => {
+                                    streamed_content.push_str(&s);
+                                    send_delta("content", &s, lps)
+                                }
                             };
                             if !ok {
                                 return;
@@ -430,8 +488,14 @@ async fn chat_completions_handler(
                                 None
                             };
                             let ok = match d {
-                                StreamDelta::Reasoning(s) => send_delta("reasoning_content", &s, lps),
-                                StreamDelta::Content(s) => send_delta("content", &s, lps),
+                                StreamDelta::Reasoning(s) => {
+                                    streamed_rc.push_str(&s);
+                                    send_delta("reasoning_content", &s, lps)
+                                }
+                                StreamDelta::Content(s) => {
+                                    streamed_content.push_str(&s);
+                                    send_delta("content", &s, lps)
+                                }
                             };
                             if !ok {
                                 return;
@@ -443,6 +507,16 @@ async fn chat_completions_handler(
                             tools_owned.as_deref(),
                             req_id,
                         );
+                        if finish_reason != "length" {
+                            record_raw_turn(
+                                &st_replay.raw_turn_cache,
+                                start_thinking,
+                                &raw_buf,
+                                Some(&streamed_rc),
+                                Some(&streamed_content),
+                                &parsed,
+                            );
+                        }
                         let mut fin = finish_reason;
                         if !parsed.tool_calls.is_empty() {
                             fin = "tool_calls".to_string();
@@ -579,6 +653,9 @@ async fn chat_completions_handler(
         }
 
         let parsed = parse_assistant_output_ex(&raw, start_thinking, tools_owned.as_deref(), req_id);
+        if finish_reason != "length" {
+            record_raw_turn(&st.raw_turn_cache, start_thinking, &raw, None, None, &parsed);
+        }
         let mut msg = json!({
             "role": "assistant",
             "content": if parsed.content.is_empty() && !parsed.tool_calls.is_empty() { Value::Null } else { Value::String(parsed.content) },
@@ -696,12 +773,16 @@ async fn anthropic_messages_handler(
     let tools_owned = req.tools;
     let has_tools = tools_owned.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
 
-    let prompt_parts = render_muse_chat_chunks(
-        &msgs,
-        tools_owned.as_deref(),
-        anth_thinking,
-        anth_strength,
-    );
+    let prompt_parts = {
+        let rc_guard = st.raw_turn_cache.read().ok();
+        render_muse_chat_chunks_with_replay(
+            &msgs,
+            tools_owned.as_deref(),
+            anth_thinking,
+            anth_strength,
+            rc_guard.as_deref(),
+        )
+    };
     let (tx, mut rx) = mpsc::unbounded_channel();
     let req_id = st.sched.submit(GenRequest {
         id: 0,
@@ -718,6 +799,7 @@ async fn anthropic_messages_handler(
 
     if stream_mode {
         let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
+        let st_replay = st.clone();
         tokio::spawn(async move {
             let start_ev = json!({
                 "type": "message_start",
@@ -852,6 +934,9 @@ async fn anthropic_messages_handler(
                             tools_owned.as_deref(),
                             req_id,
                         );
+                        if finish_reason != "length" {
+                            record_raw_turn(&st_replay.raw_turn_cache, anth_thinking, &raw, None, None, &parsed);
+                        }
                         let mut stop_reason = if finish_reason == "length" { "max_tokens" } else { "end_turn" };
                         if !parsed.tool_calls.is_empty() {
                             stop_reason = "tool_use";
@@ -927,6 +1012,9 @@ async fn anthropic_messages_handler(
     }
 
     let parsed = parse_assistant_output_ex(&raw, anth_thinking, tools_owned.as_deref(), req_id);
+    if stop_reason != "max_tokens" {
+        record_raw_turn(&st.raw_turn_cache, anth_thinking, &raw, None, None, &parsed);
+    }
     let mut content = Vec::new();
     if let Some(rc) = parsed.reasoning {
         if !rc.is_empty() {
@@ -971,7 +1059,12 @@ pub async fn run_http_server(addr: SocketAddr, state: Arc<AppState>) -> anyhow::
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .with_state(state);
 
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    use axum::serve::ListenerExt as _;
+    let listener = tokio::net::TcpListener::bind(addr).await?.tap_io(|tcp| {
+        if let Err(err) = tcp.set_nodelay(true) {
+            tracing::warn!("failed to set TCP_NODELAY on accepted socket: {}", err);
+        }
+    });
     tracing::info!("Glimmer Forge HTTP/SSE server listening on http://{}", addr);
     axum::serve(listener, app).await?;
     Ok(())

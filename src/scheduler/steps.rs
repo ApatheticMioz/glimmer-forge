@@ -389,6 +389,13 @@ pub(super) fn step_single_spec(
 ) -> Result<()> {
     let dslot = seq.dflash_slot.unwrap();
     let rem_ctx = metrics.max_ctx.saturating_sub(seq.pos);
+    static PROF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let prof = *PROF.get_or_init(|| std::env::var_os("GLIMMER_PROFILE").is_some());
+    let step_pos = seq.pos;
+    let mut prof_draft_ms = 0.0f64;
+    let mut prof_plan_ms = 0.0f64;
+    let mut prof_tree_n = 0usize;
+    let mut prof_max_n = 0usize;
     let mut used_suffix = false;
     let tree_opt: Option<DraftTree> = if seq.json_guard.enabled || seq.df_taps_seeded == 0 {
         None
@@ -427,7 +434,8 @@ pub(super) fn step_single_spec(
         None
     };
 
-    let use_ze = std::env::var("GLIMMER_TREE_MODE").ok().as_deref() == Some("ze");
+    static USE_ZE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let use_ze = *USE_ZE.get_or_init(|| std::env::var("GLIMMER_TREE_MODE").ok().as_deref() == Some("ze"));
     let tree_opt = if tree_opt.is_some() {
         tree_opt
     } else if !seq.json_guard.enabled && seq.df_taps_seeded >= 1 && seq.gov.should_speculate() && rem_ctx > 32 {
@@ -451,17 +459,26 @@ pub(super) fn step_single_spec(
         } else {
             (seq.pos, seq.pos, seq.df_ring_start)
         };
+        let t_d = std::time::Instant::now();
         let lat = df.draft_block_with_beg(eng, seq.anchor, df_pos0, dslot, df_ctx_len, df_ctx_beg, 16)?;
+        if prof { prof_draft_ms = t_d.elapsed().as_secs_f64() * 1000.0; }
         // `draft_block_batch_with_beg` already synced `eng.stream` -> flush any prior deferred HiDraft capture with 0 syncs!
         flush_hidraft_pending(eng, df, seq, false)?;
-        if use_ze {
-            Some(build_ze_tree(seq.anchor, &lat, seq.pos + 1, &seq.params, 16, seq.pos))
+        let t_p = std::time::Instant::now();
+        let tree_cand = if use_ze {
+            build_ze_tree(seq.anchor, &lat, seq.pos + 1, &seq.params, 16, seq.pos)
         } else {
             // Dynamic 8/16/24/32 hybrid tree with calibrated SPEC_TREE_GROW=[0.01, 0.5, 0.8] thresholds
             // (matches glimmer-turbo v0.6.0 pruning so low-worth steps stay lean at 8-16 nodes).
             let max_n = if seq.pos < 16384 { 32 } else { 24 };
-            Some(seq.planner.build_tree(seq.anchor, &lat, &seq.params, max_n, [0.01, 0.5, 0.8], &seq.history))
+            prof_max_n = max_n;
+            seq.planner.build_tree(seq.anchor, &lat, &seq.params, max_n, [0.01, 0.5, 0.8], &seq.history)
+        };
+        if prof {
+            prof_plan_ms = t_p.elapsed().as_secs_f64() * 1000.0;
+            prof_tree_n = tree_cand.tokens.len();
         }
+        Some(tree_cand)
     } else {
         None
     };
@@ -483,9 +500,11 @@ pub(super) fn step_single_spec(
             .collect();
 
         let need_lse = seq.logprobs_top_n.is_some();
+        let t_v = std::time::Instant::now();
         let (ti, tv) = eng.forward_step_ex_with_lse(
             &toks_i32, &meta, &seq.page_tbl, seq.pos + n_nodes, n_nodes, true, true, need_lse,
         )?;
+        let prof_verify_ms = t_v.elapsed().as_secs_f64() * 1000.0;
         // `forward_step_ex` already synced `eng.stream` -> flush any deferred HiDraft capture (e.g. suffix burst path) with 0 syncs!
         flush_hidraft_pending(eng, df, seq, false)?;
         let (path, accepted, bonus) = if use_ze {
@@ -525,6 +544,7 @@ pub(super) fn step_single_spec(
         }
 
         let slots = vec![dslot as i32; n_keep];
+        let t_i = std::time::Instant::now();
         if seq.hidraft_enabled && seq.hidraft_staged_len > 0 {
             let syn_pos: Vec<i32> = (0..n_keep).map(|i| (seq.hidraft_staged_len + i) as i32).collect();
             if n_keep <= df.max_m {
@@ -550,7 +570,14 @@ pub(super) fn step_single_spec(
             let positions: Vec<i32> = (0..n_keep).map(|i| (seq.pos + i) as i32).collect();
             df.inject_taps(eng.scratch.taps_buf.ptr, &positions, &slots, eng.stream.raw)?;
         }
+        let prof_inject_ms = t_i.elapsed().as_secs_f64() * 1000.0;
         seq.df_taps_seeded += n_keep;
+        if prof {
+            eprintln!(
+                "PROF_STEP pos={} tree={} maxn={} accept={} draft_ms={:.3} plan_ms={:.3} verify_ms={:.3} inject_ms={:.3}",
+                step_pos, prof_tree_n, prof_max_n, n_keep, prof_draft_ms, prof_plan_ms, prof_verify_ms, prof_inject_ms
+            );
+        }
 
         seq.history.push(seq.anchor);
         let mut stopped = false;

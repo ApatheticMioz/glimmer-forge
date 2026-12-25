@@ -385,6 +385,8 @@ fn run_spec_generate(
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
@@ -841,7 +843,11 @@ impl<T> RingBuffer<T> {
                 alias,
                 mixed_batch,
             );
-            let state = std::sync::Arc::new(server::AppState { sched, aliases });
+            let state = std::sync::Arc::new(server::AppState {
+                sched,
+                aliases,
+                raw_turn_cache: std::sync::RwLock::new(chat::RawTurnCache::default()),
+            });
             let addr: std::net::SocketAddr = format!("{}:{}", host, port).parse()?;
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
