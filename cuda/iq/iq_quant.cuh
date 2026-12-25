@@ -105,14 +105,15 @@ __global__ void embd_lookup_bf16_host_rmsnorm_kernel(
     const int t = blockIdx.x;
     if (t >= M) return;
 
-    __shared__ float s_x[GL_N_EMBD];
-    __shared__ float s_warp[8];
-
     const int tid  = threadIdx.x;
     const int wid  = tid >> 5;
     const int lane = tid & 31;
     const int kc   = lane >> 2;
     const int c    = lane & 3;
+    constexpr int N_WARPS = 13;
+
+    __shared__ float s_x[GL_N_EMBD];
+    __shared__ float s_warp[N_WARPS];
 
     const int32_t tok_id = tokens[t];
     const bool use_vis = (tok_id < 0 && vis_embds != nullptr);
@@ -120,10 +121,12 @@ __global__ void embd_lookup_bf16_host_rmsnorm_kernel(
         ? static_cast<size_t>(-1 - tok_id) * GL_N_EMBD
         : static_cast<size_t>(tok_id) * GL_N_EMBD;
 
-    const int n_groups = GL_N_EMBD / 256; // 26
+    const int n_groups = GL_N_EMBD / 256; // 26 == 2 * 13 (exact!)
     float ss = 0.0f;
 
-    for (int g = wid; g < n_groups; g += 8) {
+    #pragma unroll
+    for (int it = 0; it < 2; ++it) {
+        const int g = wid + it * N_WARPS;
         const int col0 = g * 256 + kc * 32 + c * 4;
         const int col1 = col0 + 16;
         float v0, v1, v2, v3, v4, v5, v6, v7;
@@ -158,19 +161,21 @@ __global__ void embd_lookup_bf16_host_rmsnorm_kernel(
 
     if (tid == 0) {
         float tot = 0.0f;
-        for (int i = 0; i < 8; ++i) tot += s_warp[i];
+        #pragma unroll
+        for (int i = 0; i < N_WARPS; ++i) tot += s_warp[i];
         s_warp[0] = rsqrtf(tot / static_cast<float>(GL_N_EMBD) + eps);
     }
     __syncthreads();
 
     const float inv_rms = s_warp[0];
     const size_t res_base = static_cast<size_t>(t) * GL_N_EMBD;
-    for (int g = wid; g < n_groups; g += 8) {
+    #pragma unroll
+    for (int it = 0; it < 2; ++it) {
+        const int g = wid + it * N_WARPS;
         const int col0 = g * 256 + kc * 32 + c * 4;
         const int col1 = col0 + 16;
         const float4 x0 = *reinterpret_cast<const float4*>(s_x + col0);
         const float4 x1 = *reinterpret_cast<const float4*>(s_x + col1);
-        // Residual stream starts as unit-RMSNormed embedding (matches Profile 1 embd_lookup_rmsnorm).
         iq_store_half4(
             residual_out + res_base + col0,
             make_float4(x0.x * inv_rms, x0.y * inv_rms, x0.z * inv_rms, x0.w * inv_rms)
@@ -187,6 +192,7 @@ __global__ void embd_lookup_bf16_host_rmsnorm_kernel(
             g, t, M, m_pad, xq_u2, sx32, xsum16
         );
     }
+    (void)n_groups;
 }
 
 __global__ void post_norm_add_rmsnorm_to_iq8_kernel(
@@ -203,25 +209,26 @@ __global__ void post_norm_add_rmsnorm_to_iq8_kernel(
     const int t = blockIdx.x;
     if (t >= M) return;
 
-    __shared__ float s_x[GL_N_EMBD];
-    __shared__ float s_warp[8];
+    constexpr int N_WARPS = 13;
+    __shared__ float s_warp[N_WARPS];
 
     const int tid  = threadIdx.x;
     const int wid  = tid >> 5;
     const int lane = tid & 31;
     const int kc   = lane >> 2;
     const int c    = lane & 3;
-    const int n_groups = GL_N_EMBD / 256;
     const size_t base = static_cast<size_t>(t) * GL_N_EMBD;
 
+    float4 vd[2][2];
     float ss_d = 0.0f;
-    for (int g = wid; g < n_groups; g += 8) {
+    #pragma unroll
+    for (int it = 0; it < 2; ++it) {
+        const int g = wid + it * N_WARPS;
         const int col0 = g * 256 + kc * 32 + c * 4;
         const int col1 = col0 + 16;
         const float4 d0 = iq_load_half4(delta + base + col0);
         const float4 d1 = iq_load_half4(delta + base + col1);
-        *reinterpret_cast<float4*>(s_x + col0) = d0;
-        *reinterpret_cast<float4*>(s_x + col1) = d1;
+        vd[it][0] = d0; vd[it][1] = d1;
         ss_d += d0.x * d0.x + d0.y * d0.y + d0.z * d0.z + d0.w * d0.w +
                 d1.x * d1.x + d1.y * d1.y + d1.z * d1.z + d1.w * d1.w;
     }
@@ -231,7 +238,8 @@ __global__ void post_norm_add_rmsnorm_to_iq8_kernel(
 
     if (tid == 0) {
         float tot = 0.0f;
-        for (int i = 0; i < 8; ++i) tot += s_warp[i];
+        #pragma unroll
+        for (int i = 0; i < N_WARPS; ++i) tot += s_warp[i];
         s_warp[0] = rsqrtf(tot / static_cast<float>(GL_N_EMBD) + post_eps);
     }
     __syncthreads();
@@ -239,11 +247,13 @@ __global__ void post_norm_add_rmsnorm_to_iq8_kernel(
     const float inv_post = s_warp[0];
     float ss_r = 0.0f;
 
-    for (int g = wid; g < n_groups; g += 8) {
+    #pragma unroll
+    for (int it = 0; it < 2; ++it) {
+        const int g = wid + it * N_WARPS;
         const int col0 = g * 256 + kc * 32 + c * 4;
         const int col1 = col0 + 16;
-        const float4 d0 = *reinterpret_cast<const float4*>(s_x + col0);
-        const float4 d1 = *reinterpret_cast<const float4*>(s_x + col1);
+        const float4 d0 = vd[it][0];
+        const float4 d1 = vd[it][1];
         const float4 pw0 = *reinterpret_cast<const float4*>(post_w + col0);
         const float4 pw1 = *reinterpret_cast<const float4*>(post_w + col1);
         const float4 r0  = iq_load_half4(residual + base + col0);
@@ -264,8 +274,6 @@ __global__ void post_norm_add_rmsnorm_to_iq8_kernel(
 
         iq_store_half4(residual + base + col0, n0);
         iq_store_half4(residual + base + col1, n1);
-        const int t = blockIdx.x;
-        if (t >= M) return;
 
         if (tap_dst != nullptr && t >= tap_t0) {
             const size_t tap_base = static_cast<size_t>(t - tap_t0) * (5 * GL_N_EMBD);
@@ -274,8 +282,7 @@ __global__ void post_norm_add_rmsnorm_to_iq8_kernel(
         }
 
         if (next_pre_w != nullptr) {
-            *reinterpret_cast<float4*>(s_x + col0) = n0;
-            *reinterpret_cast<float4*>(s_x + col1) = n1;
+            vd[it][0] = n0; vd[it][1] = n1;
             ss_r += n0.x * n0.x + n0.y * n0.y + n0.z * n0.z + n0.w * n0.w +
                     n1.x * n1.x + n1.y * n1.y + n1.z * n1.z + n1.w * n1.w;
         }
@@ -289,17 +296,20 @@ __global__ void post_norm_add_rmsnorm_to_iq8_kernel(
 
     if (tid == 0) {
         float tot = 0.0f;
-        for (int i = 0; i < 8; ++i) tot += s_warp[i];
+        #pragma unroll
+        for (int i = 0; i < N_WARPS; ++i) tot += s_warp[i];
         s_warp[0] = rsqrtf(tot / static_cast<float>(GL_N_EMBD) + pre_eps);
     }
     __syncthreads();
 
     const float inv_pre = s_warp[0];
-    for (int g = wid; g < n_groups; g += 8) {
+    #pragma unroll
+    for (int it = 0; it < 2; ++it) {
+        const int g = wid + it * N_WARPS;
         const int col0 = g * 256 + kc * 32 + c * 4;
         const int col1 = col0 + 16;
-        const float4 x0 = *reinterpret_cast<const float4*>(s_x + col0);
-        const float4 x1 = *reinterpret_cast<const float4*>(s_x + col1);
+        const float4 x0 = vd[it][0];
+        const float4 x1 = vd[it][1];
         const float4 w0 = *reinterpret_cast<const float4*>(next_pre_w + col0);
         const float4 w1 = *reinterpret_cast<const float4*>(next_pre_w + col1);
         quantize_group256_to_iq8(
@@ -308,6 +318,7 @@ __global__ void post_norm_add_rmsnorm_to_iq8_kernel(
             g, t, M, m_pad, xq_u2, sx32, xsum16
         );
     }
+    (void)s_warp;
 }
 
 __global__ void rmsnorm_to_iq8_kernel(
@@ -378,25 +389,24 @@ __global__ void quant_half_to_iq8_kernel(
     short4* __restrict__ xsum16,
     int M, int cols, int m_pad
 ) {
-    const int t = blockIdx.x;
-    if (t >= M) return;
-    const int wid  = threadIdx.x >> 5;
+    // 1 warp per (token, 256-group): saturates all 82 SMs even at M=1!
+    const int n_groups = cols >> 8;
+    const int t = blockIdx.y;
+    const int g = blockIdx.x;
+    if (t >= M || g >= n_groups) return;
     const int lane = threadIdx.x & 31;
     const int kc   = lane >> 2;
     const int c    = lane & 3;
-    const int n_groups = cols >> 8;
     const size_t base = static_cast<size_t>(t) * cols;
-    for (int g = wid; g < n_groups; g += 8) {
-        const int col0 = g * 256 + kc * 32 + c * 4;
-        const int col1 = col0 + 16;
-        const float4 x0 = iq_load_half4(x + base + col0);
-        const float4 x1 = iq_load_half4(x + base + col1);
-        quantize_group256_to_iq8(
-            x0.x, x0.y, x0.z, x0.w,
-            x1.x, x1.y, x1.z, x1.w,
-            g, t, M, m_pad, xq_u2, sx32, xsum16
-        );
-    }
+    const int col0 = g * 256 + kc * 32 + c * 4;
+    const int col1 = col0 + 16;
+    const float4 x0 = iq_load_half4(x + base + col0);
+    const float4 x1 = iq_load_half4(x + base + col1);
+    quantize_group256_to_iq8(
+        x0.x, x0.y, x0.z, x0.w,
+        x1.x, x1.y, x1.z, x1.w,
+        g, t, M, m_pad, xq_u2, sx32, xsum16
+    );
 }
 
 __global__ void attn_gate_to_iq8_kernel(
@@ -407,38 +417,35 @@ __global__ void attn_gate_to_iq8_kernel(
     short4* __restrict__ xsum16,
     int M, int m_pad
 ) {
-    const int t = blockIdx.x;
-    if (t >= M) return;
+    const int t = blockIdx.y;
+    const int g = blockIdx.x;
+    if (t >= M || g >= (GL_Q_DIM / 256)) return;
 
-    const int wid  = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int kc   = lane >> 2;
     const int c    = lane & 3;
-    const int n_groups = GL_Q_DIM / 256; // 16
 
     const size_t a_base = static_cast<size_t>(t) * GL_Q_DIM;
     const size_t g_base = static_cast<size_t>(t) * GL_QKVG_DIM + (GL_Q_DIM + 2 * GL_KV_DIM);
 
-    for (int g = wid; g < n_groups; g += 8) {
-        const int col0 = g * 256 + kc * 32 + c * 4;
-        const int col1 = col0 + 16;
-        const float4 a0 = iq_load_half4(attn_out + a_base + col0);
-        const float4 a1 = iq_load_half4(attn_out + a_base + col1);
-        const float4 z0 = iq_load_half4(qkvg + g_base + col0);
-        const float4 z1 = iq_load_half4(qkvg + g_base + col1);
+    const int col0 = g * 256 + kc * 32 + c * 4;
+    const int col1 = col0 + 16;
+    const float4 a0 = iq_load_half4(attn_out + a_base + col0);
+    const float4 a1 = iq_load_half4(attn_out + a_base + col1);
+    const float4 z0 = iq_load_half4(qkvg + g_base + col0);
+    const float4 z1 = iq_load_half4(qkvg + g_base + col1);
 
-        quantize_group256_to_iq8(
-            a0.x / (1.0f + __expf(-z0.x)),
-            a0.y / (1.0f + __expf(-z0.y)),
-            a0.z / (1.0f + __expf(-z0.z)),
-            a0.w / (1.0f + __expf(-z0.w)),
-            a1.x / (1.0f + __expf(-z1.x)),
-            a1.y / (1.0f + __expf(-z1.y)),
-            a1.z / (1.0f + __expf(-z1.z)),
-            a1.w / (1.0f + __expf(-z1.w)),
-            g, t, M, m_pad, xq_u2, sx32, xsum16
-        );
-    }
+    quantize_group256_to_iq8(
+        a0.x / (1.0f + __expf(-z0.x)),
+        a0.y / (1.0f + __expf(-z0.y)),
+        a0.z / (1.0f + __expf(-z0.z)),
+        a0.w / (1.0f + __expf(-z0.w)),
+        a1.x / (1.0f + __expf(-z1.x)),
+        a1.y / (1.0f + __expf(-z1.y)),
+        a1.z / (1.0f + __expf(-z1.z)),
+        a1.w / (1.0f + __expf(-z1.w)),
+        g, t, M, m_pad, xq_u2, sx32, xsum16
+    );
 }
 
 __global__ void swiglu_to_iq8_kernel(
@@ -448,36 +455,33 @@ __global__ void swiglu_to_iq8_kernel(
     short4* __restrict__ xsum16,
     int M, int m_pad
 ) {
-    const int t = blockIdx.x;
-    if (t >= M) return;
+    const int t = blockIdx.y;
+    const int g = blockIdx.x;
+    if (t >= M || g >= (GL_N_FF / 256)) return;
 
-    const int wid  = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int kc   = lane >> 2;
     const int c    = lane & 3;
-    const int n_groups = GL_N_FF / 256; // 78
 
     const size_t gate_base = static_cast<size_t>(t) * GL_GU_DIM;
     const size_t up_base   = gate_base + GL_N_FF;
 
-    for (int g = wid; g < n_groups; g += 8) {
-        const int col0 = g * 256 + kc * 32 + c * 4;
-        const int col1 = col0 + 16;
-        const float4 g0 = iq_load_half4(gu + gate_base + col0);
-        const float4 g1 = iq_load_half4(gu + gate_base + col1);
-        const float4 u0 = iq_load_half4(gu + up_base + col0);
-        const float4 u1 = iq_load_half4(gu + up_base + col1);
+    const int col0 = g * 256 + kc * 32 + c * 4;
+    const int col1 = col0 + 16;
+    const float4 g0 = iq_load_half4(gu + gate_base + col0);
+    const float4 g1 = iq_load_half4(gu + gate_base + col1);
+    const float4 u0 = iq_load_half4(gu + up_base + col0);
+    const float4 u1 = iq_load_half4(gu + up_base + col1);
 
-        quantize_group256_to_iq8(
-            (g0.x / (1.0f + __expf(-g0.x))) * u0.x,
-            (g0.y / (1.0f + __expf(-g0.y))) * u0.y,
-            (g0.z / (1.0f + __expf(-g0.z))) * u0.z,
-            (g0.w / (1.0f + __expf(-g0.w))) * u0.w,
-            (g1.x / (1.0f + __expf(-g1.x))) * u1.x,
-            (g1.y / (1.0f + __expf(-g1.y))) * u1.y,
-            (g1.z / (1.0f + __expf(-g1.z))) * u1.z,
-            (g1.w / (1.0f + __expf(-g1.w))) * u1.w,
-            g, t, M, m_pad, xq_u2, sx32, xsum16
-        );
-    }
+    quantize_group256_to_iq8(
+        (g0.x / (1.0f + __expf(-g0.x))) * u0.x,
+        (g0.y / (1.0f + __expf(-g0.y))) * u0.y,
+        (g0.z / (1.0f + __expf(-g0.z))) * u0.z,
+        (g0.w / (1.0f + __expf(-g0.w))) * u0.w,
+        (g1.x / (1.0f + __expf(-g1.x))) * u1.x,
+        (g1.y / (1.0f + __expf(-g1.y))) * u1.y,
+        (g1.z / (1.0f + __expf(-g1.z))) * u1.z,
+        (g1.w / (1.0f + __expf(-g1.w))) * u1.w,
+        g, t, M, m_pad, xq_u2, sx32, xsum16
+    );
 }

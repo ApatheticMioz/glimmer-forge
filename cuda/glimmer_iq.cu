@@ -885,8 +885,14 @@ __global__ void __launch_bounds__(288, 2) k_iq_chunk_kernel(
     __shared__ StageSmem s_ring[NS];
     __shared__ uint64_t  s_bar_prod[NS];
     __shared__ uint64_t  s_bar_cons[NS];
+    constexpr int TBL_BYTES = iq_tbl_bytes_of(KIND);
+    constexpr bool DO_SMEM  = iq_use_smem_tbl_full(KIND);
+    __shared__ uint8_t s_grid[DO_SMEM ? TBL_BYTES : 16];
 
     const int tid  = threadIdx.x;
+    if constexpr (DO_SMEM) {
+        iq_load_sgrid<KIND>(s_grid, tid, 288);
+    }
     const int wid  = tid >> 5;
     const int lane = tid & 31;
 
@@ -1000,7 +1006,7 @@ __global__ void __launch_bounds__(288, 2) k_iq_chunk_kernel(
                 if (tile < n_tiles) {
                     const uint8_t* slab = W + (static_cast<size_t>(tile) * n_groups + g) * slab_b;
                     for (int k32 = 0; k32 < 8; ++k32) {
-                        const IqDecodedK32<KIND> dec = decode_k32_codes<KIND>(slab, k32, lane, r, c);
+                        const IqDecodedK32<KIND> dec = decode_k32_codes<KIND, DO_SMEM>(slab, k32, lane, r, c, s_grid);
                         #pragma unroll
                         for (int nn = 0; nn < 4; ++nn) {
                             const uint2 xv    = s_ring[st].xq[k32][nn][lane];
@@ -1139,7 +1145,7 @@ void glimmer_iq_embd_rmsnorm(
     int M, int m_pad, float eps, cudaStream_t stream
 ) {
     if (M <= 0) return;
-    embd_lookup_bf16_host_rmsnorm_kernel<<<M, 256, 0, stream>>>(
+    embd_lookup_bf16_host_rmsnorm_kernel<<<M, 416, 0, stream>>>(
         reinterpret_cast<const uint16_t*>(bf16_embd_uva),
         tokens,
         reinterpret_cast<const __half*>(vis_embds),
@@ -1164,7 +1170,7 @@ void glimmer_iq_post_norm_add(
     int M, int m_pad, float post_eps, float pre_eps, int tap_t0, cudaStream_t stream
 ) {
     if (M <= 0) return;
-    post_norm_add_rmsnorm_to_iq8_kernel<<<M, 256, 0, stream>>>(
+    post_norm_add_rmsnorm_to_iq8_kernel<<<M, 416, 0, stream>>>(
         reinterpret_cast<const __half*>(delta),
         post_w,
         next_pre_w,
@@ -1186,7 +1192,7 @@ void glimmer_iq_attn_gate(
     int M, int m_pad, cudaStream_t stream
 ) {
     if (M <= 0) return;
-    attn_gate_to_iq8_kernel<<<M, 256, 0, stream>>>(
+    attn_gate_to_iq8_kernel<<<dim3(GL_Q_DIM / 256, M), 32, 0, stream>>>(
         reinterpret_cast<const __half*>(attn_out),
         reinterpret_cast<const __half*>(qkvg),
         reinterpret_cast<uint2*>(xq),
@@ -1204,7 +1210,7 @@ void glimmer_iq_swiglu(
     int M, int m_pad, cudaStream_t stream
 ) {
     if (M <= 0) return;
-    swiglu_to_iq8_kernel<<<M, 256, 0, stream>>>(
+    swiglu_to_iq8_kernel<<<dim3(GL_N_FF / 256, M), 32, 0, stream>>>(
         reinterpret_cast<const __half*>(gu),
         reinterpret_cast<uint2*>(xq),
         sx32,
@@ -1241,7 +1247,7 @@ void glimmer_iq_quant_half(
     int M, int cols, int m_pad, cudaStream_t stream
 ) {
     if (M <= 0) return;
-    quant_half_to_iq8_kernel<<<M, 256, 0, stream>>>(
+    quant_half_to_iq8_kernel<<<dim3(cols >> 8, M), 32, 0, stream>>>(
         reinterpret_cast<const __half*>(x),
         reinterpret_cast<uint2*>(xq),
         sx32,
@@ -1526,10 +1532,209 @@ iq_dequant_wht256_to_i8_kernel(
     }
 }
 
+__device__ __forceinline__ void iq_transpose_c4_to_contig8(
+    uint32_t lo, uint32_t hi, int c, uint32_t& o0, uint32_t& o1
+) {
+    const bool is_hi  = (c & 2) != 0;
+    const bool is_odd = (c & 1) != 0;
+    const uint32_t r1 = __shfl_xor_sync(0xffffffffu, is_hi ? lo : hi, 2);
+    const uint32_t m1 = is_hi ? hi : lo;
+    const uint32_t x  = is_hi ? r1 : m1;
+    const uint32_t y  = is_hi ? m1 : r1;
+    const uint32_t r2 = __shfl_xor_sync(0xffffffffu, is_odd ? x : y, 1);
+    o0 = is_odd ? r2 : x;
+    o1 = is_odd ? y : r2;
+}
+
+__device__ __forceinline__ void iq_fwht256_to_h2(float v[8], int lane, half2 h[4]) {
+    constexpr uint32_t kWhtSignsIq[8] = {
+        0x59bf832bu, 0xd2bdb308u, 0x6525a969u, 0xa2fdd3fcu,
+        0xdedfdf38u, 0xffb8d123u, 0x3dee1c54u, 0x6b38fbd8u
+    };
+    const uint32_t mask = kWhtSignsIq[lane >> 2];
+    const int bit0 = (lane & 3) * 8;
+    #pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        if ((mask >> (bit0 + e)) & 1u) v[e] = -v[e];
+    }
+    #pragma unroll
+    for (int e = 0; e < 8; e += 2) {
+        float a = v[e], b = v[e + 1];
+        v[e] = a + b; v[e + 1] = a - b;
+    }
+    #pragma unroll
+    for (int e = 0; e < 8; e += 4) {
+        float a0 = v[e], b0 = v[e + 2], a1 = v[e + 1], b1 = v[e + 3];
+        v[e] = a0 + b0; v[e + 2] = a0 - b0;
+        v[e + 1] = a1 + b1; v[e + 3] = a1 - b1;
+    }
+    #pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        float a = v[e], b = v[e + 4];
+        v[e] = a + b; v[e + 4] = a - b;
+    }
+    h[0] = __floats2half2_rn(v[0], v[1]);
+    h[1] = __floats2half2_rn(v[2], v[3]);
+    h[2] = __floats2half2_rn(v[4], v[5]);
+    h[3] = __floats2half2_rn(v[6], v[7]);
+    #pragma unroll
+    for (int m = 1; m <= 16; m <<= 1) {
+        const bool upper = (lane & m) != 0;
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            uint32_t raw  = *reinterpret_cast<uint32_t*>(&h[e]);
+            uint32_t praw = __shfl_xor_sync(0xffffffffu, raw, m);
+            half2 p = *reinterpret_cast<half2*>(&praw);
+            h[e] = upper ? __hsub2(p, h[e]) : __hadd2(h[e], p);
+        }
+    }
+    const half2 sc = __float2half2_rn(0.0625f);
+    #pragma unroll
+    for (int e = 0; e < 4; ++e) h[e] = __hmul2(h[e], sc);
+}
+
+// Single-pass register-resident half2 WHT-256 dequant (zero s_row0/s_row1 SMEM!).
+// 13 warps x 2 groups covers cols <= 6656 (exact 2 groups/warp, 3 CTAs/SM).
+// 26 warps x 3 groups covers cols <= 19968 (exact 3 groups/warp at ffn_down).
+template <int KIND, int N_WARPS, int MAX_IT, int MIN_BLK>
+__global__ void __launch_bounds__(N_WARPS * 32, MIN_BLK)
+iq_dequant_wht256_h2_reg_kernel(
+    const uint8_t* __restrict__ W,
+    int8_t* __restrict__ W_i8,
+    float* __restrict__ w_scale,
+    int rows, int cols
+) {
+    constexpr int TBL_BYTES = iq_tbl_bytes_of(KIND);
+    constexpr bool DO_SMEM  = iq_use_smem_tbl_full(KIND);
+    __shared__ uint8_t s_grid[DO_SMEM ? TBL_BYTES : 16];
+    const int tid = threadIdx.x;
+    if constexpr (DO_SMEM) {
+        iq_load_sgrid<KIND>(s_grid, tid, N_WARPS * 32);
+    }
+
+    const int pair_idx = blockIdx.x;
+    const int tile     = pair_idx >> 3;
+    const int r        = pair_idx & 7;
+    const int row0     = tile * 16 + r;
+    const int row1     = row0 + 8;
+    const int wid      = tid >> 5;
+    const int lane     = tid & 31;
+    const int k32      = lane >> 2;
+    const int c        = lane & 3;
+    const int q_lane   = (r << 2) | c;
+    const int n_groups = cols >> 8;
+    const int slab_b   = iq_slab_bytes(KIND);
+    constexpr bool SPLIT_SCALE = (KIND == IQ_KIND_Q2K || KIND == IQ_KIND_Q3K ||
+                                  KIND == IQ_KIND_IQ2_XS || KIND == IQ_KIND_IQ2_S ||
+                                  KIND == IQ_KIND_IQ1_M);
+
+    half2 h0[MAX_IT][4], h1[MAX_IT][4];
+    half2 am0 = __float2half2_rn(0.0f), am1 = __float2half2_rn(0.0f);
+
+    #pragma unroll
+    for (int it = 0; it < MAX_IT; ++it) {
+        const int g = wid + it * N_WARPS;
+        if (g < n_groups) {
+            const uint8_t* slab = W + (static_cast<size_t>(tile) * n_groups + g) * slab_b;
+            const IqDecodedK32<KIND> dec =
+                decode_k32_codes<KIND, DO_SMEM>(slab, k32, q_lane, r, c, s_grid);
+
+            uint32_t a0, a1, b0, b1;
+            iq_transpose_c4_to_contig8(dec.a0, dec.a2, c, a0, a1);
+            iq_transpose_c4_to_contig8(dec.a1, dec.a3, c, b0, b1);
+
+            const bool hi_half = (c >= 2);
+            const float sr = (SPLIT_SCALE && hi_half) ? dec.s1_r : dec.s0_r;
+            const float sh = (SPLIT_SCALE && hi_half) ? dec.s1_hi : dec.s0_hi;
+            const float mr = (KIND == IQ_KIND_Q4K) ? dec.m0_r
+                           : (KIND == IQ_KIND_Q2K) ? (hi_half ? dec.m1_r : dec.m0_r)
+                           : (KIND == IQ_KIND_IQ1_S) ? (dec.s0_r * dec.m0_r)
+                           : (KIND == IQ_KIND_IQ1_M) ? (sr * (c == 0 ? dec.dlt0_r : c == 1 ? dec.dlt1_r : c == 2 ? dec.dlt2_r : dec.dlt3_r))
+                           : 0.0f;
+            const float mh = (KIND == IQ_KIND_Q4K) ? dec.m0_hi
+                           : (KIND == IQ_KIND_Q2K) ? (hi_half ? dec.m1_hi : dec.m0_hi)
+                           : (KIND == IQ_KIND_IQ1_S) ? (dec.s0_hi * dec.m0_hi)
+                           : (KIND == IQ_KIND_IQ1_M) ? (sh * (c == 0 ? dec.dlt0_hi : c == 1 ? dec.dlt1_hi : c == 2 ? dec.dlt2_hi : dec.dlt3_hi))
+                           : 0.0f;
+
+            float v0[8], v1[8];
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                v0[e]     = fmaf(static_cast<float>(static_cast<int8_t>((a0 >> (e * 8)) & 0xFFu)), sr, mr);
+                v0[e + 4] = fmaf(static_cast<float>(static_cast<int8_t>((a1 >> (e * 8)) & 0xFFu)), sr, mr);
+                v1[e]     = fmaf(static_cast<float>(static_cast<int8_t>((b0 >> (e * 8)) & 0xFFu)), sh, mh);
+                v1[e + 4] = fmaf(static_cast<float>(static_cast<int8_t>((b1 >> (e * 8)) & 0xFFu)), sh, mh);
+            }
+            iq_fwht256_to_h2(v0, lane, h0[it]);
+            iq_fwht256_to_h2(v1, lane, h1[it]);
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                am0 = __hmax2(am0, __habs2(h0[it][e]));
+                am1 = __hmax2(am1, __habs2(h1[it][e]));
+            }
+        }
+    }
+
+    float fm0 = warp_reduce_max(fmaxf(__low2float(am0), __high2float(am0)));
+    float fm1 = warp_reduce_max(fmaxf(__low2float(am1), __high2float(am1)));
+    __shared__ float s_max0[N_WARPS], s_max1[N_WARPS];
+    if (lane == 0) { s_max0[wid] = fm0; s_max1[wid] = fm1; }
+    __syncthreads();
+    if (tid == 0) {
+        float m0 = 0.0f, m1 = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < N_WARPS; ++w) {
+            m0 = fmaxf(m0, s_max0[w]);
+            m1 = fmaxf(m1, s_max1[w]);
+        }
+        s_max0[0] = m0; s_max1[0] = m1;
+        if (row0 < rows) w_scale[row0] = (m0 > 0.0f) ? (m0 * (1.0f / 127.0f)) : 0.0f;
+        if (row1 < rows) w_scale[row1] = (m1 > 0.0f) ? (m1 * (1.0f / 127.0f)) : 0.0f;
+    }
+    __syncthreads();
+
+    const float inv0 = (s_max0[0] > 0.0f) ? (127.0f / s_max0[0]) : 0.0f;
+    const float inv1 = (s_max1[0] > 0.0f) ? (127.0f / s_max1[0]) : 0.0f;
+    #pragma unroll
+    for (int it = 0; it < MAX_IT; ++it) {
+        const int g = wid + it * N_WARPS;
+        if (g < n_groups) {
+            const int off = g * 256 + lane * 8;
+            auto wr_row = [&](const half2 h[4], int row, float inv) {
+                float2 f0 = __half22float2(h[0]), f1 = __half22float2(h[1]);
+                float2 f2 = __half22float2(h[2]), f3 = __half22float2(h[3]);
+                uint32_t p0 = (static_cast<uint32_t>(static_cast<uint8_t>(iq_clamp_s8(__float2int_rn(f0.x * inv)))))
+                            | (static_cast<uint32_t>(static_cast<uint8_t>(iq_clamp_s8(__float2int_rn(f0.y * inv)))) << 8)
+                            | (static_cast<uint32_t>(static_cast<uint8_t>(iq_clamp_s8(__float2int_rn(f1.x * inv)))) << 16)
+                            | (static_cast<uint32_t>(static_cast<uint8_t>(iq_clamp_s8(__float2int_rn(f1.y * inv)))) << 24);
+                uint32_t p1 = (static_cast<uint32_t>(static_cast<uint8_t>(iq_clamp_s8(__float2int_rn(f2.x * inv)))))
+                            | (static_cast<uint32_t>(static_cast<uint8_t>(iq_clamp_s8(__float2int_rn(f2.y * inv)))) << 8)
+                            | (static_cast<uint32_t>(static_cast<uint8_t>(iq_clamp_s8(__float2int_rn(f3.x * inv)))) << 16)
+                            | (static_cast<uint32_t>(static_cast<uint8_t>(iq_clamp_s8(__float2int_rn(f3.y * inv)))) << 24);
+                __stcs(reinterpret_cast<uint2*>(W_i8 + static_cast<size_t>(row) * cols + off), make_uint2(p0, p1));
+            };
+            if (row0 < rows) wr_row(h0[it], row0, inv0);
+            if (row1 < rows) wr_row(h1[it], row1, inv1);
+        }
+    }
+}
+
 template <int KIND>
 static void launch_iq_dequant_wht256_kind(
     const uint8_t* W, int8_t* W_i8, float* w_scale, int rows, int cols, cudaStream_t stream
 ) {
+    const int n_tiles  = (rows + 15) >> 4;
+    const int n_groups = cols >> 8;
+    if (n_groups <= 26) {
+        iq_dequant_wht256_h2_reg_kernel<KIND, 13, 2, 3><<<n_tiles * 8, 13 * 32, 0, stream>>>(
+            W, W_i8, w_scale, rows, cols);
+        return;
+    }
+    if (n_groups <= 78) {
+        iq_dequant_wht256_h2_reg_kernel<KIND, 26, 3, 1><<<n_tiles * 8, 26 * 32, 0, stream>>>(
+            W, W_i8, w_scale, rows, cols);
+        return;
+    }
     constexpr int TBL_BYTES =
         (KIND == IQ_KIND_IQ3_XXS) ? 1024 :
         (KIND == IQ_KIND_IQ3_S)   ? 2048 :
@@ -1547,7 +1752,6 @@ static void launch_iq_dequant_wht256_kind(
         );
         if (smem > s_max_smem) s_max_smem = smem;
     }
-    const int n_tiles = (rows + 15) >> 4;
     iq_dequant_wht256_to_i8_kernel<KIND><<<n_tiles * 8, 256, smem, stream>>>(W, W_i8, w_scale, rows, cols);
 }
 
