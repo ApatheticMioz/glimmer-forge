@@ -1,7 +1,7 @@
 use crate::config::DraftConfig;
 use crate::cuda::{
-    cudaMemcpyAsync, cudaMemsetAsync, cudaStreamSynchronize, cuda_check, vram_info, DevBuf, GraphExec,
-    PinnedBuf, CUDA_MEMCPY_DEVICE_TO_HOST, CUDA_MEMCPY_HOST_TO_DEVICE,
+    cudaMemcpyAsync, cudaMemsetAsync, cudaStreamSynchronize, cuda_check, vram_info, DevBuf, Event,
+    GraphExec, PinnedBuf, CUDA_MEMCPY_DEVICE_TO_HOST, CUDA_MEMCPY_HOST_TO_DEVICE,
 };
 use crate::engine::{GlimmerEngine, ModelBackend};
 use crate::ffi::*;
@@ -214,6 +214,16 @@ fn load_conv_base(g: &GgufFile, name: &str, std_q4k: bool) -> Result<DevBuf> {
     } else {
         DevBuf::from_slice(&vals)
     }
+}
+
+fn prof_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("GLIMMER_PROFILE").is_some())
+}
+
+fn prof_draft_ops_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("GLIMMER_PROFILE_DRAFT_OPS").is_some())
 }
 
 impl DFlash2Drafter {
@@ -996,6 +1006,18 @@ impl DFlash2Drafter {
         let kq_scale = 1.0f32 / (self.cfg.head_dim as f32).sqrt();
         let std_q4k = self.std_q4k;
         let dyn_data = self.dyn_data_ptr();
+        let prof_ops = prof_draft_ops_enabled();
+        let mut op_last = std::time::Instant::now();
+        macro_rules! pmark {
+            ($name:expr) => {
+                if prof_ops {
+                    let _ = cudaStreamSynchronize(stream);
+                    let now = std::time::Instant::now();
+                    eprintln!("PROF_DOP {} {:.3}", $name, (now - op_last).as_secs_f64() * 1000.0);
+                    op_last = now;
+                }
+            };
+        }
 
         unsafe {
             match &eng.backend {
@@ -1019,6 +1041,7 @@ impl DFlash2Drafter {
                     );
                 }
             }
+            pmark!("embd");
 
             for il in 0..self.cfg.n_layer {
                 let layer = &self.layers[il];
@@ -1042,12 +1065,15 @@ impl DFlash2Drafter {
                         m as i32, m_pad as i32, block_len as i32, stream,
                     );
                 }
+                pmark!("L_pre_qkv");
                 self.launch_draft_mat(&layer.qkv, self.qkv_buf.ptr, m, m_pad, stream);
+                pmark!("L_qkv_mm");
 
                 glimmer_dflash_noise_qk_rope(
                     self.qkv_buf.ptr, layer.q_norm.as_ptr(), layer.k_norm.as_ptr(),
                     self.pos_dev.as_ptr(), m as i32, self.cfg.rope_freq_base, self.cfg.rms_eps, stream,
                 );
+                pmark!("L_qkrope");
 
                 glimmer_dflash_bidir_attn(
                     self.qkv_buf.ptr, self.ring_k.ptr, self.ring_v.ptr,
@@ -1055,6 +1081,7 @@ impl DFlash2Drafter {
                     self.attn_part_o.as_mut_ptr(), self.attn_part_l.as_mut_ptr(),
                     self.attn_out.ptr, m as i32, block_len as i32, il as i32, kq_scale, stream,
                 );
+                pmark!("L_attn");
 
                 if std_q4k {
                     self.quant_std_iq_half(self.attn_out.ptr, 4096, m, m_pad, stream);
@@ -1066,11 +1093,13 @@ impl DFlash2Drafter {
                     );
                 }
                 self.launch_draft_mat(&layer.wo, self.proj_out.ptr, m, m_pad, stream);
+                pmark!("L_attn_quant_wo");
 
                 glimmer_dflash_conv_side1_add(
                     self.proj_out.ptr, dyn_data, self.conv_base_data_ptr(&layer.attn_conv_base),
                     self.hidden.ptr, m as i32, block_len as i32, stream,
                 );
+                pmark!("L_attn_side1");
 
                 glimmer_dflash_rmsnorm_f16(
                     self.hidden.ptr, layer.ffn_norm.as_ptr(), self.norm_buf.ptr,
@@ -1091,7 +1120,9 @@ impl DFlash2Drafter {
                         m as i32, m_pad as i32, block_len as i32, stream,
                     );
                 }
+                pmark!("L_ffn_pre");
                 self.launch_draft_mat(&layer.ffn_gu, self.ffn_gu.ptr, m, m_pad, stream);
+                pmark!("L_ffn_gu");
 
                 if std_q4k {
                     self.swiglu_std_iq(self.ffn_gu.ptr, m, m_pad, stream);
@@ -1102,11 +1133,13 @@ impl DFlash2Drafter {
                     );
                 }
                 self.launch_draft_mat(&layer.ffn_down, self.proj_out.ptr, m, m_pad, stream);
+                pmark!("L_ffn_down");
 
                 glimmer_dflash_conv_side1_add(
                     self.proj_out.ptr, dyn_data, self.conv_base_data_ptr(&layer.ffn_conv_base),
                     self.hidden.ptr, m as i32, block_len as i32, stream,
                 );
+                pmark!("L_ffn_side1");
             }
 
             // Skip ALL B anchor rows (for BOTH B==1 and B>1!) -> saves 12.5-25% of selector + lm_head + topk!
@@ -1121,6 +1154,7 @@ impl DFlash2Drafter {
                 self.selector_hidden.ptr, self.norm_buf.ptr, self.gate_buf.as_mut_ptr(),
                 out_rows as i32, DF_RANK as i32, 6656, stream,
             );
+            pmark!("H_selector_f16");
             match &eng.backend {
                 ModelBackend::Q4Tc(w) => {
                     glimmer_quant_half_to_q8(
@@ -1160,6 +1194,7 @@ impl DFlash2Drafter {
                 }
             }
 
+            pmark!("H_lmhead");
             glimmer_logit_softcap_topk(
                 eng.scratch.logits_raw.ptr,
                 eng.scratch.topk_tmp_ids.as_mut_ptr(), eng.scratch.topk_tmp_vals.as_mut_ptr(),
@@ -1169,6 +1204,7 @@ impl DFlash2Drafter {
                 out_rows as i32, eng.cfg().n_vocab as i32, DF_TOP_K as i32,
                 1.0, 0.0, stream,
             );
+            pmark!("H_topk");
 
             glimmer_dflash_selector_lattice(
                 self.tokens_dev.as_ptr(),
@@ -1182,6 +1218,8 @@ impl DFlash2Drafter {
                 block_len as i32,
                 stream,
             );
+            pmark!("H_lattice");
+            let _ = op_last;
         }
         Ok(())
     }
@@ -1203,6 +1241,9 @@ impl DFlash2Drafter {
         }
         let stream = eng.stream.raw;
         let m = batch_size * block_len;
+        let prof = prof_enabled();
+        let prof_ops = prof_draft_ops_enabled();
+        let t_d0 = std::time::Instant::now();
 
         let mut toks = vec![self.cfg.mask_token_id as i32; m];
         let mut pos_vec = vec![0i32; m];
@@ -1224,8 +1265,19 @@ impl DFlash2Drafter {
         self.slot_dev.copy_from_host_async(bytemuck::cast_slice(&slot_vec), stream)?;
         self.ctx_len_dev.copy_from_host_async(bytemuck::cast_slice(&ctx_vec), stream)?;
         self.ctx_beg_dev.copy_from_host_async(bytemuck::cast_slice(&beg_vec), stream)?;
+        let t_prep = std::time::Instant::now();
 
-        {
+        let mut newly_captured = false;
+        let mut ev_g0: Option<Event> = None;
+        let mut ev_g1: Option<Event> = None;
+        if prof && !prof_ops {
+            let e0 = Event::new(true)?;
+            e0.record(stream)?;
+            ev_g0 = Some(e0);
+        }
+        if prof_ops {
+            self.enqueue_draft_block_batch(eng, batch_size, block_len, stream)?;
+        } else {
             let mut graphs = self.draft_graphs.lock().unwrap();
             let key = (batch_size, block_len);
             if let std::collections::hash_map::Entry::Vacant(e) = graphs.entry(key) {
@@ -1233,9 +1285,16 @@ impl DFlash2Drafter {
                     self.enqueue_draft_block_batch(eng, batch_size, block_len, stream)
                 })?;
                 e.insert(g);
+                newly_captured = true;
             }
             graphs.get(&key).unwrap().launch(stream)?;
         }
+        if prof && !prof_ops {
+            let e1 = Event::new(true)?;
+            e1.record(stream)?;
+            ev_g1 = Some(e1);
+        }
+        let t_launch = std::time::Instant::now();
 
         let out_rows = batch_size * (block_len - 1);
         let n_slots = block_len - 1;
@@ -1265,7 +1324,9 @@ impl DFlash2Drafter {
                 "dflash pinned lattice D2H",
             )?;
         }
+        let t_d2hq = std::time::Instant::now();
         eng.stream.sync()?;
+        let t_sync = std::time::Instant::now();
         let ids_h: &[i32] = bytemuck::cast_slice(&ids_p.as_slice()[..ids_bytes]);
         let sc_h: &[f32] = bytemuck::cast_slice(&sc_p.as_slice()[..sc_bytes]);
         let mut out = Vec::with_capacity(batch_size);
@@ -1283,6 +1344,23 @@ impl DFlash2Drafter {
                 }
             }
             out.push(DraftLattice { block_len, cand_ids, scores });
+        }
+        if prof && !prof_ops {
+            let gpu_ms = match (&ev_g0, &ev_g1) {
+                (Some(a), Some(b)) => a.elapsed_ms(b)? as f64,
+                _ => 0.0,
+            };
+            eprintln!(
+                "PROF_DRAFT B={} block={} newly_captured={} prep_ms={:.3} launch_ms={:.3} d2hq_ms={:.3} sync_ms={:.3} gpu_graph_ms={:.3} lattice_cpu_ms={:.3} total_ms={:.3}",
+                batch_size, block_len, newly_captured,
+                (t_prep - t_d0).as_secs_f64() * 1000.0,
+                (t_launch - t_prep).as_secs_f64() * 1000.0,
+                (t_d2hq - t_launch).as_secs_f64() * 1000.0,
+                (t_sync - t_d2hq).as_secs_f64() * 1000.0,
+                gpu_ms,
+                (std::time::Instant::now() - t_sync).as_secs_f64() * 1000.0,
+                (std::time::Instant::now() - t_d0).as_secs_f64() * 1000.0
+            );
         }
         Ok(out)
     }
