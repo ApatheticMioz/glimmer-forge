@@ -829,6 +829,21 @@ impl GlimmerEngine {
                     self.launch_w8a8_iq(&layer.attn_k, self.scratch.qkvg.ptr, qkvg_stride, q_dim, m);
                     self.launch_w8a8_iq(&layer.attn_v, self.scratch.qkvg.ptr, qkvg_stride, q_dim + kv_dim, m);
                     self.launch_w8a8_iq(&layer.attn_gate, self.scratch.qkvg.ptr, qkvg_stride, q_dim + 2 * kv_dim, m);
+                } else if m == 1 && layer.attn_k.kind == BlockKind::Q8_0 && layer.attn_v.kind == BlockKind::Q8_0 {
+                    self.launch_iq(&layer.attn_q, q_ptr, qkvg_stride, m, m_pad);
+                    glimmer_iq_q8_kv_pair_m1(
+                        layer.attn_k.data.ptr,
+                        layer.attn_v.data.ptr,
+                        kv_dim as i32,
+                        cfg.n_embd as i32,
+                        self.scratch.act_xq.ptr,
+                        sx32,
+                        k_ptr,
+                        v_ptr,
+                        m_pad as i32,
+                        self.stream.raw,
+                    );
+                    self.launch_iq(&layer.attn_gate, g_ptr, qkvg_stride, m, m_pad);
                 } else {
                     self.launch_iq(&layer.attn_q, q_ptr, qkvg_stride, m, m_pad);
                     self.launch_iq(&layer.attn_k, k_ptr, qkvg_stride, m, m_pad);
@@ -996,7 +1011,7 @@ impl GlimmerEngine {
                     glimmer_iq_post_norm_add(
                         self.scratch.proj_out.ptr,
                         layer.post_ffn_norm.as_ptr(),
-                        mixed.layers[il + 1].attn_norm.as_ptr(),
+                        if use_iq_w8a8 { std::ptr::null() } else { mixed.layers[il + 1].attn_norm.as_ptr() },
                         self.scratch.residual.ptr,
                         tap_dst,
                         self.scratch.act_xq.ptr,
@@ -1030,7 +1045,7 @@ impl GlimmerEngine {
                     glimmer_iq_post_norm_add(
                         self.scratch.proj_out.ptr,
                         layer.post_ffn_norm.as_ptr(),
-                        mixed.layers[(il + 1).min(cfg.n_layer - 1)].attn_norm.as_ptr(),
+                        if use_iq_w8a8 { std::ptr::null() } else { mixed.layers[(il + 1).min(cfg.n_layer - 1)].attn_norm.as_ptr() },
                         self.scratch.residual.ptr,
                         tap_dst,
                         self.scratch.act_xq.ptr,

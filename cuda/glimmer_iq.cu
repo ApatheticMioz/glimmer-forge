@@ -857,12 +857,12 @@ __global__ void __launch_bounds__(256, 2) k_iq_warpsplit_kernel(
 }
 
 // ============================================================================
-// Tier 3: k_iq_chunk_kernel (M >= 33, persistent 82-CTA SMEM double-buffered ring)
+// Tier 3: k_iq_chunk_kernel (M >= 33, persistent SMEM double-buffered ring)
+//   - CTA_NT = 8 (64 tokens) for 33 <= M <= 64 reads & decodes W ONCE instead of twice!
+//   - CTA_NT = 4 (32 tokens) for M > 64.
+//   - Omits xsum16 SMEM for !NEEDS_XS kinds so 2 CTAs/SM fit at CTA_NT = 8 on sm_86.
 // ============================================================================
-// CTA tile: 8 row-tiles (128 rows) x 4 token-chunks (32 tokens)
-// 8 compute warps (RW=4, TW=2 -> MR=2 tiles, NT_W=2 chunks per warp) + 1 producer warp = 288 threads
-// Static SMEM: NS=2 stages * (8192B xq + 1024B sx32 + 2048B xsum16) + 32B bars = 22,560 B (2 CTAs/SM)
-template <int KIND>
+template <int KIND, int CTA_NT>
 __global__ void __launch_bounds__(288, 2) k_iq_chunk_kernel(
     const uint8_t* __restrict__ W,
     int rows, int cols,
@@ -874,12 +874,15 @@ __global__ void __launch_bounds__(288, 2) k_iq_chunk_kernel(
 ) {
     constexpr int NS = 2;
     constexpr int CTA_TILES = 8;
-    constexpr int CTA_NT    = 4;
+    constexpr int CTA_TOK   = CTA_NT * 8;
+    constexpr bool NEEDS_XS = (KIND == IQ_KIND_Q4K || KIND == IQ_KIND_IQ1_S ||
+                               KIND == IQ_KIND_Q2K || KIND == IQ_KIND_IQ1_M);
+    constexpr int XS_TOK    = NEEDS_XS ? CTA_TOK : 1;
 
     struct StageSmem {
-        uint2  xq[8][CTA_NT][32]; // 8192 B
-        float  sx[8][32];         // 1024 B
-        short4 xs[8][32];         // 2048 B
+        uint2  xq[8][CTA_NT][32];
+        float  sx[8][CTA_TOK];
+        short4 xs[8][XS_TOK];
     };
 
     __shared__ StageSmem s_ring[NS];
@@ -904,7 +907,6 @@ __global__ void __launch_bounds__(288, 2) k_iq_chunk_kernel(
     const int n_units    = row_blocks * m_blocks;
     const int slab_b     = iq_slab_bytes(KIND);
 
-    // L2 stay-band ordering (~3.5 MB L2 budget per stay-band)
     const size_t rb_bytes = static_cast<size_t>(CTA_TILES) * n_groups * slab_b;
     const int fit_rb = static_cast<int>(3500000ULL / (rb_bytes > 0 ? rb_bytes : 1ULL));
     const int stay   = min(row_blocks, max(1, fit_rb));
@@ -929,7 +931,6 @@ __global__ void __launch_bounds__(288, 2) k_iq_chunk_kernel(
         __syncthreads();
 
         if (wid == 8) {
-            // Producer warp: streams activations via cp.async.cg into NS=4 ring
             for (int g = 0; g < n_groups; ++g) {
                 const int st = g % NS;
                 const int cy = g / NS;
@@ -937,14 +938,15 @@ __global__ void __launch_bounds__(288, 2) k_iq_chunk_kernel(
                     iq_bar_wait(&s_bar_cons[st], (cy - 1) & 1);
                 }
 
-                // 1) Copy xq: 8*4 = 32 rows of 256B = 512 uint4 -> 16 iterations of 32 threads
+                // 1) Copy xq: 8*CTA_NT rows of 256B = (128*CTA_NT) uint4
+                constexpr int XQ_IT = 4 * CTA_NT;
                 #pragma unroll
-                for (int it = 0; it < 16; ++it) {
-                    const int idx_u4 = it * 32 + lane; // 0..511
-                    const int k32    = idx_u4 >> 6;     // 0..7 (64 u4 per k32)
-                    const int rem64  = idx_u4 & 63;
-                    const int nt     = rem64 >> 4;      // 0..3 (16 u4 per nt)
-                    const int u4_in  = rem64 & 15;
+                for (int it = 0; it < XQ_IT; ++it) {
+                    const int idx_u4 = it * 32 + lane;
+                    const int k32    = idx_u4 / (CTA_NT * 16);
+                    const int rem_k  = idx_u4 - k32 * (CTA_NT * 16);
+                    const int nt     = rem_k >> 4;
+                    const int u4_in  = rem_k & 15;
                     const int g32    = g * 8 + k32;
                     const int g_nt   = mb_nt_base + nt;
                     const bool valid = (g_nt < total_nt);
@@ -953,12 +955,13 @@ __global__ void __launch_bounds__(288, 2) k_iq_chunk_kernel(
                     iq_cp16_pred(s_addr, g_ptr, valid);
                 }
 
-                // 2) Copy sx32: 8 * 32 floats = 64 uint4 -> 2 iterations of 32 threads
+                // 2) Copy sx32: 8 * CTA_TOK floats
+                constexpr int SX_IT = CTA_NT / 2;
                 #pragma unroll
-                for (int it = 0; it < 2; ++it) {
-                    const int idx_u4 = it * 32 + lane; // 0..63
-                    const int k32    = idx_u4 >> 3;     // 0..7
-                    const int t_off  = (idx_u4 & 7) * 4;
+                for (int it = 0; it < SX_IT; ++it) {
+                    const int idx_u4 = it * 32 + lane;
+                    const int k32    = idx_u4 / (CTA_TOK / 4);
+                    const int t_off  = (idx_u4 % (CTA_TOK / 4)) * 4;
                     const int g32    = g * 8 + k32;
                     const int g_tok  = mb_tok_base + t_off;
                     const bool valid = (g_tok < m_pad);
@@ -967,33 +970,34 @@ __global__ void __launch_bounds__(288, 2) k_iq_chunk_kernel(
                     iq_cp16_pred(s_addr, g_ptr, valid);
                 }
 
-                // 3) Copy xsum16: 8 * 32 short4 = 128 uint4 -> 4 iterations of 32 threads
-                #pragma unroll
-                for (int it = 0; it < 4; ++it) {
-                    const int idx_u4 = it * 32 + lane; // 0..127
-                    const int k32    = idx_u4 >> 4;     // 0..7
-                    const int t_off  = (idx_u4 & 15) * 2;
-                    const int g32    = g * 8 + k32;
-                    const int g_tok  = mb_tok_base + t_off;
-                    const bool valid = (g_tok < m_pad);
-                    const short4* g_ptr = xsum16 + static_cast<size_t>(g32) * m_pad + (valid ? g_tok : 0);
-                    const uint32_t s_addr = iq_smem_addr(&s_ring[st].xs[k32][t_off]);
-                    iq_cp16_pred(s_addr, g_ptr, valid);
+                // 3) Copy xsum16 only when NEEDS_XS
+                if constexpr (NEEDS_XS) {
+                    constexpr int XS_IT = CTA_NT;
+                    #pragma unroll
+                    for (int it = 0; it < XS_IT; ++it) {
+                        const int idx_u4 = it * 32 + lane;
+                        const int k32    = idx_u4 / (CTA_TOK / 2);
+                        const int t_off  = (idx_u4 % (CTA_TOK / 2)) * 2;
+                        const int g32    = g * 8 + k32;
+                        const int g_tok  = mb_tok_base + t_off;
+                        const bool valid = (g_tok < m_pad);
+                        const short4* g_ptr = xsum16 + static_cast<size_t>(g32) * m_pad + (valid ? g_tok : 0);
+                        const uint32_t s_addr = iq_smem_addr(&s_ring[st].xs[k32][t_off]);
+                        iq_cp16_pred(s_addr, g_ptr, valid);
+                    }
                 }
 
                 iq_cp_async_bar_arrive(&s_bar_prod[st]);
             }
         } else {
-            // 8 consumer warps: each warp owns 1 row tile (16 rows) x all 4 token-chunks (32 tokens).
-            // Decodes each weight slab ONCE and reuses it across 4 nt (2x less decode than 2x2 split).
             const int tile = rb_tile_base + wid;
             const int r  = lane >> 2;
             const int c  = lane & 3;
             const int tok_c_off = 2 * c;
 
-            float acc[4][4];
+            float acc[CTA_NT][4];
             #pragma unroll
-            for (int nn = 0; nn < 4; ++nn) {
+            for (int nn = 0; nn < CTA_NT; ++nn) {
                 acc[nn][0] = 0.0f; acc[nn][1] = 0.0f;
                 acc[nn][2] = 0.0f; acc[nn][3] = 0.0f;
             }
@@ -1008,13 +1012,16 @@ __global__ void __launch_bounds__(288, 2) k_iq_chunk_kernel(
                     for (int k32 = 0; k32 < 8; ++k32) {
                         const IqDecodedK32<KIND> dec = decode_k32_codes<KIND, DO_SMEM>(slab, k32, lane, r, c, s_grid);
                         #pragma unroll
-                        for (int nn = 0; nn < 4; ++nn) {
+                        for (int nn = 0; nn < CTA_NT; ++nn) {
                             const uint2 xv    = s_ring[st].xq[k32][nn][lane];
                             const int t_smem  = nn * 8 + tok_c_off;
                             const float sx0   = s_ring[st].sx[k32][t_smem];
                             const float sx1   = s_ring[st].sx[k32][t_smem + 1];
-                            const short4 xs0  = s_ring[st].xs[k32][t_smem];
-                            const short4 xs1  = s_ring[st].xs[k32][t_smem + 1];
+                            short4 xs0 = make_short4(0, 0, 0, 0), xs1 = make_short4(0, 0, 0, 0);
+                            if constexpr (NEEDS_XS) {
+                                xs0 = s_ring[st].xs[k32][t_smem];
+                                xs1 = s_ring[st].xs[k32][t_smem + 1];
+                            }
                             mma_accum_k32<KIND>(dec, xv.x, xv.y, sx0, sx1, xs0, xs1,
                                                 acc[nn][0], acc[nn][1], acc[nn][2], acc[nn][3]);
                         }
@@ -1024,12 +1031,11 @@ __global__ void __launch_bounds__(288, 2) k_iq_chunk_kernel(
                 iq_bar_arrive(&s_bar_cons[st]);
             }
 
-            // Epilogue: register -> global Y (guarding rows & M)
             if (tile < n_tiles) {
                 const int row0 = tile * 16 + r;
                 const int row1 = row0 + 8;
                 #pragma unroll
-                for (int nn = 0; nn < 4; ++nn) {
+                for (int nn = 0; nn < CTA_NT; ++nn) {
                     const int tok0 = mb_tok_base + nn * 8 + tok_c_off;
                     const int tok1 = tok0 + 1;
                     if (tok0 < M) {
@@ -1042,6 +1048,78 @@ __global__ void __launch_bounds__(288, 2) k_iq_chunk_kernel(
                     }
                 }
             }
+        }
+    }
+}
+
+// Fused Q8_0 K+V pair GEMV for M == 1 (1 launch, 32 CTAs on 82 SMs, 8-way split-K/tile).
+// ISTA GSQ-RCO IQ3_XXS uses Q8_0 for attn_k and attn_v on all 52 layers.
+__global__ void __launch_bounds__(256, 4)
+gemv_q8_kv_pair_m1_kernel(
+    const uint8_t* __restrict__ Wk,
+    const uint8_t* __restrict__ Wv,
+    int kv_rows, int cols,
+    const uint2* __restrict__ xq_u2,
+    const float* __restrict__ sx32,
+    __half* __restrict__ Yk,
+    __half* __restrict__ Yv,
+    int m_pad
+) {
+    const int n_tiles_each = (kv_rows + 15) >> 4;
+    const int is_v         = (blockIdx.x >= n_tiles_each) ? 1 : 0;
+    const int tile         = is_v ? (blockIdx.x - n_tiles_each) : blockIdx.x;
+    const uint8_t* W       = is_v ? Wv : Wk;
+    __half* Y              = is_v ? Yv : Yk;
+
+    const int tid      = threadIdx.x;
+    const int wid      = tid >> 5;
+    const int lane     = tid & 31;
+    const int r        = lane >> 2;
+    const int c        = lane & 3;
+    const int n_groups = cols >> 8;
+
+    float acc_r = 0.0f, acc_r8 = 0.0f;
+    for (int g = wid; g < n_groups; g += 8) {
+        const uint8_t* slab = W + (static_cast<size_t>(tile) * n_groups + g) * 4352;
+        const uint2* qs = reinterpret_cast<const uint2*>(slab);
+        const uint32_t* d_ptr = reinterpret_cast<const uint32_t*>(slab + 4096);
+        #pragma unroll
+        for (int k32 = 0; k32 < 8; ++k32) {
+            const uint2 q0 = __ldg(&qs[(k32 * 2 + 0) * 32 + lane]);
+            const uint2 q1 = __ldg(&qs[(k32 * 2 + 1) * 32 + lane]);
+            const uint32_t d_pair = __ldg(&d_ptr[k32 * 8 + r]);
+            float s0_r, s0_hi;
+            half2_to_floats(d_pair, s0_r, s0_hi);
+            const int g32 = g * 8 + k32;
+            const uint2 xv = __ldg(&xq_u2[static_cast<size_t>(g32) * 4 + c]);
+            const float sx = __ldg(&sx32[static_cast<size_t>(g32) * m_pad]);
+            int dot_r  = __dp4a(static_cast<int>(q0.x), static_cast<int>(xv.x),
+                                __dp4a(static_cast<int>(q1.x), static_cast<int>(xv.y), 0));
+            int dot_r8 = __dp4a(static_cast<int>(q0.y), static_cast<int>(xv.x),
+                                __dp4a(static_cast<int>(q1.y), static_cast<int>(xv.y), 0));
+            dot_r  += iq_shfl_xor_i32_fast(dot_r, 1);
+            dot_r  += iq_shfl_xor_i32_fast(dot_r, 2);
+            dot_r8 += iq_shfl_xor_i32_fast(dot_r8, 1);
+            dot_r8 += iq_shfl_xor_i32_fast(dot_r8, 2);
+            acc_r  += sx * s0_r  * static_cast<float>(dot_r);
+            acc_r8 += sx * s0_hi * static_cast<float>(dot_r8);
+        }
+    }
+
+    __shared__ float s_red[8][16];
+    if (c == 0) {
+        s_red[wid][r]     = acc_r;
+        s_red[wid][r + 8] = acc_r8;
+    }
+    __syncthreads();
+
+    if (tid < 16) {
+        const int row = tile * 16 + tid;
+        if (row < kv_rows) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) sum += s_red[w][tid];
+            Y[row] = __float2half(sum);
         }
     }
 }
@@ -1059,7 +1137,7 @@ static void dispatch_iq_kind(
     const int n_cta2  = (n_tiles + 1) >> 1;
     constexpr bool IS_FULL_K32 = (KIND != IQ_KIND_Q8_0 && KIND != IQ_KIND_Q4K && KIND != IQ_KIND_IQ4_XS);
     constexpr int M1_MIN_BLK   = (KIND == IQ_KIND_Q3K || KIND == IQ_KIND_IQ1_S || KIND == IQ_KIND_IQ1_M) ? 2 : 4;
-    constexpr bool USE_HYBRID_M8  = (KIND == IQ_KIND_IQ3_XXS || KIND == IQ_KIND_Q2_0 || KIND == IQ_KIND_Q2K);
+    constexpr bool USE_HYBRID_M8  = (KIND == IQ_KIND_IQ2_S || KIND == IQ_KIND_Q2_0 || KIND == IQ_KIND_Q2K);
     constexpr bool USE_HYBRID_M16 = (KIND == IQ_KIND_IQ3_S || KIND == IQ_KIND_IQ2_S || KIND == IQ_KIND_Q2K);
     if (M == 1) {
         if constexpr (IS_FULL_K32) {
@@ -1068,14 +1146,6 @@ static void dispatch_iq_kind(
         } else {
             gemv_iq_m1_kernel<KIND><<<n_cta2, 256, 0, stream>>>(
                 W, rows, cols, xq_u2, sx32, xsum16, Y, y_stride, m_pad);
-        }
-    } else if (M <= 4) {
-        if constexpr (IS_FULL_K32) {
-            gemv_iq_full_k32_kernel<KIND, 4, 2><<<n_cta2, 256, 0, stream>>>(
-                W, rows, cols, xq_u2, sx32, xsum16, Y, y_stride, M, m_pad);
-        } else {
-            gemv_iq_kernel<KIND><<<n_cta2, 256, 0, stream>>>(
-                W, rows, cols, xq_u2, sx32, xsum16, Y, y_stride, M, m_pad);
         }
     } else if (M <= 8) {
         if constexpr (KIND == IQ_KIND_Q4K) {
@@ -1115,6 +1185,16 @@ static void dispatch_iq_kind(
             k_iq_warpsplit_kernel<KIND, 4><<<n_cta2, 256, 0, stream>>>(
                 W, rows, cols, xq_u2, sx32, xsum16, Y, y_stride, M, m_pad);
         }
+    } else if (M <= 64) {
+        const int total_nt   = (m_pad + 7) >> 3;
+        const int row_blocks = (n_tiles + 7) >> 3;
+        const int m_blocks   = (total_nt + 7) >> 3;
+        const int n_units    = row_blocks * m_blocks;
+        const int n_ctas     = (n_units < 164) ? n_units : 164;
+        if (n_ctas > 0) {
+            k_iq_chunk_kernel<KIND, 8><<<n_ctas, 288, 0, stream>>>(
+                W, rows, cols, xq_u2, sx32, xsum16, Y, y_stride, M, m_pad);
+        }
     } else {
         const int total_nt   = (m_pad + 7) >> 3;
         const int row_blocks = (n_tiles + 7) >> 3;
@@ -1122,7 +1202,7 @@ static void dispatch_iq_kind(
         const int n_units    = row_blocks * m_blocks;
         const int n_ctas     = (n_units < 164) ? n_units : 164;
         if (n_ctas > 0) {
-            k_iq_chunk_kernel<KIND><<<n_ctas, 288, 0, stream>>>(
+            k_iq_chunk_kernel<KIND, 4><<<n_ctas, 288, 0, stream>>>(
                 W, rows, cols, xq_u2, sx32, xsum16, Y, y_stride, M, m_pad);
         }
     }
@@ -1253,6 +1333,28 @@ void glimmer_iq_quant_half(
         sx32,
         reinterpret_cast<short4*>(xsum16),
         M, cols, m_pad
+    );
+}
+
+void glimmer_iq_q8_kv_pair_m1(
+    const void* data_k,
+    const void* data_v,
+    int kv_rows, int cols,
+    const void* xq, const float* sx32,
+    void* Yk, void* Yv,
+    int m_pad, cudaStream_t stream
+) {
+    if (kv_rows <= 0 || cols <= 0) return;
+    const int n_tiles_each = (kv_rows + 15) >> 4;
+    gemv_q8_kv_pair_m1_kernel<<<n_tiles_each * 2, 256, 0, stream>>>(
+        reinterpret_cast<const uint8_t*>(data_k),
+        reinterpret_cast<const uint8_t*>(data_v),
+        kv_rows, cols,
+        reinterpret_cast<const uint2*>(xq),
+        sx32,
+        reinterpret_cast<__half*>(Yk),
+        reinterpret_cast<__half*>(Yv),
+        m_pad
     );
 }
 

@@ -346,13 +346,15 @@ __global__ void w8a8_scale_epilogue_kernel(
     int tile_m, int n_rows, int row_off, int total_rows
 ) {
     const int t = blockIdx.y;
-    const int r = (blockIdx.x * blockDim.x + threadIdx.x) * 2;
-    if (t >= tile_m || r + 1 >= n_rows) return;
+    const int r = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (t >= tile_m || r + 3 >= n_rows) return;
     const float xs = x_scale[t];
-    const int2 cv = *reinterpret_cast<const int2*>(C_i32 + (size_t)t * n_rows + r);
-    const float2 ws = *reinterpret_cast<const float2*>(w_scale + r);
-    *reinterpret_cast<half2*>(Y + (size_t)t * total_rows + row_off + r) =
-        __floats2half2_rn((float)cv.x * ws.x * xs, (float)cv.y * ws.y * xs);
+    const int4 cv  = *reinterpret_cast<const int4*>(C_i32 + (size_t)t * n_rows + r);
+    const float4 ws = *reinterpret_cast<const float4*>(w_scale + r);
+    const half2 h0 = __floats2half2_rn((float)cv.x * ws.x * xs, (float)cv.y * ws.y * xs);
+    const half2 h1 = __floats2half2_rn((float)cv.z * ws.z * xs, (float)cv.w * ws.w * xs);
+    *reinterpret_cast<uint2*>(Y + (size_t)t * total_rows + row_off + r) =
+        make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
 }
 
 // ============================================================================
@@ -430,7 +432,7 @@ extern "C" void glimmer_w8a8_iq_matmul(
             CUBLAS_COMPUTE_32I,
             CUBLAS_GEMM_DEFAULT_TENSOR_OP
         );
-        dim3 egrid(((rows / 2) + 255) / 256, tm);
+        dim3 egrid(((rows / 4) + 255) / 256, tm);
         w8a8_scale_epilogue_kernel<<<egrid, 256, 0, stream>>>(
             (const int32_t*)C_i32_scratch, w_scale_scratch, x_scale + m0,
             (half*)Y + (size_t)m0 * y_stride, tm, rows, y_row_off, y_stride
@@ -482,7 +484,7 @@ extern "C" void glimmer_w8a8_q4tc_matmul(
                 CUBLAS_COMPUTE_32I,
                 CUBLAS_GEMM_DEFAULT_TENSOR_OP
             );
-            dim3 egrid(((nr / 2) + 255) / 256, tm);
+            dim3 egrid(((nr / 4) + 255) / 256, tm);
             w8a8_scale_epilogue_kernel<<<egrid, 256, 0, stream>>>(
                 (const int32_t*)C_i32_scratch, w_scale_scratch, x_scale + m0,
                 (half*)Y + (size_t)m0 * rows, tm, nr, ro, rows
