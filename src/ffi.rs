@@ -794,6 +794,24 @@ extern "C" {
         stream: CudaStream,
     );
 
+    pub fn glimmer_w8a8_iq_matmul(
+        data: *const c_void,
+        rows: c_int,
+        cols: c_int,
+        kind: c_int,
+        x_i8: *const c_void,
+        x_scale: *const f32,
+        w_i8_scratch: *mut c_void,
+        w_scale_scratch: *mut f32,
+        c_i32_scratch: *mut c_void,
+        y: *mut c_void,
+        y_stride: c_int,
+        y_row_off: c_int,
+        m: c_int,
+        c_i32_budget_bytes: c_int,
+        stream: CudaStream,
+    );
+
     pub fn glimmer_w8a8_q4tc_matmul(
         w: *const c_void,
         s: *const c_void,

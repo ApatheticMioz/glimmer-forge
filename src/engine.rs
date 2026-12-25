@@ -264,30 +264,39 @@ impl ScratchArena {
             w8a8_c_budget: 0,
         };
         let mut arena = arena;
-        // Custom Q4TC prefill beats W8A8 on sm_86; keep W8A8 opt-in via GLIMMER_W8A8=1 (fail loudly if requested and unavailable!)
-        let enable_w8a8 = std::env::var("GLIMMER_W8A8").ok().as_deref() == Some("1");
+        // Custom Q4TC prefill beats W8A8 on sm_86; Profile 2 (MixedIq) auto-enables WHT-256 W8A8
+        // INT8 Tensor Core prefill for M >= 128 unless GLIMMER_IQ_W8A8=0 (for paired KLD A/B proof).
+        let enable_w8a8 = if is_mixed {
+            std::env::var("GLIMMER_IQ_W8A8").ok().as_deref() != Some("0")
+        } else {
+            std::env::var("GLIMMER_W8A8").ok().as_deref() == Some("1")
+        };
         if enable_w8a8 {
-            if is_mixed {
-                bail!("GLIMMER_W8A8=1 requires Profile 1 (Q4TC) weights; unsupported with Profile 2 (MixedIq)");
-            }
             let (free_now, _) = vram_info()?;
-            if max_batch < 1024 {
+            if !is_mixed && max_batch < 1024 {
                 bail!("GLIMMER_W8A8=1 requires max_batch >= 1024 (got {})", max_batch);
             }
-            if free_now < 3_600 * 1024 * 1024 {
+            let x_bytes = max_batch * 19968;
+            let min_free = if is_mixed {
+                320 * 1024 * 1024 + x_bytes
+            } else {
+                3_600 * 1024 * 1024
+            };
+            if free_now < min_free {
                 bail!(
-                    "GLIMMER_W8A8=1 requires >= 3.60 GiB free VRAM (only {:.2} GiB free)",
+                    "W8A8 prefill requires >= {:.2} GiB free VRAM (only {:.2} GiB free)",
+                    min_free as f64 / (1024.0 * 1024.0 * 1024.0),
                     free_now as f64 / (1024.0 * 1024.0 * 1024.0)
                 );
             }
-            let c_budget = 84 * 1024 * 1024; // 84 MiB -> fits 1024x19968 or tiled 2048x19968 cleanly (~249 MiB total!)
+            let c_budget = 84 * 1024 * 1024; // 84 MiB -> fits 1024x19968 or tiled 2048x19968 cleanly (~230 MiB base!)
             let rc = unsafe { glimmer_w8a8_init() };
             if rc != 0 {
-                bail!("GLIMMER_W8A8=1 requested but glimmer_w8a8_init() failed with rc={}", rc);
+                bail!("W8A8 prefill requested but glimmer_w8a8_init() failed with rc={}", rc);
             }
             arena.w8a8_w_i8 = Some(DevBuf::alloc(19968 * 6656)?);
             arena.w8a8_w_scale = Some(DevBuf::alloc(19968 * 4)?);
-            arena.w8a8_x_i8 = Some(DevBuf::alloc(max_batch * 19968)?);
+            arena.w8a8_x_i8 = Some(DevBuf::alloc(x_bytes)?);
             arena.w8a8_x_scale = Some(DevBuf::alloc(max_batch * 4)?);
             arena.w8a8_c_i32 = Some(DevBuf::alloc(c_budget)?);
             arena.w8a8_c_budget = c_budget;
@@ -663,6 +672,29 @@ impl GlimmerEngine {
     }
 
     #[inline]
+    fn launch_w8a8_iq(&self, mat: &MixedMatrix, y_ptr: *mut c_void, y_stride: usize, y_row_off: usize, m: usize) {
+        unsafe {
+            glimmer_w8a8_iq_matmul(
+                mat.data.ptr,
+                mat.rows as i32,
+                mat.cols as i32,
+                mat.kind as i32,
+                self.scratch.w8a8_x_i8.as_ref().unwrap().ptr,
+                self.scratch.w8a8_x_scale.as_ref().unwrap().as_ptr(),
+                self.scratch.w8a8_w_i8.as_ref().unwrap().ptr,
+                self.scratch.w8a8_w_scale.as_ref().unwrap().as_mut_ptr(),
+                self.scratch.w8a8_c_i32.as_ref().unwrap().ptr,
+                y_ptr,
+                y_stride as i32,
+                y_row_off as i32,
+                m as i32,
+                self.scratch.w8a8_c_budget as i32,
+                self.stream.raw,
+            );
+        }
+    }
+
+    #[inline]
     fn launch_w8a8_mm(&self, mat: &WeightMat, y_ptr: *mut c_void, m: usize) {
         let mat = match mat {
             WeightMat::Legacy(t) => t,
@@ -760,6 +792,7 @@ impl GlimmerEngine {
         let qkvg_stride = q_dim * 2 + kv_dim * 2;
         let gu_stride = cfg.n_ff * 2;
         let tap_t0 = (m - m.min(self.scratch.taps_rows)) as i32;
+        let use_iq_w8a8 = m >= 128 && self.scratch.w8a8_w_i8.is_some();
 
         unsafe {
             glimmer_iq_embd_rmsnorm(
@@ -785,10 +818,23 @@ impl GlimmerEngine {
                 let v_ptr = (self.scratch.qkvg.ptr as *mut u8).add((q_dim + kv_dim) * 2) as *mut c_void;
                 let g_ptr = (self.scratch.qkvg.ptr as *mut u8).add((q_dim + 2 * kv_dim) * 2) as *mut c_void;
 
-                self.launch_iq(&layer.attn_q, q_ptr, qkvg_stride, m, m_pad);
-                self.launch_iq(&layer.attn_k, k_ptr, qkvg_stride, m, m_pad);
-                self.launch_iq(&layer.attn_v, v_ptr, qkvg_stride, m, m_pad);
-                self.launch_iq(&layer.attn_gate, g_ptr, qkvg_stride, m, m_pad);
+                if use_iq_w8a8 {
+                    glimmer_w8a8_quant_act(
+                        self.scratch.residual.ptr, std::ptr::null(), layer.attn_norm.as_ptr(),
+                        self.scratch.w8a8_x_i8.as_ref().unwrap().ptr,
+                        self.scratch.w8a8_x_scale.as_ref().unwrap().as_mut_ptr(),
+                        m as i32, cfg.n_embd as i32, cfg.rms_eps, 1, self.stream.raw,
+                    );
+                    self.launch_w8a8_iq(&layer.attn_q, self.scratch.qkvg.ptr, qkvg_stride, 0, m);
+                    self.launch_w8a8_iq(&layer.attn_k, self.scratch.qkvg.ptr, qkvg_stride, q_dim, m);
+                    self.launch_w8a8_iq(&layer.attn_v, self.scratch.qkvg.ptr, qkvg_stride, q_dim + kv_dim, m);
+                    self.launch_w8a8_iq(&layer.attn_gate, self.scratch.qkvg.ptr, qkvg_stride, q_dim + 2 * kv_dim, m);
+                } else {
+                    self.launch_iq(&layer.attn_q, q_ptr, qkvg_stride, m, m_pad);
+                    self.launch_iq(&layer.attn_k, k_ptr, qkvg_stride, m, m_pad);
+                    self.launch_iq(&layer.attn_v, v_ptr, qkvg_stride, m, m_pad);
+                    self.launch_iq(&layer.attn_gate, g_ptr, qkvg_stride, m, m_pad);
+                }
 
                 let pool_ptr = if layer.is_swa {
                     self.kv.swa_pool.ptr
@@ -861,18 +907,27 @@ impl GlimmerEngine {
                     );
                 }
 
-                glimmer_iq_attn_gate(
-                    self.scratch.attn_out.ptr,
-                    self.scratch.qkvg.ptr,
-                    self.scratch.act_xq.ptr,
-                    sx32,
-                    xsum16,
-                    m as i32,
-                    m_pad as i32,
-                    self.stream.raw,
-                );
-
-                self.launch_iq(&layer.wo, self.scratch.proj_out.ptr, cfg.n_embd, m, m_pad);
+                if use_iq_w8a8 {
+                    glimmer_w8a8_quant_act(
+                        self.scratch.attn_out.ptr, self.scratch.qkvg.ptr, std::ptr::null(),
+                        self.scratch.w8a8_x_i8.as_ref().unwrap().ptr,
+                        self.scratch.w8a8_x_scale.as_ref().unwrap().as_mut_ptr(),
+                        m as i32, q_dim as i32, 0.0, 2, self.stream.raw,
+                    );
+                    self.launch_w8a8_iq(&layer.wo, self.scratch.proj_out.ptr, cfg.n_embd, 0, m);
+                } else {
+                    glimmer_iq_attn_gate(
+                        self.scratch.attn_out.ptr,
+                        self.scratch.qkvg.ptr,
+                        self.scratch.act_xq.ptr,
+                        sx32,
+                        xsum16,
+                        m as i32,
+                        m_pad as i32,
+                        self.stream.raw,
+                    );
+                    self.launch_iq(&layer.wo, self.scratch.proj_out.ptr, cfg.n_embd, m, m_pad);
+                }
 
                 glimmer_iq_post_norm_add(
                     self.scratch.proj_out.ptr,
@@ -893,20 +948,36 @@ impl GlimmerEngine {
 
                 let gu_g_ptr = self.scratch.ffn_gu.ptr;
                 let gu_u_ptr = (self.scratch.ffn_gu.ptr as *mut u8).add(cfg.n_ff * 2) as *mut c_void;
-                self.launch_iq(&layer.ffn_gate, gu_g_ptr, gu_stride, m, m_pad);
-                self.launch_iq(&layer.ffn_up, gu_u_ptr, gu_stride, m, m_pad);
-
-                glimmer_iq_swiglu(
-                    self.scratch.ffn_gu.ptr,
-                    self.scratch.act_xq.ptr,
-                    sx32,
-                    xsum16,
-                    m as i32,
-                    m_pad as i32,
-                    self.stream.raw,
-                );
-
-                self.launch_iq(&layer.ffn_down, self.scratch.proj_out.ptr, cfg.n_embd, m, m_pad);
+                if use_iq_w8a8 {
+                    glimmer_w8a8_quant_act(
+                        self.scratch.residual.ptr, std::ptr::null(), layer.ffn_norm.as_ptr(),
+                        self.scratch.w8a8_x_i8.as_ref().unwrap().ptr,
+                        self.scratch.w8a8_x_scale.as_ref().unwrap().as_mut_ptr(),
+                        m as i32, cfg.n_embd as i32, cfg.rms_eps, 1, self.stream.raw,
+                    );
+                    self.launch_w8a8_iq(&layer.ffn_gate, self.scratch.ffn_gu.ptr, gu_stride, 0, m);
+                    self.launch_w8a8_iq(&layer.ffn_up, self.scratch.ffn_gu.ptr, gu_stride, cfg.n_ff, m);
+                    glimmer_w8a8_quant_act(
+                        self.scratch.ffn_gu.ptr, std::ptr::null(), std::ptr::null(),
+                        self.scratch.w8a8_x_i8.as_ref().unwrap().ptr,
+                        self.scratch.w8a8_x_scale.as_ref().unwrap().as_mut_ptr(),
+                        m as i32, cfg.n_ff as i32, 0.0, 3, self.stream.raw,
+                    );
+                    self.launch_w8a8_iq(&layer.ffn_down, self.scratch.proj_out.ptr, cfg.n_embd, 0, m);
+                } else {
+                    self.launch_iq(&layer.ffn_gate, gu_g_ptr, gu_stride, m, m_pad);
+                    self.launch_iq(&layer.ffn_up, gu_u_ptr, gu_stride, m, m_pad);
+                    glimmer_iq_swiglu(
+                        self.scratch.ffn_gu.ptr,
+                        self.scratch.act_xq.ptr,
+                        sx32,
+                        xsum16,
+                        m as i32,
+                        m_pad as i32,
+                        self.stream.raw,
+                    );
+                    self.launch_iq(&layer.ffn_down, self.scratch.proj_out.ptr, cfg.n_embd, m, m_pad);
+                }
 
                 let tap_dst = if capture_taps {
                     match il {

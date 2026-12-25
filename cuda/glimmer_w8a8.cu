@@ -388,6 +388,56 @@ extern "C" void glimmer_w8a8_quant_act(
     }
 }
 
+extern "C" void glimmer_iq_dequant_wht256_to_i8(
+    const void* data, int rows, int cols, int kind,
+    void* W_i8, float* w_scale, cudaStream_t stream
+);
+
+extern "C" void glimmer_w8a8_iq_matmul(
+    const void* data,
+    int rows, int cols, int kind,
+    const void* X_i8, const float* x_scale,
+    void* W_i8_scratch, float* w_scale_scratch, void* C_i32_scratch,
+    void* Y, int y_stride, int y_row_off,
+    int M, int c_i32_budget_bytes,
+    cudaStream_t stream
+) {
+    if (M <= 0 || rows <= 0 || cols <= 0) return;
+    if (!g_w8a8_cublas) cublasCreate(&g_w8a8_cublas);
+    cublasSetStream(g_w8a8_cublas, stream);
+
+    glimmer_iq_dequant_wht256_to_i8(data, rows, cols, kind, W_i8_scratch, w_scale_scratch, stream);
+
+    const int32_t alpha = 1;
+    const int32_t beta  = 0;
+    int max_tile_m = c_i32_budget_bytes / (rows * 4);
+    max_tile_m = (max_tile_m / 64) * 64;
+    if (max_tile_m < 64) max_tile_m = 64;
+    if (max_tile_m > M) max_tile_m = M;
+
+    for (int m0 = 0; m0 < M; m0 += max_tile_m) {
+        const int tm = (M - m0 < max_tile_m) ? (M - m0) : max_tile_m;
+        const int8_t* x_sub = (const int8_t*)X_i8 + (size_t)m0 * cols;
+        cublasGemmEx(
+            g_w8a8_cublas,
+            CUBLAS_OP_T, CUBLAS_OP_N,
+            rows, tm, cols,
+            &alpha,
+            W_i8_scratch, CUDA_R_8I, cols,
+            x_sub,        CUDA_R_8I, cols,
+            &beta,
+            C_i32_scratch, CUDA_R_32I, rows,
+            CUBLAS_COMPUTE_32I,
+            CUBLAS_GEMM_DEFAULT_TENSOR_OP
+        );
+        dim3 egrid(((rows / 2) + 255) / 256, tm);
+        w8a8_scale_epilogue_kernel<<<egrid, 256, 0, stream>>>(
+            (const int32_t*)C_i32_scratch, w_scale_scratch, x_scale + m0,
+            (half*)Y + (size_t)m0 * y_stride, tm, rows, y_row_off, y_stride
+        );
+    }
+}
+
 extern "C" void glimmer_w8a8_q4tc_matmul(
     const void* W, const void* S, const void* Z,
     const void* X_i8, const float* x_scale,

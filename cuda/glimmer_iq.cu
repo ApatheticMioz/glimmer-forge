@@ -724,3 +724,295 @@ void glimmer_iq_matmul(
 }
 
 } // extern "C"
+
+// ============================================================================
+// WHT-256 IQ Dequant -> W_i8[rows, cols] + w_scale[rows] (Single-Pass SMEM)
+//   Reused by glimmer_w8a8_iq_matmul for 284-TOPS INT8 Tensor Core prefill (M >= 128).
+// ============================================================================
+__device__ __forceinline__ int8_t iq_clamp_s8(int v) {
+    return static_cast<int8_t>(v < -127 ? -127 : (v > 127 ? 127 : v));
+}
+
+__device__ __forceinline__ void iq_fwht256_warp(float v[8], int lane) {
+    constexpr uint32_t kWhtSignsIq[8] = {
+        0x59bf832bu, 0xd2bdb308u, 0x6525a969u, 0xa2fdd3fcu,
+        0xdedfdf38u, 0xffb8d123u, 0x3dee1c54u, 0x6b38fbd8u
+    };
+    const uint32_t mask = kWhtSignsIq[lane >> 2];
+    const int bit0 = (lane & 3) * 8;
+    #pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        if ((mask >> (bit0 + e)) & 1u) v[e] = -v[e];
+    }
+    #pragma unroll
+    for (int e = 0; e < 8; e += 2) {
+        float a = v[e], b = v[e + 1];
+        v[e] = a + b; v[e + 1] = a - b;
+    }
+    #pragma unroll
+    for (int e = 0; e < 8; e += 4) {
+        float a0 = v[e], b0 = v[e + 2], a1 = v[e + 1], b1 = v[e + 3];
+        v[e] = a0 + b0; v[e + 2] = a0 - b0;
+        v[e + 1] = a1 + b1; v[e + 3] = a1 - b1;
+    }
+    #pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        float a = v[e], b = v[e + 4];
+        v[e] = a + b; v[e + 4] = a - b;
+    }
+    #pragma unroll
+    for (int m = 1; m <= 16; m <<= 1) {
+        const bool upper = (lane & m) != 0;
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            float p = __shfl_xor_sync(0xffffffffu, v[e], m);
+            v[e] = upper ? (p - v[e]) : (v[e] + p);
+        }
+    }
+    #pragma unroll
+    for (int e = 0; e < 8; ++e) v[e] *= 0.0625f;
+}
+
+template <int KIND>
+__global__ void __launch_bounds__(256, 1)
+iq_dequant_wht256_to_i8_kernel(
+    const uint8_t* __restrict__ W,
+    int8_t* __restrict__ W_i8,
+    float* __restrict__ w_scale,
+    int rows, int cols
+) {
+    extern __shared__ uint8_t dyn_smem[];
+    __half* const s_row0 = reinterpret_cast<__half*>(dyn_smem);
+    __half* const s_row1 = s_row0 + cols;
+    constexpr int TBL_BYTES =
+        (KIND == IQ_KIND_IQ3_XXS) ? 1024 :
+        (KIND == IQ_KIND_IQ3_S)   ? 2048 :
+        (KIND == IQ_KIND_IQ2_S)   ? 8192 :
+        (KIND == IQ_KIND_IQ2_XS)  ? 4096 :
+        (KIND == IQ_KIND_IQ2_XXS) ? 2048 :
+        (KIND == IQ_KIND_IQ1_S || KIND == IQ_KIND_IQ1_M) ? 16384 : 0;
+    // Keep IQ1_* tables on __ldg() when K > 10000 so total dynamic SMEM stays <= 99 KiB.
+    constexpr bool USE_SMEM_TBL = (TBL_BYTES > 0 && TBL_BYTES <= 8192);
+    uint8_t* const s_grid = reinterpret_cast<uint8_t*>(s_row1 + cols);
+
+    const int pair_idx = blockIdx.x;
+    const int tile     = pair_idx >> 3;
+    const int r        = pair_idx & 7;
+    const int row0     = tile * 16 + r;
+    const int row1     = row0 + 8;
+    const int tid      = threadIdx.x;
+    const int wid      = tid >> 5;
+    const int lane     = tid & 31;
+    const int k32      = lane >> 2;
+    const int c        = lane & 3;
+    const int q_lane   = (r << 2) | c;
+    const int n_groups = cols >> 8;
+    const int slab_b   = iq_slab_bytes(KIND);
+
+    if constexpr (USE_SMEM_TBL) {
+        const void* tbl_src = nullptr;
+        if constexpr (KIND == IQ_KIND_IQ3_XXS) tbl_src = c_iq3xxs_grid;
+        else if constexpr (KIND == IQ_KIND_IQ3_S) tbl_src = c_iq3s_grid;
+        else if constexpr (KIND == IQ_KIND_IQ2_S) tbl_src = c_iq2s_grid;
+        else if constexpr (KIND == IQ_KIND_IQ2_XS) tbl_src = c_iq2xs_grid;
+        else if constexpr (KIND == IQ_KIND_IQ2_XXS) tbl_src = c_iq2xxs_grid;
+        constexpr int N16 = TBL_BYTES / 16;
+        for (int i = tid; i < N16; i += 256) {
+            reinterpret_cast<uint4*>(s_grid)[i] = reinterpret_cast<const uint4*>(tbl_src)[i];
+        }
+        __syncthreads();
+    }
+
+    constexpr bool SPLIT_SCALE = (KIND == IQ_KIND_Q2K || KIND == IQ_KIND_Q3K ||
+                                  KIND == IQ_KIND_IQ2_XS || KIND == IQ_KIND_IQ2_S ||
+                                  KIND == IQ_KIND_IQ1_M);
+
+    // Pass A: single global read of IQ slabs -> exact decoded halfs in s_row0/s_row1
+    for (int g = wid; g < n_groups; g += 8) {
+        const uint8_t* slab = W + (static_cast<size_t>(tile) * n_groups + g) * slab_b;
+        const IqDecodedK32<KIND> dec =
+            decode_k32_codes<KIND, USE_SMEM_TBL>(slab, k32, q_lane, r, c, s_grid);
+
+        const float sr0 = dec.s0_r;
+        const float sr1 = SPLIT_SCALE ? dec.s1_r : dec.s0_r;
+        const float sh0 = dec.s0_hi;
+        const float sh1 = SPLIT_SCALE ? dec.s1_hi : dec.s0_hi;
+
+        const float mr0 = (KIND == IQ_KIND_Q4K || KIND == IQ_KIND_Q2K) ? dec.m0_r
+                        : (KIND == IQ_KIND_IQ1_S) ? (dec.s0_r * dec.m0_r)
+                        : (KIND == IQ_KIND_IQ1_M) ? (dec.s0_r * ((c < 2) ? dec.dlt0_r : dec.dlt1_r))
+                        : 0.0f;
+        const float mr1 = (KIND == IQ_KIND_Q4K) ? dec.m0_r
+                        : (KIND == IQ_KIND_Q2K) ? dec.m1_r
+                        : (KIND == IQ_KIND_IQ1_S) ? (dec.s0_r * dec.m0_r)
+                        : (KIND == IQ_KIND_IQ1_M) ? (dec.s1_r * ((c < 2) ? dec.dlt2_r : dec.dlt3_r))
+                        : 0.0f;
+        const float mh0 = (KIND == IQ_KIND_Q4K || KIND == IQ_KIND_Q2K) ? dec.m0_hi
+                        : (KIND == IQ_KIND_IQ1_S) ? (dec.s0_hi * dec.m0_hi)
+                        : (KIND == IQ_KIND_IQ1_M) ? (dec.s0_hi * ((c < 2) ? dec.dlt0_hi : dec.dlt1_hi))
+                        : 0.0f;
+        const float mh1 = (KIND == IQ_KIND_Q4K) ? dec.m0_hi
+                        : (KIND == IQ_KIND_Q2K) ? dec.m1_hi
+                        : (KIND == IQ_KIND_IQ1_S) ? (dec.s0_hi * dec.m0_hi)
+                        : (KIND == IQ_KIND_IQ1_M) ? (dec.s1_hi * ((c < 2) ? dec.dlt2_hi : dec.dlt3_hi))
+                        : 0.0f;
+
+        const int base0 = g * 256 + k32 * 32 + c * 4;
+        const int base1 = base0 + 16;
+        auto pack_h4 = [](uint32_t u, float s, float m) -> uint2 {
+            float f0 = fmaf(static_cast<float>(static_cast<int8_t>(u & 0xFFu)), s, m);
+            float f1 = fmaf(static_cast<float>(static_cast<int8_t>((u >> 8) & 0xFFu)), s, m);
+            float f2 = fmaf(static_cast<float>(static_cast<int8_t>((u >> 16) & 0xFFu)), s, m);
+            float f3 = fmaf(static_cast<float>(static_cast<int8_t>((u >> 24) & 0xFFu)), s, m);
+            half2 h0 = __floats2half2_rn(f0, f1);
+            half2 h1 = __floats2half2_rn(f2, f3);
+            return make_uint2(*reinterpret_cast<uint32_t*>(&h0), *reinterpret_cast<uint32_t*>(&h1));
+        };
+        if (row0 < rows) {
+            *reinterpret_cast<uint2*>(s_row0 + base0) = pack_h4(dec.a0, sr0, mr0);
+            *reinterpret_cast<uint2*>(s_row0 + base1) = pack_h4(dec.a2, sr1, mr1);
+        }
+        if (row1 < rows) {
+            *reinterpret_cast<uint2*>(s_row1 + base0) = pack_h4(dec.a1, sh0, mh0);
+            *reinterpret_cast<uint2*>(s_row1 + base1) = pack_h4(dec.a3, sh1, mh1);
+        }
+    }
+    __syncthreads();
+
+    // Pass B: in-place WHT-256 on s_row0/s_row1 + per-row amax
+    float am0 = 0.0f, am1 = 0.0f;
+    for (int g = wid; g < n_groups; g += 8) {
+        const int off = g * 256 + lane * 8;
+        if (row0 < rows) {
+            const uint4 u = *reinterpret_cast<const uint4*>(s_row0 + off);
+            float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&u.x));
+            float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&u.y));
+            float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&u.z));
+            float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&u.w));
+            float v[8] = {f0.x, f0.y, f1.x, f1.y, f2.x, f2.y, f3.x, f3.y};
+            iq_fwht256_warp(v, lane);
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) am0 = fmaxf(am0, fabsf(v[e]));
+            half2 h0 = __floats2half2_rn(v[0], v[1]);
+            half2 h1 = __floats2half2_rn(v[2], v[3]);
+            half2 h2 = __floats2half2_rn(v[4], v[5]);
+            half2 h3 = __floats2half2_rn(v[6], v[7]);
+            *reinterpret_cast<uint4*>(s_row0 + off) = make_uint4(
+                *reinterpret_cast<uint32_t*>(&h0), *reinterpret_cast<uint32_t*>(&h1),
+                *reinterpret_cast<uint32_t*>(&h2), *reinterpret_cast<uint32_t*>(&h3));
+        }
+        if (row1 < rows) {
+            const uint4 u = *reinterpret_cast<const uint4*>(s_row1 + off);
+            float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&u.x));
+            float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&u.y));
+            float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&u.z));
+            float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&u.w));
+            float v[8] = {f0.x, f0.y, f1.x, f1.y, f2.x, f2.y, f3.x, f3.y};
+            iq_fwht256_warp(v, lane);
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) am1 = fmaxf(am1, fabsf(v[e]));
+            half2 h0 = __floats2half2_rn(v[0], v[1]);
+            half2 h1 = __floats2half2_rn(v[2], v[3]);
+            half2 h2 = __floats2half2_rn(v[4], v[5]);
+            half2 h3 = __floats2half2_rn(v[6], v[7]);
+            *reinterpret_cast<uint4*>(s_row1 + off) = make_uint4(
+                *reinterpret_cast<uint32_t*>(&h0), *reinterpret_cast<uint32_t*>(&h1),
+                *reinterpret_cast<uint32_t*>(&h2), *reinterpret_cast<uint32_t*>(&h3));
+        }
+    }
+
+    __shared__ float s_max0[8], s_max1[8];
+    am0 = warp_reduce_max(am0);
+    am1 = warp_reduce_max(am1);
+    if (lane == 0) {
+        s_max0[wid] = am0;
+        s_max1[wid] = am1;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float m0 = 0.0f, m1 = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            m0 = fmaxf(m0, s_max0[w]);
+            m1 = fmaxf(m1, s_max1[w]);
+        }
+        s_max0[0] = m0;
+        s_max1[0] = m1;
+        if (row0 < rows) w_scale[row0] = (m0 > 0.0f) ? (m0 * (1.0f / 127.0f)) : 0.0f;
+        if (row1 < rows) w_scale[row1] = (m1 > 0.0f) ? (m1 * (1.0f / 127.0f)) : 0.0f;
+    }
+    __syncthreads();
+
+    // Pass C: coalesced uint2 stores to W_i8
+    const float inv0 = (s_max0[0] > 0.0f) ? (127.0f / s_max0[0]) : 0.0f;
+    const float inv1 = (s_max1[0] > 0.0f) ? (127.0f / s_max1[0]) : 0.0f;
+    for (int g = wid; g < n_groups; g += 8) {
+        const int off = g * 256 + lane * 8;
+        auto write_row = [&](const __half* src, int row, float inv) {
+            const uint4 u = *reinterpret_cast<const uint4*>(src + off);
+            float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&u.x));
+            float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&u.y));
+            float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&u.z));
+            float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&u.w));
+            uint32_t p0 = (static_cast<uint32_t>(static_cast<uint8_t>(iq_clamp_s8(__float2int_rn(f0.x * inv)))))
+                        | (static_cast<uint32_t>(static_cast<uint8_t>(iq_clamp_s8(__float2int_rn(f0.y * inv)))) << 8)
+                        | (static_cast<uint32_t>(static_cast<uint8_t>(iq_clamp_s8(__float2int_rn(f1.x * inv)))) << 16)
+                        | (static_cast<uint32_t>(static_cast<uint8_t>(iq_clamp_s8(__float2int_rn(f1.y * inv)))) << 24);
+            uint32_t p1 = (static_cast<uint32_t>(static_cast<uint8_t>(iq_clamp_s8(__float2int_rn(f2.x * inv)))))
+                        | (static_cast<uint32_t>(static_cast<uint8_t>(iq_clamp_s8(__float2int_rn(f2.y * inv)))) << 8)
+                        | (static_cast<uint32_t>(static_cast<uint8_t>(iq_clamp_s8(__float2int_rn(f3.x * inv)))) << 16)
+                        | (static_cast<uint32_t>(static_cast<uint8_t>(iq_clamp_s8(__float2int_rn(f3.y * inv)))) << 24);
+            *reinterpret_cast<uint2*>(W_i8 + static_cast<size_t>(row) * cols + off) = make_uint2(p0, p1);
+        };
+        if (row0 < rows) write_row(s_row0, row0, inv0);
+        if (row1 < rows) write_row(s_row1, row1, inv1);
+    }
+}
+
+template <int KIND>
+static void launch_iq_dequant_wht256_kind(
+    const uint8_t* W, int8_t* W_i8, float* w_scale, int rows, int cols, cudaStream_t stream
+) {
+    constexpr int TBL_BYTES =
+        (KIND == IQ_KIND_IQ3_XXS) ? 1024 :
+        (KIND == IQ_KIND_IQ3_S)   ? 2048 :
+        (KIND == IQ_KIND_IQ2_S)   ? 8192 :
+        (KIND == IQ_KIND_IQ2_XS)  ? 4096 :
+        (KIND == IQ_KIND_IQ2_XXS) ? 2048 : 0;
+    const size_t smem = static_cast<size_t>(2 * cols) * sizeof(__half) + TBL_BYTES;
+    static size_t s_max_smem = 0;
+    if (smem > s_max_smem) {
+        cudaFuncSetAttribute(
+            iq_dequant_wht256_to_i8_kernel<KIND>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(smem)
+        );
+        if (smem > s_max_smem) s_max_smem = smem;
+    }
+    const int n_tiles = (rows + 15) >> 4;
+    iq_dequant_wht256_to_i8_kernel<KIND><<<n_tiles * 8, 256, smem, stream>>>(W, W_i8, w_scale, rows, cols);
+}
+
+extern "C" void glimmer_iq_dequant_wht256_to_i8(
+    const void* data, int rows, int cols, int kind,
+    void* W_i8, float* w_scale, cudaStream_t stream
+) {
+    const uint8_t* W = reinterpret_cast<const uint8_t*>(data);
+    int8_t* O = reinterpret_cast<int8_t*>(W_i8);
+    switch (kind) {
+        case IQ_KIND_Q8_0:    launch_iq_dequant_wht256_kind<IQ_KIND_Q8_0>(W, O, w_scale, rows, cols, stream); break;
+        case IQ_KIND_Q2_0:    launch_iq_dequant_wht256_kind<IQ_KIND_Q2_0>(W, O, w_scale, rows, cols, stream); break;
+        case IQ_KIND_Q4K:     launch_iq_dequant_wht256_kind<IQ_KIND_Q4K>(W, O, w_scale, rows, cols, stream); break;
+        case IQ_KIND_IQ4_XS:  launch_iq_dequant_wht256_kind<IQ_KIND_IQ4_XS>(W, O, w_scale, rows, cols, stream); break;
+        case IQ_KIND_IQ2_XXS: launch_iq_dequant_wht256_kind<IQ_KIND_IQ2_XXS>(W, O, w_scale, rows, cols, stream); break;
+        case IQ_KIND_IQ3_XXS: launch_iq_dequant_wht256_kind<IQ_KIND_IQ3_XXS>(W, O, w_scale, rows, cols, stream); break;
+        case IQ_KIND_IQ3_S:   launch_iq_dequant_wht256_kind<IQ_KIND_IQ3_S>(W, O, w_scale, rows, cols, stream); break;
+        case IQ_KIND_IQ1_S:   launch_iq_dequant_wht256_kind<IQ_KIND_IQ1_S>(W, O, w_scale, rows, cols, stream); break;
+        case IQ_KIND_Q2K:     launch_iq_dequant_wht256_kind<IQ_KIND_Q2K>(W, O, w_scale, rows, cols, stream); break;
+        case IQ_KIND_Q3K:     launch_iq_dequant_wht256_kind<IQ_KIND_Q3K>(W, O, w_scale, rows, cols, stream); break;
+        case IQ_KIND_IQ2_XS:  launch_iq_dequant_wht256_kind<IQ_KIND_IQ2_XS>(W, O, w_scale, rows, cols, stream); break;
+        case IQ_KIND_IQ2_S:   launch_iq_dequant_wht256_kind<IQ_KIND_IQ2_S>(W, O, w_scale, rows, cols, stream); break;
+        case IQ_KIND_IQ1_M:   launch_iq_dequant_wht256_kind<IQ_KIND_IQ1_M>(W, O, w_scale, rows, cols, stream); break;
+        default: break;
+    }
+}
