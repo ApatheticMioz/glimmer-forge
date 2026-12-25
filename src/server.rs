@@ -379,7 +379,16 @@ async fn chat_completions_handler(
                     _ = sse_tx.closed() => break,
                     maybe_ev = rx.recv() => match maybe_ev {
                         Some(ev) => ev,
-                        None => break,
+                        None => {
+                            // Scheduler dropped the request sender without a terminal Done/Error.
+                            // Emit an explicit error + [DONE] so clients never observe a truncated
+                            // chunked SSE body instead of a clean terminal frame.
+                            tracing::error!("SSE request stream closed without a terminal event (req {})", req_id);
+                            let err = json!({"error": {"message": "request stream closed unexpectedly"}});
+                            let _ = sse_tx.send(Ok(Event::default().data(err.to_string())));
+                            let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
+                            break;
+                        }
                     }
                 };
                 match ev {
@@ -514,6 +523,7 @@ async fn chat_completions_handler(
                         tracing::error!("SSE request error: {}", e);
                         let err = json!({"error": {"message": e}});
                         let _ = sse_tx.send(Ok(Event::default().data(err.to_string())));
+                        let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
                         break;
                     }
                 }
@@ -804,7 +814,14 @@ async fn anthropic_messages_handler(
                     _ = sse_tx.closed() => break,
                     maybe_ev = rx.recv() => match maybe_ev {
                         Some(ev) => ev,
-                        None => break,
+                        None => {
+                            // Scheduler dropped the sender without a terminal event: send an explicit
+                            // Anthropic error frame instead of closing the SSE stream silently.
+                            tracing::error!("Anthropic SSE stream closed without a terminal event (req {})", req_id);
+                            let err = json!({"type":"error","error":{"type":"api_error","message":"request stream closed unexpectedly"}});
+                            let _ = sse_tx.send(Ok(Event::default().event("error").data(err.to_string())));
+                            break;
+                        }
                     }
                 };
                 match ev {
