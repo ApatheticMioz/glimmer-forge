@@ -976,7 +976,15 @@ pub fn parse_assistant_output_ex(
         let seg = strip_segment_control_tokens(seg_raw);
         match rec {
             "self" => {
-                let t = seg.trim();
+                let cleaned = split_inline_atem_blocks(
+                    &seg,
+                    has_tools || seg.contains("<atem:invoke"),
+                    &schema_map,
+                    req_id,
+                    &mut call_idx,
+                    &mut tool_calls,
+                );
+                let t = cleaned.trim();
                 if !t.is_empty() {
                     reasoning_parts.push(t.to_string());
                 }
@@ -1182,7 +1190,12 @@ impl MuseStreamParser {
 
             // 3. Find the earliest `<` that could start a control tag (`<|...`) or inline ATEM tag (`<atem:function_calls>`)
             let watch_inline_atem = self.has_tools
-                && matches!(self.recipient, StreamRecipient::User | StreamRecipient::Commentary);
+                && matches!(
+                    self.recipient,
+                    StreamRecipient::SelfThinking
+                        | StreamRecipient::User
+                        | StreamRecipient::Commentary
+                );
 
             let Some(lt_pos) = self.pending.find('<') else {
                 // No `<` anywhere -> safe to flush the entire pending buffer!
@@ -1548,6 +1561,25 @@ mod tests {
                 c,
                 "Muse uses `<atem:function_calls>` blocks to invoke tools, and `a < b` works too."
             );
+        }
+    }
+
+    #[test]
+    fn inline_atem_in_self_thinking_is_suppressed_and_parsed() {
+        let raw = "Plan step.<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>";
+        let tools = vec![json!({"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}})];
+        let p = parse_assistant_output_ex(raw, true, Some(&tools), 7);
+        assert_eq!(p.tool_calls.len(), 1);
+        assert_eq!(p.tool_calls[0].id, "call_7_1");
+        assert_eq!(p.tool_calls[0].name, "get_weather");
+        let args: Value = serde_json::from_str(&p.tool_calls[0].arguments).unwrap();
+        assert_eq!(args["city"], "Paris");
+        assert!(!p.reasoning.as_deref().unwrap_or_default().contains("<atem:"));
+        assert!(!p.content.contains("<atem:"));
+        for step in [1, 3, 8] {
+            let (r, c) = run_stream_chunked(raw, true, true, step);
+            assert!(!r.contains("<atem:"), "step={} leaked reasoning: {:?}", step, r);
+            assert!(!c.contains("<atem:"), "step={} leaked content: {:?}", step, c);
         }
     }
 
