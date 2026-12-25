@@ -1,19 +1,22 @@
 {
   "engine": "Glimmer Forge (glimmer-forge)",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "repository": "https://github.com/ApatheticMioz/glimmer-forge",
-  "hardware": "NVIDIA GeForce RTX 3090 24 GB (sm_86, 262.5 W), Windows 11, CUDA 13.1, MSVC 19.44",
+  "hardware": "NVIDIA GeForce RTX 3090 24 GB (sm_86, 262.5 W / 350 W), Windows 11 + WSL Ubuntu, CUDA 13.1, MSVC 19.44",
   "locked_binary": {
     "filename": "glimmer-forge.exe",
-    "sha256": "8CC2538696F11B9FDCD5BA7E5DB6C77CD117B168FD768B9145432486E30E0E67",
-    "size_bytes": 7275008,
+    "sha256": "A16BE7334F910F9B915B58B768D9DB5C8FD4B40733F68D82144F6B19AD6C3879",
+    "size_bytes": 11872768,
+    "archive": "glimmer-forge-v0.2.0-win-cu131-sm86.zip",
+    "archive_sha256": "E0765F39EF1F6A058AD4C058006B4BE9625A52FF0CB617342C6E7E081C708F14",
+    "archive_bytes": 4949952,
     "compiler_warnings": 0,
-    "unit_tests": "11/11 passed (cargo test --release)",
-    "selftest": "24/24 GPU vs FP32 CPU + graph vs no-graph bit-exact",
-    "portable_cpu": "0 unguarded AVX-512 instructions (26 CPUID-guarded vpclmulqdq in crc32fast)",
-    "cuda_spill_audit": "96/96 unique entry functions at 0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads (cuda/*.cu unchanged from v0.1.0)"
+    "unit_tests": "40/40 passed (cargo test --release)",
+    "selftest": "245 PASS / 0 FAIL, 16/16 exact graph parity (max_logit_diff=0.00000)",
+    "wsl_verification": "Linux release build + cargo test --release + selftest PASS (16/16 exact graph parity)",
+    "cuda_spill_audit": "0 spill stores / 0 spill loads / 0 stack frames across modified glimmer_attn.cu, glimmer_iq.cu, glimmer_w8a8.cu, glimmer_gemm.cu"
   },
-  "build_lineage_note": "CUDA kernels (cuda/*.cu), sampling math, and planner tables are bit-identical across v0.1.0 RC1 (1EE2ED85) -> RC2 (0844328F) -> RC3 (191B0409) -> RC4 (9906E753) -> v0.1.0 (8F783026) -> v0.1.1 (8CC25386). v0.1.1 patches only HTTP/SSE streaming (MuseStreamParser), multi-segment/parallel ATEM tool-call parsing, Meta GGUF chat-template alignment, single-alias /v1/models discovery, /v1/health, and SSE disconnect cancellation.",
+  "build_lineage_note": "v0.1.0 RC1 (1EE2ED85) -> RC2 (0844328F) -> RC3 (191B0409) -> RC4 (9906E753) -> v0.1.0 (8F783026) -> v0.1.1 (8CC25386) kept cuda/*.cu frozen. v0.2.0 (A16BE733) upgrades CUDA prefill/attention/IQ/W8A8 kernels (QEngine-style 128x128 prefill, fa8_v2 INT8 paged attention, shared-KV M=16 long-context verify, Profile 2 MixedIq 2M with WHT-256 INT8 TC prefill, Profile 3 split-path fused LoRA), adds Seppia-audited OpenAI logprobs/top_logprobs, zero-fallback guards, and adapts PR #1 (@plantpalboy).",
   "evidence_files": [
     {
       "file": "suite1_core_9906.json",

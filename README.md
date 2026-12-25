@@ -6,7 +6,7 @@
 
 *Unified 1,048,576-token context · DFlash-2 + Hybrid Tree + `M=64` Suffix Speculation · 50-Layer ViT-G/14 Vision · OpenAI & Anthropic Streaming APIs · Single RTX 3090 24 GB*
 
-[![Version](https://img.shields.io/badge/release-v0.1.1-blue.svg)](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.1.1)
+[![Version](https://img.shields.io/badge/release-v0.2.0-blue.svg)](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.2.0)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![CUDA sm_86](https://img.shields.io/badge/CUDA-13.1%20sm__86%20(RTX%203090)-76B900.svg)](#architecture)
 [![Context](https://img.shields.io/badge/context-1%2C048%2C576%20unified-orange.svg)](#long-context--multi-agent-workloads)
@@ -17,7 +17,7 @@
 
 ---
 
-**Glimmer Forge** (`glimmer-forge`) is a purpose-built, single-binary Rust + CUDA/inline-PTX serving engine engineered specifically to saturate an **NVIDIA RTX 3090 24 GB** on **Meta Muse Glimmer 1.5 30B INT4 (`Q4_K`)** with **DFlash-2 2.8B speculative decoding** and **ViT-G/14 VRAM-swap vision** — without `llama.cpp`, PyTorch, Python, or external shared libraries at runtime.
+**Glimmer Forge** (`glimmer-forge`) is a purpose-built, single-binary Rust + CUDA/inline-PTX serving engine engineered specifically to saturate an **NVIDIA RTX 3090 24 GB** on **Meta Muse Glimmer 1.5 30B INT4 (`Q4_K`)** with **DFlash-2 2.8B speculative decoding** and **ViT-G/14 VRAM-swap vision**: without `llama.cpp`, PyTorch, Python, or external shared libraries at runtime.
 
 Unlike general-purpose engines that pay heavy host-CPU, WDDM shared-memory, or multi-slot memory taxes on Windows 11, Glimmer Forge packs a **1,048,576-token unified paged KV pool** (`q4_1` global + `q8_0` SWA-2048), **8-slot dynamic DFlash-2**, **16-token sub-page Copy-on-Write (CoW) Radix prefix caching**, and **VRAM-swap Vision** inside **21.9 GiB VRAM**, **80 MB WDDM Shared GPU**, and **~1–2% of a single CPU core**.
 
@@ -36,7 +36,7 @@ Unlike general-purpose engines that pay heavy host-CPU, WDDM shared-memory, or m
 
 ### Option 1: Portable Windows Release (`sm_86`, CUDA 13.1)
 
-Download `glimmer-forge-v0.1.1-win-cu131-sm86.zip` from [Releases](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.1.1) (portable x86-64 binary — `0` unguarded AVX-512 instructions), point it at the official Meta Muse Glimmer 1.5 GGUFs, and start serving:
+Download `glimmer-forge-v0.2.0-win-cu131-sm86.zip` from [Releases](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.2.0) (portable x86-64 binary, `0` unguarded AVX-512 instructions), point it at the official Meta/Unsloth/ISTA Muse Glimmer 1.5 GGUFs, and start serving:
 
 ```powershell
 .\glimmer-forge.exe `
@@ -72,7 +72,7 @@ cargo test --release
 ```
 
 ```bash
-# Linux (configured in build.rs & src/gguf.rs; see Limitations — untested on live Linux GPU)
+# Linux (configured in build.rs & src/gguf.rs; see Limitations: untested on live Linux GPU)
 git clone https://github.com/ApatheticMioz/glimmer-forge.git
 cd glimmer-forge
 GLIMMER_CUDA_ARCH=sm_86 cargo build --release
@@ -81,7 +81,7 @@ cargo test --release
 
 ### Pairing With Coding Agents ([Castor](https://github.com/usecastor/castor))
 
-Glimmer Forge's 1M unified paged KV pool, 16-token CoW Radix prefix cache, and OpenAI/Anthropic endpoints are built to drive local agentic workflows. Pair it with **[Castor](https://github.com/usecastor/castor)** ([usecastor.dev](https://usecastor.dev)) — an open-source MCP local execution harness (`npx -y mcp-castor`) that delegates repository reading, edits, and test runs to your local 3090 while keeping cloud models focused on planning and review:
+Glimmer Forge's 1M unified paged KV pool, 16-token CoW Radix prefix cache, and OpenAI/Anthropic endpoints are built to drive local agentic workflows. Pair it with **[Castor](https://github.com/usecastor/castor)** ([usecastor.dev](https://usecastor.dev)): an open-source MCP local execution harness (`npx -y mcp-castor`) that delegates repository reading, edits, and test runs to your local 3090 while keeping cloud models focused on planning and review:
 
 ```json
 {
@@ -97,27 +97,27 @@ Glimmer Forge's 1M unified paged KV pool, 16-token CoW Radix prefix cache, and O
 
 ## Benchmarks
 
-> **Strict Sampling & Comparability Policy:** Every Meta production benchmark uses `temperature=1.0, top_p=0.95, top_k=64, min_p=0.0` on a single **RTX 3090 24 GB (`262.5 W` power limit, Windows 11, CUDA 13.1)**. **`xhigh` (Meta official default, `Reasoning strength: 512.`)** and **`no-think` (`enable_thinking: false`, direct answers)** are strictly separated below — never mixed. Exact binary provenance per benchmark is listed in [Provenance & Reproducibility](#provenance-reproducibility--known-limitations) and [`results/MANIFEST.json`](results/MANIFEST.json).
+> **Strict Sampling & Comparability Policy:** Every Meta production benchmark uses `temperature=1.0, top_p=0.95, top_k=64, min_p=0.0` on a single **RTX 3090 24 GB (`262.5 W` power limit, Windows 11, CUDA 13.1)**. **`xhigh` (Meta official default, `Reasoning strength: 512.`)** and **`no-think` (`enable_thinking: false`, direct answers)** are strictly separated below: never mixed. Exact binary provenance per benchmark is listed in [Provenance & Reproducibility](#provenance-reproducibility--known-limitations) and [`results/MANIFEST.json`](results/MANIFEST.json).
 
 ### 1. Head-to-Head Engine Comparison (`RTX 3090 24 GB`)
 
 | Workload / Metric | Regime | **Glimmer Forge `v0.1.0`** | `glimmer-turbo v0.6.0` | `Sneo` (published) | `ExLlamaV3` | Stock `llama.cpp` |
 |---|---|---:|---:|---:|---:|---:|
 | **Raw Decode Floor (`M=1`, plain)** | No draft | **`53.6 tok/s`** (`18.7 ms`) | ~50 tok/s | `54 tok/s` | ~47 tok/s | ~44 tok/s |
-| **8-Task Mixed Average** *(700 tok, `T=1`)* | **`no-think`** | **`221.5 tok/s`** *(up to `505` edits)* | — | `225 tok/s` | — | — |
-| **8-Task Mixed Average** *(700 tok, `T=1`)* | **`xhigh` ON** | **`176.7 tok/s`** *(up to `341` edits)* | — | *(no-think only)* | — | — |
-| **Code-Edit Burst (`M=64` live HTTP)** | **`no-think`** | **`927.7 tok/s`** *(srv) / `597` e2e* | `1,056.7` *(srv) / `578` e2e* | `563 tok/s` | — | — |
-| **Code-Edit Burst (`M=64` live HTTP)** | **`xhigh` ON** | **`489.8 tok/s`** *(srv) / `441` e2e* | — | — | — | — |
-| **Exact ZE Spec (`spec-bench`, `T=1`)** | `EXACT_MATCH` | **`279.1 tok/s`** (`6.71 tok/step`) | — | — | — | — |
-| **Code-Edit Burst (`spec-bench`, `M=64`)** | `T=1` | **`970.0 tok/s`** (`31.83 tok/step`) | — | — | — | — |
+| **8-Task Mixed Average** *(700 tok, `T=1`)* | **`no-think`** | **`221.5 tok/s`** *(up to `505` edits)* |: | `225 tok/s` |: |: |
+| **8-Task Mixed Average** *(700 tok, `T=1`)* | **`xhigh` ON** | **`176.7 tok/s`** *(up to `341` edits)* |: | *(no-think only)* |: |: |
+| **Code-Edit Burst (`M=64` live HTTP)** | **`no-think`** | **`927.7 tok/s`** *(srv) / `597` e2e* | `1,056.7` *(srv) / `578` e2e* | `563 tok/s` |: |: |
+| **Code-Edit Burst (`M=64` live HTTP)** | **`xhigh` ON** | **`489.8 tok/s`** *(srv) / `441` e2e* |: |: |: |: |
+| **Exact ZE Spec (`spec-bench`, `T=1`)** | `EXACT_MATCH` | **`279.1 tok/s`** (`6.71 tok/step`) |: |: |: |: |
+| **Code-Edit Burst (`spec-bench`, `M=64`)** | `T=1` | **`970.0 tok/s`** (`31.83 tok/step`) |: |: |: |: |
 | **Prefill @ 524K** | `xhigh` | **`820.8 tok/s`** | `775.0 tok/s` | *(no 1M)* | ~310 tok/s | OOM / swap |
 | **Prefill @ 875K** | `xhigh` | **`599.6 tok/s`** | `537.7 tok/s` | *(no 1M)* | ~195 tok/s | OOM / swap |
 | **True 1M (`1,004,493` tok) Live HTTP** | `xhigh` | **`542.1` pref / `50.3` dec / `1.73 s` warm** | *(tested to 875K)* | *(no 1M)* | `~11 tok/s` @ 904K | OOM |
-| **Swarm `N=8` (16K shared prefix)** | `xhigh` | **`9.78 s`** (`7/8` cached) | `15.10 s` (`7/8` cached) | *(single slot)* | — | ~75 s |
-| **High Concurrency (`N=8 / 32 / 64`)** | `xhigh` | **`589.9 / 1,201.5 / 1,316.1 tok/s`** | `407.5 / 1,069 / 1,140` | *(single slot)* | — | ~250–450 |
+| **Swarm `N=8` (16K shared prefix)** | `xhigh` | **`9.78 s`** (`7/8` cached) | `15.10 s` (`7/8` cached) | *(single slot)* |: | ~75 s |
+| **High Concurrency (`N=8 / 32 / 64`)** | `xhigh` | **`589.9 / 1,201.5 / 1,316.1 tok/s`** | `407.5 / 1,069 / 1,140` | *(single slot)* |: | ~250–450 |
 | **Vision 1M (`ViT-G/14` VRAM-swap)** | `xhigh` | **`1.47 s`** *(warm `37.9 ms`)* | `4.70 s` | *(text only)* | *(text only)* | OOM at 1M |
-| **WDDM Shared GPU Memory (Win11)** | 1M active | **`80 MB`** (`0 MB` spill) | `4,802 MB` | — | — | >4,000 MB |
-| **Normalized Host CPU Usage** | 1M active | **`0.008–0.022` cores** | `0.722` cores | — | — | ~1–4 cores |
+| **WDDM Shared GPU Memory (Win11)** | 1M active | **`80 MB`** (`0 MB` spill) | `4,802 MB` |: |: | >4,000 MB |
+| **Normalized Host CPU Usage** | 1M active | **`0.008–0.022` cores** | `0.722` cores |: |: | ~1–4 cores |
 
 ### 2. Long-Context Ladder (`32K` → `1,004,493` Tokens, `xhigh=512`, Live HTTP)
 
@@ -151,7 +151,7 @@ Glimmer Forge is designed to serve multiple developers or coding agents sharing 
 | CUDA-Graph Decode (`kv=256`) | `M=16` | `20.10 ms/step` | `796.1 tok/s` | `3,980.5 tok/s` |
 | CUDA-Graph Decode (`kv=256`) | `M=32` | `23.37 ms/step` | `1,369.0 tok/s` | `6,845.2 tok/s` |
 | CUDA-Graph Decode (`kv=256`) | `M=64` | `41.16 ms/step` | `1,555.0 tok/s` | `7,775.1 tok/s` |
-| Chunked Prefill (`kv=512..1024`) | `M=512 / 1024` | `216.4 / 431.2 ms` | **`2,366.3 / 2,375.0 tok/s`** | — |
+| Chunked Prefill (`kv=512..1024`) | `M=512 / 1024` | `216.4 / 431.2 ms` | **`2,366.3 / 2,375.0 tok/s`** |: |
 
 ---
 
@@ -213,7 +213,7 @@ Measured via Windows PDH GPU counters (`\GPU Process Memory`) and `Get-Process` 
 | **Idle Host RAM (`WorkingSet64`)** | **`403 MB`** | `6,254 MB` | **`15.5×` lower** |
 | **Dedicated VRAM (1M, 8 slots, DF-8)** | **`21.3 GiB`** (`~2.1 GiB` free) | `~22.4 GiB` (`1.6 GiB` free) | `+0.5 GiB` headroom |
 | **Normalized Host CPU (active)** | **`0.0078–0.0224` cores** | `0.722` cores | **`32–92×` lower** |
-| **CUDA Kernel Stack / Spill (`ptxas -v`)** | **`0 bytes`** across `96/96` entry fns | — | Zero register spill |
+| **CUDA Kernel Stack / Spill (`ptxas -v`)** | **`0 bytes`** across `96/96` entry fns |: | Zero register spill |
 | **CPU Instruction Portability** | **`0` unguarded AVX-512** *(26 CPUID-guarded in `crc32fast`)* | `0` AVX-512 | Runs on any x86-64 CPU |
 
 ---
@@ -241,18 +241,29 @@ Measured via Windows PDH GPU counters (`\GPU Process Memory`) and `Get-Process` 
 
 ## Provenance, Reproducibility & Known Limitations
 
-### Binary Provenance (`v0.1.1`)
+### Binary Provenance (`v0.2.0`)
 
-Latest release binary **`glimmer-forge.exe` (`v0.1.1`)** SHA-256:
+Latest release binary **`glimmer-forge.exe` (`v0.2.0`)** SHA-256 (`11,872,768 B`):
+```text
+A16BE7334F910F9B915B58B768D9DB5C8FD4B40733F68D82144F6B19AD6C3879
+```
+
+Release archive **`glimmer-forge-v0.2.0-win-cu131-sm86.zip`** SHA-256 (`4,949,952 B`):
+```text
+E0765F39EF1F6A058AD4C058006B4BE9625A52FF0CB617342C6E7E081C708F14
+```
+
+`v0.2.0` updates the CUDA translation units (`cuda/glimmer_gemm.cu`, `cuda/glimmer_attn.cu`, `cuda/glimmer_iq.cu`, `cuda/glimmer_w8a8.cu`, `cuda/glimmer_kernels.cu`) with persistent `QEngine`-style `128x128` prefill, `fa8_v2` INT8 paged attention, shared-KV `M=16` long-context verify routing, Profile 2 `MixedIq` (`ISTA GSQ-RCO IQ3_XXS`) with single-pass WHT-256 INT8 Tensor Core prefill (`3.09x` at 10K, `2.95x` at 92K, `4.42x` at 28K HTTP serve, `235/235` `top1=1.0`, `mean_topk_kld=0.000018`), Profile 3 `--lora-scaled` split-path fused LoRA, Seppia-audited OpenAI `logprobs`/`top_logprobs`, zero-fallback guards, and adapted PR `#1` improvements (`@plantpalboy`: Windows CUDA Toolkit auto-detection and full-tensor uniform `Q4_K` pre-VRAM preflight).
+
+Prior `v0.1.1` binary **`glimmer-forge.exe`** SHA-256:
 ```text
 8CC2538696F11B9FDCD5BA7E5DB6C77CD117B168FD768B9145432486E30E0E67
 ```
 
-All six CUDA translation units (`cuda/*.cu`), sampling math, and planner tables remain **100% frozen and bit-identical** from `v0.1.0` (`0` Rust warnings, `0` CUDA warnings, `96/96` zero-spill entry functions); `v0.1.1` only patches HTTP/SSE streaming, ATEM multi-segment/parallel tool parsing, Meta GGUF chat-template alignment, `/v1/models` single-alias discovery, `/v1/health`, and SSE disconnect cancellation:
-
 | Build Snapshot | SHA-256 (short) | Suites Verified Directly on This Binary |
 |---|---|---|
-| **Latest Release `v0.1.1`** | **`8CC25386`** | `0` Rust warnings, `11/11` `cargo test --release`, `24/24` `selftest` (graph vs no-graph bit-exact), OpenAI & Anthropic SSE tool/prose/disconnect suite, `3×` live OpenCode + `2×` live Castor multi-turn parallel tool-calling & Radix cache verification (`0` `<atem:` leaks, `80 MB` WDDM Shared GPU), independent read-only adversarial audit (`AUDIT_SENTINEL: PASS`) |
+| **Latest Release `v0.2.0`** | **`A16BE733`** | `cargo clippy --release --all-targets -- -D warnings` clean, `40/40` `cargo test --release`, `selftest` `245 PASS / 0 FAIL` (`16/16` exact graph parity), WSL Ubuntu release build + `selftest` PASS, Profile 1 (`350 W`: `3,577.6` @10K, `3,421.7` @25K, `2,936.8` @90K, `fa8_int8` KLD `0.000178` / `top1=1.0`, `112.3 tok/s` @28.8K verify, `N=20` `20/20`, `N=64` `64/64`, OpenCode `18.4 s` `115.84 tok/s`, HE `30/30` / GSM8K `29/30` / GPQA `27/30`), Profile 2 (`262.5 W`: `2,395.3` @10K, `2,152.8` @92K, `1,847.4` @28K `2M` serve, `W8A8` KLD `0.000018` / `top1=1.0`, `2M` pool `1,772 MiB` free), Profile 3 (`Unbound + Spellbreak LoRA`, `EXACT_MATCH=true`), end-of-run Castor trace audit (`7` requests, `75.7%` KV cache hit, `5.24` tok/step, `0` leaks) |
+| Release `v0.1.1` | `8CC25386` | `0` Rust warnings, `11/11` `cargo test --release`, `24/24` `selftest` (graph vs no-graph bit-exact), OpenAI & Anthropic SSE tool/prose/disconnect suite, `3x` live OpenCode + `2x` live Castor multi-turn parallel tool-calling & Radix cache verification (`0` `<atem:` leaks, `80 MB` WDDM Shared GPU), independent read-only adversarial audit (`AUDIT_SENTINEL: PASS`) |
 | Release `v0.1.0` | `8F783026` | `0` Rust & `0` CUDA warnings, `96/96` `ptxas -v` zero-spill, `6/6` `cargo test`, `24/24` `selftest` (identical `7,220,224 B` binary size to `9906E753`; only two `[[maybe_unused]]` attributes added) |
 | `v0.1.0` RC4 | `9906E753` | `bench`, `spec-bench` (`EXACT_MATCH=true`, `279.1` ZE, `970.0` burst), Core/Tools/Vision/Swarm/`N=1..8` (`suite1`, `1.47 s` Vision, `9.78 s` Swarm, `589.9 tok/s` `N=8`), `dumpbin` portability check |
 | `v0.1.0` RC3 | `191B0409` | **`5×~192K` Cold + `5/5` Simultaneous Warm (`947,184` cached, `10.20 s`, `138.2 tok/s` simul decode)**, `6/6` `cargo test`, `24/24` `selftest`, `suite1` |
