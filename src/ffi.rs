@@ -504,6 +504,21 @@ extern "C" {
         stream: CudaStream,
     );
 
+    pub fn glimmer_iq_q8_kv_pair_mma(
+        data_k: *const c_void,
+        data_v: *const c_void,
+        kv_rows: c_int,
+        cols: c_int,
+        xq: *const c_void,
+        sx32: *const f32,
+        yk: *mut c_void,
+        yv: *mut c_void,
+        y_stride: c_int,
+        m: c_int,
+        m_pad: c_int,
+        stream: CudaStream,
+    );
+
     pub fn glimmer_iq_q8_kv_pair_m1(
         data_k: *const c_void,
         data_v: *const c_void,

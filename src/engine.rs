@@ -846,20 +846,37 @@ impl GlimmerEngine {
                         self.scratch.w8a8_c_budget as i32,
                         self.stream.raw,
                     );
-                } else if m == 1 && layer.attn_k.kind == BlockKind::Q8_0 && layer.attn_v.kind == BlockKind::Q8_0 {
+                } else if layer.attn_k.kind == BlockKind::Q8_0 && layer.attn_v.kind == BlockKind::Q8_0 {
                     self.launch_iq(&layer.attn_q, q_ptr, qkvg_stride, m, m_pad);
-                    glimmer_iq_q8_kv_pair_m1(
-                        layer.attn_k.data.ptr,
-                        layer.attn_v.data.ptr,
-                        kv_dim as i32,
-                        cfg.n_embd as i32,
-                        self.scratch.act_xq.ptr,
-                        sx32,
-                        k_ptr,
-                        v_ptr,
-                        m_pad as i32,
-                        self.stream.raw,
-                    );
+                    if m == 1 {
+                        glimmer_iq_q8_kv_pair_m1(
+                            layer.attn_k.data.ptr,
+                            layer.attn_v.data.ptr,
+                            kv_dim as i32,
+                            cfg.n_embd as i32,
+                            self.scratch.act_xq.ptr,
+                            sx32,
+                            k_ptr,
+                            v_ptr,
+                            m_pad as i32,
+                            self.stream.raw,
+                        );
+                    } else {
+                        glimmer_iq_q8_kv_pair_mma(
+                            layer.attn_k.data.ptr,
+                            layer.attn_v.data.ptr,
+                            kv_dim as i32,
+                            cfg.n_embd as i32,
+                            self.scratch.act_xq.ptr,
+                            sx32,
+                            k_ptr,
+                            v_ptr,
+                            qkvg_stride as i32,
+                            m as i32,
+                            m_pad as i32,
+                            self.stream.raw,
+                        );
+                    }
                     self.launch_iq(&layer.attn_gate, g_ptr, qkvg_stride, m, m_pad);
                 } else {
                     self.launch_iq(&layer.attn_q, q_ptr, qkvg_stride, m, m_pad);

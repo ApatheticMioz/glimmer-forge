@@ -2059,6 +2059,31 @@ static void dispatch_iq_kind(
                 iq_4ws_full_mma_kernel<KIND, 4, false><<<n_cta2, 256, 0, stream>>>(
                     W, rows, cols, xq_u2, sx32, xsum16, Y, y_stride, M, m_pad);
             }
+        } else if constexpr (KIND == IQ_KIND_Q2K || KIND == IQ_KIND_IQ1_S || KIND == IQ_KIND_IQ1_M) {
+            if (wide_mat) {
+                const int total_nt   = (m_pad + 7) >> 3;
+                const int row_blocks = (n_tiles + 7) >> 3;
+                const int m_blocks   = (total_nt + 3) >> 2;
+                const int n_units    = row_blocks * m_blocks;
+                const int n_ctas     = (n_units < 164) ? n_units : 164;
+                if (n_ctas > 0) {
+                    static bool s_cf32 = false;
+                    if (!s_cf32) {
+                        cudaFuncSetAttribute(iq_chunk_full_mma_kernel<KIND, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                        s_cf32 = true;
+                    }
+                    iq_chunk_full_mma_kernel<KIND, 4><<<n_ctas, 288, 0, stream>>>(
+                        W, rows, cols, xq_u2, sx32, xsum16, Y, y_stride, M, m_pad);
+                }
+            } else {
+                static bool s_c32ws = false;
+                if (!s_c32ws) {
+                    cudaFuncSetAttribute(iq_4ws_full_mma_kernel<KIND, 4, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                    s_c32ws = true;
+                }
+                iq_4ws_full_mma_kernel<KIND, 4, false><<<n_cta2, 256, 0, stream>>>(
+                    W, rows, cols, xq_u2, sx32, xsum16, Y, y_stride, M, m_pad);
+            }
         } else if constexpr (IS_FULL_K32) {
             static bool s_c32ws = false;
             if (!s_c32ws) {
@@ -2117,6 +2142,100 @@ static void dispatch_iq_kind(
         if (n_ctas > 0) {
             k_iq_chunk_kernel<KIND, 4><<<n_ctas, 288, 0, stream>>>(
                 W, rows, cols, xq_u2, sx32, xsum16, Y, y_stride, M, m_pad);
+        }
+    }
+}
+
+template <int TN>
+__global__ void __launch_bounds__(256, 2)
+gemv_q8_kv_pair_mma_kernel(
+    const uint8_t* __restrict__ Wk,
+    const uint8_t* __restrict__ Wv,
+    int kv_rows, int cols,
+    const uint2* __restrict__ xq_u2,
+    const float* __restrict__ sx32,
+    __half* __restrict__ Yk,
+    __half* __restrict__ Yv,
+    int y_stride, int M, int m_pad
+) {
+    const int n_tiles_each = (kv_rows + 15) >> 4;
+    const int pair_blocks  = n_tiles_each * 2;
+    const int mb           = blockIdx.x / pair_blocks;
+    const int rem_b        = blockIdx.x - mb * pair_blocks;
+    const int is_v         = (rem_b >= n_tiles_each) ? 1 : 0;
+    const int tile         = is_v ? (rem_b - n_tiles_each) : rem_b;
+    const uint8_t* W       = is_v ? Wv : Wk;
+    __half* Y              = is_v ? Yv : Yk;
+
+    const int tid      = threadIdx.x;
+    const int wid      = tid >> 5;
+    const int lane     = tid & 31;
+    const int r        = lane >> 2;
+    const int c        = lane & 3;
+    const int n_groups = cols >> 8;
+    const int total_nt = (m_pad + 7) >> 3;
+    const int nt_base  = mb * TN;
+
+    float acc[TN][4];
+    #pragma unroll
+    for (int nt = 0; nt < TN; ++nt) {
+        acc[nt][0] = 0.0f; acc[nt][1] = 0.0f;
+        acc[nt][2] = 0.0f; acc[nt][3] = 0.0f;
+    }
+
+    for (int g = wid; g < n_groups; g += 8) {
+        const uint8_t* slab   = W + (static_cast<size_t>(tile) * n_groups + g) * 4352;
+        const uint2* qs       = reinterpret_cast<const uint2*>(slab);
+        const uint32_t* d_ptr = reinterpret_cast<const uint32_t*>(slab + 4096);
+        #pragma unroll 4
+        for (int k32 = 0; k32 < 8; ++k32) {
+            const uint2 q0 = __ldg(&qs[(k32 * 2 + 0) * 32 + lane]);
+            const uint2 q1 = __ldg(&qs[(k32 * 2 + 1) * 32 + lane]);
+            float s0_r, s0_hi;
+            half2_to_floats(__ldg(&d_ptr[k32 * 8 + r]), s0_r, s0_hi);
+            const int g32 = g * 8 + k32;
+            #pragma unroll
+            for (int nt = 0; nt < TN; ++nt) {
+                const int g_nt = nt_base + nt;
+                if (g_nt < total_nt) {
+                    const uint2 xv = __ldg(&xq_u2[(static_cast<size_t>(g32) * total_nt + g_nt) * 32 + lane]);
+                    const int t0 = g_nt * 8 + 2 * c;
+                    const int t1 = t0 + 1;
+                    const float sx0 = (t0 < M) ? __ldg(&sx32[static_cast<size_t>(g32) * m_pad + t0]) : 0.0f;
+                    const float sx1 = (t1 < M) ? __ldg(&sx32[static_cast<size_t>(g32) * m_pad + t1]) : 0.0f;
+                    int32_t d0, d1, d2, d3;
+                    mma_m16n8k32_s8(d0, d1, d2, d3, q0.x, q0.y, q1.x, q1.y, xv.x, xv.y);
+                    acc[nt][0] += sx0 * s0_r  * static_cast<float>(d0);
+                    acc[nt][1] += sx1 * s0_r  * static_cast<float>(d1);
+                    acc[nt][2] += sx0 * s0_hi * static_cast<float>(d2);
+                    acc[nt][3] += sx1 * s0_hi * static_cast<float>(d3);
+                }
+            }
+        }
+    }
+
+    __shared__ float s_red[8][16][TN * 8];
+    #pragma unroll
+    for (int nt = 0; nt < TN; ++nt) {
+        const int t0 = nt * 8 + 2 * c;
+        s_red[wid][r][t0]         = acc[nt][0];
+        s_red[wid][r][t0 + 1]     = acc[nt][1];
+        s_red[wid][r + 8][t0]     = acc[nt][2];
+        s_red[wid][r + 8][t0 + 1] = acc[nt][3];
+    }
+    __syncthreads();
+
+    const int nm = TN * 8;
+    for (int idx = tid; idx < 16 * nm; idx += 256) {
+        const int ri    = idx / nm;
+        const int tok_l = idx - ri * nm;
+        const int tok   = nt_base * 8 + tok_l;
+        const int row   = tile * 16 + ri;
+        if (tok < M && row < kv_rows) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) sum += s_red[w][ri][tok_l];
+            Y[static_cast<size_t>(tok) * y_stride + row] = __float2half(sum);
         }
     }
 }
@@ -2247,6 +2366,36 @@ void glimmer_iq_quant_half(
         reinterpret_cast<short4*>(xsum16),
         M, cols, m_pad
     );
+}
+
+void glimmer_iq_q8_kv_pair_mma(
+    const void* data_k,
+    const void* data_v,
+    int kv_rows, int cols,
+    const void* xq, const float* sx32,
+    void* Yk, void* Yv,
+    int y_stride, int M, int m_pad, cudaStream_t stream
+) {
+    if (M <= 0 || kv_rows <= 0 || cols <= 0) return;
+    const int n_tiles_each = (kv_rows + 15) >> 4;
+    const int pair_blocks  = n_tiles_each * 2;
+    const int total_nt     = (m_pad + 7) >> 3;
+    const uint8_t* Wk = reinterpret_cast<const uint8_t*>(data_k);
+    const uint8_t* Wv = reinterpret_cast<const uint8_t*>(data_v);
+    const uint2*   xq_u = reinterpret_cast<const uint2*>(xq);
+    __half*        Ykh = reinterpret_cast<__half*>(Yk);
+    __half*        Yvh = reinterpret_cast<__half*>(Yv);
+    if (M <= 8) {
+        gemv_q8_kv_pair_mma_kernel<1><<<pair_blocks, 256, 0, stream>>>(
+            Wk, Wv, kv_rows, cols, xq_u, sx32, Ykh, Yvh, y_stride, M, m_pad);
+    } else if (M <= 16) {
+        gemv_q8_kv_pair_mma_kernel<2><<<pair_blocks, 256, 0, stream>>>(
+            Wk, Wv, kv_rows, cols, xq_u, sx32, Ykh, Yvh, y_stride, M, m_pad);
+    } else {
+        const int n_mb = (total_nt + 3) >> 2;
+        gemv_q8_kv_pair_mma_kernel<4><<<pair_blocks * n_mb, 256, 0, stream>>>(
+            Wk, Wv, kv_rows, cols, xq_u, sx32, Ykh, Yvh, y_stride, M, m_pad);
+    }
 }
 
 void glimmer_iq_q8_kv_pair_m1(
