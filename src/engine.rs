@@ -289,7 +289,11 @@ impl ScratchArena {
                     free_now as f64 / (1024.0 * 1024.0 * 1024.0)
                 );
             }
-            let c_budget = 84 * 1024 * 1024; // 84 MiB -> fits 1024x19968 or tiled 2048x19968 cleanly (~230 MiB base!)
+            let c_budget = if max_batch > 1024 {
+                168 * 1024 * 1024 // Fits full 2048x19968 FFN gate/up in ONE cublasGemmEx!
+            } else {
+                84 * 1024 * 1024
+            };
             let rc = unsafe { glimmer_w8a8_init() };
             if rc != 0 {
                 bail!("W8A8 prefill requested but glimmer_w8a8_init() failed with rc={}", rc);
@@ -825,10 +829,23 @@ impl GlimmerEngine {
                         self.scratch.w8a8_x_scale.as_ref().unwrap().as_mut_ptr(),
                         m as i32, cfg.n_embd as i32, cfg.rms_eps, 1, self.stream.raw,
                     );
-                    self.launch_w8a8_iq(&layer.attn_q, self.scratch.qkvg.ptr, qkvg_stride, 0, m);
-                    self.launch_w8a8_iq(&layer.attn_k, self.scratch.qkvg.ptr, qkvg_stride, q_dim, m);
-                    self.launch_w8a8_iq(&layer.attn_v, self.scratch.qkvg.ptr, qkvg_stride, q_dim + kv_dim, m);
-                    self.launch_w8a8_iq(&layer.attn_gate, self.scratch.qkvg.ptr, qkvg_stride, q_dim + 2 * kv_dim, m);
+                    glimmer_w8a8_iq_qkvg_matmul(
+                        layer.attn_q.data.ptr, layer.attn_q.rows as i32, layer.attn_q.kind as i32,
+                        layer.attn_k.data.ptr, layer.attn_k.rows as i32, layer.attn_k.kind as i32,
+                        layer.attn_v.data.ptr, layer.attn_v.rows as i32, layer.attn_v.kind as i32,
+                        layer.attn_gate.data.ptr, layer.attn_gate.rows as i32, layer.attn_gate.kind as i32,
+                        cfg.n_embd as i32,
+                        self.scratch.w8a8_x_i8.as_ref().unwrap().ptr,
+                        self.scratch.w8a8_x_scale.as_ref().unwrap().as_ptr(),
+                        self.scratch.w8a8_w_i8.as_ref().unwrap().ptr,
+                        self.scratch.w8a8_w_scale.as_ref().unwrap().as_mut_ptr(),
+                        self.scratch.w8a8_c_i32.as_ref().unwrap().ptr,
+                        self.scratch.qkvg.ptr,
+                        qkvg_stride as i32,
+                        m as i32,
+                        self.scratch.w8a8_c_budget as i32,
+                        self.stream.raw,
+                    );
                 } else if m == 1 && layer.attn_k.kind == BlockKind::Q8_0 && layer.attn_v.kind == BlockKind::Q8_0 {
                     self.launch_iq(&layer.attn_q, q_ptr, qkvg_stride, m, m_pad);
                     glimmer_iq_q8_kv_pair_m1(

@@ -365,8 +365,7 @@ pub fn spawn_scheduler(
                         None
                     };
                     let prompt_len = ptoks.len();
-                    let hidraft_allow = std::env::var("GLIMMER_HIDRAFT").ok().as_deref() != Some("0")
-                        && prompt_len <= eng.scratch.taps_rows;
+                    let hidraft_allow = std::env::var("GLIMMER_HIDRAFT").ok().as_deref() != Some("0");
                     let cur_hd_bytes: usize = active.iter().map(|s| s.hidraft_tail.capacity()).sum();
                     let need_hd_bytes = prompt_len.saturating_add(1024).saturating_mul(HD_TOK_Q8_BYTES);
                     let (hidraft_enabled, hidraft_base, hidraft_tail) = if let Some(hd_arc) = hd_restored {

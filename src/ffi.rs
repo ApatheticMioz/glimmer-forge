@@ -807,6 +807,32 @@ extern "C" {
         stream: CudaStream,
     );
 
+    pub fn glimmer_w8a8_iq_qkvg_matmul(
+        dq: *const c_void,
+        rq: c_int,
+        kq: c_int,
+        dk: *const c_void,
+        rk: c_int,
+        kk: c_int,
+        dv: *const c_void,
+        rv: c_int,
+        kv: c_int,
+        dg: *const c_void,
+        rg: c_int,
+        kg: c_int,
+        cols: c_int,
+        x_i8: *const c_void,
+        x_scale: *const f32,
+        w_i8_scratch: *mut c_void,
+        w_scale_scratch: *mut f32,
+        c_i32_scratch: *mut c_void,
+        y: *mut c_void,
+        y_stride: c_int,
+        m: c_int,
+        c_i32_budget_bytes: c_int,
+        stream: CudaStream,
+    );
+
     pub fn glimmer_w8a8_iq_matmul(
         data: *const c_void,
         rows: c_int,

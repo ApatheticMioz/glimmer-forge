@@ -395,6 +395,58 @@ extern "C" void glimmer_iq_dequant_wht256_to_i8(
     void* W_i8, float* w_scale, cudaStream_t stream
 );
 
+extern "C" void glimmer_w8a8_iq_qkvg_matmul(
+    const void* dq, int rq, int kq,
+    const void* dk, int rk, int kk,
+    const void* dv, int rv, int kv,
+    const void* dg, int rg, int kg,
+    int cols,
+    const void* X_i8, const float* x_scale,
+    void* W_i8_scratch, float* w_scale_scratch, void* C_i32_scratch,
+    void* Y, int y_stride, int M, int c_i32_budget_bytes,
+    cudaStream_t stream
+) {
+    const int total_r = rq + rk + rv + rg;
+    if (M <= 0 || total_r <= 0 || cols <= 0) return;
+    if (!g_w8a8_cublas) cublasCreate(&g_w8a8_cublas);
+    cublasSetStream(g_w8a8_cublas, stream);
+
+    int8_t* w_base = reinterpret_cast<int8_t*>(W_i8_scratch);
+    glimmer_iq_dequant_wht256_to_i8(dq, rq, cols, kq, w_base, w_scale_scratch, stream);
+    glimmer_iq_dequant_wht256_to_i8(dk, rk, cols, kk, w_base + static_cast<size_t>(rq) * cols, w_scale_scratch + rq, stream);
+    glimmer_iq_dequant_wht256_to_i8(dv, rv, cols, kv, w_base + static_cast<size_t>(rq + rk) * cols, w_scale_scratch + rq + rk, stream);
+    glimmer_iq_dequant_wht256_to_i8(dg, rg, cols, kg, w_base + static_cast<size_t>(rq + rk + rv) * cols, w_scale_scratch + rq + rk + rv, stream);
+
+    const int32_t alpha = 1;
+    const int32_t beta  = 0;
+    int max_tile_m = c_i32_budget_bytes / (total_r * 4);
+    max_tile_m = (max_tile_m / 64) * 64;
+    if (max_tile_m < 64) max_tile_m = 64;
+    if (max_tile_m > M) max_tile_m = M;
+
+    for (int m0 = 0; m0 < M; m0 += max_tile_m) {
+        const int tm = (M - m0 < max_tile_m) ? (M - m0) : max_tile_m;
+        const int8_t* x_sub = reinterpret_cast<const int8_t*>(X_i8) + static_cast<size_t>(m0) * cols;
+        cublasGemmEx(
+            g_w8a8_cublas,
+            CUBLAS_OP_T, CUBLAS_OP_N,
+            total_r, tm, cols,
+            &alpha,
+            W_i8_scratch, CUDA_R_8I, cols,
+            x_sub,        CUDA_R_8I, cols,
+            &beta,
+            C_i32_scratch, CUDA_R_32I, total_r,
+            CUBLAS_COMPUTE_32I,
+            CUBLAS_GEMM_DEFAULT_TENSOR_OP
+        );
+        dim3 egrid(((total_r / 4) + 255) / 256, tm);
+        w8a8_scale_epilogue_kernel<<<egrid, 256, 0, stream>>>(
+            reinterpret_cast<const int32_t*>(C_i32_scratch), w_scale_scratch, x_scale + m0,
+            reinterpret_cast<half*>(Y) + static_cast<size_t>(m0) * y_stride, tm, total_r, 0, y_stride
+        );
+    }
+}
+
 extern "C" void glimmer_w8a8_iq_matmul(
     const void* data,
     int rows, int cols, int kind,
