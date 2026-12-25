@@ -4,7 +4,7 @@
 
 **Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX inference engine for Muse Glimmer 1.5 30B INT4**
 
-[![Release](https://img.shields.io/badge/release-v0.2.1-blue.svg)](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.2.1)
+[![Release](https://img.shields.io/badge/release-v0.2.2-blue.svg)](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.2.2)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![CUDA sm_86](https://img.shields.io/badge/CUDA-13.1%20sm__86%20(RTX%203090)-76B900.svg)](#architecture)
 [![Context](https://img.shields.io/badge/context-1M%20%2F%202M%20unified-orange.svg)](#profiles)
@@ -19,7 +19,7 @@ Glimmer Forge serves Muse Glimmer 1.5 30B INT4 on one RTX 3090 24 GB as a single
 | Profile | Model | Unified KV pool | Notes |
 |---|---|---:|---|
 | **1: 1M Q4_K** | Meta INT4 `Q4_K` or Unsloth `UD-Q4_K_XL` | 1,048,576 tokens | Global `q4_1`, SWA-2048 `q8_0`, DFlash-2, shared-KV verification |
-| **2: 2M MixedIq** | ISTA `GSQ-RCO IQ3_XXS` + ISTA `Q4_K` DFlash-2 | 2,097,152 tokens | Mixed-IQ decode, WHT-256 INT8 Tensor Core prefill, BF16 host `token_embd`, 1,638 MiB free VRAM |
+| **2: 2M MixedIq** | ISTA `GSQ-RCO IQ3_XXS` + ISTA `Q4_K` DFlash-2 | 2,097,152 tokens | Mixed-IQ decode, WHT-256 INT8 Tensor Core prefill, BF16 host `token_embd`, 1,722 MiB free VRAM |
 | **3: Abliterated + LoRA** | `Unbound INT4-Q4_K` + optional `Spellbreak F16 LoRA` | 1,048,576 tokens | `--lora`, `--lora-scale`, `--lora-scaled`, exact ZE verification |
 
 Profile 2 needs the Meta INT4 `mmproj` because ISTA's Q8_0-only projector is rejected by the compatibility check.
@@ -28,35 +28,39 @@ Profile 2 needs the Meta INT4 `mmproj` because ISTA's Q8_0-only projector is rej
 
 All figures were measured on one RTX 3090 24 GB under Windows 11 with Meta's sampling defaults (`temperature=1.0`, `top_p=0.95`, `top_k=64`, `min_p=0.0`). Power limits are labeled and numbers from different limits are not mixed.
 
-### Profile 2: 2M unified pool (`ISTA GSQ-RCO IQ3_XXS`, 262.5 W)
+### Profile 2: 2M unified pool (`ISTA GSQ-RCO IQ3_XXS`, 262.5 W, `v0.2.2`)
+
+Reference RTX 3090 peaks: `843.6 GB/s` practical / `936.2 GB/s` nominal HBM, `142 TFLOPS` FP16 TC, `284 TOPS` INT8 TC.
 
 | Metric | Result |
 |---|---|
-| KV pool | 2,097,152 tokens, 1,638 MiB VRAM free during the 2M validation |
-| Cold prefill, 10K | **2,488.7 tok/s** (`NIAH=2/2`, `first_tok_exact=true`) |
-| Cold prefill, 92K | **2,152.8 tok/s** (v0.2.0 build) |
-| 28K HTTP serve | **1,847.4 tok/s** prefill, **78.2 tok/s** decode (`54.58 ms/step`, +53.9% in v0.2.1) |
-| Short prefill, 898 tokens | **1,689.2 tok/s** (+44.6%) |
-| Exact ZE DFlash-2 decode | **261.0 tok/s** (+16.4%, `EXACT_MATCH=true`) |
-| Silicon decode, `M=8 / 16 / 64` | **281.8 / 418.3 / 642.1 tok/s** (v0.2.1 gains +26.8% / +13.5%) |
-| Code-edit burst | **404.0 tok/s** (+9.2%) |
-| 8-stream aggregate decode | **201.33 tok/s** |
+| KV pool | 2,097,152 tokens, 1,722 MiB VRAM free during the 2M validation |
+| Raw decode, `M=1` | **58.6 tok/s** (`17.05 ms`, +56.3% vs `v0.2.1`, faster than Profile 1) |
+| Cold prefill, 10K | **2,615.4 tok/s** (`90.4%` of Profile 1, `NIAH=2/2`, `first_tok_exact=true`) |
+| 10K `M=1` decode | **51.6 tok/s** (+17.3% vs Profile 1's `44.0 tok/s`) |
+| 26.5K HTTP serve | **2,184.27 tok/s** prefill (+19.5% vs `v0.2.1`), **101.7 tok/s** decode (`52.42 ms/step`, +30.1%) |
+| Short prefill, 905 tokens | **1,142.1 tok/s** |
+| HTTP decode, 905 tokens | **380.3 tok/s** (+31.8% vs `v0.2.1`) |
+| Silicon decode, `M=4 / 8 / 16 / 32 / 64` | **142.0 / 284.8 / 416.1 / 488.4 / 661.7 tok/s** |
+| Silicon prefill, `M=1024 / 2048` | **2,180.0 / 2,526.1 tok/s** (`M=2048` +25.7% vs baseline) |
+| 8-stream aggregate decode | **212.07 tok/s** (`1.32x` vs `glimmer-turbo-win v0.7.2`) |
+| Gate result | **6/6 passed** (`sse`, `prefix`, `asymmetric`, `saturation`, `agentic`, `soak`: 0 err, 0.0 MiB VRAM delta) |
 | W8A8 on/off KLD | **0.000018** mean top-k KLD over 235 tokens, 235/235 top-1 agreement, NIAH exact |
-| KV parity | 192/192 exact top-1 |
 
-The 2M path adds native CUDA/PTX support for all 13 `IQ3_XXS` block kinds, shared-memory lookup tables, `dp4a` and shared-grid `M=1` GEMV, and a single-pass WHT-256 INT8 Tensor Core prefill path. The v0.2.1 kernels also cut `LOP3` instructions by 33-40% on `IQ3_S` and skip 52 redundant IQ8 post-norm passes during W8A8 prefill.
+The 2M path supports all 13 `IQ3_XXS` block kinds with coalesced 1-thread-per-`k32` decoders (`iq_decode_full.cuh`), fused 1-launch `Q8_0` `attn_k`/`attn_v` split-K GEMV, single-pass register-resident `half2` WHT-256 dequant, stacked `qkvg` INT8 GEMM (`168 MiB` `C_i32` budget at `max_batch > 1024`), and vectorized `int4/uint2` epilogue stores. At `M=4..64`, `MixedIq` remains `1.47x..2.55x` slower than single-format `Q4TC_QE`.
 
 ### Profile 1: 1M `Q4_K`
 
-**v0.2.1 build at 262.5 W**
+**`v0.2.2` build at 262.5 W**
 
 | Metric | Result |
 |---|---|
-| Raw decode, `M=1` | **55.7 tok/s** (95.9% of practical HBM bandwidth, `58.1 tok/s`) |
-| Code generation | **196.9 tok/s** (+18.0%) |
-| Code-edit burst | **940.9 tok/s** (+32.4%, `EXACT_MATCH=true`) |
-| 26.6K HTTP prefill | **2,682.8 tok/s** (2.04x `glimmer-turbo-win`) |
-| 8-stream aggregate | **476.71 tok/s** (1.77x `glimmer-turbo-win`) |
+| Raw decode, `M=1` (Meta INT4 / `UD-Q4_K_XL`) | **55.5 / 54.9 tok/s** (`18.03 / 18.21 ms`) |
+| Meta INT4 silicon `M=64` / `PREFILL M=1024` | **1,601.2 tok/s** / **3,248.8 tok/s** |
+| `UD-Q4_K_XL` HTTP prefill, 928 / 26.6K | **2,684.41 / 2,666.21 tok/s** (`2.06x` vs `glimmer-turbo-win v0.7.2`) |
+| `UD-Q4_K_XL` HTTP decode, 928 / 26.6K | **733.7 tok/s** (`29.07 ms/step`) / **96.0 tok/s** (`33.34 ms/step`) |
+| `UD-Q4_K_XL` 8-stream aggregate | **528.52 tok/s** (`1.99x` vs `glimmer-turbo-win v0.7.2`) |
+| `UD-Q4_K_XL` soak (24 iters) | **0 err**, `0.0 MiB` VRAM delta, `-0.34 MiB` RSS delta |
 
 **v0.2.0 long-context build at 350 W**
 
@@ -88,7 +92,7 @@ At 262.5 W with `Unbound INT4-Q4_K` + `Spellbreak F16 LoRA` at a 6144-token cap 
 
 ### Portable Windows build (`sm_86`, CUDA 13.1)
 
-Download `glimmer-forge-v0.2.1-win-cu131-sm86.zip` from [Releases](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.2.1), then launch Profile 1:
+Download `glimmer-forge-v0.2.2-win-cu131-sm86.zip` from [Releases](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.2.2), then launch Profile 1:
 
 ```powershell
 .\glimmer-forge.exe `
@@ -212,16 +216,16 @@ Per-request reasoning control:
 
 ## Verification
 
-The `v0.2.1` release binary (`glimmer-forge.exe`, `13,055,488` bytes) has SHA-256:
+The `v0.2.2` release binary (`glimmer-forge.exe`, `14,614,528` bytes) has SHA-256:
 
 ```text
-CEB07D2B1561A5F382985DBDC0F6A4FB43D3D905D52973E93FC90BF02191131F
+FA18842AC87BC577BC1814EF90A533F0D2834AD3ADB8855121D92888E0BBC4D8
 ```
 
-The release archive `glimmer-forge-v0.2.1-win-cu131-sm86.zip` (`5,610,042` bytes) has SHA-256:
+The release archive `glimmer-forge-v0.2.2-win-cu131-sm86.zip` (`6,296,415` bytes) has SHA-256:
 
 ```text
-8AB2DC426DC1D63CC1E8B5CCE2887BD74672E8E277AD7A165D6E3ACD56025FB5
+5FD9DF2722918DCE829CED5CC54E93AAD6BDDE5921D1A51CEEDE22F348A77E03
 ```
 
 - `cargo test --release`: **41/41** passed
@@ -232,6 +236,7 @@ The release archive `glimmer-forge-v0.2.1-win-cu131-sm86.zip` (`5,610,042` bytes
 
 | Release | Binary SHA-256 (short) | Main changes |
 |---|---|---|
+| `v0.2.2` | `FA18842A` | Coalesced full-k32 MixedIq M=1 GEMV, fused Q8_0 KV pair, half2 reg-resident WHT-256 dequant, stacked qkvg INT8 GEMM, 168 MiB C_i32, HiDraft >2.6K |
 | `v0.2.1` | `CEB07D2B` | 2M MixedIq decode and W8A8 prefill speedups, 13-warp post-norm, ATEM stream cleanup |
 | `v0.2.0` | `A16BE733` | 2M ISTA profile, WHT-256 INT8 Tensor Core prefill, runtime LoRA, logprobs, vision swap |
 | `v0.1.1` | `8CC25386` | Streaming parser, parallel tool calls, Meta template alignment |
