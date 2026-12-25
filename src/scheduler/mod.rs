@@ -305,8 +305,13 @@ pub fn spawn_scheduler(
                     // Allocate pages required for the prompt + 1 decode token (never over-allocate +4096 near max_ctx!)
                     let need_initial_pages = (ptoks.len() + 1).div_ceil(KV_GLOBAL_PAGE);
                     let extra_needed = need_initial_pages.saturating_sub(page_tbl.len());
-                    // Reserve decode page headroom for already-active sequences so N-way admission never starves mid-decode
-                    let reserve_pages = if active.is_empty() { 0 } else { active.len().min(64) };
+                    // Reserve realistic decode page headroom for every active sequence plus the incoming one
+                    // (8192 tokens = 64 pages per sequence) so N-way admission never starves mid-decode.
+                    let active_pairs: Vec<(usize, usize)> = active
+                        .iter()
+                        .map(|s| (s.max_tokens, s.gen_tokens.len()))
+                        .collect();
+                    let reserve_pages = decode_reserve_pages(&active_pairs, req.max_tokens, !active.is_empty());
                     let avail_plus_evict = eng.kv.free_pages.len()
                         + rkv.blocks.values().filter(|b| b.pin_children == 0 && rkv.active_refs[b.phys_page as usize] == 0).count();
                     if !active.is_empty() && extra_needed + reserve_pages > avail_plus_evict {
@@ -646,11 +651,17 @@ pub fn spawn_scheduler(
                         &m_bg,
                     ) {
                         tracing::error!("batched spec error: {}", e);
-                        while !active.is_empty() {
-                            let idx = active.len() - 1;
-                            let _ = active[idx].tx.send(StreamEvent::Error(format!("batched spec error: {}", e)));
-                            finish_seq(&mut eng, drafter.as_ref(), &mut rkv, &mut active, idx, &mut free_swa, &mut free_df, "error", &m_bg);
-                        }
+                        isolate_batched_decode_error(
+                            &mut eng,
+                            drafter.as_ref(),
+                            &mut rkv,
+                            &mut active,
+                            &mut free_swa,
+                            &mut free_df,
+                            &m_bg,
+                            "batched spec error",
+                            &e,
+                        );
                     }
                 } else {
                     // High-concurrency Continuous Batching (N=1..128): ensure pages per seq so 1 OOM never kills healthy peers
@@ -674,11 +685,17 @@ pub fn spawn_scheduler(
                     if !dec_idx.is_empty() {
                         if let Err(e) = step_batched_decode_plain(&mut eng, drafter.as_ref(), &mut rkv, &mut active, &dec_idx, &tok, eos, eot, eom, &m_bg, max_df_slots) {
                             tracing::error!("batched decode error: {}", e);
-                            while !active.is_empty() {
-                                let idx = active.len() - 1;
-                                let _ = active[idx].tx.send(StreamEvent::Error(format!("decode error: {}", e)));
-                                finish_seq(&mut eng, drafter.as_ref(), &mut rkv, &mut active, idx, &mut free_swa, &mut free_df, "error", &m_bg);
-                            }
+                            isolate_batched_decode_error(
+                                &mut eng,
+                                drafter.as_ref(),
+                                &mut rkv,
+                                &mut active,
+                                &mut free_swa,
+                                &mut free_df,
+                                &m_bg,
+                                "decode error",
+                                &e,
+                            );
                         }
                     }
                 }
@@ -706,6 +723,66 @@ pub fn spawn_scheduler(
         req_tx,
         metrics,
         next_id: AtomicU64::new(0),
+    }
+}
+fn decode_reserve_pages(active: &[(usize, usize)], new_max_tokens: usize, has_active: bool) -> usize {
+    if !has_active {
+        return 0;
+    }
+    let active_decode_reserve: usize = active
+        .iter()
+        .map(|&(max_tokens, gen_len)| {
+            max_tokens
+                .min(8192)
+                .saturating_sub(gen_len)
+                .div_ceil(KV_GLOBAL_PAGE)
+        })
+        .sum();
+    let new_decode_reserve = new_max_tokens.min(8192).div_ceil(KV_GLOBAL_PAGE);
+    active_decode_reserve.saturating_add(new_decode_reserve)
+}
+
+/// On a batched decode failure, isolate KV OOM to a single active sequence when peers remain so one
+/// short-headroom sequence never kills the entire batch. Non-OOM errors (or a sole sequence) still
+/// finish all remaining sequences with the error.
+fn isolate_batched_decode_error(
+    eng: &mut GlimmerEngine,
+    drafter: Option<&DFlash2Drafter>,
+    rkv: &mut RadixKvManager,
+    active: &mut Vec<ActiveSeq>,
+    free_swa: &mut Vec<usize>,
+    free_df: &mut Vec<usize>,
+    metrics: &ServerMetrics,
+    label: &str,
+    e: &anyhow::Error,
+) {
+    let msg = e.to_string();
+    if msg.contains("KV OOM") && active.len() > 1 {
+        // Evict the single sequence with the smallest generated length (newest req_id on ties).
+        let victim = active
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, s)| (s.gen_tokens.len(), std::cmp::Reverse(s.req_id)))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        tracing::error!(
+            "{} on req {}: {} (isolating to this sequence only)",
+            label,
+            active[victim].req_id,
+            msg
+        );
+        let _ = active[victim]
+            .tx
+            .send(StreamEvent::Error(format!("{}: {}", label, msg)));
+        finish_seq(eng, drafter, rkv, active, victim, free_swa, free_df, "error", metrics);
+        return;
+    }
+    while !active.is_empty() {
+        let idx = active.len() - 1;
+        let _ = active[idx]
+            .tx
+            .send(StreamEvent::Error(format!("{}: {}", label, msg)));
+        finish_seq(eng, drafter, rkv, active, idx, free_swa, free_df, "error", metrics);
     }
 }
 fn finish_seq(
@@ -773,7 +850,7 @@ fn finish_seq(
 #[cfg(test)]
 mod tests {
     use super::logprobs::{compute_emitted_and_top_logprobs, emit_seq_token_isolated};
-    use super::{ActiveSeq, StreamEvent};
+    use super::{decode_reserve_pages, ActiveSeq, StreamEvent};
     use crate::chat::FastJsonGuard;
     use crate::planner::HybridDraftPlanner;
     use crate::spec::{SampleParams, SpecGovernor};
@@ -822,6 +899,54 @@ mod tests {
         assert!(compute_emitted_and_top_logprobs(10, &[10], &[4.0], 3.9, 1).is_err());
         // Sentinel slots (v <= -1e29) are filtered cleanly
         assert!(compute_emitted_and_top_logprobs(0, &[0, 10], &[-1e30, 4.0], lse, 2).is_err());
+    }
+
+    #[test]
+    fn admission_decode_reserve_backpressures_262k_pool_without_blocking_single_request() {
+        // Empty batch never reserves: a single huge prompt can be admitted up to max_ctx - 1.
+        assert_eq!(decode_reserve_pages(&[], 1_000_000, false), 0);
+        assert_eq!(decode_reserve_pages(&[], 512, false), 0);
+
+        // 8192-token cap => 64 pages per sequence (128 tok/page).
+        assert_eq!(decode_reserve_pages(&[], 8192, true), 64);
+        assert_eq!(decode_reserve_pages(&[], 100_000, true), 64);
+        // Remaining headroom shrinks as generation progresses.
+        assert_eq!(decode_reserve_pages(&[(6000, 500)], 6000, true), 43 + 47);
+        // A sequence that already decoded past its reserve contributes 0 (saturating_sub).
+        assert_eq!(decode_reserve_pages(&[(6000, 12000)], 4096, true), 32);
+
+        // Simulate 262,144-token pool (2,048 pages of 128): 5K prompt + ~5.5K xhigh decode requests.
+        const POOL_PAGES_262K: usize = 2048;
+        let prompt_pages = (5000usize + 1).div_ceil(128);
+        let mut active: Vec<(usize, usize)> = Vec::new();
+        let mut admitted = 0usize;
+        let mut used_pages = 0usize;
+        for _ in 0..64 {
+            let reserve = decode_reserve_pages(&active, 5500, !active.is_empty());
+            let avail = POOL_PAGES_262K.saturating_sub(used_pages);
+            if !active.is_empty() && prompt_pages + reserve > avail {
+                continue; // queues cleanly instead of over-admitting into mid-decode OOM
+            }
+            used_pages += prompt_pages;
+            active.push((5500, 0));
+            admitted += 1;
+        }
+        // Realistic decode headroom caps concurrency well below 64 while still admitting a healthy batch.
+        assert!((10..=24).contains(&admitted), "admitted={}", admitted);
+        // And the reserved headroom for every admitted sequence is actually backed by free pages.
+        let total_reserve: usize = active.iter().map(|&(m, g)| decode_reserve_pages(&[(m, g)], 0, true)).sum();
+        assert!(used_pages + total_reserve <= POOL_PAGES_262K + 64);
+
+        // On a 1M-token pool (8,192 pages), the same workload admits all 20 slots concurrently.
+        let mut active_1m: Vec<(usize, usize)> = Vec::new();
+        let mut used_1m = 0usize;
+        for _ in 0..20 {
+            let reserve = decode_reserve_pages(&active_1m, 5500, !active_1m.is_empty());
+            assert!(prompt_pages + reserve <= 8192 - used_1m);
+            used_1m += prompt_pages;
+            active_1m.push((5500, 0));
+        }
+        assert_eq!(active_1m.len(), 20);
     }
 
     #[test]
