@@ -452,6 +452,79 @@ pub fn assistant_turn_fingerprint(
     h
 }
 
+/// Canonical text form for `RawTurnCache` fingerprints: normalize `\r\n`/`\r` to
+/// `\n`, trim leading/trailing whitespace, and collapse runs of newlines to a
+/// single `\n` so `"\n\n"` segment joins and single-newline streamed joins
+/// canonicalize identically.
+fn canonicalize_turn_text(s: &str) -> String {
+    let normalized = s.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(normalized.len());
+    let mut prev_newline = false;
+    for ch in normalized.trim().chars() {
+        if ch == '\n' {
+            if prev_newline {
+                continue;
+            }
+            prev_newline = true;
+        } else {
+            prev_newline = false;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Canonical form of a tool-call `arguments` JSON string: parse and re-serialize
+/// with `serde_json::to_string` (which preserves key order via `preserve_order`),
+/// falling back to `args.trim()` when the string is not valid JSON.
+pub fn canonicalize_tool_arguments(args: &str) -> String {
+    if let Ok(value) = serde_json::from_str::<Value>(args) {
+        if let Ok(canonical) = serde_json::to_string(&value) {
+            return canonical;
+        }
+    }
+    args.trim().to_string()
+}
+
+/// ONE shared canonicalization used on both `RawTurnCache` insert
+/// (`record_raw_turn` in `server.rs`) and lookup
+/// (`render_muse_chat_chunks_with_replay`): canonicalize reasoning/content text,
+/// normalize duplicated `X.X` tool names against `declared`, and canonicalize
+/// each tool call's `arguments` JSON.
+pub fn canonicalize_assistant_turn(
+    reasoning: &str,
+    content: &str,
+    calls: &[(String, String)],
+    declared: &[String],
+) -> (String, String, Vec<(String, String)>) {
+    (
+        canonicalize_turn_text(reasoning),
+        canonicalize_turn_text(content),
+        calls
+            .iter()
+            .map(|(name, args)| {
+                (
+                    normalize_duplicated_tool_name(name, declared),
+                    canonicalize_tool_arguments(args),
+                )
+            })
+            .collect(),
+    )
+}
+
+/// Canonical counterpart of [`assistant_turn_fingerprint`]: same hash, but over
+/// [`canonicalize_assistant_turn`] output, so whitespace, line-ending,
+/// segment-join, JSON-whitespace, and `X.X` → `X` differences all hit.
+pub fn canonical_assistant_turn_fingerprint(
+    reasoning: &str,
+    content: &str,
+    calls: &[(String, String)],
+    declared: &[String],
+) -> u64 {
+    let (reasoning, content, calls) = canonicalize_assistant_turn(reasoning, content, calls, declared);
+    assistant_turn_fingerprint(&reasoning, &content, &calls)
+}
+
 /// Render messages in O(N) single pass into per-message `PromptPart` chunks so `Tokenizer::encode_chunks_cached`
 /// achieves O(1) warm re-tokenization even on 450K-token OpenCode conversations!
 #[cfg(test)]
@@ -684,7 +757,20 @@ pub fn render_muse_chat_chunks_with_replay(
                             &plain_body,
                             &fp_calls,
                         );
-                        if let Some(entry) = rcache.get(fp) {
+                        // Exact first, then canonical (shared with record_raw_turn):
+                        // whitespace / segment-join / JSON re-serialization /
+                        // `X.X` -> `X` differences must not drop the replay.
+                        let declared = declared_tool_names(tools);
+                        let canonical_fp = canonical_assistant_turn_fingerprint(
+                            rc_opt.unwrap_or(""),
+                            &plain_body,
+                            &fp_calls,
+                            &declared,
+                        );
+                        let entry = rcache
+                            .get(fp)
+                            .or_else(|| if canonical_fp != fp { rcache.get(canonical_fp) } else { None });
+                        if let Some(entry) = entry {
                             let hdr = if entry.started_in_thinking {
                                 "<|start|>assistant to=self<|message|>"
                             } else {
@@ -961,9 +1047,58 @@ fn strip_segment_control_tokens(s: &str) -> String {
 }
 
 /// Extract all `<atem:invoke ...>...</atem:invoke>` blocks inside an ATEM calls block.
+pub fn normalize_duplicated_tool_name(name: &str, declared: &[String]) -> String {
+    if declared.iter().any(|d| d.as_str() == name) {
+        return name.to_string();
+    }
+    if let Some((prefix, suffix)) = name.split_once('.') {
+        if !prefix.is_empty() && prefix == suffix && declared.iter().any(|d| d.as_str() == prefix) {
+            return prefix.to_string();
+        }
+    }
+    name.to_string()
+}
+
+pub fn declared_tool_names(tools: Option<&[Value]>) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let Some(tlist) = tools else {
+        return names;
+    };
+    for tool in tlist {
+        if tool.get("type").and_then(|v| v.as_str()) == Some("namespace") {
+            let ns = tool.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            if let Some(members) = tool.get("tools").and_then(|v| v.as_array()) {
+                for m in members {
+                    let f = m.get("function").unwrap_or(m);
+                    if let Some(mname) = f.get("name").and_then(|v| v.as_str()) {
+                        if !ns.is_empty() {
+                            let qualified = format!("{}.{}", ns, mname);
+                            if !names.contains(&qualified) {
+                                names.push(qualified);
+                            }
+                        }
+                        if !names.iter().any(|n| n == mname) {
+                            names.push(mname.to_string());
+                        }
+                    }
+                }
+            }
+        } else {
+            let f = tool.get("function").unwrap_or(tool);
+            if let Some(fname) = f.get("name").and_then(|v| v.as_str()) {
+                if !fname.is_empty() && !names.iter().any(|n| n == fname) {
+                    names.push(fname.to_string());
+                }
+            }
+        }
+    }
+    names
+}
+
 fn extract_atem_invokes(
     block: &str,
     schema_map: &FxHashMap<(String, String), ParamSchemaKind>,
+    declared: &[String],
     req_id: u64,
     call_idx: &mut usize,
     out_calls: &mut Vec<ParsedToolCall>,
@@ -976,7 +1111,10 @@ fn extract_atem_invokes(
             None => break,
         };
         let tag_hdr = &block[inv_pos..tag_end];
-        let name = extract_xml_attr(tag_hdr, "name").unwrap_or_default();
+        let name = normalize_duplicated_tool_name(
+            &extract_xml_attr(tag_hdr, "name").unwrap_or_default(),
+            declared,
+        );
         let close_rel = block[tag_end..]
             .find("</atem:invoke>")
             .unwrap_or(block.len() - tag_end);
@@ -1031,6 +1169,7 @@ fn split_inline_atem_blocks(
     body: &str,
     has_tools: bool,
     schema_map: &FxHashMap<(String, String), ParamSchemaKind>,
+    declared: &[String],
     req_id: u64,
     call_idx: &mut usize,
     out_calls: &mut Vec<ParsedToolCall>,
@@ -1053,7 +1192,7 @@ fn split_inline_atem_blocks(
                 ),
                 None => (body.len(), body.len()),
             };
-            extract_atem_invokes(&body[start..end_content], schema_map, req_id, call_idx, out_calls);
+            extract_atem_invokes(&body[start..end_content], schema_map, declared, req_id, call_idx, out_calls);
             cursor = next_cur;
         } else {
             // Prose mention of `<atem:function_calls>` (no `<atem:invoke` follows) — keep verbatim!
@@ -1076,6 +1215,7 @@ pub fn parse_assistant_output_ex(
     req_id: u64,
 ) -> ParsedAssistantOutput {
     let schema_map = build_param_schema_map(tools);
+    let declared = declared_tool_names(tools);
     let has_tools = tools.map(|t| !t.is_empty()).unwrap_or(false);
 
     let mut reasoning_parts: Vec<String> = Vec::new();
@@ -1096,6 +1236,7 @@ pub fn parse_assistant_output_ex(
                 &b,
                 has_tools || b.contains("<atem:invoke"),
                 &schema_map,
+                &declared,
                 req_id,
                 &mut call_idx,
                 &mut tool_calls,
@@ -1144,6 +1285,7 @@ pub fn parse_assistant_output_ex(
                     &seg,
                     has_tools || seg.contains("<atem:invoke"),
                     &schema_map,
+                    &declared,
                     req_id,
                     &mut self_call_idx,
                     &mut self_tool_calls,
@@ -1158,6 +1300,7 @@ pub fn parse_assistant_output_ex(
                     &seg,
                     has_tools || seg.contains("<atem:invoke"),
                     &schema_map,
+                    &declared,
                     req_id,
                     &mut call_idx,
                     &mut tool_calls,
@@ -1170,7 +1313,7 @@ pub fn parse_assistant_output_ex(
             _tool_recipient => {
                 // Dedicated tool recipient (`to=read_file`, `to=bash`, `to=tool`, etc.) -> NEVER emit to content!
                 if seg.contains("<atem:invoke") {
-                    extract_atem_invokes(&seg, &schema_map, req_id, &mut call_idx, &mut tool_calls);
+                    extract_atem_invokes(&seg, &schema_map, &declared, req_id, &mut call_idx, &mut tool_calls);
                 }
             }
         }
@@ -2068,4 +2211,193 @@ mod tests {
         assert!(edited_chunk.contains("<|eom|><|start|>assistant to=bash"));
         assert!(edited_chunk.contains(">ls</atem:parameter>"));
     }
+
+    fn insert_exact_and_canonical(
+        cache: &mut RawTurnCache,
+        parsed: &ParsedAssistantOutput,
+        tools: Option<&[Value]>,
+        raw: &str,
+        started_in_thinking: bool,
+    ) {
+        let fp_calls: Vec<(String, String)> = parsed
+            .tool_calls
+            .iter()
+            .map(|tc| (tc.name.clone(), tc.arguments.clone()))
+            .collect();
+        let entry = RawTurnEntry {
+            started_in_thinking,
+            raw: raw.to_string(),
+        };
+        cache.insert(
+            assistant_turn_fingerprint(
+                parsed.reasoning.as_deref().unwrap_or(""),
+                &parsed.content,
+                &fp_calls,
+            ),
+            entry.clone(),
+        );
+        cache.insert(
+            canonical_assistant_turn_fingerprint(
+                parsed.reasoning.as_deref().unwrap_or(""),
+                &parsed.content,
+                &fp_calls,
+                &declared_tool_names(tools),
+            ),
+            entry,
+        );
+    }
+
+    fn cache_lookup_msgs(
+        reasoning: Option<String>,
+        tool_name: &str,
+        arguments: &str,
+    ) -> Vec<ChatMessage> {
+        vec![
+            ChatMessage {
+                role: "user".into(),
+                content: Value::String("go".into()),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: Value::String("".into()),
+                reasoning_content: reasoning,
+                tool_calls: Some(vec![json!({
+                    "id": "call_1_1",
+                    "type": "function",
+                    "function": { "name": tool_name, "arguments": arguments }
+                })]),
+                tool_call_id: None,
+                name: None,
+            },
+        ]
+    }
+
+    fn assert_replay(parts: &[PromptPart], raw: &str) {
+        let PromptPart::TextChunk(ref chunk) = parts[2] else {
+            panic!("expected assistant chunk");
+        };
+        assert_eq!(
+            chunk,
+            &format!("<|start|>assistant to=self<|message|>{}<|eot|>", raw)
+        );
+    }
+
+    #[test]
+    fn normalize_duplicated_tool_name_only_when_declared() {
+        let declared = vec!["bash".to_string(), "read_file".to_string()];
+        assert_eq!(normalize_duplicated_tool_name("bash.bash", &declared), "bash");
+        assert_eq!(
+            normalize_duplicated_tool_name("read_file.read_file", &declared),
+            "read_file"
+        );
+        assert_eq!(normalize_duplicated_tool_name("ns.bash", &declared), "ns.bash");
+        assert_eq!(normalize_duplicated_tool_name("bash", &declared), "bash");
+        assert_eq!(normalize_duplicated_tool_name("a.b.c", &declared), "a.b.c");
+        assert_eq!(normalize_duplicated_tool_name(".bash", &declared), ".bash");
+        let declared_dup = vec!["bash".to_string(), "bash.bash".to_string()];
+        assert_eq!(
+            normalize_duplicated_tool_name("bash.bash", &declared_dup),
+            "bash.bash"
+        );
+        let declared_only_dup = vec!["bash.bash".to_string()];
+        assert_eq!(
+            normalize_duplicated_tool_name("bash.bash", &declared_only_dup),
+            "bash.bash"
+        );
+    }
+
+    #[test]
+    fn parse_duplicated_tool_names_normalized_only_when_declared() {
+        let tools = vec![
+            json!({"type": "function", "function": {"name": "bash", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}}),
+            json!({"type": "function", "function": {"name": "read_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}),
+        ];
+        let raw = r#"Plan.<|eom|><|start|>assistant to=bash<|message|><atem:function_calls>
+        <atem:invoke name="bash.bash">
+        <atem:parameter name="command">git status</atem:parameter>
+        </atem:invoke></atem:function_calls><|eom|><|start|>assistant to=read_file<|message|><atem:function_calls>
+        <atem:invoke name="read_file.read_file">
+        <atem:parameter name="path">Cargo.toml</atem:parameter>
+        </atem:invoke></atem:function_calls><|eom|><|start|>assistant to=ns.bash<|message|><atem:function_calls>
+        <atem:invoke name="ns.bash">
+        <atem:parameter name="command">ls</atem:parameter>
+        </atem:invoke></atem:function_calls><|eot|>"#;
+        let p = parse_assistant_output_ex(raw, true, Some(&tools), 5);
+        assert_eq!(
+            p.tool_calls.iter().map(|tc| tc.name.as_str()).collect::<Vec<_>>(),
+            vec!["bash", "read_file", "ns.bash"]
+        );
+        let a0: Value = serde_json::from_str(&p.tool_calls[0].arguments).unwrap();
+        assert_eq!(a0["command"], "git status");
+        let (_, c) = run_stream_chunked(raw, true, true, 3);
+        assert!(!c.contains("<atem:"));
+
+        let dup_tools = vec![json!({"name": "bash.bash", "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}}})];
+        let raw_dup = r#"<atem:function_calls>
+        <atem:invoke name="bash.bash">
+        <atem:parameter name="command">pwd</atem:parameter>
+        </atem:invoke></atem:function_calls><|eot|>"#;
+        let p_dup = parse_assistant_output_ex(raw_dup, false, Some(&dup_tools), 6);
+        assert_eq!(p_dup.tool_calls.len(), 1);
+        assert_eq!(p_dup.tool_calls[0].name, "bash.bash");
+    }
+
+    #[test]
+    fn raw_turn_cache_canonical_json_whitespace_and_reasoning_newlines() {
+        let tools = vec![json!({"type": "function", "function": {"name": "bash", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}})];
+        let raw = r#"Check repo.<|eom|><|start|>assistant to=bash<|message|><atem:function_calls>
+        <atem:invoke name="bash">
+        <atem:parameter name="command">git status -s</atem:parameter>
+        </atem:invoke></atem:function_calls><|eot|>"#;
+        let parsed = parse_assistant_output_ex(raw, true, Some(&tools), 7);
+        let mut cache = RawTurnCache::default();
+        insert_exact_and_canonical(&mut cache, &parsed, Some(&tools), raw, true);
+        let msgs = cache_lookup_msgs(
+            Some("\nCheck repo.\n".to_string()),
+            "bash",
+            " { \"command\" : \"git status -s\" } ",
+        );
+        let parts = render_muse_chat_chunks_with_replay(&msgs, Some(&tools), true, 512, Some(&cache));
+        assert_replay(&parts, raw);
+    }
+
+    #[test]
+    fn raw_turn_cache_canonical_segment_join_and_bash_bash() {
+        let tools = vec![json!({"type": "function", "function": {"name": "bash", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}})];
+        let raw_join = r#"Plan<|eom|><|start|>assistant to=self<|message|>read<|eom|><|start|>assistant to=bash<|message|><atem:function_calls>
+        <atem:invoke name="bash">
+        <atem:parameter name="command">pwd</atem:parameter>
+        </atem:invoke></atem:function_calls><|eot|>"#;
+        let parsed = parse_assistant_output_ex(raw_join, true, Some(&tools), 8);
+        assert_eq!(parsed.reasoning.as_deref(), Some("Plan\n\nread"));
+        let mut cache = RawTurnCache::default();
+        insert_exact_and_canonical(&mut cache, &parsed, Some(&tools), raw_join, true);
+        let msgs = cache_lookup_msgs(
+            Some("Plan\nread".to_string()),
+            "bash",
+            "{\"command\":\"pwd\"}",
+        );
+        let parts = render_muse_chat_chunks_with_replay(&msgs, Some(&tools), true, 512, Some(&cache));
+        assert_replay(&parts, raw_join);
+
+        let raw_dup = r#"Run it.<|eom|><|start|>assistant to=bash<|message|><atem:function_calls>
+        <atem:invoke name="bash.bash">
+        <atem:parameter name="command">pwd</atem:parameter>
+        </atem:invoke></atem:function_calls><|eot|>"#;
+        let parsed_dup = parse_assistant_output_ex(raw_dup, true, Some(&tools), 9);
+        assert_eq!(parsed_dup.tool_calls[0].name, "bash");
+        insert_exact_and_canonical(&mut cache, &parsed_dup, Some(&tools), raw_dup, true);
+        let msgs = cache_lookup_msgs(
+            Some("Run it.".to_string()),
+            "bash.bash",
+            "{\"command\":\"pwd\"}",
+        );
+        let parts = render_muse_chat_chunks_with_replay(&msgs, Some(&tools), true, 512, Some(&cache));
+        assert_replay(&parts, raw_dup);
+    }
+
 }

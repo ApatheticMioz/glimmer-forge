@@ -2,8 +2,9 @@
 //! + Anthropic (`/v1/messages`) HTTP/SSE + `/health` (`/v1/health`) + `/metrics` Server (Axum)!
 
 use crate::chat::{
-    assistant_turn_fingerprint, parse_assistant_output_ex, render_muse_chat_chunks_with_replay,
-    ChatMessage, MuseStreamParser, RawTurnCache, RawTurnEntry, StreamDelta,
+    assistant_turn_fingerprint, canonical_assistant_turn_fingerprint, declared_tool_names,
+    parse_assistant_output_ex, render_muse_chat_chunks_with_replay, ChatMessage, MuseStreamParser,
+    RawTurnCache, RawTurnEntry, StreamDelta,
 };
 use crate::cuda::vram_info;
 use crate::scheduler::{EngineSchedulerHandle, GenRequest, StreamEvent};
@@ -36,6 +37,7 @@ fn record_raw_turn(
     streamed_rc: Option<&str>,
     streamed_content: Option<&str>,
     parsed: &crate::chat::ParsedAssistantOutput,
+    tools: Option<&[Value]>,
 ) {
     let raw_clean = raw
         .trim_end_matches("<|eot|>")
@@ -53,17 +55,39 @@ fn record_raw_turn(
         started_in_thinking,
         raw: raw_clean.to_string(),
     };
-    let mut keys = Vec::with_capacity(2);
-    keys.push(assistant_turn_fingerprint(
-        parsed.reasoning.as_deref().unwrap_or(""),
-        &parsed.content,
-        &fp_calls,
-    ));
-    if let (Some(src), Some(sc)) = (streamed_rc, streamed_content) {
-        let sk = assistant_turn_fingerprint(src, sc, &fp_calls);
-        if sk != keys[0] {
-            keys.push(sk);
+    let declared = declared_tool_names(tools);
+    // Insert BOTH exact and canonical fingerprints (shared canonicalization
+    // with the lookup in `render_muse_chat_chunks_with_replay`), plus the
+    // streamed variant's exact + canonical forms when available.
+    let mut keys: Vec<u64> = Vec::new();
+    let push_key = |keys: &mut Vec<u64>, k: u64| {
+        if !keys.contains(&k) {
+            keys.push(k);
         }
+    };
+    push_key(
+        &mut keys,
+        assistant_turn_fingerprint(
+            parsed.reasoning.as_deref().unwrap_or(""),
+            &parsed.content,
+            &fp_calls,
+        ),
+    );
+    push_key(
+        &mut keys,
+        canonical_assistant_turn_fingerprint(
+            parsed.reasoning.as_deref().unwrap_or(""),
+            &parsed.content,
+            &fp_calls,
+            &declared,
+        ),
+    );
+    if let (Some(src), Some(sc)) = (streamed_rc, streamed_content) {
+        push_key(&mut keys, assistant_turn_fingerprint(src, sc, &fp_calls));
+        push_key(
+            &mut keys,
+            canonical_assistant_turn_fingerprint(src, sc, &fp_calls, &declared),
+        );
     }
     if let Ok(mut guard) = cache.write() {
         for k in keys {
@@ -515,6 +539,7 @@ async fn chat_completions_handler(
                                 Some(&streamed_rc),
                                 Some(&streamed_content),
                                 &parsed,
+                                tools_owned.as_deref(),
                             );
                         }
                         let mut fin = finish_reason;
@@ -654,7 +679,15 @@ async fn chat_completions_handler(
 
         let parsed = parse_assistant_output_ex(&raw, start_thinking, tools_owned.as_deref(), req_id);
         if finish_reason != "length" {
-            record_raw_turn(&st.raw_turn_cache, start_thinking, &raw, None, None, &parsed);
+            record_raw_turn(
+                &st.raw_turn_cache,
+                start_thinking,
+                &raw,
+                None,
+                None,
+                &parsed,
+                tools_owned.as_deref(),
+            );
         }
         let mut msg = json!({
             "role": "assistant",
@@ -818,16 +851,21 @@ async fn anthropic_messages_handler(
 
             let mut raw = String::new();
             let mut parser = MuseStreamParser::new(anth_thinking, has_tools);
+            let mut streamed_rc = String::new();
+            let mut streamed_content = String::new();
             let mut block_idx: usize = 0;
             let mut open_block: Option<&'static str> = None; // Some("thinking") | Some("text")
 
             let emit_deltas = |deltas: Vec<StreamDelta>,
                                open_block: &mut Option<&'static str>,
-                               block_idx: &mut usize|
+                               block_idx: &mut usize,
+                               streamed_rc: &mut String,
+                               streamed_content: &mut String|
              -> bool {
                 for d in deltas {
                     match d {
                         StreamDelta::Reasoning(s) => {
+                            streamed_rc.push_str(&s);
                             if *open_block != Some("thinking") {
                                 if open_block.is_some() {
                                     let bstop = json!({"type":"content_block_stop","index":*block_idx});
@@ -857,6 +895,7 @@ async fn anthropic_messages_handler(
                             }
                         }
                         StreamDelta::Content(s) => {
+                            streamed_content.push_str(&s);
                             if *open_block != Some("text") {
                                 if open_block.is_some() {
                                     let bstop = json!({"type":"content_block_stop","index":*block_idx});
@@ -909,7 +948,13 @@ async fn anthropic_messages_handler(
                 match ev {
                     StreamEvent::Token { text, .. } => {
                         raw.push_str(&text);
-                        if !emit_deltas(parser.push(&text), &mut open_block, &mut block_idx) {
+                        if !emit_deltas(
+                            parser.push(&text),
+                            &mut open_block,
+                            &mut block_idx,
+                            &mut streamed_rc,
+                            &mut streamed_content,
+                        ) {
                             return;
                         }
                     }
@@ -920,7 +965,13 @@ async fn anthropic_messages_handler(
                         finish_reason,
                         ..
                     } => {
-                        if !emit_deltas(parser.finish(), &mut open_block, &mut block_idx) {
+                        if !emit_deltas(
+                            parser.finish(),
+                            &mut open_block,
+                            &mut block_idx,
+                            &mut streamed_rc,
+                            &mut streamed_content,
+                        ) {
                             return;
                         }
                         if open_block.is_some() {
@@ -935,7 +986,15 @@ async fn anthropic_messages_handler(
                             req_id,
                         );
                         if finish_reason != "length" {
-                            record_raw_turn(&st_replay.raw_turn_cache, anth_thinking, &raw, None, None, &parsed);
+                            record_raw_turn(
+                                &st_replay.raw_turn_cache,
+                                anth_thinking,
+                                &raw,
+                                Some(&streamed_rc),
+                                Some(&streamed_content),
+                                &parsed,
+                                tools_owned.as_deref(),
+                            );
                         }
                         let mut stop_reason = if finish_reason == "length" { "max_tokens" } else { "end_turn" };
                         if !parsed.tool_calls.is_empty() {
@@ -1013,7 +1072,15 @@ async fn anthropic_messages_handler(
 
     let parsed = parse_assistant_output_ex(&raw, anth_thinking, tools_owned.as_deref(), req_id);
     if stop_reason != "max_tokens" {
-        record_raw_turn(&st.raw_turn_cache, anth_thinking, &raw, None, None, &parsed);
+        record_raw_turn(
+            &st.raw_turn_cache,
+            anth_thinking,
+            &raw,
+            None,
+            None,
+            &parsed,
+            tools_owned.as_deref(),
+        );
     }
     let mut content = Vec::new();
     if let Some(rc) = parsed.reasoning {
@@ -1072,8 +1139,10 @@ pub async fn run_http_server(addr: SocketAddr, state: Arc<AppState>) -> anyhow::
 
 #[cfg(test)]
 mod tests {
-    use super::parse_openai_logprobs_params;
-    use serde_json::json;
+    use super::{record_raw_turn, parse_openai_logprobs_params};
+    use crate::chat::{ChatMessage, ParsedAssistantOutput, ParsedToolCall, RawTurnCache};
+    use serde_json::{json, Value};
+    use std::sync::RwLock;
 
     #[test]
     fn openai_logprobs_validation_matrix() {
@@ -1093,5 +1162,66 @@ mod tests {
         assert!(parse_openai_logprobs_params(Some(&json!(true)), Some(&json!("5"))).is_err());
         assert!(parse_openai_logprobs_params(None, Some(&json!(0))).is_err());
         assert!(parse_openai_logprobs_params(Some(&json!(false)), Some(&json!(5))).is_err());
+    }
+
+    #[test]
+    fn record_raw_turn_inserts_canonical_and_streamed_fingerprints() {
+        let tools = vec![json!({"type": "function", "function": {"name": "bash", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}})];
+        let parsed = ParsedAssistantOutput {
+            reasoning: Some("Run it.".to_string()),
+            content: String::new(),
+            tool_calls: vec![ParsedToolCall {
+                id: "call_1_1".to_string(),
+                // Deliberately un-normalized: canonical insert must map it to `bash`.
+                name: "bash.bash".to_string(),
+                arguments: " { \"command\" : \"pwd\" } ".to_string(),
+            }],
+        };
+        let cache = RwLock::new(RawTurnCache::default());
+        record_raw_turn(
+            &cache,
+            true,
+            "Run it.",
+            Some("\nRun it.\n"),
+            Some(""),
+            &parsed,
+            Some(&tools),
+        );
+        // Lookup echoes the normalized name and compact JSON: exact insert key
+        // differs (bash.bash + spaced args), canonical lookup must still hit.
+        let msgs = vec![
+            ChatMessage {
+                role: "user".into(),
+                content: Value::String("go".into()),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: Value::String("".into()),
+                reasoning_content: Some("Run it.".to_string()),
+                tool_calls: Some(vec![json!({
+                    "id": "call_1_1",
+                    "type": "function",
+                    "function": { "name": "bash", "arguments": "{\"command\":\"pwd\"}" }
+                })]),
+                tool_call_id: None,
+                name: None,
+            },
+        ];
+        let guard = cache.read().unwrap();
+        let parts = crate::chat::render_muse_chat_chunks_with_replay(
+            &msgs,
+            Some(&tools),
+            true,
+            512,
+            Some(&*guard),
+        );
+        let crate::chat::PromptPart::TextChunk(ref chunk) = parts[2] else {
+            panic!("expected assistant chunk");
+        };
+        assert!(chunk.contains("Run it."));
     }
 }
