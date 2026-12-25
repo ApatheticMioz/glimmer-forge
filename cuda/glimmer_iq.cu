@@ -26,12 +26,13 @@ __global__ void gemv_iq_m1_kernel(
     const short4* __restrict__ xsum16,
     __half* __restrict__ Y, int y_stride, int m_pad
 ) {
-    const int tile = blockIdx.x;
     const int n_tiles = (rows + 15) >> 4;
-    if (tile >= n_tiles) return;
 
     const int tid      = threadIdx.x;
     const int wid      = tid >> 5;
+    const int tg       = wid >> 2;   // 0/1: row-tile within CTA (32 rows/CTA)
+    const int wid4     = wid & 3;    // 4-way split-K within tile group
+    const int tile     = blockIdx.x * 2 + tg;
     const int lane     = tid & 31;
     const int r        = lane >> 2;
     const int c        = lane & 3;
@@ -59,7 +60,7 @@ __global__ void gemv_iq_m1_kernel(
         else if constexpr (KIND == IQ_KIND_IQ2_XS) tbl_src = c_iq2xs_grid;
         else if constexpr (KIND == IQ_KIND_IQ2_XXS) tbl_src = c_iq2xxs_grid;
         constexpr int N16 = TBL_BYTES / 16;
-        for (int i = tid; i < N16; i += 128) {
+        for (int i = tid; i < N16; i += 256) {
             reinterpret_cast<uint4*>(s_grid)[i] = reinterpret_cast<const uint4*>(tbl_src)[i];
         }
         __syncthreads();
@@ -67,7 +68,8 @@ __global__ void gemv_iq_m1_kernel(
 
     float acc_r = 0.0f, acc_r8 = 0.0f;
 
-    for (int g = wid; g < n_groups; g += 4) {
+    if (tile < n_tiles) {
+    for (int g = wid4; g < n_groups; g += 4) {
         const uint8_t* slab = W + (static_cast<size_t>(tile) * n_groups + g) * slab_b;
         #pragma unroll
         for (int k32 = 0; k32 < 8; ++k32) {
@@ -148,19 +150,24 @@ __global__ void gemv_iq_m1_kernel(
         }
     }
 
-    // 4 warps reduce via shared memory in fixed order wid=0..3 (same as mma path).
-    __shared__ float s_red[4][16];
-    if (c == 0) {
-        s_red[wid][r]     = acc_r;
-        s_red[wid][r + 8] = acc_r8;
+    } // tile < n_tiles
+
+    // 4 warps per tile reduce via shared memory in fixed order wid4=0..3 (same as mma path).
+    __shared__ float s_red[2][4][16];
+    if (tile < n_tiles && c == 0) {
+        s_red[tg][wid4][r]     = acc_r;
+        s_red[tg][wid4][r + 8] = acc_r8;
     }
     __syncthreads();
 
-    if (tid < 16) {
-        const int row = tile * 16 + tid;
-        if (row < rows) {
-            const float sum = s_red[0][tid] + s_red[1][tid] + s_red[2][tid] + s_red[3][tid];
-            Y[row] = __float2half(sum);
+    if (tid < 32) {
+        const int tt   = tid >> 4;
+        const int rowi = tid & 15;
+        const int trow = (blockIdx.x * 2 + tt) * 16 + rowi;
+        if (trow < rows) {
+            const float sum = s_red[tt][0][rowi] + s_red[tt][1][rowi] +
+                              s_red[tt][2][rowi] + s_red[tt][3][rowi];
+            Y[trow] = __float2half(sum);
         }
     }
 }
@@ -337,9 +344,9 @@ __global__ void k_iq_warpsplit_kernel(
 // ============================================================================
 // CTA tile: 8 row-tiles (128 rows) x 4 token-chunks (32 tokens)
 // 8 compute warps (RW=4, TW=2 -> MR=2 tiles, NT_W=2 chunks per warp) + 1 producer warp = 288 threads
-// Static SMEM: NS=4 stages * (8192B xq + 1024B sx32 + 2048B xsum16) + 64B bars = 45,120 B (<= 48 KB)
+// Static SMEM: NS=2 stages * (8192B xq + 1024B sx32 + 2048B xsum16) + 32B bars = 22,560 B (2 CTAs/SM)
 template <int KIND>
-__global__ void __launch_bounds__(288, 1) k_iq_chunk_kernel(
+__global__ void __launch_bounds__(288, 2) k_iq_chunk_kernel(
     const uint8_t* __restrict__ W,
     int rows, int cols,
     const uint2* __restrict__ xq_u2,
@@ -348,7 +355,7 @@ __global__ void __launch_bounds__(288, 1) k_iq_chunk_kernel(
     __half* __restrict__ Y, int y_stride,
     int M, int m_pad
 ) {
-    constexpr int NS = 4;
+    constexpr int NS = 2;
     constexpr int CTA_TILES = 8;
     constexpr int CTA_NT    = 4;
 
@@ -527,7 +534,8 @@ static void dispatch_iq_kind(
 ) {
     const int n_tiles = (rows + 15) >> 4;
     if (M == 1) {
-        gemv_iq_m1_kernel<KIND><<<n_tiles, 128, 0, stream>>>(
+        const int n_cta_m1 = (n_tiles + 1) >> 1;
+        gemv_iq_m1_kernel<KIND><<<n_cta_m1, 256, 0, stream>>>(
             W, rows, cols, xq_u2, sx32, xsum16, Y, y_stride, m_pad);
     } else if (M <= 4) {
         gemv_iq_kernel<KIND><<<n_tiles, 128, 0, stream>>>(
@@ -549,7 +557,7 @@ static void dispatch_iq_kind(
         const int row_blocks = (n_tiles + 7) >> 3;
         const int m_blocks   = (total_nt + 3) >> 2;
         const int n_units    = row_blocks * m_blocks;
-        const int n_ctas     = (n_units < 82) ? n_units : 82;
+        const int n_ctas     = (n_units < 164) ? n_units : 164;
         if (n_ctas > 0) {
             k_iq_chunk_kernel<KIND><<<n_ctas, 288, 0, stream>>>(
                 W, rows, cols, xq_u2, sx32, xsum16, Y, y_stride, M, m_pad);
