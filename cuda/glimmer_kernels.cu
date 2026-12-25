@@ -269,8 +269,8 @@ __global__ void post_norm_add_kernel(
         if (g < 26) {
             const int k0 = g * 256 + kc * 32 + c * 4;
             const int k1 = k0 + 16;
-            load_half4_cs(dt + k0, d[it][0], d[it][1], d[it][2], d[it][3]);
-            load_half4_cs(dt + k1, d[it][4], d[it][5], d[it][6], d[it][7]);
+            load_half4(dt + k0, d[it][0], d[it][1], d[it][2], d[it][3]);
+            load_half4(dt + k1, d[it][4], d[it][5], d[it][6], d[it][7]);
             #pragma unroll
             for (int i = 0; i < 8; ++i) ss = fmaf(d[it][i], d[it][i], ss);
         }
@@ -293,8 +293,8 @@ __global__ void post_norm_add_kernel(
             const int k0 = g * 256 + kc * 32 + c * 4;
             const int k1 = k0 + 16;
             float r0, r1, r2, r3, r4, r5, r6, r7;
-            load_half4_cs(rt + k0, r0, r1, r2, r3);
-            load_half4_cs(rt + k1, r4, r5, r6, r7);
+            load_half4(rt + k0, r0, r1, r2, r3);
+            load_half4(rt + k1, r4, r5, r6, r7);
             float4 pw0 = *reinterpret_cast<const float4*>(post_w + k0);
             float4 pw1 = *reinterpret_cast<const float4*>(post_w + k1);
             store_half4(rt + k0, r0 + d[it][0]*inv*pw0.x, r1 + d[it][1]*inv*pw0.y,
@@ -354,8 +354,8 @@ __global__ void post_norm_add_rmsnorm_to_q8_kernel(
         if (g < GPS) {
             const int k0 = g * 256 + kc * 32 + c * 4;
             const int k1 = k0 + 16;
-            load_half4_cs(dt + k0, v[it][0], v[it][1], v[it][2], v[it][3]);
-            load_half4_cs(dt + k1, v[it][4], v[it][5], v[it][6], v[it][7]);
+            load_half4(dt + k0, v[it][0], v[it][1], v[it][2], v[it][3]);
+            load_half4(dt + k1, v[it][4], v[it][5], v[it][6], v[it][7]);
             #pragma unroll
             for (int i = 0; i < 8; ++i) ss = fmaf(v[it][i], v[it][i], ss);
         }
@@ -381,8 +381,8 @@ __global__ void post_norm_add_rmsnorm_to_q8_kernel(
             const int k0 = g * 256 + kc * 32 + c * 4;
             const int k1 = k0 + 16;
             float r0, r1, r2, r3, r4, r5, r6, r7;
-            load_half4_cs(rt + k0, r0, r1, r2, r3);
-            load_half4_cs(rt + k1, r4, r5, r6, r7);
+            load_half4(rt + k0, r0, r1, r2, r3);
+            load_half4(rt + k1, r4, r5, r6, r7);
             float4 pw0 = *reinterpret_cast<const float4*>(post_w + k0);
             float4 pw1 = *reinterpret_cast<const float4*>(post_w + k1);
 
@@ -393,8 +393,8 @@ __global__ void post_norm_add_rmsnorm_to_q8_kernel(
 
             uint2 u0 = make_uint2(*reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23));
             uint2 u1 = make_uint2(*reinterpret_cast<const uint32_t*>(&h45), *reinterpret_cast<const uint32_t*>(&h67));
-            stg_cs_u2(rt + k0, u0);
-            stg_cs_u2(rt + k1, u1);
+            *reinterpret_cast<uint2*>(rt + k0) = u0;
+            *reinterpret_cast<uint2*>(rt + k1) = u1;
             if (td) {
                 *reinterpret_cast<uint2*>(td + k0) = u0;
                 *reinterpret_cast<uint2*>(td + k1) = u1;
@@ -505,10 +505,10 @@ __global__ void attn_gate_mul_to_q8_kernel(
         const int k1 = k0 + 16;
         float a0, a1, a2, a3, a4, a5, a6, a7;
         float g0, g1, g2, g3, g4, g5, g6, g7;
-        load_half4_cs(at + k0, a0, a1, a2, a3);
-        load_half4_cs(at + k1, a4, a5, a6, a7);
-        load_half4_cs(gt + k0, g0, g1, g2, g3);
-        load_half4_cs(gt + k1, g4, g5, g6, g7);
+        load_half4(at + k0, a0, a1, a2, a3);
+        load_half4(at + k1, a4, a5, a6, a7);
+        load_half4(gt + k0, g0, g1, g2, g3);
+        load_half4(gt + k1, g4, g5, g6, g7);
         v[idx][0] = a0 / (1.0f + __expf(-g0));
         v[idx][1] = a1 / (1.0f + __expf(-g1));
         v[idx][2] = a2 / (1.0f + __expf(-g2));
@@ -590,10 +590,10 @@ __global__ void swiglu_to_q8g256_kernel(
             const int k1 = k0 + 16;
             float g0, g1, g2, g3, g4, g5, g6, g7;
             float u0, u1, u2, u3, u4, u5, u6, u7;
-            load_half4_cs(g_ptr + k0, g0, g1, g2, g3);
-            load_half4_cs(g_ptr + k1, g4, g5, g6, g7);
-            load_half4_cs(u_ptr + k0, u0, u1, u2, u3);
-            load_half4_cs(u_ptr + k1, u4, u5, u6, u7);
+            load_half4(g_ptr + k0, g0, g1, g2, g3);
+            load_half4(g_ptr + k1, g4, g5, g6, g7);
+            load_half4(u_ptr + k0, u0, u1, u2, u3);
+            load_half4(u_ptr + k1, u4, u5, u6, u7);
             v[it][0] = (g0 / (1.0f + __expf(-g0))) * u0;
             v[it][1] = (g1 / (1.0f + __expf(-g1))) * u1;
             v[it][2] = (g2 / (1.0f + __expf(-g2))) * u2;
@@ -1581,8 +1581,8 @@ __global__ void post_norm_add_rmsnorm_to_qe_kernel(
         if (g < GPS) {
             const int k0 = g * 256 + kc * 32 + c * 4;
             const int k1 = k0 + 16;
-            load_half4_cs(dt + k0, v[it][0], v[it][1], v[it][2], v[it][3]);
-            load_half4_cs(dt + k1, v[it][4], v[it][5], v[it][6], v[it][7]);
+            load_half4(dt + k0, v[it][0], v[it][1], v[it][2], v[it][3]);
+            load_half4(dt + k1, v[it][4], v[it][5], v[it][6], v[it][7]);
             #pragma unroll
             for (int i = 0; i < 8; ++i) ss = fmaf(v[it][i], v[it][i], ss);
         }
@@ -1608,8 +1608,8 @@ __global__ void post_norm_add_rmsnorm_to_qe_kernel(
             const int k1 = k0 + 16;
             float r0, r1, r2, r3, r4, r5, r6, r7;
             float pw0, pw1, pw2, pw3, pw4, pw5, pw6, pw7;
-            load_half4_cs(rt + k0, r0, r1, r2, r3);
-            load_half4_cs(rt + k1, r4, r5, r6, r7);
+            load_half4(rt + k0, r0, r1, r2, r3);
+            load_half4(rt + k1, r4, r5, r6, r7);
             load_half4(post_w_f16 + k0, pw0, pw1, pw2, pw3);
             load_half4(post_w_f16 + k1, pw4, pw5, pw6, pw7);
 
@@ -1620,8 +1620,8 @@ __global__ void post_norm_add_rmsnorm_to_qe_kernel(
 
             uint2 u0 = make_uint2(*reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23));
             uint2 u1 = make_uint2(*reinterpret_cast<const uint32_t*>(&h45), *reinterpret_cast<const uint32_t*>(&h67));
-            stg_cs_u2(rt + k0, u0);
-            stg_cs_u2(rt + k1, u1);
+            *reinterpret_cast<uint2*>(rt + k0) = u0;
+            *reinterpret_cast<uint2*>(rt + k1) = u1;
             if (td) {
                 *reinterpret_cast<uint2*>(td + k0) = u0;
                 *reinterpret_cast<uint2*>(td + k1) = u1;
@@ -1726,10 +1726,10 @@ __global__ void attn_gate_mul_to_qe_kernel(
         const int k1 = k0 + 16;
         float a0, a1, a2, a3, a4, a5, a6, a7;
         float g0, g1, g2, g3, g4, g5, g6, g7;
-        load_half4_cs(at + k0, a0, a1, a2, a3);
-        load_half4_cs(at + k1, a4, a5, a6, a7);
-        load_half4_cs(gt + k0, g0, g1, g2, g3);
-        load_half4_cs(gt + k1, g4, g5, g6, g7);
+        load_half4(at + k0, a0, a1, a2, a3);
+        load_half4(at + k1, a4, a5, a6, a7);
+        load_half4(gt + k0, g0, g1, g2, g3);
+        load_half4(gt + k1, g4, g5, g6, g7);
         v[idx][0] = a0 / (1.0f + __expf(-g0));
         v[idx][1] = a1 / (1.0f + __expf(-g1));
         v[idx][2] = a2 / (1.0f + __expf(-g2));
@@ -1797,10 +1797,10 @@ __global__ void swiglu_to_qe_kernel(
         const int k1 = k0 + 16;
         float g0, g1, g2, g3, g4, g5, g6, g7;
         float u0, u1, u2, u3, u4, u5, u6, u7;
-        load_half4_cs(g_ptr + k0, g0, g1, g2, g3);
-        load_half4_cs(g_ptr + k1, g4, g5, g6, g7);
-        load_half4_cs(u_ptr + k0, u0, u1, u2, u3);
-        load_half4_cs(u_ptr + k1, u4, u5, u6, u7);
+        load_half4(g_ptr + k0, g0, g1, g2, g3);
+        load_half4(g_ptr + k1, g4, g5, g6, g7);
+        load_half4(u_ptr + k0, u0, u1, u2, u3);
+        load_half4(u_ptr + k1, u4, u5, u6, u7);
         float y0 = (g0 / (1.0f + __expf(-g0))) * u0;
         float y1 = (g1 / (1.0f + __expf(-g1))) * u1;
         float y2 = (g2 / (1.0f + __expf(-g2))) * u2;
@@ -1870,8 +1870,8 @@ __global__ void gated_to_qe_kernel(
         const int k0 = g * 256 + kc * 32 + c * 4;
         const int k1 = k0 + 16;
         float y0, y1, y2, y3, y4, y5, y6, y7;
-        load_half4_cs(g_ptr + k0, y0, y1, y2, y3);
-        load_half4_cs(g_ptr + k1, y4, y5, y6, y7);
+        load_half4(g_ptr + k0, y0, y1, y2, y3);
+        load_half4(g_ptr + k1, y4, y5, y6, y7);
         store_half4(s_gated + k0, y0, y1, y2, y3);
         store_half4(s_gated + k1, y4, y5, y6, y7);
         am = fmaxf(am, fmaxf(fmaxf(fabsf(y0), fabsf(y1)), fmaxf(fabsf(y2), fabsf(y3))));

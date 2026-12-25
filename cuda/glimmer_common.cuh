@@ -142,29 +142,6 @@ __device__ __forceinline__ void store_half4(half* ptr, float f0, float f1, float
     *reinterpret_cast<uint2*>(ptr) = v;
 }
 
-__device__ __forceinline__ uint2 ldg_cs_u2(const void* ptr) {
-    uint2 v;
-    asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(ptr));
-    return v;
-}
-__device__ __forceinline__ void stg_cs_u2(void* ptr, uint2 v) {
-    asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};" :: "l"(ptr), "r"(v.x), "r"(v.y));
-}
-__device__ __forceinline__ void load_half4_cs(const half* ptr, float& f0, float& f1, float& f2, float& f3) {
-    uint2 v = ldg_cs_u2(ptr);
-    float2 a = __half22float2(*reinterpret_cast<const half2*>(&v.x));
-    float2 b = __half22float2(*reinterpret_cast<const half2*>(&v.y));
-    f0 = a.x; f1 = a.y; f2 = b.x; f3 = b.y;
-}
-__device__ __forceinline__ void store_half4_cs(half* ptr, float f0, float f1, float f2, float f3) {
-    half2 a = __floats2half2_rn(f0, f1);
-    half2 b = __floats2half2_rn(f2, f3);
-    uint2 v;
-    v.x = *reinterpret_cast<const uint32_t*>(&a);
-    v.y = *reinterpret_cast<const uint32_t*>(&b);
-    stg_cs_u2(ptr, v);
-}
-
 __device__ __forceinline__ void warp_quant_store_group(
     const float v[8], float am, float sam,
     int g, int lg, int t, int M, int total_nt, int m_pad, int lane,
