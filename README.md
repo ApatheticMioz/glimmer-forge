@@ -340,7 +340,7 @@ Release history:
 
 | Version | Binary SHA-256 | Summary |
 |---|---|---|
-| v0.2.4 | C2D631C7 | Stacked FP16 TC + fused LoRA 7.4x lower LoRA overhead (+3.7% at M=1024), MixedIq/DFlash-2 speedups, fair dynamic speculation, `N=128` + `--swa-kv-type q4_1`, 52-layer roofline profiler, modular Rust/CUDA architecture |
+| v0.2.4 | C2D631C7 | Stacked FP16 TC + fused LoRA (7.4x lower overhead, +3.7% at M=1024), MixedIq/DFlash-2 speedups, fair dynamic speculation, `N=128` + `--swa-kv-type q4_1`, 52-layer roofline profiler, modular Rust/CUDA architecture |
 | v0.2.3 | 710E686A | Exact int8 prescaling (Q2_K/IQ1_M), shape-aware MixedIq MMA, fused 8-way split-K Q8_0 K+V MMA for M>=2 |
 | v0.2.2 | FA18842A | Profile 2 M=1 faster than Profile 1, stacked qkvg INT8 GEMM, 168 MiB C_i32 budget, parallel IQ8 quantization, single-pass half2 WHT-256 dequant |
 | v0.2.1 | CEB07D2B | MixedIq decode/prefill speedups (s_grid warpsplit, sign4 bitmask), Profile 1 post_norm 13-warp rebalance, ATEM streaming and tool-call deduplication |
