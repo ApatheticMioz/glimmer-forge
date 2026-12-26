@@ -76,6 +76,10 @@ pub(super) struct ActiveSeq {
     pub(super) hidraft_base: Option<Arc<Vec<u8>>>,
     pub(super) hidraft_tail: Vec<u8>,
     pub(super) hidraft_pending_bytes: usize,
+    /// Byte offset of this sequence's capture slice in `hd_cap_host`
+    /// (row_start * HD_TOK_Q8_BYTES) for batched deferred HiDraft injection;
+    /// 0 when `hidraft_pending_bytes` is 0.
+    pub(super) hidraft_pending_off: usize,
     pub(super) hidraft_staged_len: usize,
     pub(super) hidraft_planned_pages: Vec<i32>,
     pub(super) hidraft_far_staged: bool,
@@ -121,7 +125,8 @@ pub(super) fn flush_hidraft_pending(
         if sync_stream {
             eng.stream.sync()?;
         }
-        df.read_hd_cap_host(seq.hidraft_pending_bytes, &mut seq.hidraft_tail);
+        df.read_hd_cap_host_slice(seq.hidraft_pending_off, seq.hidraft_pending_bytes, &mut seq.hidraft_tail);
+        seq.hidraft_pending_off = 0;
         seq.hidraft_pending_bytes = 0;
     }
     Ok(())

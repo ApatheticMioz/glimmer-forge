@@ -207,6 +207,7 @@ mod tests {
             hidraft_base: None,
             hidraft_tail: Vec::new(),
             hidraft_pending_bytes: 0,
+            hidraft_pending_off: 0,
             hidraft_staged_len: 0,
             hidraft_planned_pages: Vec::new(),
             hidraft_far_staged: false,

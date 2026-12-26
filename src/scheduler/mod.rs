@@ -8,6 +8,7 @@ mod logprobs;
 mod prefill;
 mod prefill_pack;
 mod spec_batch;
+mod spec_kblk;
 mod spec_single;
 mod state;
 
@@ -38,6 +39,36 @@ use tokio::sync::mpsc;
 /// falling back to the GGUF constants when a piece is absent.
 pub fn resolve_muse_control_ids(tok: &Tokenizer) -> MuseControlIds {
     MuseControlIds::from_tokenizer(tok)
+}
+
+/// Plan a single-sequence prefill chunk interleaved with live decoders:
+/// returns `(chunk_budget, n_dec_burst)` decode steps to run after the
+/// chunk. While short decoders are streaming, a heavy prefill
+/// (`prefill_rem > 4096`) is capped at 128 tokens (keeps M=128 inside the
+/// Q4TC_QE persistent prefill + fa8_v2 attention, ~55 ms/chunk) when
+/// `prefill_rem > 16384`, else 256, and the burst runs 4 decode steps
+/// (2 with a single decoder) instead of 1 so short-worker TPOT stays
+/// near the no-prefill baseline. Small prefills keep the mixed budget
+/// and one decode step; with no decoders the full batch is prefetched
+/// and no burst runs.
+fn asymmetric_interleave_plan(
+    any_decoding: bool,
+    prefill_rem: usize,
+    n_decoding: usize,
+    mixed_batch_budget: usize,
+    max_batch: usize,
+) -> (usize, usize) {
+    if !any_decoding {
+        return (max_batch, 0);
+    }
+    if prefill_rem > 16384 {
+        let burst = if n_decoding >= 2 { 4 } else { 2 };
+        (mixed_batch_budget.min(128).min(max_batch), burst)
+    } else if prefill_rem > 4096 {
+        (mixed_batch_budget.min(256).min(max_batch), 1)
+    } else {
+        (mixed_batch_budget.min(max_batch), 1)
+    }
 }
 
 
@@ -217,11 +248,15 @@ pub fn spawn_scheduler(
                             .iter()
                             .min_by_key(|&&i| active[i].prompt_len.saturating_sub(active[i].pos))
                             .unwrap();
-                        let chunk_budget = if any_decoding {
-                            mixed_batch_budget.min(eng.scratch.max_batch)
-                        } else {
-                            eng.scratch.max_batch
-                        };
+                        let prefill_rem = active[pidx].prompt_len.saturating_sub(active[pidx].pos);
+                        let n_decoding = active.iter().filter(|s| s.prefill_done).count();
+                        let (chunk_budget, n_dec_burst) = asymmetric_interleave_plan(
+                            any_decoding,
+                            prefill_rem,
+                            n_decoding,
+                            mixed_batch_budget,
+                            eng.scratch.max_batch,
+                        );
                         if active[pidx].hidraft_enabled {
                             if let Err(e) = flush_all_hidraft_pending(&eng, drafter.as_ref(), &mut active, true) {
                                 tracing::error!("flush hidraft pending error: {}", e);
@@ -241,7 +276,10 @@ pub fn spawn_scheduler(
                             let _ = active[pidx].tx.send(StreamEvent::Error(format!("prefill error: {}", e)));
                             finish_seq(&mut eng, drafter.as_ref(), &mut rkv, &mut active, pidx, &mut free_swa, &mut free_df, "error", &m_bg);
                         }
-                        if any_decoding {
+                        for _ in 0..n_dec_burst {
+                            if !active.iter().any(|s| s.prefill_done) {
+                                break;
+                            }
                             decode_after_prefill_mixed(
                                 &mut eng,
                                 drafter.as_ref(),
@@ -256,6 +294,7 @@ pub fn spawn_scheduler(
                                 &m_bg,
                                 max_df_slots,
                             );
+                            reap_finished(&mut eng, drafter.as_ref(), &mut rkv, &mut active, &mut free_swa, &mut free_df, &m_bg);
                         }
                     }
                 } else if let Some(dr) = drafter
@@ -360,6 +399,7 @@ pub fn spawn_scheduler(
 
 #[cfg(test)]
 mod tests {
+    use super::asymmetric_interleave_plan;
     use super::logprobs::{compute_emitted_and_top_logprobs, emit_seq_token_isolated};
     use super::admission::decode_reserve_pages;
     use super::state::{ActiveSeq, StreamEvent};
@@ -369,6 +409,27 @@ mod tests {
     use crate::tokenizer::Tokenizer;
     use std::time::Instant;
     use tokio::sync::mpsc;
+
+    #[test]
+    fn asymmetric_interleave_caps_heavy_prefill_and_bursts_decoders() {
+        // No decoders: full-batch prefill, no burst.
+        assert_eq!(asymmetric_interleave_plan(false, 200_000, 0, 512, 1024), (1024, 0));
+        assert_eq!(asymmetric_interleave_plan(false, 100, 0, 512, 1024), (1024, 0));
+        // Small prefill while decoding: mixed budget, one decode step.
+        assert_eq!(asymmetric_interleave_plan(true, 4096, 3, 512, 1024), (512, 1));
+        // Medium heavy prefill: 256-token cap, one decode step.
+        assert_eq!(asymmetric_interleave_plan(true, 4097, 3, 512, 1024), (256, 1));
+        assert_eq!(asymmetric_interleave_plan(true, 16384, 3, 512, 1024), (256, 1));
+        // Heavy prefill: 128-token cap, burst 4 with >=2 decoders, 2 with one.
+        assert_eq!(asymmetric_interleave_plan(true, 16385, 2, 512, 1024), (128, 4));
+        assert_eq!(asymmetric_interleave_plan(true, 200_000, 8, 512, 1024), (128, 4));
+        assert_eq!(asymmetric_interleave_plan(true, 200_000, 1, 512, 1024), (128, 2));
+        // Budgets never exceed max_batch.
+        assert_eq!(asymmetric_interleave_plan(true, 200_000, 2, 512, 64), (64, 4));
+        assert_eq!(asymmetric_interleave_plan(true, 5000, 2, 512, 64), (64, 1));
+        // Mixed budget below the cap wins.
+        assert_eq!(asymmetric_interleave_plan(true, 200_000, 2, 96, 1024), (96, 4));
+    }
 
     #[test]
     fn full_vocab_lse_logprob_is_exact_and_missing_token_fails() {
@@ -483,6 +544,7 @@ mod tests {
             hidraft_base: None,
             hidraft_tail: Vec::new(),
             hidraft_pending_bytes: 0,
+            hidraft_pending_off: 0,
             hidraft_staged_len: 0,
             hidraft_planned_pages: Vec::new(),
             hidraft_far_staged: false,

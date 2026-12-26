@@ -331,7 +331,7 @@ impl DFlash2Drafter {
     }
 
     /// Zero-sync HiDraft capture: enqueues D2H copy into `hd_cap_host` on `stream` and returns `pending_bytes`.
-    /// Caller MUST call `read_hd_cap_host(pending_bytes, &mut out_vec)` after `stream` is next synced
+    /// Caller MUST call `read_hd_cap_host_slice(pending_off, pending_bytes, &mut out_vec)` after `stream` is next synced
     /// (e.g. by `draft_block_batch_with_beg` or `forward_step_ex`) and before reusing `hd_cap_host`.
     pub fn inject_taps_deferred(
         &self,
@@ -344,12 +344,12 @@ impl DFlash2Drafter {
         self.inject_taps_impl(taps_ptr, positions, slots, None, true, write_ring, stream)
     }
 
-    pub fn read_hd_cap_host(&self, nbytes: usize, out_vec: &mut Vec<u8>) {
+    pub fn read_hd_cap_host_slice(&self, off: usize, nbytes: usize, out_vec: &mut Vec<u8>) {
         if nbytes == 0 {
             return;
         }
         let cap_p = self.hd_cap_host.lock().unwrap();
-        out_vec.extend_from_slice(&cap_p.as_slice()[..nbytes]);
+        out_vec.extend_from_slice(&cap_p.as_slice()[off..off + nbytes]);
     }
 
     pub fn inject_taps(

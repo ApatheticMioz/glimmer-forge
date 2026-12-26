@@ -243,6 +243,7 @@ pub(super) fn step_single_spec(
         if seq.hidraft_enabled && seq.hidraft_staged_len > 0 {
             let syn_pos: Vec<i32> = (0..n_keep).map(|i| (seq.hidraft_staged_len + i) as i32).collect();
             if n_keep <= df.max_m {
+                seq.hidraft_pending_off = 0;
                 seq.hidraft_pending_bytes = df.inject_taps_deferred(
                     eng.scratch.taps_buf.ptr,
                     &syn_pos,
@@ -321,6 +322,7 @@ pub(super) fn step_single_spec(
         // `forward_step_ex` already synced `eng.stream` -> flush any prior deferred HiDraft capture with 0 syncs!
         flush_hidraft_pending(eng, df, seq, false)?;
         if seq.hidraft_enabled && seq.hidraft_staged_len > 0 {
+            seq.hidraft_pending_off = 0;
             seq.hidraft_pending_bytes = df.inject_taps_deferred(
                 eng.scratch.taps_buf.ptr,
                 &[seq.hidraft_staged_len as i32],
@@ -330,6 +332,7 @@ pub(super) fn step_single_spec(
             )?;
             seq.hidraft_staged_len += 1;
         } else if seq.hidraft_enabled {
+            seq.hidraft_pending_off = 0;
             seq.hidraft_pending_bytes = df.inject_taps_deferred(
                 eng.scratch.taps_buf.ptr,
                 &[seq.pos as i32],

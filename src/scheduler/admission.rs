@@ -79,6 +79,7 @@ pub(super) fn prepare_request(
                                 s.df_taps_seeded = 0;
                             }
                             s.hidraft_staged_len = 0;
+                            s.hidraft_pending_off = 0;
                             s.hidraft_pending_bytes = 0;
                         }
                         free_df.clear();
@@ -447,6 +448,7 @@ pub(super) fn admit_waiting(
             hidraft_base,
             hidraft_tail,
             hidraft_pending_bytes: 0,
+            hidraft_pending_off: 0,
             hidraft_staged_len: 0,
             hidraft_planned_pages: Vec::new(),
             hidraft_far_staged: false,

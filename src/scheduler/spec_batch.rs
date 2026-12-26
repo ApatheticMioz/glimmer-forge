@@ -5,10 +5,12 @@ use super::decode_plain::step_batched_decode_plain;
 use super::spec_single::step_single_spec;
 use super::logprobs::emit_seq_token_isolated;
 use super::prefill::{ensure_seq_pages, sample_with_guard};
+use super::spec_kblk::choose_batched_k_blk;
+use super::state::flush_hidraft_pending;
 use super::state::{ActiveSeq, ServerMetrics};
 use super::state::StreamEvent;
 use crate::cuda::{cudaMemcpyAsync, cuda_check, CUDA_MEMCPY_DEVICE_TO_DEVICE};
-use crate::dflash::{DFlash2Drafter, HD_LOCAL_TOKENS, HD_PAGE};
+use crate::dflash::{DFlash2Drafter, HD_LOCAL_TOKENS, HD_PAGE, HD_TOK_Q8_BYTES};
 use crate::engine::{GlimmerEngine, MAX_TOPK};
 use crate::ffi::{glimmer_compact_tree, glimmer_hidraft_commit_q_path, TokenMeta};
 use crate::radix::RadixKvManager;
@@ -17,49 +19,51 @@ use crate::tokenizer::Tokenizer;
 use anyhow::Result;
 use std::sync::atomic::Ordering;
 
-/// Choose the draft block length `k_blk` for a batched verify wave of
-/// `n_spec` speculating sequences plus `n_plain` piggybacked plain tokens
-/// (total verify rows `n_spec * k_blk + n_plain <= 64`). Returns `0` when
-/// the wave does not fit even at `k_blk = 4`.
-///
-/// Q4TC (fast Tensor-Core verify): `k_blk=16` for `n_spec <= 4` when it
-/// fits and `max_pos < 32768`, else `k_blk=8` for `n_spec <= 8`, else
-/// `k_blk=4` for `n_spec <= 16`. MixedIq: `k_blk=8` only for
-/// `n_spec <= 4` or long-ctx (`max_pos >= 32768`) `n_spec <= 8`, else 4.
-pub(super) fn choose_batched_k_blk(
-    is_mixed: bool,
-    n_spec: usize,
-    n_plain: usize,
-    max_pos: usize,
-    df_max_m: usize,
-) -> usize {
-    if n_spec == 0 || n_spec > 16 {
-        return 0;
+/// D2D-pack `n_keep` tap rows from `taps_buf` at `off` to `pack_cursor`.
+/// Callers pack in strictly increasing `off` order with `pack_cursor <= off`,
+/// so a single contiguous copy is safe when the destination range ends at
+/// or before `off`; otherwise copy row-by-row forward (destination rows
+/// precede their source rows, so forward order never clobbers unread data).
+fn pack_tap_rows(
+    taps_ptr: *mut std::ffi::c_void,
+    stream: *mut std::ffi::c_void,
+    pack_cursor: usize,
+    off: usize,
+    n_keep: usize,
+    tap_row_bytes: usize,
+) -> Result<()> {
+    if pack_cursor == off || n_keep == 0 {
+        return Ok(());
     }
-    if is_mixed {
-        if (n_spec <= 4 || (n_spec <= 8 && max_pos >= 32768))
-            && n_spec * 8 + n_plain <= 64
-            && n_spec * 8 <= df_max_m
-        {
-            return 8;
-        }
-    } else {
-        if n_spec <= 4
-            && n_spec * 16 + n_plain <= 64
-            && n_spec * 16 <= df_max_m
-            && max_pos < 32768
-        {
-            return 16;
-        }
-        if n_spec <= 8 && n_spec * 8 + n_plain <= 64 && n_spec * 8 <= df_max_m {
-            return 8;
+    unsafe {
+        let base_u8 = taps_ptr as *mut u8;
+        if pack_cursor + n_keep <= off {
+            cuda_check(
+                cudaMemcpyAsync(
+                    base_u8.add(pack_cursor * tap_row_bytes) as *mut std::ffi::c_void,
+                    base_u8.add(off * tap_row_bytes) as *const std::ffi::c_void,
+                    n_keep * tap_row_bytes,
+                    CUDA_MEMCPY_DEVICE_TO_DEVICE,
+                    stream,
+                ),
+                "batched tap pack",
+            )?;
+        } else {
+            for r in 0..n_keep {
+                cuda_check(
+                    cudaMemcpyAsync(
+                        base_u8.add((pack_cursor + r) * tap_row_bytes) as *mut std::ffi::c_void,
+                        base_u8.add((off + r) * tap_row_bytes) as *const std::ffi::c_void,
+                        tap_row_bytes,
+                        CUDA_MEMCPY_DEVICE_TO_DEVICE,
+                        stream,
+                    ),
+                    "batched tap pack row",
+                )?;
+            }
         }
     }
-    if n_spec * 4 + n_plain <= 64 && n_spec * 4 <= df_max_m {
-        4
-    } else {
-        0
-    }
+    Ok(())
 }
 
 pub(super) fn step_batched_spec(
@@ -181,6 +185,12 @@ fn step_batched_spec_wave(
             let dslot = seq.dflash_slot.unwrap();
             let (df_pos0, df_ctx_len, df_ctx_beg) = if seq.hidraft_enabled && seq.pos >= HD_LOCAL_TOKENS + HD_PAGE {
                 if seq.hidraft_staged_len == 0 || seq.hidraft_staged_len + k_blk > 2048 {
+                    // A prior deferred capture may still be pending (e.g. a
+                    // preceding wave in this step_batched_spec call): flush
+                    // this sequence's slice into hidraft_tail before scoring.
+                    if seq.hidraft_pending_bytes > 0 {
+                        flush_hidraft_pending(eng, df, seq, true)?;
+                    }
                     let hd_base: &[u8] = seq.hidraft_base.as_deref().map(|v| v.as_slice()).unwrap_or(&[]);
                     let st = df.hidraft_score_and_stage(
                         eng, seq.swa_slot, dslot, &seq.page_tbl, seq.pos,
@@ -215,8 +225,16 @@ fn step_batched_spec_wave(
         Vec::new()
     };
 
-    // Build per-sequence Exact ZE trees + append any plain piggyback tokens into ONE verify batch (<= 64 tokens!)
+    // Build per-sequence HybridDraftPlanner trees (ZE only under
+    // GLIMMER_TREE_MODE=ze) + append any plain piggyback tokens into ONE
+    // verify batch (<= 64 tokens!). A planner tree is kept only when it
+    // fills exactly k_blk nodes, so every sequence in the wave has
+    // identical n_nodes == k_blk and detect_kv_group_size groups the wave
+    // at k_blk; shorter planner trees fall back to build_ze_tree.
+    static USE_ZE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let use_ze = *USE_ZE.get_or_init(|| std::env::var("GLIMMER_TREE_MODE").ok().as_deref() == Some("ze"));
     let mut trees = Vec::with_capacity(n_spec);
+    let mut used_planner: Vec<bool> = Vec::with_capacity(n_spec);
     let mut all_toks: Vec<i32> = Vec::with_capacity(n_spec * k_blk + n_plain);
     let mut all_meta: Vec<TokenMeta> = Vec::with_capacity(n_spec * k_blk + n_plain);
     let mut flat_ptbl: Vec<i32> = Vec::new();
@@ -227,13 +245,26 @@ fn step_batched_spec_wave(
     let mut df_cursor = 0usize;
 
     for (k, &si) in spec_idx.iter().enumerate() {
-        let seq = &active[si];
+        let seq = &mut active[si];
         let tree = if let Some(st) = suf_trees[k].take() {
+            used_planner.push(false);
             st
         } else {
-            let t = build_ze_tree(seq.anchor, &lattices[df_cursor], seq.pos + 1, &seq.params, k_blk, seq.pos);
+            let lat = &lattices[df_cursor];
             df_cursor += 1;
-            t
+            if use_ze {
+                used_planner.push(false);
+                build_ze_tree(seq.anchor, lat, seq.pos + 1, &seq.params, k_blk, seq.pos)
+            } else {
+                let planned = seq.planner.build_tree(seq.anchor, lat, &seq.params, k_blk, [0.0, 0.0, 0.0], &seq.history);
+                if planned.tokens.len() == k_blk {
+                    used_planner.push(true);
+                    planned
+                } else {
+                    used_planner.push(false);
+                    build_ze_tree(seq.anchor, lat, seq.pos + 1, &seq.params, k_blk, seq.pos)
+                }
+            }
         };
         let n_nodes = tree.tokens.len();
         let p_off = flat_ptbl.len() as i32;
@@ -279,15 +310,19 @@ fn step_batched_spec_wave(
     let need_lse = spec_idx.iter().chain(plain_idx.iter()).any(|&idx| active[idx].logprobs_top_n.is_some());
     let (ti, tv) = eng.forward_step_ex_with_lse(&all_toks, &all_meta, &flat_ptbl, max_kv, total_m, true, true, need_lse)?;
 
-    // Verify each speculative sequence, compact KV/taps, pack all committed taps (plus newly promoted plain seq taps!),
-    // and call df.inject_taps ONCE for the entire batch!
+    // Verify each speculative sequence, compact KV/taps, and pack ALL
+    // committed taps (HiDraft and non-HiDraft alike, plus newly promoted
+    // plain-seq taps) into taps_buf[0..total_packed] in ONE forward pass
+    // (pack_cursor <= off throughout). Injection happens ONCE after the
+    // plain loop below: a single zero-sync deferred call when any HiDraft
+    // sequence is staged, else a single inject_taps call.
     let tap_row_bytes = 33280 * 2;
     let mut pack_cursor = 0usize;
     let mut all_tap_pos: Vec<i32> = Vec::with_capacity(total_m);
     let mut all_tap_slots: Vec<i32> = Vec::with_capacity(total_m);
-    let last_hd_k = spec_idx
-        .iter()
-        .rposition(|&si| active[si].hidraft_enabled && active[si].hidraft_staged_len > 0);
+    // (active index, packed row_start, n_keep) per HiDraft-staged sequence.
+    let mut hd_pending: Vec<(usize, usize, usize)> = Vec::new();
+    let mut hd_pending_k: Vec<bool> = vec![false; n_spec];
 
     for (k, &si) in spec_idx.iter().enumerate() {
         let off = tree_offs[k];
@@ -296,14 +331,11 @@ fn step_batched_spec_wave(
         let ti_seq = &ti[off * MAX_TOPK..(off + n_nodes) * MAX_TOPK];
         let tv_seq = &tv[off * MAX_TOPK..(off + n_nodes) * MAX_TOPK];
         let lse_seq = if need_lse { &eng.last_topk_lse[off..off + n_nodes] } else { &[][..] };
-        let (path, accepted, bonus) = verify_ze_tree(
-            &trees[k],
-            ti_seq,
-            tv_seq,
-            MAX_TOPK,
-            seq.pos + 1,
-            &seq.params,
-        );
+        let (path, accepted, bonus) = if used_planner[k] {
+            seq.planner.verify_tree(&trees[k], ti_seq, tv_seq, MAX_TOPK, &seq.params)
+        } else {
+            verify_ze_tree(&trees[k], ti_seq, tv_seq, MAX_TOPK, seq.pos + 1, &seq.params)
+        };
         let n_keep = path.len();
         let is_contig = path.iter().enumerate().all(|(j, &p)| j == p);
         let tap_base = unsafe { (eng.scratch.taps_buf.ptr as *mut u8).add(off * tap_row_bytes) as *mut std::ffi::c_void };
@@ -337,62 +369,24 @@ fn step_batched_spec_wave(
             }
         }
         let dslot = seq.dflash_slot.unwrap() as i32;
-        if seq.hidraft_enabled && seq.hidraft_staged_len > 0 {
-            // HiDraft sequence: inject directly at synthetic ring pos AND append Q8 K/V to host store
-            let syn_pos: Vec<i32> = (0..n_keep).map(|j| (seq.hidraft_staged_len + j) as i32).collect();
-            let syn_slots = vec![dslot; n_keep];
-            let src_ptr = unsafe { (eng.scratch.taps_buf.ptr as *const u8).add(off * tap_row_bytes) as *const std::ffi::c_void };
-            if Some(k) == last_hd_k && n_keep <= df.max_m {
-                seq.hidraft_pending_bytes = df.inject_taps_deferred(
-                    src_ptr,
-                    &syn_pos,
-                    &syn_slots,
-                    true,
-                    eng.stream.raw,
-                )?;
-            } else {
-                df.inject_taps_ex(
-                    src_ptr,
-                    &syn_pos,
-                    &syn_slots,
-                    Some(&mut seq.hidraft_tail),
-                    true,
-                    eng.stream.raw,
-                )?;
+        let is_hd = seq.hidraft_enabled && seq.hidraft_staged_len > 0;
+        let row_start = pack_cursor;
+        pack_tap_rows(eng.scratch.taps_buf.ptr, eng.stream.raw, pack_cursor, off, n_keep, tap_row_bytes)?;
+        pack_cursor += n_keep;
+        if is_hd {
+            // HiDraft-staged: ring positions are synthetic (staged_len + j);
+            // the capture slice for this sequence is recorded now and
+            // materialised into hidraft_pending_off/bytes only after the
+            // single deferred injection at the end of the wave.
+            let staged_base = seq.hidraft_staged_len;
+            for j in 0..n_keep {
+                all_tap_pos.push((staged_base + j) as i32);
+                all_tap_slots.push(dslot);
             }
+            hd_pending.push((si, row_start, n_keep));
+            hd_pending_k[k] = true;
             seq.hidraft_staged_len += n_keep;
         } else {
-            if pack_cursor != off {
-                unsafe {
-                    let base_u8 = eng.scratch.taps_buf.ptr as *mut u8;
-                    if pack_cursor + n_keep <= off {
-                        cuda_check(
-                            cudaMemcpyAsync(
-                                base_u8.add(pack_cursor * tap_row_bytes) as *mut std::ffi::c_void,
-                                base_u8.add(off * tap_row_bytes) as *const std::ffi::c_void,
-                                n_keep * tap_row_bytes,
-                                CUDA_MEMCPY_DEVICE_TO_DEVICE,
-                                eng.stream.raw,
-                            ),
-                            "batched tap pack",
-                        )?;
-                    } else {
-                        for r in 0..n_keep {
-                            cuda_check(
-                                cudaMemcpyAsync(
-                                    base_u8.add((pack_cursor + r) * tap_row_bytes) as *mut std::ffi::c_void,
-                                    base_u8.add((off + r) * tap_row_bytes) as *const std::ffi::c_void,
-                                    tap_row_bytes,
-                                    CUDA_MEMCPY_DEVICE_TO_DEVICE,
-                                    eng.stream.raw,
-                                ),
-                                "batched tap pack row",
-                            )?;
-                        }
-                    }
-                }
-            }
-            pack_cursor += n_keep;
             for j in 0..n_keep {
                 all_tap_pos.push((seq.pos + j) as i32);
                 all_tap_slots.push(dslot);
@@ -445,21 +439,7 @@ fn step_batched_spec_wave(
         let off = plain_offs[k];
         let seq = &mut active[pi];
         if let Some(dslot) = seq.dflash_slot {
-            if pack_cursor != off {
-                unsafe {
-                    let base_u8 = eng.scratch.taps_buf.ptr as *mut u8;
-                    cuda_check(
-                        cudaMemcpyAsync(
-                            base_u8.add(pack_cursor * tap_row_bytes) as *mut std::ffi::c_void,
-                            base_u8.add(off * tap_row_bytes) as *const std::ffi::c_void,
-                            tap_row_bytes,
-                            CUDA_MEMCPY_DEVICE_TO_DEVICE,
-                            eng.stream.raw,
-                        ),
-                        "batched plain tap pack",
-                    )?;
-                }
-            }
+            pack_tap_rows(eng.scratch.taps_buf.ptr, eng.stream.raw, pack_cursor, off, 1, tap_row_bytes)?;
             pack_cursor += 1;
             all_tap_pos.push(seq.pos as i32);
             all_tap_slots.push(dslot as i32);
@@ -478,12 +458,40 @@ fn step_batched_spec_wave(
     }
 
     if !all_tap_pos.is_empty() {
-        df.inject_taps(eng.scratch.taps_buf.ptr, &all_tap_pos, &all_tap_slots, eng.stream.raw)?;
+        if !hd_pending.is_empty() {
+            // ONE deferred injection for the whole wave: one fc GEMM, one
+            // kv_ctx_all5 GEMM, one ring write, one capture_q8 and one
+            // async D2H, with zero cudaStreamSynchronize(). total_packed
+            // <= total_m <= 64 == df.max_m, so the capture lands as a
+            // single chunk in hd_cap_host; each HiDraft sequence later
+            // reads only its own [off..off + bytes] slice.
+            df.inject_taps_deferred(
+                eng.scratch.taps_buf.ptr,
+                &all_tap_pos,
+                &all_tap_slots,
+                true,
+                eng.stream.raw,
+            )?;
+            for &(si, row_start, n_keep) in &hd_pending {
+                active[si].hidraft_pending_off = row_start * HD_TOK_Q8_BYTES;
+                active[si].hidraft_pending_bytes = n_keep * HD_TOK_Q8_BYTES;
+            }
+            for (k, &si) in spec_idx.iter().enumerate() {
+                if !hd_pending_k[k] {
+                    active[si].hidraft_pending_off = 0;
+                    active[si].hidraft_pending_bytes = 0;
+                }
+            }
+        } else {
+            df.inject_taps(eng.scratch.taps_buf.ptr, &all_tap_pos, &all_tap_slots, eng.stream.raw)?;
+        }
     }
     Ok(())
 }
 
-/// Pack multiple short text prompts arriving concurrently into ONE batched prefill pass (eliminates N*25ms serial stall!)
+/// Flush every sequence's deferred HiDraft capture slice into its
+/// `hidraft_tail`. The caller must guarantee the capture D2H is complete
+/// (sync_stream, or a prior stream sync such as draft_block/forward_step).
 pub(super) fn flush_all_hidraft_pending(
     eng: &GlimmerEngine,
     drafter: Option<&DFlash2Drafter>,
@@ -502,7 +510,8 @@ pub(super) fn flush_all_hidraft_pending(
     }
     for s in active.iter_mut() {
         if s.hidraft_pending_bytes > 0 {
-            df.read_hd_cap_host(s.hidraft_pending_bytes, &mut s.hidraft_tail);
+            df.read_hd_cap_host_slice(s.hidraft_pending_off, s.hidraft_pending_bytes, &mut s.hidraft_tail);
+            s.hidraft_pending_off = 0;
             s.hidraft_pending_bytes = 0;
         }
     }
@@ -602,43 +611,4 @@ pub(super) fn decode_after_prefill_mixed(
                 }
             }
         }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::choose_batched_k_blk;
-
-    #[test]
-    fn q4tc_takes_k16_for_n2_and_n4_short_ctx() {
-        assert_eq!(choose_batched_k_blk(false, 2, 0, 0, 64), 16);
-        assert_eq!(choose_batched_k_blk(false, 4, 0, 0, 64), 16);
-        assert_eq!(choose_batched_k_blk(false, 4, 0, 32767, 64), 16);
-        // Long ctx or plain-token overflow falls back to k_blk=8.
-        assert_eq!(choose_batched_k_blk(false, 2, 0, 32768, 64), 8);
-        assert_eq!(choose_batched_k_blk(false, 4, 1, 0, 64), 8);
-        // Draft max_m too small for k_blk=16 falls back to k_blk=8.
-        assert_eq!(choose_batched_k_blk(false, 4, 0, 0, 32), 8);
-    }
-
-    #[test]
-    fn q4tc_takes_k8_for_n8_and_k4_for_n16() {
-        assert_eq!(choose_batched_k_blk(false, 5, 0, 0, 64), 8);
-        assert_eq!(choose_batched_k_blk(false, 8, 0, 0, 64), 8);
-        assert_eq!(choose_batched_k_blk(false, 8, 0, 40000, 64), 8);
-        assert_eq!(choose_batched_k_blk(false, 16, 0, 0, 64), 4);
-        // No fit even at k_blk=4.
-        assert_eq!(choose_batched_k_blk(false, 16, 1, 0, 64), 0);
-        assert_eq!(choose_batched_k_blk(false, 0, 0, 0, 64), 0);
-    }
-
-    #[test]
-    fn mixediq_keeps_k8_only_for_n4_or_long_ctx_n8() {
-        assert_eq!(choose_batched_k_blk(true, 4, 0, 0, 64), 8);
-        assert_eq!(choose_batched_k_blk(true, 4, 0, 40000, 64), 8);
-        assert_eq!(choose_batched_k_blk(true, 8, 0, 0, 64), 4);
-        assert_eq!(choose_batched_k_blk(true, 8, 0, 32767, 64), 4);
-        assert_eq!(choose_batched_k_blk(true, 8, 0, 32768, 64), 8);
-        assert_eq!(choose_batched_k_blk(true, 16, 0, 0, 64), 4);
-        assert_eq!(choose_batched_k_blk(true, 2, 0, 0, 64), 8);
-    }
 }
