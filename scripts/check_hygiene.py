@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""Hygiene gate: file-size calibration and stray log detection.
+"""Hygiene gate: file-size calibration, stray log detection, public docs.
 
 Stdlib only; run with `python -I` (isolated mode). Checks tracked and
 untracked (non-ignored) source files for the calibrated line-count rule
 (soft ~500, warn
 > 700, hard fail > 1000 unless waived via a `WAIVE: <relpath> — <reason>`
-line in src/CONTEXT.md or cuda/CONTEXT.md) and fails on any stray *.log
-file outside .git/ and target/. Exits 0 on pass/warn, 1 on unwaived hard
-violations or stray logs, 2 on usage/git errors.
+line in src/CONTEXT.md or cuda/CONTEXT.md), fails on any stray *.log file
+outside .git/ and target/, and checks public docs: every relative markdown
+link in README.md, RELEASE_NOTES.md, AGENTS.md, src/CONTEXT.md, and
+cuda/CONTEXT.md must resolve to an existing file, and README.md /
+RELEASE_NOTES.md must contain no orphan table dividers, no internal dev
+paths/noise, and no negative-multiplier syntax. Exits 0 on pass/warn,
+1 on violations, 2 on usage/git errors.
 """
 
 import argparse
@@ -16,6 +20,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parents[1]
 WARN_LINES = 700
@@ -24,6 +29,21 @@ RUST_EXTS = {".rs"}
 CUDA_EXTS = {".cu", ".cuh"}
 CONTEXT_FILES = ("src/CONTEXT.md", "cuda/CONTEXT.md")
 WAIVE_RE = re.compile(r"^.*WAIVE:\s*(\S+)\s*—\s*(\S.*)$")
+PUBLIC_DOCS = (
+    "README.md",
+    "RELEASE_NOTES.md",
+    "AGENTS.md",
+    "src/CONTEXT.md",
+    "cuda/CONTEXT.md",
+)
+# Noise / orphan / negative-multiplier checks apply only to the two
+# public-facing docs; internal docs (AGENTS.md, CONTEXT files) legitimately
+# reference dev-workflow paths such as target/staging.
+PUBLIC_NOISE_DOCS = ("README.md", "RELEASE_NOTES.md")
+LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)(?:\s+[^)]*)?\)")
+TABLE_DIVIDER_RE = re.compile(r"^\|?(?:\s*:?-{3,}:?\s*\|)+$")
+NEGATIVE_MULTIPLIER_RE = re.compile(r"-\d+(?:\.\d+)?\s*[x×]")
+FORBIDDEN_NOISE = ("target/staging", r"D:\LLM", r"C:\Users")
 
 
 def _git_ls_files(args: list[str]) -> list[str] | None:
@@ -95,6 +115,80 @@ def stray_logs() -> list[str]:
     return sorted(found)
 
 
+def _is_external_or_anchor(target: str) -> bool:
+    lowered = target.lower()
+    return (
+        lowered.startswith("http://")
+        or lowered.startswith("https://")
+        or lowered.startswith("mailto:")
+        or target.startswith("#")
+    )
+
+
+def check_public_docs() -> bool:
+    """Check relative markdown links and public-doc hygiene. Returns failed."""
+    failed = False
+    for rel in PUBLIC_DOCS:
+        path = ROOT / rel
+        if not path.is_file():
+            print(f"FAIL: missing public doc: {rel}", file=sys.stderr)
+            failed = True
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        lines = text.splitlines()
+        doc_failed = False
+        for match in LINK_RE.finditer(text):
+            raw = match.group(1).strip()
+            if raw.startswith("<") and raw.endswith(">"):
+                raw = raw[1:-1]
+            if not raw or _is_external_or_anchor(raw):
+                continue
+            # Strip any fragment; a bare anchor was handled above.
+            target = unquote(raw.split("#", 1)[0])
+            if not target:
+                continue
+            resolved = (path.parent / target).resolve()
+            if not resolved.exists():
+                print(
+                    f"FAIL: {rel}: broken relative link: {raw} "
+                    f"(resolves to {resolved})",
+                    file=sys.stderr,
+                )
+                doc_failed = True
+        if rel in PUBLIC_NOISE_DOCS:
+            for lineno, line in enumerate(lines, start=1):
+                if (
+                    0 < lineno - 1 < len(lines)
+                    and lines[lineno - 2].strip() == ""
+                    and TABLE_DIVIDER_RE.match(line.strip())
+                ):
+                    print(
+                        f"FAIL: {rel}:{lineno}: orphan table divider "
+                        f"preceded by a blank line: {line.strip()}",
+                        file=sys.stderr,
+                    )
+                    doc_failed = True
+            for needle in FORBIDDEN_NOISE:
+                if needle in text:
+                    print(
+                        f"FAIL: {rel}: internal dev noise: {needle!r}",
+                        file=sys.stderr,
+                    )
+                    doc_failed = True
+            for match in NEGATIVE_MULTIPLIER_RE.finditer(text):
+                print(
+                    f"FAIL: {rel}: negative-multiplier syntax: "
+                    f"{match.group(0)!r}",
+                    file=sys.stderr,
+                )
+                doc_failed = True
+        if doc_failed:
+            failed = True
+        else:
+            print(f"OK: {rel}: public-doc checks clean")
+    return failed
+
+
 def count_lines(path: Path) -> int:
     data = path.read_bytes()
     if not data:
@@ -147,6 +241,9 @@ def main(argv: list[str] | None = None) -> int:
     for log in logs:
         print(f"FAIL: stray log file: {log}", file=sys.stderr)
     if logs:
+        failed = True
+
+    if check_public_docs():
         failed = True
 
     if failed:

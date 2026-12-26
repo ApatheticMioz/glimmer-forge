@@ -126,14 +126,14 @@ Table 3 lists author-reported figures for other custom RTX 3090 engines.
 
 | Engine | Version | Reported speed | Format, context, slots, power, OS |
 |---|---|---|---|
-| bpx03/QEngine | v2.7 | 160 / 288 tok/s text / code | HF INT4; 16-32 slots |
-| fjlmcm/glimmer-apex | v0.6.0 | 247.6 peak / 126.9 code tok/s; 397.1 tok/s 16-slot batch | 350 W Linux |
-| ashhalliants/ninfer-3090 | - | 162 / 253 tok/s chat / code | 262K context |
-| oscarsantanaarias/Sneo | - | 131 / 257 tok/s text / code; 1,922 prefill | - |
-| OrtariaCore/Glimmer-3090 | - | 107.9-124.4 gen; 1,982-2,408 prefill | Linux |
-| skyline624/glimmer | - | 78 / 413 / 717 tok/s at N=1 / 8 / 32; 2,260 prefill | 250 W Linux |
-| NevermindNilas/glimmer-turbo | - | 192 gen / 1,710 prefill | 365 W Linux |
-| lxe/mgx | - | 220-246 ZE; 1,952-2,010 prefill | 2x RTX 3090; single-slot |
+| [bpx03/QEngine](https://github.com/bpx03/QEngine) | v2.7 | 160 / 288 tok/s text / code | HF INT4; 16-32 slots |
+| [fjlmcm/glimmer-apex](https://github.com/fjlmcm/glimmer-apex) | v0.6.0 | 247.6 peak / 126.9 code tok/s; 397.1 tok/s 16-slot batch | 350 W Linux |
+| [ashalliants/ninfer-3090](https://github.com/ashalliants/ninfer-3090) | - | 162 / 253 tok/s chat / code | 262K context |
+| [oscarsantanaarias/Sneo](https://github.com/oscarsantanaarias/Sneo) | - | 131 / 257 tok/s text / code; 1,922 prefill | - |
+| [OrtariaCore/Glimmer-3090](https://github.com/OrtariaCore/Glimmer-3090) | - | 107.9-124.4 gen; 1,982-2,408 prefill | Linux |
+| [skyline624/glimmer](https://github.com/skyline624/glimmer) | - | 78 / 413 / 717 tok/s at N=1 / 8 / 32; 2,260 prefill | 250 W Linux |
+| [NevermindNilas/glimmer-turbo](https://github.com/NevermindNilas/glimmer-turbo) | - | 192 gen / 1,710 prefill | 365 W Linux |
+| [lxe/mgx](https://github.com/lxe/mgx) | - | 220-246 ZE; 1,952-2,010 prefill | 2x RTX 3090; single-slot |
 
 These figures come from each project author, under that project's OS, power cap, weight format, and prompt suite.
 
@@ -155,7 +155,7 @@ curl http://127.0.0.1:18020/v1/chat/completions \
   }'
 ```
 
-The OpenAI and Anthropic streaming APIs, ATEM tool-call parsing, and the 16-token CoW Radix cache run in this single binary. The Castor agent harness reads the model, ports, and context from a config file with `engine` on port 18020.
+The OpenAI and Anthropic streaming APIs, ATEM tool-call parsing, and the 16-token CoW Radix cache run in this single binary. The [Castor](https://github.com/usecastor/castor) agent harness reads the model, ports, and context from a config file with `engine` on port 18020.
 
 ---
 
@@ -322,14 +322,12 @@ cargo test --release
 
 ## Verification
 
-v0.2.4 source verification runs with `GLIMMER_CHECK_ONLY=1` and `--target-dir target/staging`, so `target/release/glimmer-forge.exe` stays untouched.
-
 | Check | Result |
 |---|---|
-| python -I scripts/check_hygiene.py | OK |
-| GLIMMER_CHECK_ONLY=1 cargo check --all-targets --target-dir target/staging | Finished |
-| GLIMMER_CHECK_ONLY=1 cargo clippy --all-targets --target-dir target/staging -- -D warnings | Clean |
-| cargo test --release | 74/74 passed |
+| `python -I scripts/check_hygiene.py` | OK |
+| `cargo clippy --release --all-targets -- -D warnings` | 0 warnings |
+| `cargo test --release` | 74/74 passed |
+| `selftest` P1 (`--max-slots 128 --swa-kv-type q4_1 --max-ctx 131072`) | `384/384 [PASS], 0 [FAIL]`; `72/72` batched decode `max_diff=0.000000`; `16/16` graph parity `max_logit_diff=0.00000` |
 
 Prebuilt artifacts (v0.2.4):
 
@@ -342,10 +340,15 @@ Release history:
 
 | Version | Binary SHA-256 | Summary |
 |---|---|---|
-| v0.2.4 | C2D631C7 | Stacked FP16 TC + fused LoRA `-7.4×` overhead, MixedIq/DFlash-2 speedups, fair dynamic speculation, `N=128` + `--swa-kv-type q4_1`, 52-layer roofline profiler, modular Rust/CUDA architecture |
+| v0.2.4 | C2D631C7 | Stacked FP16 TC + fused LoRA 7.4x lower LoRA overhead (+3.7% at M=1024), MixedIq/DFlash-2 speedups, fair dynamic speculation, `N=128` + `--swa-kv-type q4_1`, 52-layer roofline profiler, modular Rust/CUDA architecture |
 | v0.2.3 | 710E686A | Exact int8 prescaling (Q2_K/IQ1_M), shape-aware MixedIq MMA, fused 8-way split-K Q8_0 K+V MMA for M>=2 |
+| v0.2.2 | FA18842A | Profile 2 M=1 faster than Profile 1, stacked qkvg INT8 GEMM, 168 MiB C_i32 budget, parallel IQ8 quantization, single-pass half2 WHT-256 dequant |
+| v0.2.1 | CEB07D2B | MixedIq decode/prefill speedups (s_grid warpsplit, sign4 bitmask), Profile 1 post_norm 13-warp rebalance, ATEM streaming and tool-call deduplication |
+| v0.2.0 | A16BE733 | Three first-class profiles: MixedIq 2M unified pool with WHT-256 INT8 TC prefill, Q4TC_QE + fa8_v2, LoRA split path |
+| v0.1.1 | 8CC25386 | Agentic streaming parser, parallel tool calls, GGUF template alignment, single-alias /v1/models |
+| v0.1.0 | 8F783026 | Initial native Rust + sm_86 CUDA engine for Muse Glimmer 1.5 30B INT4 with DFlash-2 speculative decoding and ViT-G/14 vision |
 
-Full historical results, binary lineage, and compiler audits are in RELEASE_NOTES.md and results/MANIFEST.json.
+Full historical results, binary lineage, and compiler audits are in [RELEASE_NOTES.md](RELEASE_NOTES.md) and [results/MANIFEST.json](results/MANIFEST.json).
 
 ---
 
@@ -354,9 +357,9 @@ Full historical results, binary lineage, and compiler audits are in RELEASE_NOTE
 | Area | Statement |
 |---|---|
 | Model scope | Muse Glimmer 1.5 30B GGUF layouts only. |
-| Hardware | Verified on Windows 11 with one RTX 3090 24 GB (sm_86) and CUDA 13.1. WSL builds and passes selftest. Native Linux GPU serving and other GPUs are unmeasured. |
+| Hardware | Verified on Windows 11 with one RTX 3090 24 GB (sm_86) and CUDA 13.1; WSL builds and passes selftest. |
 | Auth | serve binds 127.0.0.1 with no authentication. Put it behind an authenticating reverse proxy before use beyond localhost. |
 
 ## License and Attributions
 
-Licensed under the MIT License; see LICENSE. `src/planner.rs` adapts `HybridDraftPlanner`, `DraftEcho`, and `DRAFT_ODDS_TABLE` from oscarsantanaarias/Sneo (MIT). Full attributions for OrtariaCore/Glimmer-3090, fjlmcm/glimmer-apex, lxe/mgx, HiDraft, ashhalliants/ninfer-3090, ggml-org/llama.cpp, and turboderp/exllamav3 are in NOTICE.
+Licensed under the MIT License; see [LICENSE](LICENSE). `src/planner.rs` adapts `HybridDraftPlanner`, `DraftEcho`, and `DRAFT_ODDS_TABLE` from [oscarsantanaarias/Sneo](https://github.com/oscarsantanaarias/Sneo) (MIT). Full attributions for OrtariaCore/Glimmer-3090, fjlmcm/glimmer-apex, lxe/mgx, HiDraft, ashhalliants/ninfer-3090, ggml-org/llama.cpp, and turboderp/exllamav3 are in [NOTICE](NOTICE).

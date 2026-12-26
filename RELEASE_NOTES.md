@@ -19,10 +19,10 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
 
 ## Verification (v0.2.4, Windows 11, RTX 3090 24 GB, `262.5 W`)
 
+- `cargo clippy --release --all-targets -- -D warnings`: clean.
+- `cargo test --release`: `74/74 passed`.
 - `python -I scripts/check_hygiene.py`: OK.
-- `GLIMMER_CHECK_ONLY=1 cargo check --all-targets --target-dir target/staging`: Finished.
-- `GLIMMER_CHECK_ONLY=1 cargo clippy --all-targets --target-dir target/staging -- -D warnings`: clean.
-- `target/staging` was deleted after the checks, so `target/release/glimmer-forge.exe` stays untouched.
+- `selftest` P1 (`--max-slots 128 --swa-kv-type q4_1 --max-ctx 131072`): `384/384 [PASS], 0 [FAIL]`; `72/72` batched decode `max_diff=0.000000`; `16/16` graph parity `max_logit_diff=0.00000`.
 
 ---
 
