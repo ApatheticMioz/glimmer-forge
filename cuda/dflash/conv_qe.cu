@@ -8,8 +8,8 @@
 // 26 groups of 256) and exact int32 `xs[g][t]`, via the shared
 // `warp_quant_store_group_qe` / `zero_tail_token_qe` helpers in
 // glimmer_common.cuh. `act_ratios` is reused as `xs` and `act_scales` as
-// `sx` (first `m_pad` entries), so no extra VRAM vs the Q8 path. DFlash
-// M <= 64 < 128, so the QE decode xq layout applies (no uint4 prefill path).
+// `sx` (first `m_pad` entries), so no extra VRAM vs the Q8 path. All M >= 2
+// use the unified QE uint4 `xq4` layout via `warp_quant_store_group_qe`.
 
 __device__ __forceinline__ void dfq_load_half4(const half* ptr, float& f0, float& f1, float& f2, float& f3) {
     uint2 v = *reinterpret_cast<const uint2*>(ptr);

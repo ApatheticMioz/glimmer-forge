@@ -99,7 +99,7 @@ gemm_q4tcqe_tc_warpsplit_kernel(
     const uint4* __restrict__ W,
     const uint2* __restrict__ OS,
     const float* __restrict__ GRID,
-    const uint2* __restrict__ xq,
+    const uint4* __restrict__ xq4,
     const float* __restrict__ xs,
     const float* __restrict__ sx,
     half* __restrict__ Y,
@@ -148,27 +148,37 @@ gemm_q4tcqe_tc_warpsplit_kernel(
             for (int tt = 0; tt < TN; ++tt)
                 d[tt][0] = d[tt][1] = d[tt][2] = d[tt][3] = 0;
 
-            const size_t xq_g_base = (size_t)g * total_nt * 256 + lane;
-            #define QE_WS_TC(w_lo, w_hi, kc) do { \
-                uint32_t a0 = (w_lo) & 0x0F0F0F0Fu; \
-                uint32_t a1 = (w_lo) & 0xF0F0F0F0u; \
-                uint32_t a2 = (w_hi) & 0x0F0F0F0Fu; \
-                uint32_t a3 = (w_hi) & 0xF0F0F0F0u; \
+            const size_t xq4_g_base = (size_t)g * total_nt * 128 + lane;
+            #define QE_WS_TC_PAIR(w0, w1, w2, w3, k4) do { \
+                uint32_t a0 = (w0) & 0x0F0F0F0Fu; \
+                uint32_t a1 = (w0) & 0xF0F0F0F0u; \
+                uint32_t a2 = (w1) & 0x0F0F0F0Fu; \
+                uint32_t a3 = (w1) & 0xF0F0F0F0u; \
+                uint32_t b0 = (w2) & 0x0F0F0F0Fu; \
+                uint32_t b1 = (w2) & 0xF0F0F0F0u; \
+                uint32_t b2 = (w3) & 0x0F0F0F0Fu; \
+                uint32_t b3 = (w3) & 0xF0F0F0F0u; \
                 for (int tt = 0; tt < TN; ++tt) { \
-                    uint2 bv = xq[xq_g_base + (size_t)tt * 256 + (kc) * 32]; \
+                    uint4 bv = xq4[xq4_g_base + (size_t)tt * 128 + (k4) * 32]; \
                     asm volatile( \
                         "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 " \
                         "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n" \
                         : "+r"(d[tt][0]), "+r"(d[tt][1]), "+r"(d[tt][2]), "+r"(d[tt][3]) \
                         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(bv.x), "r"(bv.y) \
                     ); \
+                    asm volatile( \
+                        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 " \
+                        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n" \
+                        : "+r"(d[tt][0]), "+r"(d[tt][1]), "+r"(d[tt][2]), "+r"(d[tt][3]) \
+                        : "r"(b0), "r"(b1), "r"(b2), "r"(b3), "r"(bv.z), "r"(bv.w) \
+                    ); \
                 } \
             } while (0)
-            QE_WS_TC(q0.x, q0.y, 0); QE_WS_TC(q0.z, q0.w, 1);
-            QE_WS_TC(q1.x, q1.y, 2); QE_WS_TC(q1.z, q1.w, 3);
-            QE_WS_TC(q2.x, q2.y, 4); QE_WS_TC(q2.z, q2.w, 5);
-            QE_WS_TC(q3.x, q3.y, 6); QE_WS_TC(q3.z, q3.w, 7);
-            #undef QE_WS_TC
+            QE_WS_TC_PAIR(q0.x, q0.y, q0.z, q0.w, 0);
+            QE_WS_TC_PAIR(q1.x, q1.y, q1.z, q1.w, 1);
+            QE_WS_TC_PAIR(q2.x, q2.y, q2.z, q2.w, 2);
+            QE_WS_TC_PAIR(q3.x, q3.y, q3.z, q3.w, 3);
+            #undef QE_WS_TC_PAIR
 
             const uint2 osv = OS[tile_os_base + (size_t)g * 8];
             const float2 os0 = __half22float2(*reinterpret_cast<const half2*>(&osv.x));
@@ -244,7 +254,7 @@ gemm_q4tcqe_tc_fast_kernel(
     const uint4* __restrict__ W,
     const uint2* __restrict__ OS,
     const float* __restrict__ GRID,
-    const uint2* __restrict__ xq,
+    const uint4* __restrict__ xq4,
     const float* __restrict__ xs,
     const float* __restrict__ sx,
     half* __restrict__ Y,
@@ -272,23 +282,20 @@ gemm_q4tcqe_tc_fast_kernel(
     const size_t tile_os_base = tile_ok ? ((size_t)tile * n_groups * 8 + r) : 0;
 
     for (int g = 0; g < n_groups; ++g) {
-        const size_t xq_g_base = (size_t)g * total_nt * 256;
-        constexpr int TOTAL_U2 = 8 * TN * 32;
-        for (int idx = tid; idx < TOTAL_U2; idx += WARPS * 32) {
+        constexpr int TOTAL_U4 = 4 * TN * 32;
+        for (int idx = tid; idx < TOTAL_U4; idx += WARPS * 32) {
             const int l = idx & 31;
             const int rem = idx >> 5;
             const int tt = rem % TN;
-            const int kc = rem / TN;
+            const int k4 = rem / TN;
             const int nt = nt_base + tt;
-            if (M >= 128) {
-                if (nt < total_nt) {
-                    const uint4 q = reinterpret_cast<const uint4*>(xq)[((size_t)g * total_nt + nt) * 128 + (kc >> 1) * 32 + l];
-                    smem_x[kc][tt][l] = (kc & 1) ? make_uint2(q.z, q.w) : make_uint2(q.x, q.y);
-                } else {
-                    smem_x[kc][tt][l] = make_uint2(0, 0);
-                }
+            if (nt < total_nt) {
+                const uint4 q = xq4[((size_t)g * total_nt + nt) * 128 + k4 * 32 + l];
+                smem_x[k4 * 2][tt][l]     = make_uint2(q.x, q.y);
+                smem_x[k4 * 2 + 1][tt][l] = make_uint2(q.z, q.w);
             } else {
-                smem_x[kc][tt][l] = (nt < total_nt) ? xq[xq_g_base + (size_t)nt * 256 + kc * 32 + l] : make_uint2(0, 0);
+                smem_x[k4 * 2][tt][l]     = make_uint2(0, 0);
+                smem_x[k4 * 2 + 1][tt][l] = make_uint2(0, 0);
             }
         }
         __syncthreads();
@@ -396,10 +403,10 @@ void launch_gemv_q4tcqe_dp4a_warpsplit(const void* W, const void* OS, const void
 void launch_gemm_q4tcqe_tc_warpsplit(const void* W, const void* OS, const void* GRID,
     const void* xq, const void* xs, const float* sx, void* Y,
     int M, int rows, int n_groups, int m_pad, int tn, int glu, cudaStream_t stream) {
-    if (tn == 1) gemm_q4tcqe_tc_warpsplit_kernel<4, 1><<<(rows >> 4), 128, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint2*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
-    else if (tn == 2) gemm_q4tcqe_tc_warpsplit_kernel<4, 2><<<(rows >> 4), 128, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint2*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
-    else if (tn == 3) gemm_q4tcqe_tc_warpsplit_kernel<4, 3><<<(rows >> 4), 128, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint2*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
-    else if (tn == 4) gemm_q4tcqe_tc_warpsplit_kernel<4, 4><<<(rows >> 4), 128, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint2*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
+    if (tn == 1) gemm_q4tcqe_tc_warpsplit_kernel<4, 1><<<(rows >> 4), 128, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint4*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
+    else if (tn == 2) gemm_q4tcqe_tc_warpsplit_kernel<4, 2><<<(rows >> 4), 128, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint4*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
+    else if (tn == 3) gemm_q4tcqe_tc_warpsplit_kernel<4, 3><<<(rows >> 4), 128, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint4*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
+    else if (tn == 4) gemm_q4tcqe_tc_warpsplit_kernel<4, 4><<<(rows >> 4), 128, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint4*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
     else q4tc_check_cuda(cudaErrorInvalidValue, "launch_gemm_q4tcqe_tc_warpsplit: unsupported tn");
 }
 
@@ -409,16 +416,16 @@ void launch_gemm_q4tcqe_tc_fast(const void* W, const void* OS, const void* GRID,
     cudaStream_t stream) {
     if (warps == 4 && (tn == 1 || tn == 2 || tn == 3 || tn == 4)) {
         dim3 g((m_pad / 8 + tn - 1) / tn, ((rows >> 4) + warps - 1) / warps);
-        if (tn == 1) gemm_q4tcqe_tc_fast_kernel<4, 1><<<g, warps * 32, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint2*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
-        else if (tn == 2) gemm_q4tcqe_tc_fast_kernel<4, 2><<<g, warps * 32, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint2*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
-        else if (tn == 3) gemm_q4tcqe_tc_fast_kernel<4, 3><<<g, warps * 32, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint2*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
-        else gemm_q4tcqe_tc_fast_kernel<4, 4><<<g, warps * 32, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint2*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
+        if (tn == 1) gemm_q4tcqe_tc_fast_kernel<4, 1><<<g, warps * 32, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint4*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
+        else if (tn == 2) gemm_q4tcqe_tc_fast_kernel<4, 2><<<g, warps * 32, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint4*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
+        else if (tn == 3) gemm_q4tcqe_tc_fast_kernel<4, 3><<<g, warps * 32, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint4*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
+        else gemm_q4tcqe_tc_fast_kernel<4, 4><<<g, warps * 32, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint4*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
     } else if (warps == 8 && tn == 4) {
         dim3 g((m_pad / 8 + tn - 1) / tn, ((rows >> 4) + warps - 1) / warps);
-        gemm_q4tcqe_tc_fast_kernel<8, 4><<<g, warps * 32, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint2*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
+        gemm_q4tcqe_tc_fast_kernel<8, 4><<<g, warps * 32, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint4*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
     } else if (warps == 8 && tn == 8) {
         dim3 g((m_pad / 8 + tn - 1) / tn, ((rows >> 4) + warps - 1) / warps);
-        gemm_q4tcqe_tc_fast_kernel<8, 8><<<g, warps * 32, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint2*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
+        gemm_q4tcqe_tc_fast_kernel<8, 8><<<g, warps * 32, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint4*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
     } else {
         q4tc_check_cuda(cudaErrorInvalidValue, "launch_gemm_q4tcqe_tc_fast: unsupported warps/tn");
     }

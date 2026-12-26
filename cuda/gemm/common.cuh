@@ -233,3 +233,7 @@ void launch_gemm_q4tcqe_prefill(const void* W, const void* OS, const void* GRID,
     const void* xq, const void* xs, const float* sx, void* Y,
     int M, int rows, int cols, int m_pad, int total_nt, int n_tiles,
     bool use256, int glu, cudaStream_t stream);
+void launch_gemm_q4tcqe_decode_persistent(const void* W, const void* OS, const void* GRID,
+    const void* xq, const void* xs, const float* sx, void* Y,
+    int M, int rows, int cols, int m_pad, int total_nt, int n_tiles,
+    int shape_tok, int glu, cudaStream_t stream);

@@ -127,6 +127,23 @@ extern "C" void glimmer_q4tc_matmul_chunk_ws(
 
 static bool g_qe_attr = false;
 
+template <int RW, int TW, int MR, int NT, int NS>
+static void qe_register_persistent(const char* name) {
+    constexpr int ROWS = RW * MR * 16;
+    constexpr int TOK = TW * NT * 8;
+    constexpr int ST = ROWS * 32 + TOK * 64;
+    constexpr int RB = ROWS * 4 + TOK * 4;
+    constexpr int SMEM_BYTES = NS * ST + 2 * NS * 8 + 4 * RB;
+    q4tc_check_cuda(
+        cudaFuncSetAttribute(gemm_q4tcqe_prefill_kernel<RW, TW, MR, NT, NS>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES),
+        name
+    );
+    q4tc_check_cuda(
+        cudaFuncSetAttribute(gemm_q4tcqe_prefill_kernel<RW, TW, MR, NT, NS>, cudaFuncAttributePreferredSharedMemoryCarveout, 100),
+        name
+    );
+}
+
 extern "C" void glimmer_q4tcqe_init(cudaStream_t stream) {
     if (g_qe_sms == 0) {
         int dev = 0;
@@ -136,37 +153,10 @@ extern "C" void glimmer_q4tcqe_init(cudaStream_t stream) {
         g_qe_sms = (sms > 0) ? sms : 82;
     }
     if (!g_qe_attr) {
-        {
-            constexpr int RW = 4, TW = 2, MR = 2, NT = 8, NS = 7;
-            constexpr int CTA_TILES = RW * MR;
-            constexpr int ROWS = CTA_TILES * 16;
-            constexpr int TOK = TW * NT * 8;
-            constexpr int ST = ROWS * 32 + TOK * 64;
-            constexpr int RB = ROWS * 4 + TOK * 4;
-            constexpr int SMEM_BYTES = NS * ST + 2 * NS * 8 + 4 * RB;
-            q4tc_check_cuda(
-                cudaFuncSetAttribute(gemm_q4tcqe_prefill_kernel<RW, TW, MR, NT, NS>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES),
-                "cudaFuncSetAttribute(gemm_q4tcqe_prefill_kernel)"
-            );
-            q4tc_check_cuda(
-                cudaFuncSetAttribute(gemm_q4tcqe_prefill_kernel<RW, TW, MR, NT, NS>, cudaFuncAttributePreferredSharedMemoryCarveout, 100),
-                "cudaFuncSetAttribute(carveout gemm_prefill)"
-            );
-            constexpr int RW2 = 4, TW2 = 2, MR2 = 4, NT2 = 4, NS2 = 7;
-            constexpr int ROWS2 = RW2 * MR2 * 16;
-            constexpr int TOK2 = TW2 * NT2 * 8;
-            constexpr int ST2 = ROWS2 * 32 + TOK2 * 64;
-            constexpr int RB2 = ROWS2 * 4 + TOK2 * 4;
-            constexpr int SMEM2 = NS2 * ST2 + 2 * NS2 * 8 + 4 * RB2;
-            q4tc_check_cuda(
-                cudaFuncSetAttribute(gemm_q4tcqe_prefill_kernel<RW2, TW2, MR2, NT2, NS2>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM2),
-                "cudaFuncSetAttribute(prefill256)"
-            );
-            q4tc_check_cuda(
-                cudaFuncSetAttribute(gemm_q4tcqe_prefill_kernel<RW2, TW2, MR2, NT2, NS2>, cudaFuncAttributePreferredSharedMemoryCarveout, 100),
-                "cudaFuncSetAttribute(carveout prefill256)"
-            );
-        }
+        qe_register_persistent<4, 2, 2, 8, 7>("cudaFuncSetAttribute(prefill_128x128)");
+        qe_register_persistent<4, 2, 4, 4, 7>("cudaFuncSetAttribute(prefill_256x64)");
+        qe_register_persistent<4, 2, 2, 4, 8>("cudaFuncSetAttribute(decode_128x64)");
+        qe_register_persistent<4, 2, 4, 2, 8>("cudaFuncSetAttribute(decode_256x32)");
         g_qe_attr = true;
     }
     if (!g_qe_ticket) {
@@ -205,6 +195,12 @@ static void q4tcqe_matmul_impl(
     }
 
     const int total_nt = m_pad / 8;
+    const bool wide_gemm = (cols > 6656) || (rows > 8704);
+    if (total_nt >= 3 && total_nt <= 4 && (rows % 256) == 0 && wide_gemm) {
+        launch_gemm_q4tcqe_decode_persistent(W, OS, GRID, xq, xs, sx, Y, M, rows, cols, m_pad, total_nt, n_tiles, 32, glu, stream);
+        return;
+    }
+
     if (total_nt <= 4) {
         if (n_tiles <= 600) {
             if (total_nt == 1)      launch_gemm_q4tcqe_tc_warpsplit(W, OS, GRID, xq, xs, sx, Y, M, rows, n_groups, m_pad, 1, glu, stream);
@@ -212,10 +208,10 @@ static void q4tcqe_matmul_impl(
             else if (total_nt == 3) launch_gemm_q4tcqe_tc_warpsplit(W, OS, GRID, xq, xs, sx, Y, M, rows, n_groups, m_pad, 3, glu, stream);
             else                    launch_gemm_q4tcqe_tc_warpsplit(W, OS, GRID, xq, xs, sx, Y, M, rows, n_groups, m_pad, 4, glu, stream);
         } else {
-            if (total_nt == 1)      { constexpr int W0=4,T0=1; dim3 g((total_nt+T0-1)/T0,(n_tiles+W0-1)/W0); launch_gemm_q4tcqe_tc_fast(W, OS, GRID, xq, xs, sx, Y, M, rows, n_groups, m_pad, W0, T0, glu, stream); }
-            else if (total_nt == 2) { constexpr int W0=4,T0=2; dim3 g((total_nt+T0-1)/T0,(n_tiles+W0-1)/W0); launch_gemm_q4tcqe_tc_fast(W, OS, GRID, xq, xs, sx, Y, M, rows, n_groups, m_pad, W0, T0, glu, stream); }
-            else if (total_nt == 3) { constexpr int W0=4,T0=3; dim3 g((total_nt+T0-1)/T0,(n_tiles+W0-1)/W0); launch_gemm_q4tcqe_tc_fast(W, OS, GRID, xq, xs, sx, Y, M, rows, n_groups, m_pad, W0, T0, glu, stream); }
-            else                    { constexpr int W0=4,T0=4; dim3 g((total_nt+T0-1)/T0,(n_tiles+W0-1)/W0); launch_gemm_q4tcqe_tc_fast(W, OS, GRID, xq, xs, sx, Y, M, rows, n_groups, m_pad, W0, T0, glu, stream); }
+            if (total_nt == 1)      launch_gemm_q4tcqe_tc_fast(W, OS, GRID, xq, xs, sx, Y, M, rows, n_groups, m_pad, 4, 1, glu, stream);
+            else if (total_nt == 2) launch_gemm_q4tcqe_tc_fast(W, OS, GRID, xq, xs, sx, Y, M, rows, n_groups, m_pad, 4, 2, glu, stream);
+            else if (total_nt == 3) launch_gemm_q4tcqe_tc_fast(W, OS, GRID, xq, xs, sx, Y, M, rows, n_groups, m_pad, 4, 3, glu, stream);
+            else                    launch_gemm_q4tcqe_tc_fast(W, OS, GRID, xq, xs, sx, Y, M, rows, n_groups, m_pad, 4, 4, glu, stream);
         }
         q4tc_check_cuda(cudaGetLastError(), "gemm_q4tcqe smallm launch");
         return;
@@ -226,8 +222,19 @@ static void q4tcqe_matmul_impl(
         const char* e = getenv("GLIMMER_QE_GEOM");
         qe_geom = (e && e[0] == '2') ? 256 : 128;
     }
+
+    if (total_nt <= 12 && (rows % 128) == 0) {
+        const bool use256 = ((rows % 256) == 0) && (qe_geom == 256 || wide_gemm);
+        if (use256) {
+            launch_gemm_q4tcqe_prefill(W, OS, GRID, xq, xs, sx, Y, M, rows, cols, m_pad, total_nt, n_tiles, true, glu, stream);
+        } else {
+            launch_gemm_q4tcqe_decode_persistent(W, OS, GRID, xq, xs, sx, Y, M, rows, cols, m_pad, total_nt, n_tiles, 64, glu, stream);
+        }
+        return;
+    }
+
     const bool use_geom256 = (qe_geom == 256);
-    const bool use_chunk = (M >= 128) && ((rows % (use_geom256 ? 256 : 128)) == 0);
+    const bool use_chunk = (M >= 97) && ((rows % (use_geom256 ? 256 : 128)) == 0);
     if (use_chunk) {
         launch_gemm_q4tcqe_prefill(W, OS, GRID, xq, xs, sx, Y, M, rows, cols, m_pad, total_nt, n_tiles, use_geom256, glu, stream);
         return;

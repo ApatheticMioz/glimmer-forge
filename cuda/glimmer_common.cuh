@@ -302,8 +302,8 @@ __device__ __forceinline__ void warp_quant_store_group_qe(
     const int c  = lane & 3;
     if (M == 1) {
         xq[(size_t)g * 32 + c * 8 + kc] = make_uint2(b0, b1);
-    } else if (M >= 128) {
-        // QE prefill layout: uint4 [g][nt][4 k4][32 mma_lanes], lane holds two k32 B fragments
+    } else {
+        // QE uint4 layout (all M >= 2): uint4 [g][nt][4 k4][32 mma_lanes], lane holds two k32 B fragments
         const uint32_t o0 = __shfl_xor_sync(0xffffffffu, b0, 4);
         const uint32_t o1 = __shfl_xor_sync(0xffffffffu, b1, 4);
         if ((kc & 1) == 0) {
@@ -313,11 +313,6 @@ __device__ __forceinline__ void warp_quant_store_group_qe(
             reinterpret_cast<uint4*>(xq)[(((size_t)g * total_nt + nt) * 4 + (kc >> 1)) * 32 + mma_lane] =
                 make_uint4(b0, b1, o0, o1);
         }
-    } else {
-        const int nt = t >> 3;
-        const int r  = t & 7;
-        const int mma_lane = (r << 2) | c;
-        xq[((size_t)g * total_nt + nt) * 256 + kc * 32 + mma_lane] = make_uint2(b0, b1);
     }
 
     int s = q0 + q1 + q2 + q3 + q4 + q5 + q6 + q7;
@@ -342,7 +337,7 @@ __device__ __forceinline__ void zero_tail_token_qe(
     const int mma_lane = (r << 2) | c;
     for (int g = warp; g < n_groups; g += (blockDim.x >> 5)) {
         if (lane == 0) xs[(size_t)g * m_pad + t] = 0.0f;
-        if (M >= 128) {
+        if (M >= 2) {
             if (lane < 16) {
                 const int k4 = lane >> 2, c2 = lane & 3;
                 const int ml = (r << 2) | c2;
