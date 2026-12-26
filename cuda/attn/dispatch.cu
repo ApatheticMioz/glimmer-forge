@@ -547,13 +547,13 @@ extern "C" void glimmer_paged_attn_gate_qe(
             gqa16_combine_gate_to_qe_kernel<true><<<gx, 256, 0, stream>>>(
                 part_O, part_L, (const half*)qkvg,
                 (uint2*)xq, (float*)xs, sx,
-                M, m_pad, n_splits, (half*)lora_x_out
+                M, m_pad, n_splits, (half*)lora_x_out, qe_prefill_layout(M)
             );
         } else {
             gqa16_combine_gate_to_qe_kernel<false><<<gx, 256, 0, stream>>>(
                 part_O, part_L, (const half*)qkvg,
                 (uint2*)xq, (float*)xs, sx,
-                M, m_pad, n_splits, nullptr
+                M, m_pad, n_splits, nullptr, qe_prefill_layout(M)
             );
         }
     } else {

@@ -168,12 +168,16 @@ gemm_q4tcqe_prefill_kernel(
         for (int k = 0; k < k_pref; ++k) issue(k & 3);
         int k_issued = k_pref;
 
-        float f[MR][NT][4];
+        // Magic fixed-point accumulator: f is the uint32 bit-pattern of a float in the [2^23,2^24)
+        // binade, so += is an EXACT integer add. init = -(g_cnt)*QE_MAGIC_U cancels the per-group
+        // +QE_MAGIC_F bias (applied inside qe_term_magic). Bit-identical to the warpsplit/tc_fast path.
+        uint32_t f[MR][NT][4];
+        const uint32_t init_f = (uint32_t)(-(int64_t)g_cnt * (int64_t)QE_MAGIC_U);
         #pragma unroll
         for (int rr = 0; rr < MR; ++rr)
             #pragma unroll
             for (int n = 0; n < NT; ++n)
-                f[rr][n][0] = f[rr][n][1] = f[rr][n][2] = f[rr][n][3] = 0.0f;
+                f[rr][n][0] = f[rr][n][1] = f[rr][n][2] = f[rr][n][3] = init_f;
 
         #pragma unroll 1
         for (int kg = 0; kg < g_cnt; ++kg) {
@@ -235,10 +239,10 @@ gemm_q4tcqe_prefill_kernel(
                 #pragma unroll
                 for (int n = 0; n < NT; ++n) {
                     const float x0 = xv0[n], x1 = xv1[n];
-                    f[rr][n][0] = fmaf(fmaf(x0, os0.x, __uint_as_float(d[rr][n][0]) - QE_MAGIC_F), os0.y, f[rr][n][0]);
-                    f[rr][n][1] = fmaf(fmaf(x1, os0.x, __uint_as_float(d[rr][n][1]) - QE_MAGIC_F), os0.y, f[rr][n][1]);
-                    f[rr][n][2] = fmaf(fmaf(x0, os1.x, __uint_as_float(d[rr][n][2]) - QE_MAGIC_F), os1.y, f[rr][n][2]);
-                    f[rr][n][3] = fmaf(fmaf(x1, os1.x, __uint_as_float(d[rr][n][3]) - QE_MAGIC_F), os1.y, f[rr][n][3]);
+                    f[rr][n][0] += qe_term_magic(d[rr][n][0], x0, os0.x, os0.y);
+                    f[rr][n][1] += qe_term_magic(d[rr][n][1], x1, os0.x, os0.y);
+                    f[rr][n][2] += qe_term_magic(d[rr][n][2], x0, os1.x, os1.y);
+                    f[rr][n][3] += qe_term_magic(d[rr][n][3], x1, os1.x, os1.y);
                 }
             }
         }
@@ -259,42 +263,44 @@ gemm_q4tcqe_prefill_kernel(
                     if (glu == 1) {
                         const int ffn_col = tile * 8 + r;
                         if (tok0 < M) {
-                            Y[(size_t)tok0 * GL_N_FF + ffn_col] = qe_glu_half_f(f[rr][n][0], gr0, s2.x, f[rr][n][2], gr1, s2.x);
+                            Y[(size_t)tok0 * GL_N_FF + ffn_col] = qe_glu_half(f[rr][n][0], gr0, s2.x, f[rr][n][2], gr1, s2.x);
                         }
                         if (tok0 + 1 < M) {
-                            Y[(size_t)(tok0 + 1) * GL_N_FF + ffn_col] = qe_glu_half_f(f[rr][n][1], gr0, s2.y, f[rr][n][3], gr1, s2.y);
+                            Y[(size_t)(tok0 + 1) * GL_N_FF + ffn_col] = qe_glu_half(f[rr][n][1], gr0, s2.y, f[rr][n][3], gr1, s2.y);
                         }
                     } else if (glu == 2) {
                         const int ffn_col = tile * 8 + r;
                         if (tok0 < M) {
-                            qe_glu_split_store_f(Y, tok0, rows, ffn_col, f[rr][n][0], gr0, s2.x, f[rr][n][2], gr1, s2.x);
+                            qe_glu_split_store(Y, tok0, rows, ffn_col, f[rr][n][0], gr0, s2.x, f[rr][n][2], gr1, s2.x);
                         }
                         if (tok0 + 1 < M) {
-                            qe_glu_split_store_f(Y, tok0 + 1, rows, ffn_col, f[rr][n][1], gr0, s2.y, f[rr][n][3], gr1, s2.y);
+                            qe_glu_split_store(Y, tok0 + 1, rows, ffn_col, f[rr][n][1], gr0, s2.y, f[rr][n][3], gr1, s2.y);
                         }
                     } else {
                         if (tok0 < M) {
-                            Y[(size_t)tok0 * rows + row0] = __float2half(f[rr][n][0] * (gr0 * s2.x));
-                            Y[(size_t)tok0 * rows + row1] = __float2half(f[rr][n][2] * (gr1 * s2.x));
+                            Y[(size_t)tok0 * rows + row0] = __float2half((float)(int32_t)f[rr][n][0] * (gr0 * s2.x));
+                            Y[(size_t)tok0 * rows + row1] = __float2half((float)(int32_t)f[rr][n][2] * (gr1 * s2.x));
                         }
                         if (tok0 + 1 < M) {
-                            Y[(size_t)(tok0 + 1) * rows + row0] = __float2half(f[rr][n][1] * (gr0 * s2.y));
-                            Y[(size_t)(tok0 + 1) * rows + row1] = __float2half(f[rr][n][3] * (gr1 * s2.y));
+                            Y[(size_t)(tok0 + 1) * rows + row0] = __float2half((float)(int32_t)f[rr][n][1] * (gr0 * s2.y));
+                            Y[(size_t)(tok0 + 1) * rows + row1] = __float2half((float)(int32_t)f[rr][n][3] * (gr1 * s2.y));
                         }
                     }
                 }
             }
         } else {
-            // Coalesced float4 workspace: [piece][MR*NT][256 threads] float4 (64 KB per piece)
+            // Coalesced uint4 workspace: [piece][MR*NT][256 threads] uint4 — a uint4 holds four magic
+            // fixed-point accumulators, so the cross-piece K-split reduction is an EXACT integer add
+            // (bit-identical to the single-piece path and to warpsplit/tc_fast).
             constexpr int NELEM = MR * NT;
-            float4* ws4 = reinterpret_cast<float4*>(ws);
+            uint4* ws4 = reinterpret_cast<uint4*>(ws);
             #pragma unroll
             for (int rr = 0; rr < MR; ++rr)
                 #pragma unroll
                 for (int n = 0; n < NT; ++n) {
                     const int elem = rr * NT + n;
                     ws4[((size_t)k_idx * NELEM + elem) * 256 + tid] =
-                        make_float4(f[rr][n][0], f[rr][n][1], f[rr][n][2], f[rr][n][3]);
+                        make_uint4(f[rr][n][0], f[rr][n][1], f[rr][n][2], f[rr][n][3]);
                 }
             __threadfence();
             __syncthreads();
@@ -314,37 +320,37 @@ gemm_q4tcqe_prefill_kernel(
                         const int tok0 = (tok_nt0 + tw * NT + n) * 8 + 2 * c;
                         if (tok0 >= m_pad) continue;
                         const int elem = rr * NT + n;
-                        float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                        uint32_t acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
                         for (int p = 0; p < k_q; ++p) {
-                            const float4* p_ws = ws4 + ((size_t)(tail_i * k_q + p) * NELEM + elem) * 256 + tid;
-                            const float4 v = __ldcg(p_ws);
-                            acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
+                            const uint4* p_ws = ws4 + ((size_t)(tail_i * k_q + p) * NELEM + elem) * 256 + tid;
+                            const uint4 v = __ldcg(p_ws);
+                            acc0 += v.x; acc1 += v.y; acc2 += v.z; acc3 += v.w;
                         }
                         const float2 s2 = __ldg(reinterpret_cast<const float2*>(sx + tok0));
                         if (glu == 1) {
                             const int ffn_col = tile * 8 + r;
                             if (tok0 < M) {
-                                Y[(size_t)tok0 * GL_N_FF + ffn_col] = qe_glu_half_f(acc.x, gr0, s2.x, acc.z, gr1, s2.x);
+                                Y[(size_t)tok0 * GL_N_FF + ffn_col] = qe_glu_half(acc0, gr0, s2.x, acc2, gr1, s2.x);
                             }
                             if (tok0 + 1 < M) {
-                                Y[(size_t)(tok0 + 1) * GL_N_FF + ffn_col] = qe_glu_half_f(acc.y, gr0, s2.y, acc.w, gr1, s2.y);
+                                Y[(size_t)(tok0 + 1) * GL_N_FF + ffn_col] = qe_glu_half(acc1, gr0, s2.y, acc3, gr1, s2.y);
                             }
                         } else if (glu == 2) {
                             const int ffn_col = tile * 8 + r;
                             if (tok0 < M) {
-                                qe_glu_split_store_f(Y, tok0, rows, ffn_col, acc.x, gr0, s2.x, acc.z, gr1, s2.x);
+                                qe_glu_split_store(Y, tok0, rows, ffn_col, acc0, gr0, s2.x, acc2, gr1, s2.x);
                             }
                             if (tok0 + 1 < M) {
-                                qe_glu_split_store_f(Y, tok0 + 1, rows, ffn_col, acc.y, gr0, s2.y, acc.w, gr1, s2.y);
+                                qe_glu_split_store(Y, tok0 + 1, rows, ffn_col, acc1, gr0, s2.y, acc3, gr1, s2.y);
                             }
                         } else {
                             if (tok0 < M) {
-                                Y[(size_t)tok0 * rows + row0] = __float2half(acc.x * (gr0 * s2.x));
-                                Y[(size_t)tok0 * rows + row1] = __float2half(acc.z * (gr1 * s2.x));
+                                Y[(size_t)tok0 * rows + row0] = __float2half((float)(int32_t)acc0 * (gr0 * s2.x));
+                                Y[(size_t)tok0 * rows + row1] = __float2half((float)(int32_t)acc2 * (gr1 * s2.x));
                             }
                             if (tok0 + 1 < M) {
-                                Y[(size_t)(tok0 + 1) * rows + row0] = __float2half(acc.y * (gr0 * s2.y));
-                                Y[(size_t)(tok0 + 1) * rows + row1] = __float2half(acc.w * (gr1 * s2.y));
+                                Y[(size_t)(tok0 + 1) * rows + row0] = __float2half((float)(int32_t)acc1 * (gr0 * s2.y));
+                                Y[(size_t)(tok0 + 1) * rows + row1] = __float2half((float)(int32_t)acc3 * (gr1 * s2.y));
                             }
                         }
                     }
@@ -366,11 +372,12 @@ void launch_gemm_q4tcqe_prefill(const void* W, const void* OS, const void* GRID,
         }
         glimmer_q4tcqe_init(stream);
     }
-    const int rows_sel = use256 ? 256 : 128;
-    const int ntc_sel = use256 ? 8 : 16;
+    const bool small = (M < 128);
+    const int rows_sel = small ? 128 : (use256 ? 256 : 128);
+    const int ntc_sel = small ? 8 : (use256 ? 8 : 16);
     const int ntb = (total_nt + ntc_sel - 1) / ntc_sel;
     const int max_k = ((cols / GL_GROUP / 2) < 16) ? (cols / GL_GROUP / 2) : 16;
-    const int cta_tiles_sel = use256 ? 16 : 8;
+    const int cta_tiles_sel = small ? 8 : (use256 ? 16 : 8);
     const int nrb = n_tiles / cta_tiles_sel;
     const int n_units = nrb * ntb;
     const int rem = n_units % g_qe_sms;
@@ -404,7 +411,22 @@ void launch_gemm_q4tcqe_prefill(const void* W, const void* OS, const void* GRID,
     const int grid = (total_work < g_qe_sms) ? total_work : g_qe_sms;
     int rgrp = (int)((3u << 20) / ((size_t)rows_sel * (size_t)cols / 2));
     if (qe_rgrp_env > 0) rgrp = qe_rgrp_env;
-    if (use256) {
+    if (small) {
+        constexpr int RW = 4, TW = 2, MR = 2, NT = 4, NS = 7;
+        constexpr int ROWS = RW * MR * 16;
+        constexpr int TOK = TW * NT * 8;
+        constexpr int ST = ROWS * 32 + TOK * 64;
+        constexpr int RB = ROWS * 4 + TOK * 4;
+        constexpr int SMEM_BYTES = NS * ST + 2 * NS * 8 + 4 * RB;
+        gemm_q4tcqe_prefill_kernel<RW, TW, MR, NT, NS><<<grid, 256, SMEM_BYTES, stream>>>(
+            (const uint4*)W, (const uint2*)OS, (const float*)GRID,
+            (const uint4*)xq, (const float*)xs, sx, (half*)Y,
+            M, rows, cols / GL_GROUP, m_pad,
+            g_qe_ticket, g_qe_flags, g_qe_ws,
+            n_units, full_units, k_q, total_work,
+            nrb, ntb, rgrp, glu
+        );
+    } else if (use256) {
         constexpr int RW = 4, TW = 2, MR = 4, NT = 4, NS = 7;
         constexpr int ROWS = RW * MR * 16;
         constexpr int TOK = TW * NT * 8;
@@ -438,8 +460,14 @@ void launch_gemm_q4tcqe_prefill(const void* W, const void* OS, const void* GRID,
     q4tc_check_cuda(cudaGetLastError(), "gemm_q4tcqe_prefill_kernel launch");
 }
 
-// Explicit instantiations for the two prefill specializations also used by
+// Explicit instantiations for the prefill specializations also used by
 // glimmer_q4tcqe_init (cudaFuncSetAttribute) in dispatch.cu.
+template __global__ void gemm_q4tcqe_prefill_kernel<4, 2, 2, 4, 7>(
+    const uint4* __restrict__ W, const uint2* __restrict__ OS, const float* __restrict__ GRID,
+    const uint4* __restrict__ xq4, const float* __restrict__ xs, const float* __restrict__ sx,
+    half* __restrict__ Y, int M, int rows, int n_groups, int m_pad,
+    unsigned* __restrict__ ticket, unsigned* __restrict__ flags, int32_t* __restrict__ ws,
+    int n_units, int full_units, int k_q, int total_work, int nrb, int ntb, int rgrp, int glu);
 template __global__ void gemm_q4tcqe_prefill_kernel<4, 2, 2, 8, 7>(
     const uint4* __restrict__ W, const uint2* __restrict__ OS, const float* __restrict__ GRID,
     const uint4* __restrict__ xq4, const float* __restrict__ xs, const float* __restrict__ sx,

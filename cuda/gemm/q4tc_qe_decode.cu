@@ -248,7 +248,7 @@ gemm_q4tcqe_tc_fast_kernel(
     const float* __restrict__ xs,
     const float* __restrict__ sx,
     half* __restrict__ Y,
-    int M, int rows, int n_groups, int m_pad, int glu
+    int M, int rows, int n_groups, int m_pad, int glu, int prefill
 ) {
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
@@ -280,7 +280,7 @@ gemm_q4tcqe_tc_fast_kernel(
             const int tt = rem % TN;
             const int kc = rem / TN;
             const int nt = nt_base + tt;
-            if (M >= 128) {
+            if (prefill) {
                 if (nt < total_nt) {
                     const uint4 q = reinterpret_cast<const uint4*>(xq)[((size_t)g * total_nt + nt) * 128 + (kc >> 1) * 32 + l];
                     smem_x[kc][tt][l] = (kc & 1) ? make_uint2(q.z, q.w) : make_uint2(q.x, q.y);
@@ -400,25 +400,29 @@ void launch_gemm_q4tcqe_tc_warpsplit(const void* W, const void* OS, const void* 
     else if (tn == 2) gemm_q4tcqe_tc_warpsplit_kernel<4, 2><<<(rows >> 4), 128, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint2*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
     else if (tn == 3) gemm_q4tcqe_tc_warpsplit_kernel<4, 3><<<(rows >> 4), 128, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint2*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
     else if (tn == 4) gemm_q4tcqe_tc_warpsplit_kernel<4, 4><<<(rows >> 4), 128, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint2*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
+    else if (tn == 5) gemm_q4tcqe_tc_warpsplit_kernel<4, 5><<<(rows >> 4), 128, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint2*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
+    else if (tn == 6) gemm_q4tcqe_tc_warpsplit_kernel<4, 6><<<(rows >> 4), 128, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint2*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
+    else if (tn == 7) gemm_q4tcqe_tc_warpsplit_kernel<4, 7><<<(rows >> 4), 128, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint2*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
+    else if (tn == 8) gemm_q4tcqe_tc_warpsplit_kernel<4, 8><<<(rows >> 4), 128, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint2*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
     else q4tc_check_cuda(cudaErrorInvalidValue, "launch_gemm_q4tcqe_tc_warpsplit: unsupported tn");
 }
 
 void launch_gemm_q4tcqe_tc_fast(const void* W, const void* OS, const void* GRID,
     const void* xq, const void* xs, const float* sx, void* Y,
-    int M, int rows, int n_groups, int m_pad, int warps, int tn, int glu,
+    int M, int rows, int n_groups, int m_pad, int warps, int tn, int glu, int prefill,
     cudaStream_t stream) {
     if (warps == 4 && (tn == 1 || tn == 2 || tn == 3 || tn == 4)) {
         dim3 g((m_pad / 8 + tn - 1) / tn, ((rows >> 4) + warps - 1) / warps);
-        if (tn == 1) gemm_q4tcqe_tc_fast_kernel<4, 1><<<g, warps * 32, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint2*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
-        else if (tn == 2) gemm_q4tcqe_tc_fast_kernel<4, 2><<<g, warps * 32, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint2*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
-        else if (tn == 3) gemm_q4tcqe_tc_fast_kernel<4, 3><<<g, warps * 32, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint2*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
-        else gemm_q4tcqe_tc_fast_kernel<4, 4><<<g, warps * 32, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint2*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
+        if (tn == 1) gemm_q4tcqe_tc_fast_kernel<4, 1><<<g, warps * 32, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint2*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu, prefill);
+        else if (tn == 2) gemm_q4tcqe_tc_fast_kernel<4, 2><<<g, warps * 32, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint2*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu, prefill);
+        else if (tn == 3) gemm_q4tcqe_tc_fast_kernel<4, 3><<<g, warps * 32, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint2*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu, prefill);
+        else gemm_q4tcqe_tc_fast_kernel<4, 4><<<g, warps * 32, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint2*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu, prefill);
     } else if (warps == 8 && tn == 4) {
         dim3 g((m_pad / 8 + tn - 1) / tn, ((rows >> 4) + warps - 1) / warps);
-        gemm_q4tcqe_tc_fast_kernel<8, 4><<<g, warps * 32, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint2*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
+        gemm_q4tcqe_tc_fast_kernel<8, 4><<<g, warps * 32, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint2*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu, prefill);
     } else if (warps == 8 && tn == 8) {
         dim3 g((m_pad / 8 + tn - 1) / tn, ((rows >> 4) + warps - 1) / warps);
-        gemm_q4tcqe_tc_fast_kernel<8, 8><<<g, warps * 32, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint2*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
+        gemm_q4tcqe_tc_fast_kernel<8, 8><<<g, warps * 32, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint2*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu, prefill);
     } else {
         q4tc_check_cuda(cudaErrorInvalidValue, "launch_gemm_q4tcqe_tc_fast: unsupported warps/tn");
     }

@@ -243,7 +243,7 @@ __global__ void post_norm_add_rmsnorm_to_qe_kernel(
     float* __restrict__ xs,
     float* __restrict__ sx,
     int M, int m_pad, float post_eps, float pre_eps, int tap_t0,
-    half* __restrict__ lora_x_out
+    half* __restrict__ lora_x_out, int prefill
 ) {
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
@@ -256,7 +256,7 @@ __global__ void post_norm_add_rmsnorm_to_qe_kernel(
     constexpr int NWARPS = 13; // exact 2 groups/warp (0 branches, 2x less regs vs 8 warps!)
 
     if (t >= M) {
-        zero_tail_token_qe(t, GPS, total_nt, m_pad, M, xq, xs, sx);
+        zero_tail_token_qe(t, GPS, total_nt, m_pad, M, xq, xs, sx, prefill);
         return;
     }
 
@@ -376,7 +376,7 @@ __global__ void post_norm_add_rmsnorm_to_qe_kernel(
     #pragma unroll
     for (int it = 0; it < 2; ++it) {
         const int g = warp + it * NWARPS;
-        warp_quant_store_group_qe(v[it], inv, g, t, M, total_nt, m_pad, lane, xq, xs);
+        warp_quant_store_group_qe(v[it], inv, g, t, M, total_nt, m_pad, lane, xq, xs, prefill);
     }
 }
 
@@ -414,13 +414,13 @@ extern "C" void glimmer_post_norm_add_rmsnorm_to_qe(
         post_norm_add_rmsnorm_to_qe_kernel<true><<<gx, 416, 0, stream>>>(
             (const half*)delta, (const half*)post_w_f16, (const half*)next_pre_w_f16,
             (half*)residual, (half*)tap_dst, (uint2*)xq, (float*)xs, sx,
-            M, m_pad, post_eps, pre_eps, tap_t0, (half*)lora_x_out
+            M, m_pad, post_eps, pre_eps, tap_t0, (half*)lora_x_out, qe_prefill_layout(M)
         );
     } else {
         post_norm_add_rmsnorm_to_qe_kernel<false><<<gx, 416, 0, stream>>>(
             (const half*)delta, (const half*)post_w_f16, (const half*)next_pre_w_f16,
             (half*)residual, (half*)tap_dst, (uint2*)xq, (float*)xs, sx,
-            M, m_pad, post_eps, pre_eps, tap_t0, nullptr
+            M, m_pad, post_eps, pre_eps, tap_t0, nullptr, qe_prefill_layout(M)
         );
     }
 }

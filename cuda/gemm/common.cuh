@@ -227,7 +227,7 @@ void launch_gemm_q4tcqe_tc_warpsplit(const void* W, const void* OS, const void* 
     int M, int rows, int n_groups, int m_pad, int tn, int glu, cudaStream_t stream);
 void launch_gemm_q4tcqe_tc_fast(const void* W, const void* OS, const void* GRID,
     const void* xq, const void* xs, const float* sx, void* Y,
-    int M, int rows, int n_groups, int m_pad, int warps, int tn, int glu,
+    int M, int rows, int n_groups, int m_pad, int warps, int tn, int glu, int prefill,
     cudaStream_t stream);
 void launch_gemm_q4tcqe_prefill(const void* W, const void* OS, const void* GRID,
     const void* xq, const void* xs, const float* sx, void* Y,

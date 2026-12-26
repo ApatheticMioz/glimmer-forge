@@ -161,7 +161,7 @@ fn qe_cross_m_bitwise_parity_tmp() {
         let xs = DevBuf::alloc(4 * 1024 * 1024).unwrap();
         let sx = DevBuf::alloc(1024 * 4).unwrap();
         let mut outs = std::collections::HashMap::new();
-        for &m in &[1usize, 2, 4, 8, 16] {
+        for &m in &[1usize, 2, 4, 8, 16, 48, 64, 96, 112] {
             let m_pad = m.div_ceil(8) * 8;
             let mut tmp = vec![0u16; m * cols];
             for t in 0..m {
@@ -179,7 +179,7 @@ fn qe_cross_m_bitwise_parity_tmp() {
             y.copy_to_host(bytemuck::cast_slice_mut(&mut yb)).unwrap();
             outs.insert(m, yb[..rows].to_vec());
         }
-        for &m in &[2usize, 4, 8, 16] {
+        for &m in &[2usize, 4, 8, 16, 48, 64, 96, 112] {
             let a = &outs[&1];
             let b = &outs[&m];
             let diffs = a.iter().zip(b.iter()).filter(|(x, y)| x != y).count();

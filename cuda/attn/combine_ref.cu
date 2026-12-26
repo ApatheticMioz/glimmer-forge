@@ -165,7 +165,7 @@ gqa16_combine_gate_to_qe_kernel(
     float* __restrict__ xs,
     float* __restrict__ sx,
     int M, int m_pad, int n_splits,
-    half* __restrict__ lora_x_out
+    half* __restrict__ lora_x_out, int prefill
 ) {
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
@@ -177,7 +177,7 @@ gqa16_combine_gate_to_qe_kernel(
     constexpr int GPS = 16;
 
     if (t >= M) {
-        zero_tail_token_qe(t, GPS, total_nt, m_pad, M, xq, xs, sx);
+        zero_tail_token_qe(t, GPS, total_nt, m_pad, M, xq, xs, sx, prefill);
         return;
     }
 
@@ -274,7 +274,7 @@ gqa16_combine_gate_to_qe_kernel(
             store_half4(xo + k0, v[idx][0], v[idx][1], v[idx][2], v[idx][3]);
             store_half4(xo + k1, v[idx][4], v[idx][5], v[idx][6], v[idx][7]);
         }
-        warp_quant_store_group_qe(v[idx], inv, g, t, M, total_nt, m_pad, lane, xq, xs);
+        warp_quant_store_group_qe(v[idx], inv, g, t, M, total_nt, m_pad, lane, xq, xs, prefill);
     }
 }
 
@@ -354,7 +354,7 @@ template __global__ void gqa16_combine_gate_to_qe_kernel<false>(
     float* __restrict__ xs,
     float* __restrict__ sx,
     int M, int m_pad, int n_splits,
-    half* __restrict__ lora_x_out
+    half* __restrict__ lora_x_out, int prefill
 );
 
 template __global__ void gqa16_combine_gate_to_qe_kernel<true>(
@@ -365,7 +365,7 @@ template __global__ void gqa16_combine_gate_to_qe_kernel<true>(
     float* __restrict__ xs,
     float* __restrict__ sx,
     int M, int m_pad, int n_splits,
-    half* __restrict__ lora_x_out
+    half* __restrict__ lora_x_out, int prefill
 );
 
 template __global__ void gqa16_ref_fp32_kernel<1>(

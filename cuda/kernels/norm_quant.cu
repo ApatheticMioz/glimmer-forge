@@ -252,7 +252,7 @@ __global__ void quant_half_to_qe_kernel(
     uint2* __restrict__ xq,
     float* __restrict__ xs,
     float* __restrict__ sx,
-    int M, int K, int m_pad
+    int M, int K, int m_pad, int prefill
 ) {
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
@@ -264,7 +264,7 @@ __global__ void quant_half_to_qe_kernel(
     const int n_groups = K >> 8;
 
     if (t >= M) {
-        zero_tail_token_qe(t, n_groups, total_nt, m_pad, M, xq, xs, sx);
+        zero_tail_token_qe(t, n_groups, total_nt, m_pad, M, xq, xs, sx, prefill);
         return;
     }
 
@@ -304,7 +304,7 @@ __global__ void quant_half_to_qe_kernel(
         for (int it = 0; it < 4; ++it) {
             const int g = warp + it * 8;
             if (g < n_groups) {
-                warp_quant_store_group_qe(v[it], inv, g, t, M, total_nt, m_pad, lane, xq, xs);
+                warp_quant_store_group_qe(v[it], inv, g, t, M, total_nt, m_pad, lane, xq, xs, prefill);
             }
         }
     } else {
@@ -337,7 +337,7 @@ __global__ void quant_half_to_qe_kernel(
             float v[8];
             load_half4(xt + k0, v[0], v[1], v[2], v[3]);
             load_half4(xt + k1, v[4], v[5], v[6], v[7]);
-            warp_quant_store_group_qe(v, inv, g, t, M, total_nt, m_pad, lane, xq, xs);
+            warp_quant_store_group_qe(v, inv, g, t, M, total_nt, m_pad, lane, xq, xs, prefill);
         }
     }
 }
@@ -356,7 +356,7 @@ __global__ void rmsnorm_to_qe_kernel(
     float* __restrict__ xs,
     float* __restrict__ sx,
     int M, int m_pad, float eps,
-    half* __restrict__ lora_x_out
+    half* __restrict__ lora_x_out, int prefill
 ) {
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
@@ -368,7 +368,7 @@ __global__ void rmsnorm_to_qe_kernel(
     constexpr int GPS = 26;
 
     if (t >= M) {
-        zero_tail_token_qe(t, GPS, total_nt, m_pad, M, xq, xs, sx);
+        zero_tail_token_qe(t, GPS, total_nt, m_pad, M, xq, xs, sx, prefill);
         return;
     }
 
@@ -444,7 +444,7 @@ __global__ void rmsnorm_to_qe_kernel(
     for (int it = 0; it < 4; ++it) {
         const int g = warp + it * 8;
         if (g < GPS) {
-            warp_quant_store_group_qe(v[it], inv, g, t, M, total_nt, m_pad, lane, xq, xs);
+            warp_quant_store_group_qe(v[it], inv, g, t, M, total_nt, m_pad, lane, xq, xs, prefill);
         }
     }
 }
@@ -486,7 +486,7 @@ extern "C" void glimmer_quant_half_to_qe(
 ) {
     const int gx = (M == 1) ? 1 : m_pad;
     quant_half_to_qe_kernel<<<gx, 256, 0, stream>>>(
-        (const half*)x, (uint2*)xq, (float*)xs, sx, M, K, m_pad
+        (const half*)x, (uint2*)xq, (float*)xs, sx, M, K, m_pad, qe_prefill_layout(M)
     );
 }
 
@@ -498,12 +498,12 @@ extern "C" void glimmer_rmsnorm_to_qe(
     if (lora_x_out != nullptr) {
         rmsnorm_to_qe_kernel<true><<<gx, 256, 0, stream>>>(
             (const half*)x, (const half*)weight_f16, (uint2*)xq, (float*)xs, sx, M, m_pad, eps,
-            (half*)lora_x_out
+            (half*)lora_x_out, qe_prefill_layout(M)
         );
     } else {
         rmsnorm_to_qe_kernel<false><<<gx, 256, 0, stream>>>(
             (const half*)x, (const half*)weight_f16, (uint2*)xq, (float*)xs, sx, M, m_pad, eps,
-            nullptr
+            nullptr, qe_prefill_layout(M)
         );
     }
 }

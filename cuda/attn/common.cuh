@@ -373,7 +373,7 @@ gqa16_combine_gate_to_qe_kernel(
     float* __restrict__ xs,
     float* __restrict__ sx,
     int M, int m_pad, int n_splits,
-    half* __restrict__ lora_x_out
+    half* __restrict__ lora_x_out, int prefill
 );
 
 __global__ void

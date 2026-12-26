@@ -296,7 +296,9 @@ pub(crate) fn run_q4tc_section(eng: &mut GlimmerEngine, next_u32: &mut dyn FnMut
         let (raw_q4k, w_ref) = make_synth_q4k(rows, cols, next_u32);
         let mat: Q4TcQeMatrix = pack_q4k_stacked_to_qe(&[(&raw_q4k, rows)], cols)?;
         let sampled_rows: Vec<usize> = (0..rows).filter(|r| (r & 15) == 0 || (r & 15) == 8).step_by(if rows > 1024 { 4 } else { 1 }).collect();
-        let ms: &[usize] = if rows >= 6656 { &[1, 16, 128, 512, 1024] } else { &[1, 2, 4, 8, 12, 16, 32, 64, 128, 512, 1024] };
+        // Include 48/64/96/112 on the large-weight shapes so the M=48..127 persistent
+        // TOK=64 gemm_q4tcqe_prefill_kernel<4,2,2,4,7> path (ROWS=128, ntc_sel=8) is exactness-covered.
+        let ms: &[usize] = if rows >= 6656 { &[1, 16, 48, 64, 96, 112, 128, 512, 1024] } else { &[1, 2, 4, 8, 12, 16, 32, 64, 128, 512, 1024] };
         for &m in ms {
             if m > eng.scratch.max_batch {
                 continue;

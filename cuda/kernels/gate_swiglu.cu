@@ -187,7 +187,7 @@ __global__ void attn_gate_mul_to_qe_kernel(
     float* __restrict__ xs,
     float* __restrict__ sx,
     int M, int m_pad,
-    half* __restrict__ lora_x_out
+    half* __restrict__ lora_x_out, int prefill
 ) {
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
@@ -199,7 +199,7 @@ __global__ void attn_gate_mul_to_qe_kernel(
     constexpr int GPS = 16;
 
     if (t >= M) {
-        zero_tail_token_qe(t, GPS, total_nt, m_pad, M, xq, xs, sx);
+        zero_tail_token_qe(t, GPS, total_nt, m_pad, M, xq, xs, sx, prefill);
         return;
     }
 
@@ -256,7 +256,7 @@ __global__ void attn_gate_mul_to_qe_kernel(
     #pragma unroll
     for (int idx = 0; idx < 2; ++idx) {
         const int g = warp + idx * 8;
-        warp_quant_store_group_qe(v[idx], inv, g, t, M, total_nt, m_pad, lane, xq, xs);
+        warp_quant_store_group_qe(v[idx], inv, g, t, M, total_nt, m_pad, lane, xq, xs, prefill);
     }
 }
 
@@ -265,7 +265,7 @@ __global__ void swiglu_to_qe_kernel(
     uint2* __restrict__ xq,
     float* __restrict__ xs,
     float* __restrict__ sx,
-    int M, int m_pad
+    int M, int m_pad, int prefill
 ) {
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
@@ -277,7 +277,7 @@ __global__ void swiglu_to_qe_kernel(
     constexpr int GPS = 78;
 
     if (t >= M) {
-        if (tid < 256) zero_tail_token_qe(t, GPS, total_nt, m_pad, M, xq, xs, sx);
+        if (tid < 256) zero_tail_token_qe(t, GPS, total_nt, m_pad, M, xq, xs, sx, prefill);
         return;
     }
 
@@ -332,7 +332,7 @@ __global__ void swiglu_to_qe_kernel(
         float v[8];
         load_half4(s_swiglu + k0, v[0], v[1], v[2], v[3]);
         load_half4(s_swiglu + k1, v[4], v[5], v[6], v[7]);
-        warp_quant_store_group_qe(v, inv, g, t, M, total_nt, m_pad, lane, xq, xs);
+        warp_quant_store_group_qe(v, inv, g, t, M, total_nt, m_pad, lane, xq, xs, prefill);
     }
 }
 
@@ -341,7 +341,7 @@ __global__ void gated_to_qe_kernel(
     uint2* __restrict__ xq,
     float* __restrict__ xs,
     float* __restrict__ sx,
-    int M, int m_pad
+    int M, int m_pad, int prefill
 ) {
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
@@ -353,7 +353,7 @@ __global__ void gated_to_qe_kernel(
     constexpr int GPS = 78;
 
     if (t >= M) {
-        if (tid < 256) zero_tail_token_qe(t, GPS, total_nt, m_pad, M, xq, xs, sx);
+        if (tid < 256) zero_tail_token_qe(t, GPS, total_nt, m_pad, M, xq, xs, sx, prefill);
         return;
     }
 
@@ -395,7 +395,7 @@ __global__ void gated_to_qe_kernel(
         float v[8];
         load_half4(s_gated + k0, v[0], v[1], v[2], v[3]);
         load_half4(s_gated + k1, v[4], v[5], v[6], v[7]);
-        warp_quant_store_group_qe(v, inv, g, t, M, total_nt, m_pad, lane, xq, xs);
+        warp_quant_store_group_qe(v, inv, g, t, M, total_nt, m_pad, lane, xq, xs, prefill);
     }
 }
 
@@ -430,12 +430,12 @@ extern "C" void glimmer_attn_gate_to_qe(
     if (lora_x_out != nullptr) {
         attn_gate_mul_to_qe_kernel<true><<<gx, 256, 0, stream>>>(
             (const half*)attn_out, (const half*)qkvg, (uint2*)xq, (float*)xs, sx, M, m_pad,
-            (half*)lora_x_out
+            (half*)lora_x_out, qe_prefill_layout(M)
         );
     } else {
         attn_gate_mul_to_qe_kernel<false><<<gx, 256, 0, stream>>>(
             (const half*)attn_out, (const half*)qkvg, (uint2*)xq, (float*)xs, sx, M, m_pad,
-            nullptr
+            nullptr, qe_prefill_layout(M)
         );
     }
 }
@@ -447,7 +447,7 @@ extern "C" void glimmer_swiglu_to_qe(
     const int gx = (M == 1) ? 1 : m_pad;
     const size_t smem = (size_t)GL_N_FF * sizeof(half);
     swiglu_to_qe_kernel<<<gx, 512, smem, stream>>>(
-        (const half*)gu, (uint2*)xq, (float*)xs, sx, M, m_pad
+        (const half*)gu, (uint2*)xq, (float*)xs, sx, M, m_pad, qe_prefill_layout(M)
     );
 }
 
@@ -458,6 +458,6 @@ extern "C" void glimmer_swiglu_gated_to_qe(
     const int gx = (M == 1) ? 1 : m_pad;
     const size_t smem = (size_t)GL_N_FF * sizeof(half);
     gated_to_qe_kernel<<<gx, 512, smem, stream>>>(
-        (const half*)gated, (uint2*)xq, (float*)xs, sx, M, m_pad
+        (const half*)gated, (uint2*)xq, (float*)xs, sx, M, m_pad, qe_prefill_layout(M)
     );
 }

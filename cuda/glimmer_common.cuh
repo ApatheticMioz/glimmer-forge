@@ -3,6 +3,23 @@
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <cstdint>
+#include <cstdlib>
+
+// Activation xq layout gate (host-only helper).
+// The QE *prefill* layout (uint4 [g][nt][4 k4][32 mma_lanes]) is emitted by every *_to_qe quantizer
+// for M>=128, and also for the M=48..127 persistent TOK=64 path when GLIMMER_QE_M64_PERSIST is
+// enabled (default ON). Both the quantizers (kernels/norm_quant.cu, gates, attn combine) and every
+// kernel that reads xq (gemm_q4tcqe_prefill_kernel, gemm_q4tcqe_tc_fast_kernel) must agree on this
+// gate, otherwise the warpsplit/tc_fast kernels would read the wrong byte layout. Setting
+// GLIMMER_QE_M64_PERSIST=0 restores the original M>=128-only gate.
+static inline int qe_prefill_layout(int M) {
+    static int en = -1;
+    if (en < 0) {
+        const char* e = getenv("GLIMMER_QE_M64_PERSIST");
+        en = (e && e[0] == '0') ? 0 : 1;
+    }
+    return ((M >= 128) || (M >= 48 && en)) ? 1 : 0;
+}
 
 // Muse Glimmer 1.5 30B architectural constants (compile-time specialized for sm_86)
 static constexpr int GL_N_EMBD      = 6656;
@@ -278,7 +295,8 @@ __device__ __forceinline__ void warp_quant_store_group_qe(
     const float v[8], float inv,
     int g, int t, int M, int total_nt, int m_pad, int lane,
     uint2* __restrict__ xq,
-    float* __restrict__ xs
+    float* __restrict__ xs,
+    int prefill
 ) {
     int q0 = (int)clamp_s8(__float2int_rn(v[0] * inv));
     int q1 = (int)clamp_s8(__float2int_rn(v[1] * inv));
@@ -302,7 +320,7 @@ __device__ __forceinline__ void warp_quant_store_group_qe(
     const int c  = lane & 3;
     if (M == 1) {
         xq[(size_t)g * 32 + c * 8 + kc] = make_uint2(b0, b1);
-    } else if (M >= 128) {
+    } else if (prefill) {
         // QE prefill layout: uint4 [g][nt][4 k4][32 mma_lanes], lane holds two k32 B fragments
         const uint32_t o0 = __shfl_xor_sync(0xffffffffu, b0, 4);
         const uint32_t o1 = __shfl_xor_sync(0xffffffffu, b1, 4);
@@ -332,7 +350,8 @@ __device__ __forceinline__ void warp_quant_store_group_qe(
 
 __device__ __forceinline__ void zero_tail_token_qe(
     int t, int n_groups, int total_nt, int m_pad, int M,
-    uint2* __restrict__ xq, float* __restrict__ xs, float* __restrict__ sx
+    uint2* __restrict__ xq, float* __restrict__ xs, float* __restrict__ sx,
+    int prefill
 ) {
     const int tid = threadIdx.x;
     if (tid == 0) sx[t] = 0.0f;
@@ -342,7 +361,7 @@ __device__ __forceinline__ void zero_tail_token_qe(
     const int mma_lane = (r << 2) | c;
     for (int g = warp; g < n_groups; g += (blockDim.x >> 5)) {
         if (lane == 0) xs[(size_t)g * m_pad + t] = 0.0f;
-        if (M >= 128) {
+        if (prefill) {
             if (lane < 16) {
                 const int k4 = lane >> 2, c2 = lane & 3;
                 const int ml = (r << 2) | c2;
