@@ -86,13 +86,13 @@ All numbers in this section use Windows 11, one RTX 3090 24 GB (sm_86), CUDA 13.
 
 ### Table 1: Offline All-52-Layer Roofline (`glimmer-forge bench` and `spec-bench`, 262.5 W)
 
-Table 1 lists offline all-52-layer roofline times from `glimmer-forge bench`. A dash means that point was not in the run.
+Table 1 lists offline all-52-layer roofline times from `glimmer-forge bench`.
 
 | Profile | M=1 | M=4 | M=8 | M=16 | M=32 | M=64 | M=128 | M=512 | M=1024 | M=2048 |
 |---|---|---|---|---|---|---|---|---|---|---|
 | P1 UD-Q4_K_XL | 17.91 ms (764.3 GB/s = 90.6% practical HBM) | 18.57 ms | 18.81 ms | 20.48 ms (781.3 tok/s) | 25.93 ms (1,233.9 tok/s) | 37.34 ms (1,714.2 tok/s) | 46.78 ms (2,736.3 tok/s) | 156.99 ms (3,261.3 tok/s) | 306.40 ms (3,342.0 tok/s, 177.2 TFLOP/s = 62.4% INT8 TC) | - |
-| P2 2M ISTA IQ3_XXS | 17.12 ms (58.4 tok/s, 579.9 GB/s) | - | - | 37.92 ms | 53.37 ms | 82.01 ms | 142.02 ms | - | 457.28 ms (2,239.3 tok/s) | 804.76 ms (2,544.8 tok/s, 134.9 TFLOP/s) |
-| P3 Unbound + Spellbreak F16 LoRA:1.0 | 19.66 ms | - | - | 21.25 ms | - | 38.49 ms | - | - | 317.85 ms (3,221.6 tok/s, +11.45 ms / +3.7% LoRA overhead) | - |
+| P2 2M ISTA IQ3_XXS | 17.12 ms (58.4 tok/s, 579.9 GB/s) | 27.38 ms | 28.32 ms | 37.92 ms | 53.37 ms | 82.01 ms | 142.02 ms | 327.86 ms (1,561.6 tok/s) | 457.28 ms (2,239.3 tok/s) | 804.76 ms (2,544.8 tok/s, 134.9 TFLOP/s) |
+| P3 Unbound + Spellbreak F16 LoRA:1.0 | 19.66 ms | 22.48 ms | 22.61 ms | 21.25 ms | 26.86 ms (1,191.6 tok/s) | 38.49 ms | 49.38 ms (2,591.9 tok/s) | 162.67 ms (3,147.5 tok/s) | 317.85 ms (3,221.6 tok/s, +11.45 ms / +3.7% LoRA overhead) | - |
 
 `spec-bench` checks Zero-Entropy exactness and measures draft speedup.
 
@@ -116,7 +116,7 @@ Concurrency at N=128 ran with 0 errors and 0 leaks. DFlash-2 stayed active, and 
 
 | Profile | GPQA-Diamond | LiveCodeBench | RULER |
 |---|---|---|---|
-| P1 UD-Q4_K_XL | 84/106 (79.2%, 97.3% clean stop) | - | - |
+| P1 UD-Q4_K_XL | 84/106 (79.2%, 97.3% clean stop) | 17.2% (5/29) | 179.7K exact |
 | P2 2M ISTA IQ3_XXS | 25/30 (83.3%, 100% clean stop) | 30.0% | 179.7K exact |
 | P3 Unbound + Spellbreak F16 LoRA:1.0 | 27/30 (90.0%, 100% clean stop) | 26.7% | - |
 

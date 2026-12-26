@@ -4,10 +4,18 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
 
 ## v0.2.4
 
-- Added the approved SVG graphics to `docs/assets/`: `banner-dark.svg`, `banner-light.svg`, `benchmarks-dark.svg`, and `benchmarks-light.svg`. The README embeds the banner at the top and the benchmarks chart in the Benchmarks section, with dark and light variants.
-- Rewrote `README.md` around one unified Benchmarks section (Tables 1-3). Historical release figures stay in this file and in `results/MANIFEST.json`.
-- Bumped the crate version in `Cargo.toml` and `Cargo.lock` from `0.2.3` to `0.2.4`.
-- No engine, kernel, or CUDA code changes in this release. The last uploaded prebuilt zip is still the `v0.2.3` zip listed under Verification in `README.md`; build `v0.2.4` from source until the `v0.2.4` zip is uploaded.
+- **Stacked FP16 Tensor-Core + Fused LoRA (`48281fc`):**
+  - Load-time stacked `LoraGroup`, FP16 TC `cublasGemmEx` (`M >= 16`, `M % 16 == 0`), alignment-guarded tiled kernels with FP16-rounded `H` parity (`EXACT_MATCH=true`, `246.3 tok/s` ZE), and `<bool WRITE_LORA_X>` norm/gate fusion.
+  - Cuts `M=1024` LoRA overhead `7.4x` (`+84.97 ms` -> `+11.45 ms` / `+3.7%`).
+- **Profile 2 `MixedIq` & DFlash-2 (`48281fc`):**
+  - `TOK_MAX=1..4` coalesced `k32` GEMV, `Q8_0` KV-pair `TN=2`, `IQ_W8A8_MIN_M=192` (`M=128` `+27.1%` to `142.02 ms`), scalarized `iq_wht256` (0 local-memory stack spills), and fused `glimmer_dflash_conv_side0_to_iq8` (`9.61 -> 6.56 ms` P2 draft, bit-exact).
+- **Fair Dynamic Speculation & `N=128+` (`48281fc`):**
+  - Anti-starvation score-based draft-slot grants with tenure hysteresis, decoupled `SuffixDrafterV5` across all decoding slots, single-pass `M=128+` chunked LM-head decode, and `--swa-kv-type q4_1` (`25.11 MiB/slot`, saving `2.20 GiB` at `N=128`).
+- **True All-52-Layer Roofline Profiler (`48281fc`):** profiles all 52 layers individually on active W8A8/LoRA paths plus a 13-kind MixedIq aggregate breakdown against RTX 3090 ceilings (`843.6 / 936.2 GB/s`, `284 TOPS` INT8 TC / `142 TFLOPS` FP16 TC).
+- **Modular Architecture & Hygiene (`7023654`, `48281fc`):**
+  - Split all 10 Rust and 5 CUDA monoliths into focused modules, added `AGENTS.md`, `src/CONTEXT.md`, `cuda/CONTEXT.md`, `scripts/check_hygiene.py`, bounded parallel `nvcc` in `build.rs`, and `74/74` unit tests (`selftest` P1 `128` slots `q4_1` SWA: `384/384 [PASS], 0 [FAIL]`, `72/72` batched decode `0.000000`, `16/16` graph parity `0.00000`).
+- **Docs & Assets (`303552c`):**
+  - Dark/light SVG header banner and real-world benchmark chart in `docs/assets/`, unified `README.md`, crate bumped to `0.2.4`. The last uploaded prebuilt zip is still the `v0.2.3` zip listed under Verification in `README.md`; build `v0.2.4` from source until the `v0.2.4` zip is uploaded.
 
 ## Verification (v0.2.4, Windows 11, RTX 3090 24 GB, `262.5 W`)
 
