@@ -91,6 +91,66 @@ fn compute_token_logprob(
 }
 
 impl ActiveSeq {
+    pub(super) fn decode_utf8_incremental(&mut self, bytes: &[u8]) -> String {
+        if bytes.is_empty() && self.utf8_pending.is_empty() {
+            return String::new();
+        }
+        self.utf8_pending.extend_from_slice(bytes);
+        let mut out = String::new();
+        loop {
+            match std::str::from_utf8(&self.utf8_pending) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    self.utf8_pending.clear();
+                    break;
+                }
+                Err(e) => {
+                    let valid_len = e.valid_up_to();
+                    if valid_len > 0 {
+                        // SAFETY: std::str::from_utf8 guarantees [..valid_len] is valid UTF-8.
+                        out.push_str(unsafe {
+                            std::str::from_utf8_unchecked(&self.utf8_pending[..valid_len])
+                        });
+                    }
+                    match e.error_len() {
+                        None => {
+                            // Incomplete trailing multibyte UTF-8 sequence; hold for next token.
+                            self.utf8_pending.drain(..valid_len);
+                            break;
+                        }
+                        Some(bad_len) => {
+                            out.push('\u{FFFD}');
+                            self.utf8_pending.drain(..valid_len + bad_len);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub(super) fn flush_utf8_pending(&mut self) -> Option<String> {
+        if self.utf8_pending.is_empty() {
+            return None;
+        }
+        let rem = std::mem::take(&mut self.utf8_pending);
+        Some(String::from_utf8_lossy(&rem).into_owned())
+    }
+
+    /// Flush any held trailing multibyte bytes as a synthetic non-control token event
+    /// (`id: u32::MAX`) so `MuseStreamParser::push_token` and `parse_assistant_tokens_ex`
+    /// do not drop the flushed text as a control token.
+    pub(super) fn emit_utf8_tail(&mut self) {
+        if let Some(tail) = self.flush_utf8_pending() {
+            self.gen_text.push_str(&tail);
+            let _ = self.tx.send(StreamEvent::Token {
+                id: u32::MAX,
+                text: tail,
+                logprob: None,
+            });
+        }
+    }
+
     fn emit_token(
         &mut self,
         tok: &Tokenizer,
@@ -104,10 +164,12 @@ impl ActiveSeq {
             self.t_first_tok = Some(Instant::now());
         }
         if id == eos || self.max_tokens == 0 {
+            self.emit_utf8_tail();
             self.stopped_by_emit = true;
             return Ok(true);
         }
         if id == eom {
+            self.emit_utf8_tail();
             if self.started_in_thinking && !self.seen_thinking_switch {
                 self.seen_thinking_switch = true;
             }
@@ -122,6 +184,7 @@ impl ActiveSeq {
         }
         if id == eot {
             if self.started_in_thinking && !self.seen_thinking_switch && !self.gen_text.contains("<|start|>assistant to=") {
+                self.emit_utf8_tail();
                 self.seen_thinking_switch = true;
                 // First `<|eot|>` ends thinking; feed parser transition without logging control token in logprobs/gen_tokens
                 let piece = tok.decode_one(id);
@@ -133,6 +196,7 @@ impl ActiveSeq {
                 });
                 return Ok(false);
             }
+            self.emit_utf8_tail();
             self.stopped_by_emit = true;
             return Ok(true);
         }
@@ -151,16 +215,20 @@ impl ActiveSeq {
         self.gen_tokens.push(id);
         let bytes = tok.decode_token_bytes(id);
         self.json_guard.advance(bytes);
-        let piece = tok.decode_one(id);
-        self.gen_text.push_str(piece);
+        let piece = self.decode_utf8_incremental(bytes);
+        if !piece.is_empty() {
+            self.gen_text.push_str(&piece);
+        }
         if self.started_in_thinking && !self.seen_thinking_switch && self.gen_text.contains("<|start|>assistant to=") {
             self.seen_thinking_switch = true;
         }
-        let _ = self.tx.send(StreamEvent::Token {
-            id,
-            text: piece.to_string(),
-            logprob: lp_opt,
-        });
+        if !piece.is_empty() || lp_opt.is_some() {
+            let _ = self.tx.send(StreamEvent::Token {
+                id,
+                text: piece,
+                logprob: lp_opt,
+            });
+        }
 
         if self.gen_tokens.len() >= self.max_tokens {
             self.stopped_by_emit = true;

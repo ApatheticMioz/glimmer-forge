@@ -106,6 +106,8 @@ pub(super) struct ActiveSeq {
     pub(super) logprobs: Vec<TokenLogprob>,
     pub(super) history: Vec<u32>,
     pub(super) gen_text: String,
+    /// Bytes of an incomplete trailing multibyte UTF-8 sequence, held across token boundaries.
+    pub(super) utf8_pending: Vec<u8>,
     pub(super) max_tokens: usize,
     pub(super) params: SampleParams,
     pub(super) stop_strings: Vec<String>,

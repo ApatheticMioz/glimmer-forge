@@ -228,6 +228,9 @@ pub(super) fn finish_seq(
     let ttft_ms = seq.t_first_tok.map(|t| (t - seq.t_submit).as_secs_f64() * 1000.0).unwrap_or(0.0);
     let gen_ms = seq.t_first_tok.map(|t| (now - t).as_secs_f64() * 1000.0).unwrap_or(0.0);
     let draft_n_accepted = seq.gen_tokens.len().saturating_sub(seq.decode_steps.max(1));
+    // Flush held trailing multibyte bytes unconditionally (also on errored seqs, which previously
+    // dropped dangling bytes silently); Done is still sent only if !errored.
+    seq.emit_utf8_tail();
     if !seq.errored {
         let logprobs = if seq.logprobs_top_n.is_some() {
             Some(seq.logprobs)
@@ -480,6 +483,7 @@ pub(super) fn admit_waiting(
             },
             history,
             gen_text: String::new(),
+            utf8_pending: Vec::new(),
             max_tokens: req.max_tokens,
             params: req.params,
             stop_strings: req.stop_strings,

@@ -49,6 +49,7 @@ fn test_seq(prompt_tokens: Vec<u32>, pos: usize) -> (ActiveSeq, mpsc::UnboundedR
         logprobs: Vec::new(),
         history: Vec::new(),
         gen_text: String::new(),
+        utf8_pending: Vec::new(),
         max_tokens: 4,
         params: SampleParams { temperature: 0.0, top_p: 1.0, top_k: 64, min_p: 0.0, seed: 1 },
         stop_strings: Vec::new(),
@@ -227,4 +228,92 @@ fn eom_eot_control_tokens_stay_aligned_with_completion_tokens_and_isolate_errors
     assert!(emit_seq_token_isolated(&mut seq, &tok, 0, 3, 2, 1, Some((&[0], &[2.0], -1e30))));
     assert!(seq.errored);
     assert!(matches!(rx.try_recv().unwrap(), StreamEvent::Error(_)));
+}
+
+#[test]
+fn multibyte_emoji_split_across_tokens_emits_valid_utf8() {
+    let (mut seq, _rx) = test_seq(Vec::new(), 1);
+    seq.prefill_done = true;
+    seq.max_tokens = 16;
+    // Rocket emoji 🚀 = [0xF0, 0x9F, 0x9A, 0x80], fire 🔥 = [0xF0, 0x9F, 0x94, 0xA5]
+    assert_eq!(seq.decode_utf8_incremental(b"Hi "), "Hi ");
+    assert_eq!(seq.decode_utf8_incremental(&[0xF0, 0x9F]), "");
+    assert_eq!(seq.decode_utf8_incremental(&[0x9A, 0x80]), "🚀");
+    assert_eq!(seq.decode_utf8_incremental(&[0xF0]), "");
+    assert_eq!(seq.decode_utf8_incremental(&[0x9F, 0x94, 0xA5, b'!']), "🔥!");
+    assert!(seq.flush_utf8_pending().is_none());
+    // Incomplete dangling byte at EOS flushes to replacement char rather than being silently dropped
+    assert_eq!(seq.decode_utf8_incremental(&[0xF0, 0x9F]), "");
+    assert_eq!(seq.flush_utf8_pending().as_deref(), Some("\u{FFFD}"));
+}
+
+#[test]
+fn utf8_tail_flushed_before_eom_eot_survives_stream_parser() {
+    use crate::chat::{MuseControlIds, MuseStreamParser, StreamDelta};
+    let tok = Tokenizer::from_test_pieces(&[
+        ("ok", false),
+        ("<|eom|>", true),
+        ("<|eot|>", true),
+        ("<|eos|>", true),
+    ]);
+    let ctrl = MuseControlIds { start: None, message: None, eom: Some(1), eot: Some(2) };
+    let (mut seq, mut rx) = test_seq(Vec::new(), 1);
+    seq.prefill_done = true;
+    seq.started_in_thinking = true;
+    seq.logprobs_top_n = None;
+    seq.max_tokens = 16;
+
+    // Seed dangling multibyte bytes right before <|eom|> (non-stopping control transition).
+    assert_eq!(seq.decode_utf8_incremental(&[0xF0, 0x9F]), "");
+    assert!(!emit_seq_token_isolated(&mut seq, &tok, 1, 3, 2, 1, None));
+    assert_eq!(seq.gen_text, "\u{FFFD}<|eom|>");
+    assert!(seq.utf8_pending.is_empty());
+
+    let mut parser = MuseStreamParser::new_with_control_ids(true, false, ctrl);
+    let mut reasoning = String::new();
+    let mut saw_tail_before_eom = false;
+    while let Ok(ev) = rx.try_recv() {
+        if let StreamEvent::Token { id, text, .. } = ev {
+            if text == "\u{FFFD}" {
+                assert_eq!(id, u32::MAX, "flushed tail before eom must use sentinel id");
+                saw_tail_before_eom = true;
+            }
+            for d in parser.push_token(id, &text) {
+                if let StreamDelta::Reasoning(s) = d {
+                    reasoning.push_str(&s);
+                }
+            }
+        }
+    }
+    for d in parser.finish() {
+        if let StreamDelta::Reasoning(s) = d {
+            reasoning.push_str(&s);
+        }
+    }
+    assert!(saw_tail_before_eom);
+    assert_eq!(reasoning, "\u{FFFD}");
+
+    // Seed dangling multibyte bytes right before <|eot|> (stopping transition).
+    assert_eq!(seq.decode_utf8_incremental(&[0xE2, 0x82]), "");
+    assert!(emit_seq_token_isolated(&mut seq, &tok, 2, 3, 2, 1, None));
+    assert!(seq.utf8_pending.is_empty());
+
+    let mut parser2 = MuseStreamParser::new_with_control_ids(false, false, ctrl);
+    let mut content = String::new();
+    while let Ok(ev) = rx.try_recv() {
+        if let StreamEvent::Token { id, text, .. } = ev {
+            assert_eq!(id, u32::MAX, "flushed tail before eot must use sentinel id");
+            for d in parser2.push_token(id, &text) {
+                if let StreamDelta::Content(s) = d {
+                    content.push_str(&s);
+                }
+            }
+        }
+    }
+    for d in parser2.finish() {
+        if let StreamDelta::Content(s) = d {
+            content.push_str(&s);
+        }
+    }
+    assert_eq!(content, "\u{FFFD}");
 }
