@@ -113,6 +113,7 @@ Direct measurements on the same machine, power cap, and real Rust/CUDA corpus. B
 |---|---:|---:|---:|---:|---|
 | `club-3090` Narrative (sampled, Meta INT4) | **200.8 tok/s** | 151.7 tok/s | - | 90.3 tok/s* | Forge `+32%` vs QEngine; `UD` `180.8` / `192.3` greedy |
 | `club-3090` Code (greedy / sampled) | 181.8 (UD) / 170.5 (Meta) | **214.3 / 227.0 tok/s** | - | 94.1 / 98.7 tok/s* | QEngine leads single-stream code burst |
+| `43.6K` Repo Prefill Wall | **17.2 s** | - | 36.9 s (`2.1×`) | 40.1 s (`2.3×`) | Forge on `UD-Q4_K_XL` |
 | `179.6K` Repo Prefill Wall | **88.9 s** | - | 211.1 s (`2.4×`) | 211.3 s (`2.4×`) | Forge on `UD-Q4_K_XL` |
 | `480K` Warm Repeat TTFT | **53.3 ms** | 77.6 ms | - | - | Forge `-31%` TTFT |
 | `480K` Cold / Warm Decode | 81.0 / 89.8 tok/s | **113.1 / 100.3 tok/s** | - | - | QEngine leads raw long-context decode |
@@ -384,7 +385,7 @@ Release history:
 
 | Version | Commit / Binary | Summary |
 |---|---|---|
-| v0.2.5 | `93e73f6` (CI-attested release) | Unified `uint4` `xq4` + persistent `Q4TC_QE` decode (`M=17..96`), INT8 TC shared-KV + 0-spill `mbarrier` global `Q4_1` attention, `grow_together`, prefill piggybacking, var-SWA, `return_progress` / `prompt_progress` SSE, P3 LoRA exact parity, `94/94` tests, GitHub Actions attested release |
+| v0.2.5 | `948aa35` (CI-attested release) | Unified `uint4` `xq4` + persistent `Q4TC_QE` decode (`M=17..96`), `warpsplit tn=5..8`, INT8 TC shared-KV + 0-spill `mbarrier` global `Q4_1` attention, `grow_together`, prefill piggybacking, var-SWA, `return_progress` / `prompt_progress` SSE, multibyte UTF-8 stream buffering, P3 LoRA exact parity, `96/96` tests, GitHub Actions attested release |
 | v0.2.4 | `C2D631C7` | Stacked FP16 TC + fused LoRA (7.4x lower overhead, +3.7% at M=1024), MixedIq/DFlash-2 speedups, fair dynamic speculation, `N=128` + `--swa-kv-type q4_1`, 52-layer roofline profiler, modular Rust/CUDA architecture |
 | v0.2.3 | `710E686A` | Exact int8 prescaling (Q2_K/IQ1_M), shape-aware MixedIq MMA, fused 8-way split-K Q8_0 K+V MMA for M>=2 |
 | v0.2.2 | `FA18842A` | Profile 2 M=1 faster than Profile 1, stacked qkvg INT8 GEMM, 168 MiB C_i32 budget, parallel IQ8 quantization, single-pass half2 WHT-256 dequant |
@@ -402,7 +403,7 @@ Full historical results, binary lineage, and compiler audits are in [RELEASE_NOT
 | Area | Statement |
 |---|---|
 | Model scope | Muse Glimmer 1.5 30B GGUF layouts only. |
-| Hardware | Verified on Windows 11 with one RTX 3090 24 GB (sm_86) and CUDA 13.1; WSL builds and passes selftest. |
+| Hardware | Verified on Windows 11 (RTX 3090 24 GB, `sm_86`, CUDA 13.1) and Linux/WSL2 (RTX 3090 Ti, CUDA 12.4, 131K context). |
 | Auth | serve binds 127.0.0.1 with no authentication. Put it behind an authenticating reverse proxy before use beyond localhost. |
 
 ## License and Attributions

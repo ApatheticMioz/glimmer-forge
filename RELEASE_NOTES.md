@@ -2,7 +2,11 @@
 
 Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
 
-## v0.2.5 (`93e73f6`)
+## v0.2.5 (`948aa35`)
+
+- **Contributor Improvements (thanks `@marvinhinz`!):**
+  - Buffered incomplete multibyte UTF-8 sequences across streamed tokens (`c14cbc6`, from PR #3) with non-control sentinel (`u32::MAX`) flushing before `<|eom|>`/`<|eot|>` and full `MuseStreamParser` test coverage.
+  - Extended `gemm_q4tcqe_tc_warpsplit_kernel` to `tn=5..8` (0 register spills) and added `M=48, 64, 96, 112` bitwise parity coverage (`948aa35`, from PR #4); independent Linux/WSL2 CUDA 12.4 verification on RTX 3090 Ti.
 
 - **Unified `uint4` `xq4` + Persistent `Q4TC_QE` Decode (`cd2ba62`):**
   - Unified `uint4` `xq4` layout and persistent `Q4TC_QE` decode kernels for `M=17..96`.
@@ -34,7 +38,7 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
 ## Verification (v0.2.5, Windows 11, RTX 3090 24 GB, `262.5 W`)
 
 - `GLIMMER_CHECK_ONLY=1 cargo clippy --all-targets -- -D warnings`: clean.
-- `cargo test --release`: `94/94 passed`.
+- `cargo test --release`: `96/96 passed`.
 - `python -I scripts/check_hygiene.py`: OK.
 - `selftest` P1 (`93e73f6`): `PASS`; `72/72` batched decode `max_diff=0.007049` (tol `0.15`); `16/16` graph parity `max_logit_diff=0.00000`.
 
