@@ -331,7 +331,7 @@ gqa16_splitkv_tc_kernel(
     int M, int n_splits, int layer_idx, int n_layers, float kq_scale, int swa_q4
 );
 
-template <int IS_SWA, int Q_PER_CTA>
+template <int IS_SWA, int Q_PER_CTA, bool FP32_PV>
 __global__ void
 gqa16_splitkv_shared_kernel(
     const half* __restrict__ Q,

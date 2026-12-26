@@ -376,39 +376,64 @@ static int launch_paged_attn_core(
             dim3 sgrid(n_qgrps, GL_N_HEAD_KV, n_splits);
             if (is_swa) {
                 if (eff_grp == 8) {
-                    gqa16_splitkv_shared_kernel<1, 8><<<sgrid, 256, 0, stream>>>(
+                    gqa16_splitkv_shared_kernel<1, 8, true><<<sgrid, 256, 0, stream>>>(
                         (const half*)Q, (const uint8_t*)kv_pool, page_tbl, (const TokenMeta*)meta,
                         part_O, part_L, (half*)out, M, n_splits, layer_idx, n_layers, kq_scale, swa_q4
                     );
                 } else if (eff_grp == 4) {
-                    gqa16_splitkv_shared_kernel<1, 4><<<sgrid, 128, 0, stream>>>(
+                    gqa16_splitkv_shared_kernel<1, 4, true><<<sgrid, 128, 0, stream>>>(
                         (const half*)Q, (const uint8_t*)kv_pool, page_tbl, (const TokenMeta*)meta,
                         part_O, part_L, (half*)out, M, n_splits, layer_idx, n_layers, kq_scale, swa_q4
                     );
                 } else {
-                    gqa16_splitkv_shared_kernel<1, 2><<<sgrid, 64, 0, stream>>>(
+                    gqa16_splitkv_shared_kernel<1, 2, true><<<sgrid, 64, 0, stream>>>(
+                        (const half*)Q, (const uint8_t*)kv_pool, page_tbl, (const TokenMeta*)meta,
+                        part_O, part_L, (half*)out, M, n_splits, layer_idx, n_layers, kq_scale, swa_q4
+                    );
+                }
+            } else if (max_kv_len <= 4096) {
+                // Short/medium global: FP32-accum PV matches the tc kernel's
+                // precision at negligible PV cost (< 0.15 ms at <= 4096 keys).
+                if (eff_grp == 16) {
+                    gqa16_splitkv_shared_kernel<0, 16, true><<<sgrid, 512, 0, stream>>>(
+                        (const half*)Q, (const uint8_t*)kv_pool, page_tbl, (const TokenMeta*)meta,
+                        part_O, part_L, (half*)out, M, n_splits, layer_idx, n_layers, kq_scale, swa_q4
+                    );
+                } else if (eff_grp == 8) {
+                    gqa16_splitkv_shared_kernel<0, 8, true><<<sgrid, 256, 0, stream>>>(
+                        (const half*)Q, (const uint8_t*)kv_pool, page_tbl, (const TokenMeta*)meta,
+                        part_O, part_L, (half*)out, M, n_splits, layer_idx, n_layers, kq_scale, swa_q4
+                    );
+                } else if (eff_grp == 4) {
+                    gqa16_splitkv_shared_kernel<0, 4, true><<<sgrid, 128, 0, stream>>>(
+                        (const half*)Q, (const uint8_t*)kv_pool, page_tbl, (const TokenMeta*)meta,
+                        part_O, part_L, (half*)out, M, n_splits, layer_idx, n_layers, kq_scale, swa_q4
+                    );
+                } else {
+                    gqa16_splitkv_shared_kernel<0, 2, true><<<sgrid, 64, 0, stream>>>(
                         (const half*)Q, (const uint8_t*)kv_pool, page_tbl, (const TokenMeta*)meta,
                         part_O, part_L, (half*)out, M, n_splits, layer_idx, n_layers, kq_scale, swa_q4
                     );
                 }
             } else {
+                // Long-context global (> 4096 keys): keep 142-TFLOPS FP16-accum PV.
                 if (eff_grp == 16) {
-                    gqa16_splitkv_shared_kernel<0, 16><<<sgrid, 512, 0, stream>>>(
+                    gqa16_splitkv_shared_kernel<0, 16, false><<<sgrid, 512, 0, stream>>>(
                         (const half*)Q, (const uint8_t*)kv_pool, page_tbl, (const TokenMeta*)meta,
                         part_O, part_L, (half*)out, M, n_splits, layer_idx, n_layers, kq_scale, swa_q4
                     );
                 } else if (eff_grp == 8) {
-                    gqa16_splitkv_shared_kernel<0, 8><<<sgrid, 256, 0, stream>>>(
+                    gqa16_splitkv_shared_kernel<0, 8, false><<<sgrid, 256, 0, stream>>>(
                         (const half*)Q, (const uint8_t*)kv_pool, page_tbl, (const TokenMeta*)meta,
                         part_O, part_L, (half*)out, M, n_splits, layer_idx, n_layers, kq_scale, swa_q4
                     );
                 } else if (eff_grp == 4) {
-                    gqa16_splitkv_shared_kernel<0, 4><<<sgrid, 128, 0, stream>>>(
+                    gqa16_splitkv_shared_kernel<0, 4, false><<<sgrid, 128, 0, stream>>>(
                         (const half*)Q, (const uint8_t*)kv_pool, page_tbl, (const TokenMeta*)meta,
                         part_O, part_L, (half*)out, M, n_splits, layer_idx, n_layers, kq_scale, swa_q4
                     );
                 } else {
-                    gqa16_splitkv_shared_kernel<0, 2><<<sgrid, 64, 0, stream>>>(
+                    gqa16_splitkv_shared_kernel<0, 2, false><<<sgrid, 64, 0, stream>>>(
                         (const half*)Q, (const uint8_t*)kv_pool, page_tbl, (const TokenMeta*)meta,
                         part_O, part_L, (half*)out, M, n_splits, layer_idx, n_layers, kq_scale, swa_q4
                     );
