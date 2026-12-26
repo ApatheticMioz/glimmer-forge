@@ -4,6 +4,7 @@ mod attn_logprobs;
 mod dflash_conv;
 mod gemm_iq;
 mod gemm_q4tc;
+mod global_i8;
 mod lm_head_chunk;
 mod lora;
 mod swa_q4;
@@ -135,6 +136,7 @@ pub fn run_selftest(eng: &mut GlimmerEngine) -> Result<()> {
     gemm_iq::run_iq_section(eng, &mut next_u32)?;
     dflash_conv::run_dflash_conv_section(eng, &mut next_u32)?;
     lora::run_activation_lora_section(eng, &mut next_u32)?;
+    global_i8::run_global_i8_section(eng, &mut next_u32)?;
     attn_logprobs::run_attn_logprobs_section(eng, &mut next_u32)?;
     swa_q4::run_swa_q4_section(eng, &mut next_u32)?;
     lm_head_chunk::run_lm_head_chunk_parity_section(eng)?;

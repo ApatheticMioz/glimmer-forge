@@ -66,6 +66,16 @@ extern "C" void glimmer_attn_init(cudaStream_t stream) {
         attn_check_cuda(cudaMalloc(&g_fa8_flags, (size_t)g_attn_sms * sizeof(unsigned)), "cudaMalloc(g_fa8_flags)");
         attn_check_cuda(cudaMemsetAsync(g_fa8_flags, 0, (size_t)g_attn_sms * sizeof(unsigned), stream), "cudaMemsetAsync(g_fa8_flags)");
     }
+    static bool gi8_attr = false;
+    if (!gi8_attr) {
+        int smem_b = 0, occ = 0;
+        global_i8_configure_attrs(&smem_b, &occ);
+        if (occ < 1) {
+            std::fprintf(stderr, "FATAL: gqa16_global_i8_persistent_kernel occ=%d smem=%d\n", occ, smem_b);
+            std::abort();
+        }
+        gi8_attr = true;
+    }
     static bool prefill_attr = false;
     if (!prefill_attr) {
         constexpr int PREFILL_SMEM = (8 + 2 + 2) * 16 * 128 * (int)sizeof(half); // 49,152 B (2 CTAs/SM fit in 100 KB SMEM!)
@@ -170,6 +180,7 @@ static int launch_paged_attn_core(
     static int fa8_max_kv = -1;
     static int fa8_v2_en = -1;
     static int fa8_swa_en = -1;
+    static int global_i8_en = -1;
     if (ref_mode < 0) {
         const char* e = getenv("GLIMMER_REF_ATTN");
         ref_mode = (e && e[0] == '1') ? 1 : 0;
@@ -179,6 +190,8 @@ static int launch_paged_attn_core(
         fa8_v2_en = (v2 && v2[0] == '0') ? 0 : 1;
         const char* sw = getenv("GLIMMER_FA8_SWA");
         fa8_swa_en = (sw && sw[0] == '0') ? 0 : 1;
+        const char* gi = getenv("GLIMMER_GLOBAL_I8");
+        global_i8_en = (gi && gi[0] == '0') ? 0 : 1;
     }
     if (ref_mode) {
         dim3 rgrid(M, GL_N_HEAD);
@@ -320,6 +333,18 @@ static int launch_paged_attn_core(
                 (half*)out, M, 0, layer_idx, n_layers, kq_scale, g_prefill_ticket, n_work, swa_q4
             );
         }
+        return 1;
+    }
+
+    // 2B. INT8 TC Global Q4_1 Shared-KV Persistent Attention (M=2..256, max_kv_len > 256).
+    //     Preserves bit-exact tc kernel for M==1 and short <= 256 selftest/spec-bench parity.
+    if (!is_swa && global_i8_en && M >= 2 && M <= 256 && max_kv_len > 256) {
+        ensure_attn_init(stream);
+        launch_gqa16_global_i8_persistent(
+            (const half*)Q, (const uint8_t*)kv_pool, page_tbl, (const TokenMeta*)meta,
+            part_O, part_L, (half*)out, g_attn_sms,
+            M, layer_idx, n_layers, kq_scale, stream
+        );
         return 1;
     }
 

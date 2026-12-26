@@ -237,9 +237,11 @@ __global__ void qk_norm_rope_kv_store_kernel(
             }
             }
         } else {
+            const int page_off = meta[t].page_off;
+            if (page_off < 0 || kv_pos < 0) return;
             const int logical_page = kv_pos / KV_GLOBAL_PAGE;
             const int off_in_page  = kv_pos % KV_GLOBAL_PAGE;
-            const int phys_page = page_tbl[meta[t].page_off + logical_page];
+            const int phys_page = page_tbl[page_off + logical_page];
             if (phys_page < 0) return;
 
             const size_t head_base = ((size_t)phys_page * n_layers_in_pool + layer_idx_in_pool) * KV_GLOBAL_LAYER_BYTES

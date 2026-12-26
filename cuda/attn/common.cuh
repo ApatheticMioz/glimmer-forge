@@ -470,3 +470,17 @@ __global__ void gqa16_ref_fp32_kernel(
     half* __restrict__ out,
     int M, int layer_idx, int n_layers, float kq_scale, int swa_q4
 );
+
+void global_i8_configure_attrs(int* out_smem_bytes, int* out_active_blocks);
+void launch_gqa16_global_i8_persistent(
+    const half* Q,
+    const uint8_t* kv_pool,
+    const int32_t* page_tbl,
+    const TokenMeta* meta,
+    float* part_O,
+    float* part_L,
+    half* out,
+    int grid_sms,
+    int M, int layer_idx, int n_layers, float kq_scale,
+    cudaStream_t stream
+);
