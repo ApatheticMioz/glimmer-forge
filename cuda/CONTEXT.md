@@ -1,0 +1,105 @@
+# cuda/CONTEXT.md — CUDA contract
+
+Present-state contract for `cuda/` only. See `AGENTS.md` for global rules and
+`src/CONTEXT.md` for the Rust side. Product truth: `README.md`.
+
+## Shape
+
+- `build.rs` recursively discovers every `cuda/**/*.cu` (sorted
+  deterministically) and compiles them in parallel batches of 4 nvcc
+  invocations via `std::thread::scope`;
+  it emits `cargo:rerun-if-changed` for every `.cu` and `.cuh` under `cuda/`.
+  Adding a `.cu` under a new subdirectory needs no `build.rs` edit.
+- All `.cu` translation units include `glimmer_common.cuh` (architectural
+  constants, `struct TokenMeta`). `cuda/iq/` holds the IQ header-only units
+  (`iq_tables.cuh`, `iq_decode.cuh`, `iq_decode_full.cuh`, `iq_quant.cuh`)
+  included by `cuda/iq/*.cu` and each other, plus the IQ translation units
+  (each including `iq/common.cuh`, which carries the shared
+  `static __device__ __forceinline__` helpers and non-templated `launch_*`
+  declarations): `iq_gemv_m1.cu` (full-`k32`/`DP4A` `M=1` GEMV),
+  `iq_gemv_warpsplit.cu` (Q4_K / warpsplit / hybrid-MMA GEMV),
+  `iq_mma_batch.cu` (`iq_1wt_ldg_mma`, `iq_4ws_full_mma`),
+  `iq_mma_chunk.cu` (`iq_chunk_full_mma`, `k_iq_chunk`),
+  `iq_q8_kv.cu` (fused Q8_0 K+V pair), `iq_norm_quant.cu` (norm/quant
+  `extern "C"` entry points over the `iq_quant.cuh` kernels, its sole
+  includer), `iq_wht256.cu` (WHT-256 dequant-to-i8), and `iq_dispatch.cu`
+  (`dispatch_iq_kind`, `glimmer_iq_matmul`).
+- `cuda/attn/` holds the paged-attention units, each including
+  `attn/common.cuh` (device helpers as `static __device__ __forceinline__`,
+  FA8 constants, `extern` state, kernel declarations; state defined once in
+  `attn/dispatch.cu`): `decode_gqa16.cu` (split-KV decode + FP16-accum
+  prefill fallback), `decode_shared_kv.cu` (shared-KV `M=2/4/8/16`),
+  `prefill_fa8.cu` (`fa8_v2` chunk), `prefill_fa8_stage.cu` (K8/V8 prepare),
+  `prefill_fa8_chunk.cu` (legacy `fa8` chunk), `combine_ref.cu` (combine,
+  gate-to-Q8/QE, FP32 reference), and `dispatch.cu` (`extern "C"` entry
+  points). `glimmer_swa_commit_stage` lives in `cuda/kernels/rope_kv.cu`.
+- `cuda/gemm/` holds the Q4TC/Q4TC-QE GEMM units, each including
+  `gemm/common.cuh` (`static __device__ __forceinline__` helpers, QE
+  constants, `extern` state, non-templated `launch_*` declarations; state
+  defined once in `gemm/dispatch.cu`): `q4tc_legacy.cu` (GEMV/small-M),
+  `q4tc_legacy_fast.cu` (fast/warpsplit), `q4tc_legacy_chunk.cu` (chunk
+  prefill), `q4tc_qe_decode.cu` (QE decode/fast-TC), `q4tc_qe_glu.cu`
+  (M==1 QE GEMV GLU epilogue), `q4tc_qe_prefill.cu` (QE persistent
+  prefill), and `dispatch.cu` (`extern "C"` entry points). The former
+  `q4tc_legacy_gemm.cu` (`gemm_q4g256_tc_prefill_kernel`) had zero call
+  sites and was deleted; do not resurrect it without a launch site.
+- `cuda/kernels/` holds the general kernels (each including
+  `glimmer_common.cuh` only; no shared helper header is needed, as device
+  helpers are used within a single unit): `norm_quant.cu` (embedding lookup,
+  quant, RMSNorm, Q8G256 + QE), `post_norm.cu` (post-norm residual add,
+  Q8G256 + QE), `gate_swiglu.cu` (attn gate + SwiGLU, Q8G256 + QE),
+  `rope_kv.cu` (QK-norm/RoPE + paged KV store, RoPE precompute, SWA commit),
+  `sampling_topk.cu` (logit softcap + top-K + LSE), `hidraft.cu` (HiDraft
+  Q-tap, commit Q path, page scoring; source segment moved from
+  `glimmer_dflash.cu`, including `dflash/common.cuh` for the `DF_*`
+  constants), and `lora.cu` (LoRA RMSNorm/gate/SwiGLU F16 + stacked-group
+  LoRA: cuBLAS tensor-core A/B for `M >= 16` a multiple of 16,
+  `uint4`/`half2` tiled `lora_a_proj_tiled_kernel` /
+  `lora_b_add_tiled_kernel` for all other `M` (incl. `M = 72`);
+  `glimmer_lora_init()` must be called eagerly at load, never in capture).
+- `cuda/dflash/` holds the DFlash-2 drafter units, each including
+  `dflash/common.cuh` (`DF_*` architecture constants): `conv_norm.cu`
+  (embedding, RMSNorm, FP16 GEMM, grouped conv, all-5-layer context KV
+  store), `bidir_attn.cu` (noise QK-norm/RoPE, bidirectional attention +
+  combine, selector lattice), `tree_compact.cu` (tree KV/tap compaction),
+  and `dispatch.cu` (the remaining BF16 embedding entry point; all other
+  `extern "C"` entry points live beside their kernels).
+- `cuda/w8a8/w8a8_gemm.cu` is the WHT-256 INT8 Tensor Core prefill unit
+  and `cuda/vision/vit_g14.cu` is the 50-layer ViT-G/14 encoder unit;
+  both include `glimmer_common.cuh` at `cuda/glimmer_common.cuh`.
+- Rust calls kernels only through `src/ffi.rs` `extern "C"` declarations;
+  `TokenMeta` (32 bytes) must stay byte-identical on both sides.
+
+## Build flags (build.rs, do not drift)
+
+- Default arch `sm_86` (`GLIMMER_CUDA_ARCH` overrides); `-O3`,
+  `--use_fast_math`, `-std=c++17`, `-Icuda` plus every `cuda/` subdirectory,
+  `--expt-relaxed-constexpr`, `-Xptxas -v` (diagnostics to stdout/stderr).
+- Files whose path contains `gemm` or `attn` also get
+  `-Xptxas --register-usage-level=6` (today: every `cuda/attn/*.cu` and
+  every `cuda/gemm/*.cu`; the path-based check is required so units like
+  `cuda/attn/decode_gqa16.cu` are covered). Those units additionally get
+  `-static-global-template-stub=false`, so explicit template
+  instantiations in the defining units emit external-linkage host stubs
+  for `dispatch.cu`. No `cargo:warning` is emitted on normal builds.
+- `GLIMMER_CHECK_ONLY=1` skips all `nvcc` work (still emits rerun directives).
+- Zero register spills (`lmem == 0`) is the target on hot decode/attention
+  kernels; `-Xptxas -v` output is the evidence. Do not trade spills for
+  silent fallbacks or slower paths.
+
+## Modularity
+
+Single concern per file; soft target ~500 lines, warn > 700, hard fail > 1,000
+unless waived below. Enforced by `python -I scripts/check_hygiene.py`.
+
+## WAIVE — pre-existing monoliths (split, do not grow)
+
+WAIVE: cuda/iq/iq_tables.cuh — pure static __device__ lookup tables (block-kind IDs and grid LUTs, no kernel logic); splitting would fragment table data only.
+
+## Verification
+
+```powershell
+python -I scripts/check_hygiene.py
+cargo clippy --release --all-targets --target-dir target\staging -- -D warnings
+cargo test --release --target-dir target\staging
+```

@@ -1,0 +1,94 @@
+# src/CONTEXT.md — Rust crate contract
+
+Present-state contract for `src/` only. See `AGENTS.md` for global rules and
+`cuda/CONTEXT.md` for the CUDA boundary. Product truth: `README.md`.
+
+## Shape
+
+- Single binary crate: `src/main.rs` (thin entry point: `Cli`/`Cmd` clap
+  structs, `parse_lora_scaled`, and `main()` subcommand dispatch) declares
+  every top-level module (`main.rs:3-19`: `chat`, `cli`, `config`, `cuda`,
+  `dflash`, `engine`, `ffi`, `gguf`, `iq`, `planner`, `radix`, `scheduler`,
+  `selftest`, `server`, `spec`, `tokenizer`, `vision`, `weights`).
+  Submodules live under `src/iq/`, `src/scheduler/`, `src/dflash/`,
+  `src/weights/`, `src/cli/`, `src/selftest/`, `src/chat/`, `src/server/`,
+  `src/engine/`, and `src/ffi/`.
+- `chat/` (via `src/chat/mod.rs` re-exports, so `crate::chat::*` is
+  unchanged): `control` (control IDs, channel segmentation), `template`
+  (ATEM rendering), `render_tools` (tool-block rendering), `raw_turn_cache`,
+  `schema`, `atem_parser`, `stream`, `json_guard`, plus `tests*` test suites.
+- `server/` (via `src/server/mod.rs`): `types` (DTOs + logprobs validation),
+  `openai`, `anthropic`, `stream` (SSE adapters), `health`; the router,
+  `run_http_server`, and `AppState` live in `mod.rs`.
+- `ffi/` (via `src/ffi/mod.rs` re-exports, so `crate::ffi::*` is unchanged)
+  is the sole Rust/CUDA bridge: `extern "C"` declarations whose `TokenMeta`
+  layout (`ffi/mod.rs:15-16`) is compile-time asserted to 32 bytes and must
+  stay byte-identical to `struct TokenMeta` in `cuda/glimmer_common.cuh`.
+  Do not change one side without the other. Submodules: `kernels`, `gemm`,
+  `attn`, `iq`, `dflash`, `vision`.
+- `engine/` (via `src/engine/mod.rs`, which holds `GlimmerEngine`,
+  `ModelBackend`, the `KV_*`/`MAX_TOPK` constants, constructors, and
+  `launch_*` helpers): `kv_pool`, `scratch`, `forward_q4tc` (+ `q4tc_layers`
+  per-layer loop), `forward_iq`, `graph`, `bench_ops`, `bench_roofline`
+  (all-52-layer per-op profiler + RTX 3090 roofline accounting).
+- `scheduler/` (via `src/scheduler/mod.rs`, which holds `spawn_scheduler`
+  and the main loop): `state` (request/event/metrics types, `ActiveSeq`,
+  scheduler handle), `admission` (`prepare_request`, queue admission with
+  Radix prefix matching, retirement/cleanup), `prefill` (chunked and
+  short-prompt batched prefill), `draft_pool` (fair value-aware dynamic
+  draft-slot reclaim/aging/grant), `spec_single`, `spec_batch`, `decode_plain`,
+  and `logprobs`.
+- `dflash/` (via `src/dflash/mod.rs`, which holds `DFlash2Drafter` and the
+  `DF_*`/`HD_*` constants): `weights` (GGUF loading, tensor validation,
+  weight packing), `draft` (tap injection and `draft_block*`), `graph`
+  (CUDA graph capture/replay enqueue), and `hidraft` (HiDraft page
+  scoring/staging).
+- `weights/` (via `src/weights/mod.rs`, which holds `TargetWeights`,
+  `LayerWeights`, `WeightMat`, `Q4TcMatrix`, `Q4TcQeMatrix`, `GROUP`,
+  `num_slabs`): `q4tc` (Q4_K/Q4TC tensor loading & packing), `qe_repack`
+  (`Q4TC_QE` repacking), and `lora` (`LoraSpec`, `LoraSlice`, `LoraGroup`,
+  `LayerLora`, `TargetLora` loading & validation; slices sharing an input
+  are stacked at load into one `a_stacked` per group, `glimmer_lora_init()`
+  runs eagerly in `TargetLora::load`).
+- `iq/` (via `src/iq/mod.rs`, which holds `BlockKind`, `MixedMatrix`,
+  `MixedLayerWeights`, `MixedIqWeights`): `loader` (GGUF tensor loading,
+  `MixedIqWeights::load`, validation), `pack`, `tables`, `dequant_ref`
+  (cohesive CPU reference dequant, kept as one module), and `tests`.
+- `cli/` (via `src/cli/mod.rs`, which holds `format_chat` and
+  `run_spec_generate`): `generate` (`run_generate`), `spec_bench`
+  (`run_spec_bench`), `long_ctx` (`run_long_ctx_bench`), `vision`
+  (`run_vision_test`), `serve` (`run_serve`), plus `tests`/`qe_tests`
+  parity suites. The `Bench` subcommand is a one-line `run_fast_roi_bench`
+  dispatch in `main.rs`.
+- `selftest/` (via `src/selftest/mod.rs`, which holds `run_selftest` and the
+  shared helpers): `gemm_q4tc` (Q4TC/Q4TC_QE GEMM parity, sections 1A-1D),
+  `gemm_iq` (MixedIq GEMM/fused activation parity, 1E-1F), `lora`
+  (activation->matmul parity 2-3 and LoRA epilogue kernels, 4), and
+  `attn_logprobs`.
+- `cuda.rs` owns CUDA runtime/stream handling; `engine/` (`GlimmerEngine`)
+  owns model execution; `scheduler/` owns request scheduling; `server/` owns
+  the HTTP surface; `iq/` owns MixedIq packing/tables/reference dequant.
+
+## Invariants
+
+- Zero silent fallbacks: incompatible drafters, projectors, LoRA scales, or
+  invalid `logprobs` requests fail loudly (see `README.md` strict contract).
+  No silent CPU fallback or wrong-format acceptance.
+- No dead code / bloat. `cargo clippy --release --all-targets -- -D warnings`
+  is a gate.
+- `GLIMMER_CHECK_ONLY=1` must type-check without a CUDA toolkit; real builds
+  go through `build.rs` (parallel `nvcc`, see `cuda/CONTEXT.md`).
+
+## Modularity
+
+Single concern per file; soft target ~500 lines, warn > 700, hard fail > 1,000.
+No WAIVEs: every `.rs` file is within the hard limit. Enforced by
+`python -I scripts/check_hygiene.py`.
+
+## Verification
+
+```powershell
+python -I scripts/check_hygiene.py --rust-only
+cargo clippy --release --all-targets --target-dir target\staging -- -D warnings
+cargo test --release --target-dir target\staging
+```

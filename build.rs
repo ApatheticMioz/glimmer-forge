@@ -1,6 +1,7 @@
+use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn parse_cuda_version_dir(name: &str) -> Option<(u32, u32)> {
@@ -51,19 +52,179 @@ fn detect_cuda_root(is_windows: bool) -> PathBuf {
     }
 }
 
+/// Recursively collect files under `root` with the given extension,
+/// sorted deterministically (lexicographic by path).
+fn discover_files(root: &Path, extension: &str) -> Vec<PathBuf> {
+    if !root.is_dir() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let mut entries: Vec<PathBuf> = fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("failed to read {}: {}", dir.display(), e))
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some(extension) {
+                out.push(path);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Recursively collect every directory under `root` (including `root`),
+/// sorted deterministically.
+fn discover_dirs(root: &Path) -> Vec<PathBuf> {
+    if !root.is_dir() {
+        return Vec::new();
+    }
+    let mut out = vec![root.to_path_buf()];
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let mut entries: Vec<PathBuf> = fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("failed to read {}: {}", dir.display(), e))
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                out.push(path.clone());
+                stack.push(path);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Unique, deterministic object name for a `.cu` file: its path relative
+/// to `cuda/` with separators folded to `_` and the extension dropped.
+/// E.g. `cuda/iq/foo.cu` -> `iq_foo.obj`, `cuda/glimmer_gemm.cu` ->
+/// `glimmer_gemm.obj`. Guards against stem collisions between subdirs.
+fn object_name(cu: &Path, is_windows: bool) -> String {
+    let rel = cu.strip_prefix("cuda").unwrap_or(cu);
+    let mut parts: Vec<String> = rel
+        .parent()
+        .map(|parent| {
+            parent
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let stem = rel
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    parts.push(stem);
+    format!(
+        "{}.{}",
+        parts.join("_"),
+        if is_windows { "obj" } else { "o" }
+    )
+}
+
+fn is_gemm_or_attn(cu: &Path) -> bool {
+    // Match on the full path (not just the file name) so units under
+    // `cuda/attn/` (e.g. `cuda/attn/decode_gqa16.cu`) also get
+    // `--register-usage-level=6`.
+    let path = cu.to_string_lossy().to_ascii_lowercase();
+    path.contains("gemm") || path.contains("attn")
+}
+
+/// Compile one `.cu` translation unit with `nvcc`. Inherits stdout/stderr
+/// so `-Xptxas -v` diagnostics stay visible. Returns a descriptive error
+/// instead of panicking so the caller can report all failed units.
+fn compile_one(
+    nvcc: &Path,
+    cu: &Path,
+    obj: &Path,
+    cuda_arch: &str,
+    is_windows: bool,
+    include_dirs: &[PathBuf],
+) -> Result<(), String> {
+    let mut cmd = Command::new(nvcc);
+    cmd.args([
+        "-c",
+        &cu.display().to_string(),
+        "-o",
+        &obj.display().to_string(),
+        &format!("-arch={}", cuda_arch),
+        "-O3",
+        "--use_fast_math",
+        "-std=c++17",
+        "--expt-relaxed-constexpr",
+        "-Xptxas",
+        "-v",
+    ]);
+    for dir in include_dirs {
+        cmd.arg("-I").arg(dir.display().to_string());
+    }
+    if is_gemm_or_attn(cu) {
+        cmd.args(["-Xptxas", "--register-usage-level=6"]);
+    }
+    // gemm/*.cu and attn/*.cu instantiate templated __global__ kernels
+    // explicitly (the defining unit only, dispatch.cu sees declarations in
+    // common.cuh); without this the host stubs get internal linkage and
+    // dispatch fails to link. Other units keep the nvcc default.
+    if is_gemm_or_attn(cu) {
+        cmd.arg("-static-global-template-stub=false");
+    }
+    if is_windows {
+        cmd.args(["-Xcompiler", "/O2 /MD /EHsc /W3"]);
+    } else {
+        cmd.args(["-Xcompiler", "-O3 -fPIC -Wall"]);
+    }
+    let status = cmd.status().map_err(|e| {
+        format!(
+            "failed to invoke nvcc on {} (ensure CUDA Toolkit is installed and CUDA_PATH is set): {}",
+            cu.display(),
+            e
+        )
+    })?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "nvcc failed on {} (exit status {})",
+            cu.display(),
+            status
+        ))
+    }
+}
+
 fn main() {
-    println!("cargo:rerun-if-changed=cuda/");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=GLIMMER_CUDA_ARCH");
     println!("cargo:rerun-if-env-changed=GLIMMER_CHECK_ONLY");
 
+    // Recursive discovery first, so every .cu/.cuh gets a rerun directive
+    // even in GLIMMER_CHECK_ONLY mode.
+    let cuda_dir = Path::new("cuda");
+    let cu_files = discover_files(cuda_dir, "cu");
+    let header_files = discover_files(cuda_dir, "cuh");
+    for file in cu_files.iter().chain(header_files.iter()) {
+        println!("cargo:rerun-if-changed={}", file.display());
+    }
+
     if env::var("GLIMMER_CHECK_ONLY").as_deref() == Ok("1") {
         return;
     }
 
-    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    if cu_files.is_empty() {
+        panic!("no .cu files discovered under cuda/ (recursive search)");
+    }
+
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set by cargo"));
     let is_windows = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
     let cuda_arch = env::var("GLIMMER_CUDA_ARCH").unwrap_or_else(|_| "sm_86".to_string());
 
@@ -79,89 +240,85 @@ fn main() {
         if lib64.exists() { lib64 } else { cuda_root.join("lib") }
     };
 
-    let cu_files = [
-        "cuda/glimmer_kernels.cu",
-        "cuda/glimmer_gemm.cu",
-        "cuda/glimmer_attn.cu",
-        "cuda/glimmer_dflash.cu",
-        "cuda/glimmer_iq.cu",
-        "cuda/glimmer_vision.cu",
-        "cuda/glimmer_w8a8.cu",
-    ];
+    let include_dirs = discover_dirs(cuda_dir);
 
-    let mut objs = Vec::new();
+    let mut objs = Vec::with_capacity(cu_files.len());
+    let mut seen_names = HashSet::new();
     for cu in &cu_files {
-        if !PathBuf::from(cu).exists() {
-            continue;
+        let name = object_name(cu, is_windows);
+        if !seen_names.insert(name.clone()) {
+            panic!("duplicate object name {} for {}", name, cu.display());
         }
-        println!("cargo:rerun-if-changed={}", cu);
-        let stem = PathBuf::from(cu)
-            .file_stem()
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .to_string();
-        let obj = out_dir.join(format!("{}.{}", stem, if is_windows { "obj" } else { "o" }));
-        let mut cmd = Command::new(&nvcc);
-        cmd.args([
-            "-c",
-            cu,
-            "-o",
-            obj.to_str().unwrap(),
-            &format!("-arch={}", cuda_arch),
-            "-O3",
-            "--use_fast_math",
-            "-std=c++17",
-            "-Icuda",
-            "--expt-relaxed-constexpr",
-            "-Xptxas",
-            "-v",
-        ]);
-        if cu.ends_with("glimmer_gemm.cu") || cu.ends_with("glimmer_attn.cu") {
-            cmd.args(["-Xptxas", "--register-usage-level=6"]);
-        }
-        if is_windows {
-            cmd.args(["-Xcompiler", "/O2 /MD /EHsc /W3"]);
-        } else {
-            cmd.args(["-Xcompiler", "-O3 -fPIC -Wall"]);
-        }
-        let status = cmd.status().expect("failed to invoke nvcc (ensure CUDA Toolkit is installed and CUDA_PATH is set)");
-        if !status.success() {
-            panic!("nvcc failed on {}", cu);
-        }
-        objs.push(obj);
+        objs.push(out_dir.join(name));
     }
 
-    if !objs.is_empty() {
-        if is_windows {
-            let lib_path = out_dir.join("glimmer_cuda.lib");
-            let mut lib_cmd = Command::new("lib.exe");
-            lib_cmd.arg("/NOLOGO");
-            lib_cmd.arg(format!("/OUT:{}", lib_path.display()));
-            for obj in &objs {
-                lib_cmd.arg(obj);
+    // Compile translation units in parallel batches of 4 nvcc invocations;
+    // collect results in discovery (sorted) order so failures are reported
+    // deterministically. Bounding concurrency keeps concurrent nvcc/cl/ptxas
+    // processes within host process quotas as the .cu count grows.
+    let mut results: Vec<Result<(), String>> = Vec::with_capacity(cu_files.len());
+    for chunk in cu_files.chunks(4).zip(objs.chunks(4)) {
+        let batch: Vec<Result<(), String>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(chunk.0.len());
+            for (cu, obj) in chunk.0.iter().zip(chunk.1.iter()) {
+                let nvcc = nvcc.clone();
+                let cu = cu.clone();
+                let obj = obj.clone();
+                let cuda_arch = cuda_arch.clone();
+                let include_dirs = include_dirs.clone();
+                handles.push(scope.spawn(move || {
+                    compile_one(&nvcc, &cu, &obj, &cuda_arch, is_windows, &include_dirs)
+                }));
             }
-            let status = lib_cmd
-                .status()
-                .expect("failed to invoke lib.exe (run inside VS Build Tools x64 Dev Shell / vcvars64.bat)");
-            if !status.success() {
-                panic!("lib.exe failed");
-            }
-        } else {
-            let lib_path = out_dir.join("libglimmer_cuda.a");
-            let mut ar_cmd = Command::new("ar");
-            ar_cmd.arg("rcs").arg(&lib_path);
-            for obj in &objs {
-                ar_cmd.arg(obj);
-            }
-            let status = ar_cmd.status().expect("failed to invoke ar");
-            if !status.success() {
-                panic!("ar failed");
-            }
-        }
-        println!("cargo:rustc-link-search=native={}", out_dir.display());
-        println!("cargo:rustc-link-lib=static=glimmer_cuda");
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap_or_else(|_| {
+                    Err("nvcc worker thread panicked".to_string())
+                }))
+                .collect()
+        });
+        results.extend(batch);
     }
+    let failures: Vec<String> = results
+        .into_iter()
+        .filter_map(Result::err)
+        .collect();
+    if !failures.is_empty() {
+        panic!(
+            "nvcc failed on {} file(s):\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
+    if is_windows {
+        let lib_path = out_dir.join("glimmer_cuda.lib");
+        let mut lib_cmd = Command::new("lib.exe");
+        lib_cmd.arg("/NOLOGO");
+        lib_cmd.arg(format!("/OUT:{}", lib_path.display()));
+        for obj in &objs {
+            lib_cmd.arg(obj);
+        }
+        let status = lib_cmd
+            .status()
+            .expect("failed to invoke lib.exe (run inside VS Build Tools x64 Dev Shell / vcvars64.bat)");
+        if !status.success() {
+            panic!("lib.exe failed");
+        }
+    } else {
+        let lib_path = out_dir.join("libglimmer_cuda.a");
+        let mut ar_cmd = Command::new("ar");
+        ar_cmd.arg("rcs").arg(&lib_path);
+        for obj in &objs {
+            ar_cmd.arg(obj);
+        }
+        let status = ar_cmd.status().expect("failed to invoke ar");
+        if !status.success() {
+            panic!("ar failed");
+        }
+    }
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    println!("cargo:rustc-link-lib=static=glimmer_cuda");
 
     println!("cargo:rustc-link-search=native={}", cuda_lib.display());
     if !is_windows {
