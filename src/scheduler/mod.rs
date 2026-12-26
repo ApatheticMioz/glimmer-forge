@@ -466,6 +466,7 @@ mod tests {
             logprobs: Vec::new(),
             history: Vec::new(),
             gen_text: String::new(),
+            utf8_pending: Vec::new(),
             max_tokens: 4,
             params: SampleParams { temperature: 0.0, top_p: 1.0, top_k: 64, min_p: 0.0, seed: 1 },
             stop_strings: Vec::new(),
@@ -505,5 +506,69 @@ mod tests {
         assert!(emit_seq_token_isolated(&mut seq, &tok, 0, 3, 2, 1, Some((&[0], &[2.0], -1e30))));
         assert!(seq.errored);
         assert!(matches!(rx.try_recv().unwrap(), StreamEvent::Error(_)));
+    }
+
+    #[test]
+    fn multibyte_emoji_split_across_tokens_emits_valid_utf8() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut seq = ActiveSeq {
+            req_id: 2,
+            swa_slot: 0,
+            dflash_slot: None,
+            df_ring_start: 0,
+            df_taps_seeded: 0,
+            df_wait_steps: 0,
+            df_tenure_steps: 0,
+            df_ema: 2.5,
+            hidraft_enabled: false,
+            hidraft_base: None,
+            hidraft_tail: Vec::new(),
+            hidraft_pending_bytes: 0,
+            hidraft_staged_len: 0,
+            hidraft_planned_pages: Vec::new(),
+            hidraft_far_staged: false,
+            turn_ckpt_saved: false,
+            page_tbl: Vec::new(),
+            prompt_tokens: Vec::new(),
+            vis_images: Vec::new(),
+            prompt_len: 1,
+            cached_len: 0,
+            pos: 1,
+            prefill_done: true,
+            anchor: 0,
+            gen_tokens: Vec::new(),
+            decode_steps: 0,
+            logprobs_top_n: None,
+            logprobs: Vec::new(),
+            history: Vec::new(),
+            gen_text: String::new(),
+            utf8_pending: Vec::new(),
+            max_tokens: 16,
+            params: SampleParams { temperature: 0.0, top_p: 1.0, top_k: 64, min_p: 0.0, seed: 1 },
+            stop_strings: Vec::new(),
+            json_guard: FastJsonGuard::new(false),
+            suffix: None,
+            planner: HybridDraftPlanner::new(1),
+            gov: SpecGovernor::default(),
+            tx,
+            t_submit: Instant::now(),
+            t_first_tok: None,
+            seen_thinking_switch: false,
+            started_in_thinking: false,
+            stopped_by_emit: false,
+            errored: false,
+            first_emitted: false,
+        };
+        // Rocket emoji 🚀 = [0xF0, 0x9F, 0x9A, 0x80], fire 🔥 = [0xF0, 0x9F, 0x94, 0xA5]
+        assert_eq!(seq.decode_utf8_incremental(b"Hi "), "Hi ");
+        assert_eq!(seq.decode_utf8_incremental(&[0xF0, 0x9F]), "");
+        assert_eq!(seq.decode_utf8_incremental(&[0x9A, 0x80]), "🚀");
+        assert_eq!(seq.decode_utf8_incremental(&[0xF0]), "");
+        assert_eq!(seq.decode_utf8_incremental(&[0x9F, 0x94, 0xA5, b'!']), "🔥!");
+        assert!(seq.flush_utf8_pending().is_none());
+        // Incomplete dangling byte at EOS flushes to replacement char rather than being silently dropped
+        assert_eq!(seq.decode_utf8_incremental(&[0xF0, 0x9F]), "");
+        assert_eq!(seq.flush_utf8_pending().as_deref(), Some("\u{FFFD}"));
+        let _ = rx.try_recv();
     }
 }
