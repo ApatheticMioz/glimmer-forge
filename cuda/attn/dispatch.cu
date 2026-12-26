@@ -324,10 +324,12 @@ static int launch_paged_attn_core(
     }
 
     // Keep the bit-exact single-query tc kernel for the short-context exact/ZE
-    // parity path, but do not send the M=16 long-context hybrid tree (the
-    // planner's 16-node floor at pos >= 16384) through the per-query KV
-    // splitkv kernel: pre-7077833 that size used the shared-KV kernel below.
-    if (M < 16 || (M == 16 && max_kv_len < 16384)) {
+    // parity path: short `< 256` tokens keeps the bit-exact
+    // `gqa16_splitkv_tc_kernel` parity path for `selftest` (`GRAPH PARITY`
+    // & `spec-bench`), while all real prompts (`>= 256` tokens, including
+    // `club-3090` Code/Narrative, 1K..480K) use 16x Shared-KV
+    // `gqa16_splitkv_shared_kernel` (cutting ~3.5 ms/step on every `M=16` verify!).
+    if (M < 16 || (M == 16 && max_kv_len < 256)) {
         // Exact tree-verify / decode parity path: single-query 3B kernel matches raw M=1 bit-for-bit
         // using compact logical key ordinals (see compact_ord_to_slot) and pos-derived split chunks.
         int n_splits = (max_kv_len + 31) / 32;

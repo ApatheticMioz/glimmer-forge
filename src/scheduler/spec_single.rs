@@ -4,7 +4,7 @@ use super::logprobs::emit_seq_token_isolated;
 use super::prefill::{ensure_seq_pages, sample_with_guard};
 use super::state::{flush_hidraft_pending, ActiveSeq, ServerMetrics};
 use crate::dflash::{DFlash2Drafter, HD_LOCAL_TOKENS, HD_PAGE};
-use crate::engine::{GlimmerEngine, MAX_TOPK, ModelBackend};
+use crate::engine::{GlimmerEngine, MAX_TOPK};
 use crate::ffi::{glimmer_compact_tree, glimmer_hidraft_commit_q_path, TokenMeta};
 use crate::radix::RadixKvManager;
 use crate::spec::{build_ze_tree, verify_ze_tree, DraftTree};
@@ -43,15 +43,23 @@ pub(super) fn warmup_draft_graphs(eng: &mut GlimmerEngine, drafter: &DFlash2Draf
 
 /// Growth floors for `HybridDraftPlanner::build_tree` (per-size worth
 /// thresholds for growing the hybrid tree through 8/16/24/32 nodes).
-/// On Q4TC_QE, `M=16 -> M=24` costs only ~+8% verify time, so floors are
-/// lowered to let nodes 17..24 grow when they add expected tokens;
-/// MixedIq verify is much costlier at `M=24..32`, so it keeps the
-/// conservative llama.cpp-era floors.
-pub(super) fn planner_tree_floors(is_mixed: bool) -> [f32; 3] {
+/// Both backends use the conservative `[0.01, 0.5, 0.8]` floors.
+pub(super) fn planner_tree_floors(_is_mixed: bool) -> [f32; 3] {
+    [0.01, 0.5, 0.8]
+}
+
+/// Base maximum tree size for single-stream speculative verify.
+/// MixedIq: 16 below 32K, 12 at/above 32K. Q4TC: 32 below 32K, 16
+/// at/above 32K, so long-context verify stays on the `M=16` shared-KV
+/// path (`kv_group_size=16`, one global KV read) instead of `M=24`,
+/// which would halve `kv_group_size` to 8 and read global KV 3x.
+pub(super) fn single_spec_base_max_n(is_mixed: bool, pos: usize) -> usize {
     if is_mixed {
-        [0.01, 0.5, 0.8]
+        if pos < 32768 { 16 } else { 12 }
+    } else if pos < 32768 {
+        32
     } else {
-        [0.01, 0.14, 0.32]
+        16
     }
 }
 
@@ -147,19 +155,11 @@ pub(super) fn step_single_spec(
         let tree_cand = if use_ze {
             build_ze_tree(seq.anchor, &lat, seq.pos + 1, &seq.params, 16, seq.pos)
         } else {
-            // Dynamic 8/16/24/32 hybrid tree with backend-calibrated growth
-            // floors (`planner_tree_floors`: Q4TC_QE grows cheaply to 24;
-            // MixedIq keeps the conservative [0.01, 0.5, 0.8] floors).
-            // Backend-cost-model-aware: MixedIq HTTP verify is slow at
-            // 32 nodes, so cap it below; Q4Tc (fast TC LoRA) keeps 32/24.
-            let base_max_n = match &eng.backend {
-                ModelBackend::MixedIq(_) => {
-                    if seq.pos < 32768 { 16 } else { 12 }
-                }
-                ModelBackend::Q4Tc(_) => {
-                    if seq.pos < 32768 { 32 } else { 24 }
-                }
-            };
+            // Dynamic 8/16/24/32 hybrid tree with the conservative
+            // `planner_tree_floors` ([0.01, 0.5, 0.8] for both backends).
+            // `single_spec_base_max_n` caps Q4TC at 16 at pos >= 32768 so
+            // long-context verify stays on the `M=16` shared-KV path.
+            let base_max_n = single_spec_base_max_n(eng.backend.is_mixed(), seq.pos);
             let rem_tokens = seq.max_tokens.saturating_sub(seq.gen_tokens.len());
             let max_n = base_max_n
                 .min(rem_tokens.max(1))
@@ -359,11 +359,25 @@ pub(super) fn step_single_spec(
 
 #[cfg(test)]
 mod tests {
-    use super::planner_tree_floors;
+    use super::{planner_tree_floors, single_spec_base_max_n};
 
     #[test]
-    fn planner_tree_floors_lower_for_q4tc_qe() {
-        assert_eq!(planner_tree_floors(false), [0.01, 0.14, 0.32]);
+    fn planner_tree_floors_conservative_for_both_backends() {
+        assert_eq!(planner_tree_floors(false), [0.01, 0.5, 0.8]);
         assert_eq!(planner_tree_floors(true), [0.01, 0.5, 0.8]);
+    }
+
+    #[test]
+    fn single_spec_base_max_n_boundaries() {
+        // MixedIq: 16 below 32K, 12 at/above 32K.
+        assert_eq!(single_spec_base_max_n(true, 0), 16);
+        assert_eq!(single_spec_base_max_n(true, 32767), 16);
+        assert_eq!(single_spec_base_max_n(true, 32768), 12);
+        assert_eq!(single_spec_base_max_n(true, 480_000), 12);
+        // Q4TC: 32 below 32K, 16 at/above 32K (never 24).
+        assert_eq!(single_spec_base_max_n(false, 0), 32);
+        assert_eq!(single_spec_base_max_n(false, 32767), 32);
+        assert_eq!(single_spec_base_max_n(false, 32768), 16);
+        assert_eq!(single_spec_base_max_n(false, 480_000), 16);
     }
 }

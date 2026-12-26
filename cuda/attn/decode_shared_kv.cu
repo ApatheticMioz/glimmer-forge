@@ -5,12 +5,110 @@
 
 // ============================================================================
 // 2A-FAST. Unified Register-Q Shared-KV Multi-Query FlashDecoding (SWA Q8_0 & Global Q4_1!)
-//          - ZERO s_Q in SMEM (each warp caches its 16x128 Q tile in 32 registers -> 8.5 KB SMEM!)
+//          - ZERO s_Q in SMEM (each warp caches its 16x128 Q tile in 32 registers -> 17.4 KB ping-pong SMEM!)
 //          - Q_PER_CTA in {4, 8, 16}: loads 16 keys of K+V ONCE for up to 16 tree/burst queries!
 //            * All 39 SWA-2048 layers: 16x less SWA Q8_0 bandwidth (-13 ms/step at ctx >= 2K!)
 //            * All 13 Global layers:   16x less Global Q4_1 bandwidth (2x vs Q=8, 2x occupancy!)
 //          - Full K=16 FP16-accum PV MMA flushed to FP32 accO (4x higher sm_86 PV throughput!)
 // ============================================================================
+// 2-stage ping-pong load helper: dequantize 16 keys for tile `kb` into
+// `s_K[buf]` / `s_V[buf]` (17.4 KB for both buffers). `ring_kb` /
+// `cur_lp, pp0, pp1` are the page/ring state for `kb` itself (already
+// advanced by the caller for a prefetch), so the caller can prefetch
+// into `buf ^ 1` while compute reads `buf`. Dequant math & page
+// lookups are identical to the original single-buffered load.
+template <int IS_SWA, int Q_PER_CTA>
+__device__ __forceinline__ void load_shared_kv_tile(
+    int kb, int buf, int s_end,
+    [[maybe_unused]] int ring_kb, [[maybe_unused]] int cur_lp,
+    [[maybe_unused]] int pp0, [[maybe_unused]] int pp1,
+    const uint8_t* __restrict__ kv_pool,
+    const int32_t* __restrict__ page_tbl,
+    int grp_kv_id, int hkv, int layer_idx, int n_layers, int swa_q4,
+    int warp, int lane,
+    half (*s_K)[16][136], half (*s_V)[16][136])
+{
+    constexpr int KEYS_PER_WARP = 16 / Q_PER_CTA; // 8 for Q=2, 4 for Q=4, 2 for Q=8, 1 for Q=16
+    constexpr int SWA_RING_LEN = 33 * KV_SWA_PAGE;
+    const int is_v = lane >> 4;   // 0 = K (lanes 0..15), 1 = V (lanes 16..31)
+    const int w_idx = lane & 15;  // 0..15
+    const int g_u = w_idx >> 2;   // 0..3 group
+    // Cooperative coalesced simultaneous K+V load for 16 keys!
+    #pragma unroll 1
+    for (int kl = 0; kl < KEYS_PER_WARP; ++kl) {
+        const int ki = warp * KEYS_PER_WARP + kl;
+        const int k  = kb + ki;
+        half* dst = is_v ? &s_V[buf][ki][0] : &s_K[buf][ki][0];
+        if (k < s_end) {
+            if constexpr (IS_SWA == 1) {
+                int ring_pos = ring_kb + ki;
+                if (ring_pos >= SWA_RING_LEN) ring_pos -= SWA_RING_LEN;
+                const int p   = ring_pos >> 6;
+                const int off = ring_pos & 63;
+                if (swa_q4) {
+                    // Q4_1 decode, mirroring the global Q4_1 branch below.
+                    const uint8_t* pbase = kv_pool
+                        + ((size_t)(grp_kv_id * 33 + p) * n_layers + layer_idx) * KV_SWA_Q4_1_LAYER_BYTES
+                        + (size_t)hkv * KV_SWA_Q4_1_HEAD_BYTES;
+                    const uint32_t* qptr = reinterpret_cast<const uint32_t*>(
+                        pbase + (is_v ? KV_SWA_Q4_1_PLANE_BYTES : 0) + off * 64);
+                    const half2* dmptr = reinterpret_cast<const half2*>(
+                        pbase + (is_v ? KV_SWA_Q4_1_PLANE_BYTES : 0) + KV_SWA_Q4_1_QS_BYTES) + off * 4;
+                    const uint32_t word = qptr[w_idx];
+                    const float2 dmf = __half22float2(dmptr[g_u]);
+                    const int sub_u = (w_idx & 3) * 4;
+                    half2* dst_lo = reinterpret_cast<half2*>(dst + g_u * 32 + sub_u);
+                    half2* dst_hi = reinterpret_cast<half2*>(dst + g_u * 32 + 16 + sub_u);
+                    dst_lo[0] = __floats2half2_rn(fmaf(dmf.x, (float)(word & 0x0Fu),        dmf.y),
+                                                  fmaf(dmf.x, (float)((word >> 8) & 0x0Fu),  dmf.y));
+                    dst_lo[1] = __floats2half2_rn(fmaf(dmf.x, (float)((word >> 16) & 0x0Fu), dmf.y),
+                                                  fmaf(dmf.x, (float)((word >> 24) & 0x0Fu), dmf.y));
+                    dst_hi[0] = __floats2half2_rn(fmaf(dmf.x, (float)((word >> 4) & 0x0Fu),  dmf.y),
+                                                  fmaf(dmf.x, (float)((word >> 12) & 0x0Fu), dmf.y));
+                    dst_hi[1] = __floats2half2_rn(fmaf(dmf.x, (float)((word >> 20) & 0x0Fu), dmf.y),
+                                                  fmaf(dmf.x, (float)((word >> 28) & 0x0Fu), dmf.y));
+                } else {
+                const uint8_t* pbase = kv_pool
+                    + ((size_t)(grp_kv_id * 33 + p) * n_layers + layer_idx) * KV_SWA_LAYER_BYTES
+                    + (size_t)hkv * KV_SWA_HEAD_BYTES;
+                const uint2 u8 = reinterpret_cast<const uint2*>(pbase + (is_v ? 8192 : 0) + off * 128)[w_idx];
+                const float sc = __half2float(reinterpret_cast<const half*>(pbase + 16384 + (is_v ? 512 : 0))[off * 4 + g_u]);
+                half2* d2 = reinterpret_cast<half2*>(dst + w_idx * 8);
+                d2[0] = __floats2half2_rn((float)(int8_t)(u8.x & 0xFFu) * sc,         (float)(int8_t)((u8.x >> 8) & 0xFFu) * sc);
+                d2[1] = __floats2half2_rn((float)(int8_t)((u8.x >> 16) & 0xFFu) * sc, (float)(int8_t)((u8.x >> 24) & 0xFFu) * sc);
+                d2[2] = __floats2half2_rn((float)(int8_t)(u8.y & 0xFFu) * sc,         (float)(int8_t)((u8.y >> 8) & 0xFFu) * sc);
+                d2[3] = __floats2half2_rn((float)(int8_t)((u8.y >> 16) & 0xFFu) * sc, (float)(int8_t)((u8.y >> 24) & 0xFFu) * sc);
+                }
+            } else {
+                const int lp  = k >> 7;
+                const int off = k & 127;
+                const int pp  = (lp == cur_lp) ? pp0 : pp1;
+                const size_t hb = ((size_t)pp * n_layers + layer_idx) * KV_GLOBAL_LAYER_BYTES
+                                + (size_t)hkv * KV_GLOBAL_HEAD_BYTES;
+                const uint32_t* qptr = reinterpret_cast<const uint32_t*>(kv_pool + hb + (is_v ? 8192 : 0) + off * 64);
+                const half2*   dmptr = reinterpret_cast<const half2*>(kv_pool + hb + 16384 + (is_v ? 2048 : 0)) + off * 4;
+                const uint32_t word = qptr[w_idx];
+                const float2   dmf  = __half22float2(dmptr[g_u]);
+                const int sub_u = (w_idx & 3) * 4;
+                half2* dst_lo = reinterpret_cast<half2*>(dst + g_u * 32 + sub_u);
+                half2* dst_hi = reinterpret_cast<half2*>(dst + g_u * 32 + 16 + sub_u);
+                dst_lo[0] = __floats2half2_rn(fmaf(dmf.x, (float)(word & 0x0Fu),        dmf.y),
+                                              fmaf(dmf.x, (float)((word >> 8) & 0x0Fu),  dmf.y));
+                dst_lo[1] = __floats2half2_rn(fmaf(dmf.x, (float)((word >> 16) & 0x0Fu), dmf.y),
+                                              fmaf(dmf.x, (float)((word >> 24) & 0x0Fu), dmf.y));
+                dst_hi[0] = __floats2half2_rn(fmaf(dmf.x, (float)((word >> 4) & 0x0Fu),  dmf.y),
+                                              fmaf(dmf.x, (float)((word >> 12) & 0x0Fu), dmf.y));
+                dst_hi[1] = __floats2half2_rn(fmaf(dmf.x, (float)((word >> 20) & 0x0Fu), dmf.y),
+                                              fmaf(dmf.x, (float)((word >> 28) & 0x0Fu), dmf.y));
+            }
+        } else {
+            half2 z2 = __floats2half2_rn(0.0f, 0.0f);
+            half2* d2 = reinterpret_cast<half2*>(dst + w_idx * 8);
+            d2[0] = z2; d2[1] = z2; d2[2] = z2; d2[3] = z2;
+        }
+    }
+}
+
 template <int IS_SWA, int Q_PER_CTA>
 __global__ void __launch_bounds__(Q_PER_CTA * 32, (Q_PER_CTA == 16) ? 1 : (16 / Q_PER_CTA))
 gqa16_splitkv_shared_kernel(
@@ -71,9 +169,11 @@ gqa16_splitkv_shared_kernel(
     const int s_beg = k_lo + split * k_per_split;
     const int s_end = (s_beg + k_per_split < k_hi) ? (s_beg + k_per_split) : k_hi;
 
-    // ONLY 8.5 KB SMEM (zero s_Q!) — Q lives permanently in 32 registers per thread!
-    __shared__ half s_K[16][136];
-    __shared__ half s_V[16][136];
+    // 2-stage ping-pong s_K / s_V: 2 x 16 x 136 x 2 B x 2 buffers = 17.4 KB
+    // SMEM total (fits the default 48 KB for all Q_PER_CTA in {2, 4, 8, 16}).
+    // Q lives permanently in 32 registers per thread (zero s_Q!).
+    __shared__ half s_K[2][16][136];
+    __shared__ half s_V[2][16][136];
 
     uint32_t q_reg[8][4];
     if (q_valid) {
@@ -97,11 +197,7 @@ gqa16_splitkv_shared_kernel(
         accO[dt][0] = accO[dt][1] = accO[dt][2] = accO[dt][3] = 0.0f;
     }
 
-    constexpr int KEYS_PER_WARP = 16 / Q_PER_CTA; // 8 for Q=2, 4 for Q=4, 2 for Q=8, 1 for Q=16
-    [[maybe_unused]] constexpr int SWA_RING_LEN  = 33 * KV_SWA_PAGE;
-    const int is_v  = lane >> 4;   // 0 = K (lanes 0..15), 1 = V (lanes 16..31)
-    const int w_idx = lane & 15;   // 0..15
-    const int g_u   = w_idx >> 2;  // 0..3 group
+    constexpr int SWA_RING_LEN = 33 * KV_SWA_PAGE;
 
     // B4: Hoist SWA ring_kb (incremental, zero % inside loop) and global page_tbl lookups
     [[maybe_unused]] int ring_kb = 0;
@@ -118,90 +214,35 @@ gqa16_splitkv_shared_kernel(
         }
     }
 
-    for (int kb = s_beg; kb < s_end; kb += 16) {
-        if constexpr (IS_SWA == 0) {
-            const int kb_lp = kb >> 7;
-            if (kb_lp != cur_lp) {
-                cur_lp = kb_lp;
-                pp0 = pp1;
-                pp1 = (((cur_lp + 1) << 7) < s_end) ? page_tbl[grp_kv_id + cur_lp + 1] : pp0;
-            }
-        }
-        // Cooperative coalesced simultaneous K+V load for 16 keys!
-        #pragma unroll 1
-        for (int kl = 0; kl < KEYS_PER_WARP; ++kl) {
-            const int ki = warp * KEYS_PER_WARP + kl;
-            const int k  = kb + ki;
-            half* dst = is_v ? &s_V[ki][0] : &s_K[ki][0];
-            if (k < s_end) {
-                if constexpr (IS_SWA == 1) {
-                    int ring_pos = ring_kb + ki;
-                    if (ring_pos >= SWA_RING_LEN) ring_pos -= SWA_RING_LEN;
-                    const int p   = ring_pos >> 6;
-                    const int off = ring_pos & 63;
-                    if (swa_q4) {
-                        // Q4_1 decode, mirroring the global Q4_1 branch below.
-                        const uint8_t* pbase = kv_pool
-                            + ((size_t)(grp_kv_id * 33 + p) * n_layers + layer_idx) * KV_SWA_Q4_1_LAYER_BYTES
-                            + (size_t)hkv * KV_SWA_Q4_1_HEAD_BYTES;
-                        const uint32_t* qptr = reinterpret_cast<const uint32_t*>(
-                            pbase + (is_v ? KV_SWA_Q4_1_PLANE_BYTES : 0) + off * 64);
-                        const half2* dmptr = reinterpret_cast<const half2*>(
-                            pbase + (is_v ? KV_SWA_Q4_1_PLANE_BYTES : 0) + KV_SWA_Q4_1_QS_BYTES) + off * 4;
-                        const uint32_t word = qptr[w_idx];
-                        const float2 dmf = __half22float2(dmptr[g_u]);
-                        const int sub_u = (w_idx & 3) * 4;
-                        half2* dst_lo = reinterpret_cast<half2*>(dst + g_u * 32 + sub_u);
-                        half2* dst_hi = reinterpret_cast<half2*>(dst + g_u * 32 + 16 + sub_u);
-                        dst_lo[0] = __floats2half2_rn(fmaf(dmf.x, (float)(word & 0x0Fu),        dmf.y),
-                                                      fmaf(dmf.x, (float)((word >> 8) & 0x0Fu),  dmf.y));
-                        dst_lo[1] = __floats2half2_rn(fmaf(dmf.x, (float)((word >> 16) & 0x0Fu), dmf.y),
-                                                      fmaf(dmf.x, (float)((word >> 24) & 0x0Fu), dmf.y));
-                        dst_hi[0] = __floats2half2_rn(fmaf(dmf.x, (float)((word >> 4) & 0x0Fu),  dmf.y),
-                                                      fmaf(dmf.x, (float)((word >> 12) & 0x0Fu), dmf.y));
-                        dst_hi[1] = __floats2half2_rn(fmaf(dmf.x, (float)((word >> 20) & 0x0Fu), dmf.y),
-                                                      fmaf(dmf.x, (float)((word >> 28) & 0x0Fu), dmf.y));
-                    } else {
-                    const uint8_t* pbase = kv_pool
-                        + ((size_t)(grp_kv_id * 33 + p) * n_layers + layer_idx) * KV_SWA_LAYER_BYTES
-                        + (size_t)hkv * KV_SWA_HEAD_BYTES;
-                    const uint2 u8 = reinterpret_cast<const uint2*>(pbase + (is_v ? 8192 : 0) + off * 128)[w_idx];
-                    const float sc = __half2float(reinterpret_cast<const half*>(pbase + 16384 + (is_v ? 512 : 0))[off * 4 + g_u]);
-                    half2* d2 = reinterpret_cast<half2*>(dst + w_idx * 8);
-                    d2[0] = __floats2half2_rn((float)(int8_t)(u8.x & 0xFFu) * sc,         (float)(int8_t)((u8.x >> 8) & 0xFFu) * sc);
-                    d2[1] = __floats2half2_rn((float)(int8_t)((u8.x >> 16) & 0xFFu) * sc, (float)(int8_t)((u8.x >> 24) & 0xFFu) * sc);
-                    d2[2] = __floats2half2_rn((float)(int8_t)(u8.y & 0xFFu) * sc,         (float)(int8_t)((u8.y >> 8) & 0xFFu) * sc);
-                    d2[3] = __floats2half2_rn((float)(int8_t)((u8.y >> 16) & 0xFFu) * sc, (float)(int8_t)((u8.y >> 24) & 0xFFu) * sc);
-                    }
-                } else {
-                    const int lp  = k >> 7;
-                    const int off = k & 127;
-                    const int pp  = (lp == cur_lp) ? pp0 : pp1;
-                    const size_t hb = ((size_t)pp * n_layers + layer_idx) * KV_GLOBAL_LAYER_BYTES
-                                    + (size_t)hkv * KV_GLOBAL_HEAD_BYTES;
-                    const uint32_t* qptr = reinterpret_cast<const uint32_t*>(kv_pool + hb + (is_v ? 8192 : 0) + off * 64);
-                    const half2*   dmptr = reinterpret_cast<const half2*>(kv_pool + hb + 16384 + (is_v ? 2048 : 0)) + off * 4;
-                    const uint32_t word = qptr[w_idx];
-                    const float2   dmf  = __half22float2(dmptr[g_u]);
-                    const int sub_u = (w_idx & 3) * 4;
-                    half2* dst_lo = reinterpret_cast<half2*>(dst + g_u * 32 + sub_u);
-                    half2* dst_hi = reinterpret_cast<half2*>(dst + g_u * 32 + 16 + sub_u);
-                    dst_lo[0] = __floats2half2_rn(fmaf(dmf.x, (float)(word & 0x0Fu),        dmf.y),
-                                                  fmaf(dmf.x, (float)((word >> 8) & 0x0Fu),  dmf.y));
-                    dst_lo[1] = __floats2half2_rn(fmaf(dmf.x, (float)((word >> 16) & 0x0Fu), dmf.y),
-                                                  fmaf(dmf.x, (float)((word >> 24) & 0x0Fu), dmf.y));
-                    dst_hi[0] = __floats2half2_rn(fmaf(dmf.x, (float)((word >> 4) & 0x0Fu),  dmf.y),
-                                                  fmaf(dmf.x, (float)((word >> 12) & 0x0Fu), dmf.y));
-                    dst_hi[1] = __floats2half2_rn(fmaf(dmf.x, (float)((word >> 20) & 0x0Fu), dmf.y),
-                                                  fmaf(dmf.x, (float)((word >> 28) & 0x0Fu), dmf.y));
-                }
-            } else {
-                half2 z2 = __floats2half2_rn(0.0f, 0.0f);
-                half2* d2 = reinterpret_cast<half2*>(dst + w_idx * 8);
-                d2[0] = z2; d2[1] = z2; d2[2] = z2; d2[3] = z2;
-            }
-        }
+    int buf = 0;
+    if (s_beg < s_end) {
+        load_shared_kv_tile<IS_SWA, Q_PER_CTA>(s_beg, buf, s_end, ring_kb, cur_lp, pp0, pp1,
+            kv_pool, page_tbl, grp_kv_id, hkv, layer_idx, n_layers, swa_q4, warp, lane, s_K, s_V);
         __syncthreads();
+    }
+    for (int kb = s_beg; kb < s_end; kb += 16) {
+        const int next_kb = kb + 16;
+        const bool has_next = (next_kb < s_end);
+        if (has_next) {
+            // Advance ring_kb / cur_lp, pp0, pp1 to next_kb BEFORE
+            // prefetching into s_K[buf ^ 1] / s_V[buf ^ 1], so the
+            // buffer being computed from (buf) is untouched while
+            // buf ^ 1 fills. A 16-key step crosses at most one
+            // 128-key page, so pp0 = pp1 preserves the next page.
+            if constexpr (IS_SWA == 1) {
+                ring_kb += 16;
+                if (ring_kb >= SWA_RING_LEN) ring_kb -= SWA_RING_LEN;
+            } else {
+                const int next_lp = next_kb >> 7;
+                if (next_lp != cur_lp) {
+                    cur_lp = next_lp;
+                    pp0 = pp1;
+                    pp1 = (((cur_lp + 1) << 7) < s_end) ? page_tbl[grp_kv_id + cur_lp + 1] : pp0;
+                }
+            }
+            load_shared_kv_tile<IS_SWA, Q_PER_CTA>(next_kb, buf ^ 1, s_end, ring_kb, cur_lp, pp0, pp1,
+                kv_pool, page_tbl, grp_kv_id, hkv, layer_idx, n_layers, swa_q4, warp, lane, s_K, s_V);
+        }
 
         if (q_valid) {
             float sl0 = 0.0f, sl1 = 0.0f, sl2 = 0.0f, sl3 = 0.0f;
@@ -209,10 +250,10 @@ gqa16_splitkv_shared_kernel(
             #pragma unroll
             for (int kd = 0; kd < 8; ++kd) {
                 const int d0 = kd * 16;
-                uint32_t bl0 = *reinterpret_cast<const uint32_t*>(&s_K[r][d0 + 2 * c]);
-                uint32_t bl1 = *reinterpret_cast<const uint32_t*>(&s_K[r][d0 + 2 * c + 8]);
-                uint32_t bh0 = *reinterpret_cast<const uint32_t*>(&s_K[r + 8][d0 + 2 * c]);
-                uint32_t bh1 = *reinterpret_cast<const uint32_t*>(&s_K[r + 8][d0 + 2 * c + 8]);
+                uint32_t bl0 = *reinterpret_cast<const uint32_t*>(&s_K[buf][r][d0 + 2 * c]);
+                uint32_t bl1 = *reinterpret_cast<const uint32_t*>(&s_K[buf][r][d0 + 2 * c + 8]);
+                uint32_t bh0 = *reinterpret_cast<const uint32_t*>(&s_K[buf][r + 8][d0 + 2 * c]);
+                uint32_t bh1 = *reinterpret_cast<const uint32_t*>(&s_K[buf][r + 8][d0 + 2 * c + 8]);
                 asm volatile(
                     "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                     "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
@@ -298,8 +339,8 @@ gqa16_splitkv_shared_kernel(
             #pragma unroll
             for (int dt = 0; dt < 16; ++dt) {
                 const int d = dt * 8 + r;
-                half2 bv0 = __halves2half2(s_V[2 * c][d],     s_V[2 * c + 1][d]);
-                half2 bv1 = __halves2half2(s_V[2 * c + 8][d], s_V[2 * c + 9][d]);
+                half2 bv0 = __halves2half2(s_V[buf][2 * c][d],     s_V[buf][2 * c + 1][d]);
+                half2 bv1 = __halves2half2(s_V[buf][2 * c + 8][d], s_V[buf][2 * c + 9][d]);
                 uint32_t b0 = *reinterpret_cast<uint32_t*>(&bv0);
                 uint32_t b1 = *reinterpret_cast<uint32_t*>(&bv1);
                 uint32_t d01 = 0u, d23 = 0u;
@@ -315,10 +356,9 @@ gqa16_splitkv_shared_kernel(
                 accO[dt][2] += o23.x; accO[dt][3] += o23.y;
             }
         }
-        __syncthreads();
-        if constexpr (IS_SWA == 1) {
-            ring_kb += 16;
-            if (ring_kb >= SWA_RING_LEN) ring_kb -= SWA_RING_LEN;
+        if (has_next) {
+            __syncthreads();
+            buf ^= 1;
         }
     }
     (void)ring_kb; (void)cur_lp; (void)pp0; (void)pp1;
