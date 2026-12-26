@@ -8,7 +8,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![CUDA](https://img.shields.io/badge/CUDA-12%2F13%20sm__86-76B900.svg)](#build-from-source)
 [![Context](https://img.shields.io/badge/context-1M%20%2F%202M%20unified%20KV-orange.svg)](#profiles)
-[![Tests](https://img.shields.io/badge/unit%20tests-41%2F41%20passed-success.svg)](#verification)
+[![Tests](https://img.shields.io/badge/unit%20tests-74%2F74%20passed-success.svg)](#verification)
 
 <p>
   <a href="#profiles"><b>Profiles</b></a> ·
@@ -43,6 +43,12 @@ All three profiles run out of the same `glimmer-forge` executable using standard
 | **3: Abliterated + LoRA** | `Unbound INT4-Q4_K` + optional `Spellbreak F16 LoRA` | Unbound DFlash-2 `Q4_K` | `1,048,576` tokens | Uncensored serving and runtime multi-adapter LoRA (`--lora-scaled`) |
 
 > **Projector note:** Profile 2 requires the Meta INT4 `mmproj` (`mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`). ISTA's `Q8_0`-only projector is rejected cleanly by `validate_mmproj_compat`.
+
+### SWA KV type, speculation, and LM-head decode
+
+- `--swa-kv-type q8_0|q4_1` selects the sliding-window attention KV quantization (default `q8_0`). `q4_1` uses `25.11 MiB/slot` vs `42.73 MiB/slot` for `q8_0`, saving `2.20 GiB` at `N=128` concurrent slots.
+- Dynamic speculation is fair and anti-starvation across all slots: `SuffixDrafterV5` is decoupled from the DFlash-2 slot cap, so suffix drafting is not starved when DFlash-2 slots are exhausted.
+- The LM head runs as a single-pass `M=128+` chunked decode, avoiding repeated full-vocabulary passes at high batch sizes.
 
 ```powershell
 # Profile 1: 1M unified pool (Meta INT4 or Unsloth UD-Q4_K_XL)
@@ -81,7 +87,35 @@ Hardware ceilings for reference: **`843.6 GB/s` practical / `936.2 GB/s` nominal
 
 HTTP serving results (`production_gate.py`) and offline kernel microbenchmarks (`glimmer-forge bench`) are intentionally kept in separate tables. Older `350 W` long-context runs and the `v0.1.0` 562-case quality suite live in [`results/`](results/) and [`results/MANIFEST.json`](results/MANIFEST.json) so numbers from different power limits and releases are never mixed.
 
-### End-to-end HTTP serving (`v0.2.3` vs `glimmer-turbo-win v0.7.2`, `262.5 W`)
+### Current verified end-to-end HTTP serving (`production_gate.py`, `262.5 W`)
+
+| Profile | Gate | Asymmetric (prefill / decode, ms) | Long-context throughput | `N=8` aggregate | Additional verified results |
+|---|---|---|---|---|---|
+| **P1 `UD-Q4_K_XL`** | `6/6` | `246.9 / 30.0 ms` | ~41K: `207.0` dec / `2,669.6` pref tok/s | `461.3 tok/s` | Vision `all_ok` (`2.8 s`); `180K` Radix warm `1.25 s` (`57.6×`); soak `-12 MiB` VRAM Δ / `0` errs |
+| **P2 `2M ISTA IQ3_XXS`** | `6/6` | `940.1 / 102.0 ms` | ~29.5K: `149.9` dec / `2,188.6` pref tok/s (`1.92×` vs `turbo-win`) | `241.9 tok/s` | 8-stream 2M pool endurance: `955,771` total KV tokens (`8/8` complete, `0` leaks, `0.0 MiB` WDDM spillover, `1,225 MiB` free VRAM) |
+| **P3 `1M Unbound + Spellbreak F16 LoRA:1.0`** | Abliteration `passed` | — | ~27.7K: `2,653.1` pref tok/s | `415.2 tok/s` | Abliteration `passed` (`cap 5/5`, `benign 12/12`, `harmful 16/16`, `0` refusals) |
+
+### Current verified offline all-52-layer roofline (`glimmer-forge bench`, `262.5 W`)
+
+Ceilings: `843.6 / 936.2 GB/s` HBM, `284 TOPS` INT8 TC / `142 TFLOPS` FP16 TC.
+
+| Profile | `M=1` | `M=4` | `M=8` | `M=16` | `M=32` | `M=64` | `M=128` | `M=512` | `M=1024` | `M=2048` |
+|---|---|---|---|---|---|---|---|---|---|---|
+| **P1 `UD-Q4_K_XL`** | `17.91 ms` (`764.3 GB/s` = `90.6%` practical HBM) | `18.57 ms` | `18.81 ms` | `20.48 ms` (`781.3 tok/s`) | `25.93 ms` (`1,233.9 tok/s`) | `37.34 ms` (`1,714.2 tok/s`) | `46.78 ms` (`2,736.3 tok/s`) | `156.99 ms` (`3,261.3 tok/s`) | `306.40 ms` (`3,342.0 tok/s`, `177.2 TFLOP/s` = `62.4%` INT8 TC) | — |
+| **P2 `2M ISTA IQ3_XXS`** | `17.12 ms` (`58.4 tok/s`, `579.9 GB/s`) | — | — | `37.92 ms` | `53.37 ms` | `82.01 ms` | `142.02 ms` | — | `457.28 ms` (`2,239.3 tok/s`) | `804.76 ms` (`2,544.8 tok/s`, `134.9 TFLOP/s`) |
+| **P3 `Unbound + Spellbreak F16 LoRA:1.0`** | `19.66 ms` | — | — | `21.25 ms` | — | `38.49 ms` | — | — | `317.85 ms` (`3,221.6 tok/s`, only `+11.45 ms` / `+3.7%` LoRA overhead via stacked FP16 TC + fused `WRITE_LORA_X`) | — |
+
+`spec-bench`: P1 ZE `245.9 tok/s` (`EXACT_MATCH=true`), CODE GEN `197.5 tok/s`, CODE EDIT `666.6 tok/s`; P2 ZE `196.2 tok/s` (`EXACT_MATCH=true`); P3 ZE `246.3 tok/s` (`EXACT_MATCH=true`), CODE EDIT `780.0 tok/s`.
+
+### 5-engine same-machine head-to-head (`262.5 W`)
+
+`glimmer-forge` vs `seppia v0.8.5`, `llama.cpp b13717`, `glimmer-turbo-win v0.7.3`, and `RustingStrata v1.8.9`: `2.15×–2.80×` faster cold prefill than `seppia`/`llama.cpp`, `1.75×–2.26×` faster `club-3090` decode than `llama.cpp`, `1.92×–8.53×` faster `N=1..64` concurrency, `N=128` with DFlash-2 ON / `0` errors / `0` leaks / `2.41 GiB` free VRAM, and the only engine running all 3 profiles cleanly (`seppia` failed Spellbreak LoRA).
+
+### Non-saturated high-concurrency quality (`262.5 W`, Meta sampling)
+
+P1 GPQA-Diamond `84/106 (79.2%)` (`97.3%` clean `stop`); P2 `25/30 (83.3%)` (`100%` clean `stop`) + RULER `4/4` through `179.7K`; P3 `27/30 (90.0%)` (`100%` clean `stop`, zero LoRA capability loss).
+
+### Published `v0.2.3` release artifact — end-to-end HTTP serving (`v0.2.3` vs `glimmer-turbo-win v0.7.2`, `262.5 W`)
 
 | Engine / Profile | Prefill (~950 tok) | Prefill (~26K) | Decode (~950 tok) | Decode (~26K) | `N=8` aggregate | Free VRAM | Gate |
 |---|---:|---:|---:|---:|---:|---:|---|
@@ -94,7 +128,7 @@ HTTP serving results (`production_gate.py`) and offline kernel microbenchmarks (
 
 Compared against `glimmer-turbo-win v0.7.2`, Forge `v0.2.3` delivers **`2.07x` prefill** (`2.36x` at ~970 tok), **`1.42x` 26K decode**, and **`1.97x` `N=8` decode** on Profile 1 (`+1,974 MiB` more free VRAM), and **`1.83x` prefill** (`+13.5%` at ~990 tok) and **`1.41x` `N=8` decode** on Profile 2 (`+867 MiB` more free VRAM).
 
-### Offline silicon microbenchmarks (`glimmer-forge bench`, `262.5 W`, `v0.2.3`)
+### Published `v0.2.3` release artifact — offline silicon microbenchmarks (`glimmer-forge bench`, `262.5 W`, `v0.2.3`)
 
 Raw forward-pass timings without HTTP, tokenizer, or speculative drafting overhead (graph-captured decode at `kv=256`):
 
@@ -196,11 +230,11 @@ curl http://127.0.0.1:18020/v1/chat/completions \
 
 ```mermaid
 flowchart LR
-    Client["OpenAI /v1/chat/completions<br/>Anthropic /v1/messages"] --> Server["Axum HTTP/SSE (src/server.rs)<br/>ATEM parser (src/chat.rs)"]
+    Client["OpenAI /v1/chat/completions<br/>Anthropic /v1/messages"] --> Server["Axum HTTP/SSE (src/server/)<br/>ATEM parser (src/chat/)"]
     Server --> Sched["Continuous batch scheduler<br/>src/scheduler/ (SRPF + mixed batch)"]
-    Sched --> Radix["16-token CoW Radix KV cache<br/>src/radix.rs"]
+    Sched --> Radix["16-token CoW Radix KV cache<br/>src/radix.rs (src/scheduler/)"]
     Sched --> Spec["Speculation<br/>DFlash-2 + HybridDraftPlanner + SuffixV5"]
-    Sched --> Vis["ViT-G/14 vision<br/>src/vision.rs (on-demand VRAM swap)"]
+    Sched --> Vis["ViT-G/14 vision<br/>src/vision.rs + cuda/vision/ (on-demand VRAM swap)"]
     Radix --> CUDA["sm_86 CUDA/PTX kernels<br/>cuda/ (Q4TC, MixedIq, W8A8, fa8_v2)"]
     Spec --> CUDA
     Vis --> CUDA
@@ -210,13 +244,33 @@ flowchart LR
 
 | Path | Responsibility |
 |---|---|
-| `cuda/glimmer_gemm.cu` | `Q4TC` Tensor Core GEMM (`mma.sync.aligned.m16n8k16`), persistent `Q4TC_QE` prefill, split-K `M=1..64`, fused RMSNorm/SwiGLU->Q8 |
-| `cuda/glimmer_iq.cu`, `cuda/iq/` | All 13 `ISTA IQ3_XXS` block kinds, coalesced full-`k32` `M=1` GEMV (`iq_decode_full.cuh`), fused `Q8_0` KV-pair split-K, single-pass `half2` register-resident WHT-256 dequant |
-| `cuda/glimmer_w8a8.cu` | WHT-256 `INT8` Tensor Core prefill, stacked `qkvg` `cublasGemmEx`, vectorized `int4/uint2` scale epilogue |
-| `cuda/glimmer_attn.cu` | `fa8_v2` paged attention, global `q4_1` / SWA `q8_0` KV paths, shared-KV `M=16` long-context verification |
-| `cuda/glimmer_dflash.cu` | 5-layer DFlash-2 drafter, fused context KV injection, dynamic slot recycling |
-| `cuda/glimmer_vision.cu` | 50-layer ViT-G/14 encoder (loads on demand or swaps from host RAM with `--mmproj-vram-swap`) |
-| `cuda/glimmer_kernels.cu` | Paged KV store, RoPE, RMSNorm, gated attention output, samplers, LSE/`logprobs` |
+| `src/chat/` | Compiled Muse ATEM chat template renderer, incremental chunking, streaming `<atem:function_calls>` parser, JSON guard |
+| `src/server/` | Axum HTTP/SSE router (`openai.rs`, `anthropic.rs`, `stream.rs`, `health.rs`, `types.rs`) |
+| `src/engine/` | Forward passes, KV pool, graph capture, LM head, roofline/bench layers (`bench_roofline.rs`, `lm_head.rs`, `kv_pool.rs`) |
+| `src/ffi/` | CUDA FFI bindings (`attn.rs`, `gemm.rs`, `iq.rs`, `dflash.rs`, `kernels.rs`, `vision.rs`) |
+| `src/scheduler/` | Single-GPU-thread continuous batching, SRPF admission, mixed prefill/decode, speculation state, `logprobs.rs` |
+| `src/dflash/` | DFlash-2 draft/graph/HiDraft weights and draft execution |
+| `src/weights/` | GGUF tensor validation, `Q4TC_QE` repacking, multi-LoRA split loader |
+| `src/iq/` | MixedIq packing, dequant reference, CPU reference parity |
+| `src/cli/` | `serve`, `selftest`, `bench`, `spec-bench`, `long-ctx-bench`, `vision-test`, `generate` subcommands |
+| `src/selftest/` | CPU-vs-GPU parity, graph parity, LM-head chunk, SWA Q4, LoRA, DFlash conv checks |
+| `cuda/attn/` | `fa8_v2` paged attention, global `q4_1` / SWA `q8_0` (and `q4_1`) KV paths, shared-KV `M=16` long-context verification |
+| `cuda/gemm/` | `Q4TC` Tensor Core GEMM (`mma.sync.aligned.m16n8k16`), persistent `Q4TC_QE` prefill, split-K `M=1..64`, fused RMSNorm/SwiGLU->Q8 |
+| `cuda/iq/` | All 13 `ISTA IQ3_XXS` block kinds, coalesced full-`k32` `M=1` GEMV (`iq_decode_full.cuh`), fused `Q8_0` KV-pair split-K, single-pass `half2` register-resident WHT-256 dequant |
+| `cuda/kernels/` | Paged KV store, RoPE, RMSNorm, gated attention output, samplers, LSE/`logprobs`, HiDraft, LoRA |
+| `cuda/dflash/` | 5-layer DFlash-2 drafter, fused context KV injection, dynamic slot recycling |
+| `cuda/w8a8/` | WHT-256 `INT8` Tensor Core prefill, stacked `qkvg` `cublasGemmEx`, vectorized `int4/uint2` scale epilogue (`w8a8_gemm.cu`) |
+| `cuda/vision/` | 50-layer ViT-G/14 encoder (`vit_g14.cu`; loads on demand or swaps from host RAM with `--mmproj-vram-swap`) |
+| `AGENTS.md`, `scripts/check_hygiene.py` | Engineering routing rules; stdlib-only file-size / stray-log hygiene gate (`python -I scripts/check_hygiene.py`) |
+
+---|---|
+| `cuda/gemm/` | `Q4TC` Tensor Core GEMM (`mma.sync.aligned.m16n8k16`), persistent `Q4TC_QE` prefill, split-K `M=1..64`, fused RMSNorm/SwiGLU->Q8 |
+| `cuda/iq/` | All 13 `ISTA IQ3_XXS` block kinds, coalesced full-`k32` `M=1` GEMV (`iq_decode_full.cuh`), fused `Q8_0` KV-pair split-K, single-pass `half2` register-resident WHT-256 dequant |
+| `cuda/w8a8/w8a8_gemm.cu` | WHT-256 `INT8` Tensor Core prefill, stacked `qkvg` `cublasGemmEx`, vectorized `int4/uint2` scale epilogue |
+| `cuda/attn/` | `fa8_v2` paged attention, global `q4_1` / SWA `q8_0` KV paths, shared-KV `M=16` long-context verification |
+| `cuda/dflash/` | 5-layer DFlash-2 drafter, fused context KV injection, dynamic slot recycling |
+| `cuda/vision/vit_g14.cu` | 50-layer ViT-G/14 encoder (loads on demand or swaps from host RAM with `--mmproj-vram-swap`) |
+| `cuda/kernels/` | Paged KV store, RoPE, RMSNorm, gated attention output, samplers, LSE/`logprobs`, HiDraft, LoRA |
 | `src/scheduler/` | Single-GPU-thread continuous batching, SRPF admission, mixed prefill/decode, `logprobs.rs`, `steps.rs` |
 | `src/radix.rs` | 16-token Copy-on-Write Radix prefix cache with global page sharing and host SWA/DFlash snapshots |
 | `src/chat.rs` | Compiled Muse ATEM chat template renderer, incremental chunking, streaming `<atem:function_calls>` parser, JSON guard |
@@ -254,6 +308,7 @@ Always pass `--model`, `--draft`, and `--mmproj` (or set `GLIMMER_MODEL`, `GLIMM
 | `--lora-scaled` | none | Per-adapter `<path>:<scale>` (repeatable) |
 | `--max-ctx` | `131072` | Unified global KV capacity (`1048576` on P1/P3, `2097152` on P2) |
 | `--max-slots` | `8` | Max concurrent SWA-2048 sequence slots |
+| `--swa-kv-type` | `q8_0` | SWA KV quantization: `q8_0` (`42.73 MiB/slot`) or `q4_1` (`25.11 MiB/slot`; saves `2.20 GiB` at `N=128`) |
 | `--max-batch` | `6144` | Max prefill chunk per step (`2048` on P2 enables `168 MiB` `C_i32`) |
 | `--draft-min-joint-p` | `0.0` | Minimum joint draft probability |
 | `serve --host` / `--port` | `127.0.0.1` / `18020` | HTTP bind address and port |
@@ -313,9 +368,12 @@ cargo test --release
 | `glimmer-forge.exe` | `15,713,280` | `710E686A23F89774ABA4C194457765530A2B211ABC6FB92896182A7034CC46BA` |
 | `glimmer-forge-v0.2.3-win-cu131-sm86.zip` | `6,805,980` | `DBCA0B5EF7FC5F39EEDC9399E9714454C87214A190B8441711CC6B74C22025AF` |
 
-- `cargo clippy --release --all-targets -- -D warnings`: **0 warnings**
-- `cargo test --release`: **41/41 passed** (`0.94s`)
-- `selftest`: passed (`0` FAIL, `16/16` exact graph parity, `max_logit_diff=0.00000`) on Profile 2 (`5dd340e`, identical CUDA/Rust logic to `v0.2.3`)
+The `v0.2.3` artifact table above is the published `v0.2.3` release artifact; current verified state:
+
+- `cargo clippy --release --all-targets -- -D warnings`: **clean** (`0` warnings)
+- `cargo test --release`: **74/74 passed**
+- `python -I scripts/check_hygiene.py`: **OK**
+- `selftest` P1 (`--max-slots 128 --swa-kv-type q4_1 --max-ctx 131072`): **384/384 [PASS], 0 [FAIL]**; `72/72` batched decode `max_diff=0.000000`; `16/16` graph parity `max_logit_diff=0.00000`
 - Full historical results, binary lineage, and compiler audits: [`RELEASE_NOTES.md`](RELEASE_NOTES.md) and [`results/MANIFEST.json`](results/MANIFEST.json)
 
 | Release | Binary SHA-256 | Summary |
@@ -333,8 +391,8 @@ cargo test --release
 
 - **Scope:** Muse Glimmer 1.5 30B GGUF layouts only; not a general multi-architecture engine.
 - **Hardware coverage:** verified on Windows 11 with one RTX 3090 24 GB (`sm_86`) and CUDA 13.1. WSL builds and passes `selftest`; native Linux GPU serving and other GPUs are unmeasured.
-- **Known performance gap:** Profile 2 `MixedIq` beats Profile 1 at `M=1` (`17.13` vs `17.90 ms`), and narrows `M=4..64` to `1.45x..2.17x` slower than uniform `Q4TC_QE` (`M=32` `54.01` vs `25.83 ms`, `M=64` `83.63` vs `38.53 ms`) because decoding 13 mixed block kinds still trails a single-format kernel.
-- **Unclaimed endurance workload:** an 8-stream `140K`-token endurance run on Profile 2 has not passed, so sustained throughput under that exact load is not claimed.
+- **Known performance gap:** Profile 2 `MixedIq` beats Profile 1 at `M=1` (`17.12` vs `17.91 ms`), but trails uniform `Q4TC_QE` at larger `M` (`M=16`: `37.92` vs `20.48 ms`; `M=64`: `82.01` vs `37.34 ms`) because decoding 13 mixed block kinds still trails a single-format kernel.
+- **Endurance:** Profile 2 8-stream 2M pool endurance passed with `955,771` total KV tokens (`8/8` complete, `0` leaks, `0.0 MiB` WDDM spillover); throughput under other sustained loads is not claimed beyond the verified benchmarks above.
 - **No built-in auth:** `glimmer-forge serve` binds `127.0.0.1` with no authentication. Put it behind an authenticating reverse proxy before exposing it beyond localhost.
 
 ## License and Attributions
