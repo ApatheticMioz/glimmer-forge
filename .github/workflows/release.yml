@@ -5,6 +5,11 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. v0.2.5)'
+        required: false
+        default: ''
 
 permissions:
   contents: write
@@ -20,10 +25,11 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install CUDA Toolkit 13.1
-        uses: Jimver/cuda-toolkit@v0.2.21
+        uses: Jimver/cuda-toolkit@v0.2.36
         with:
           cuda: '13.1.0'
-          sub-packages: '["nvcc","cudart","cublas","cublas_dev"]'
+          method: 'network'
+          sub-packages: '["nvcc","cudart","cublas","cublas_dev","cccl","crt"]'
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -39,8 +45,10 @@ jobs:
       - name: Package archive and checksums
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = "${{ inputs.tag }}"
+          if (-not $tag) { $tag = "${{ github.ref_name }}" }
           if (-not $tag -or $tag -eq "main") { $tag = "manual" }
+          "RELEASE_TAG=$tag" >> $env:GITHUB_ENV
           $stage = "dist/glimmer-forge-$tag-win-x64-sm86"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item target/release/glimmer-forge.exe $stage/
@@ -58,9 +66,10 @@ jobs:
             dist/SHA256SUMS.txt
 
       - name: Create or update GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || startsWith(inputs.tag, 'v')
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.RELEASE_TAG }}
           files: |
             dist/*.zip
             dist/SHA256SUMS.txt
