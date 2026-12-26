@@ -1,0 +1,117 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 410" width="1200" height="410" role="img" aria-label="Same-machine RTX 3090 real-world head-to-head benchmarks across 179.6K cold prefill and real decode">
+  <defs>
+    <clipPath id="b2-light">
+      <rect x="0" y="0" width="1200" height="410" rx="14"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#b2-light)" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+    <rect x="0" y="0" width="1200" height="410" fill="#FAF8F5"/>
+
+    <!-- Header -->
+    <text x="40" y="38" fill="#111827" font-size="18.5" font-weight="700">Real-World RTX 3090 Head-to-Head</text>
+    <text x="1160" y="38" text-anchor="end" fill="#4B5563" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="12">1× RTX 3090 24 GB · Windows 11 · CUDA 13.1 · 262.5 W cap</text>
+    <line x1="40" y1="54" x2="1160" y2="54" stroke="#E5E0D8" stroke-width="1"/>
+
+    <line x1="600" y1="70" x2="600" y2="364" stroke="#E5E0D8" stroke-width="1"/>
+
+    <!-- LEFT: 179.6K REAL-REPO COLD PREFILL -->
+    <text x="40" y="84" fill="#111827" font-size="14" font-weight="700">179.6K-Token Repo Prefill (All 3 Profiles)</text>
+    <text x="572" y="84" text-anchor="end" fill="#6B7280" font-size="11.5">wall seconds · lower is better</text>
+
+    <g font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11">
+      <rect x="40" y="96" width="10" height="10" rx="2" fill="#D97706"/>
+      <text x="56" y="105" fill="#111827">glimmer-forge</text>
+      <rect x="166" y="96" width="10" height="10" rx="2" fill="#64748B"/>
+      <text x="182" y="105" fill="#374151">seppia v0.8.5</text>
+      <rect x="290" y="96" width="10" height="10" rx="2" fill="#94A3B8"/>
+      <text x="306" y="105" fill="#374151">turbo-win</text>
+      <rect x="392" y="96" width="10" height="10" rx="2" fill="#94A3B8"/>
+      <text x="408" y="105" fill="#374151">llama.cpp b13717</text>
+    </g>
+
+    <g font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11.5">
+      <!-- Profile 1 -->
+      <text x="40" y="142" fill="#111827" font-weight="700">Profile 1</text>
+      <text x="40" y="157" fill="#6B7280" font-size="10.5">UD-Q4_K_XL</text>
+
+      <rect x="156" y="126" width="121" height="14" rx="3" fill="#D97706"/>
+      <text x="285" y="137" fill="#B45309" font-weight="700">88.9 s  (2.38× faster)</text>
+      <rect x="156" y="144" width="288" height="11" rx="2" fill="#64748B"/>
+      <text x="452" y="153" fill="#4B5563">211.1 s seppia</text>
+      <rect x="156" y="159" width="288" height="11" rx="2" fill="#94A3B8"/>
+      <text x="452" y="168" fill="#4B5563">211.3 s llama.cpp</text>
+
+      <!-- Profile 2 -->
+      <text x="40" y="218" fill="#111827" font-weight="700">Profile 2</text>
+      <text x="40" y="233" fill="#6B7280" font-size="10.5">2M IQ3_XXS</text>
+
+      <rect x="156" y="202" width="144" height="14" rx="3" fill="#D97706"/>
+      <text x="308" y="213" fill="#B45309" font-weight="700">105.9 s  (1.81–1.99×)</text>
+      <rect x="156" y="220" width="262" height="11" rx="2" fill="#94A3B8"/>
+      <text x="426" y="229" fill="#4B5563">191.8 s turbo-win</text>
+      <rect x="156" y="235" width="288" height="11" rx="2" fill="#64748B"/>
+      <text x="452" y="244" fill="#4B5563">211.3 s seppia</text>
+
+      <!-- Profile 3 -->
+      <text x="40" y="294" fill="#111827" font-weight="700">Profile 3</text>
+      <text x="40" y="309" fill="#6B7280" font-size="10.5">+F16 LoRA</text>
+
+      <rect x="156" y="278" width="124" height="14" rx="3" fill="#D97706"/>
+      <text x="288" y="289" fill="#B45309" font-weight="700">91.2 s  (+3.7% LoRA)</text>
+      <rect x="156" y="296" width="190" height="11" rx="2" fill="#94A3B8"/>
+      <text x="354" y="305" fill="#4B5563">139.7 s turbo-win</text>
+      <rect x="156" y="311" width="295" height="11" rx="2" fill="#94A3B8"/>
+      <text x="459" y="320" fill="#4B5563">216.7 s llama.cpp</text>
+      <rect x="156" y="328" width="295" height="16" rx="3" fill="#F3F0EA" stroke="#D6D0C4" stroke-dasharray="4 3" stroke-width="1"/>
+      <text x="166" y="340" fill="#4B5563" font-size="10.5">seppia v0.8.5: 0/416 LoRA tensors matched</text>
+    </g>
+
+    <!-- RIGHT: REAL DECODE & LONG-CONTEXT PRODUCTION THROUGHPUT -->
+    <text x="628" y="84" fill="#111827" font-size="14" font-weight="700">Real-World Decode &amp; Long-Context Serving</text>
+    <text x="1160" y="84" text-anchor="end" fill="#6B7280" font-size="11.5">tok/s · higher is better</text>
+
+    <g font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11.5">
+      <text x="628" y="114" fill="#6B7280" font-size="11">SINGLE-STREAM DECODE (800–1000 TOK / LONG CONTEXT)</text>
+
+      <text x="774" y="140" text-anchor="end" fill="#1F2937">Narrative (T=0)</text>
+      <rect x="786" y="127" width="248" height="14" rx="3" fill="#D97706"/>
+      <text x="1042" y="138" fill="#B45309" font-weight="700">213.0 tok/s</text>
+      <rect x="786" y="144" width="142" height="10" rx="2" fill="#94A3B8"/>
+      <text x="936" y="153" fill="#4B5563" font-size="10.5">122.0 llama.cpp</text>
+
+      <text x="774" y="182" text-anchor="end" fill="#1F2937">Narrative (T=0.6)</text>
+      <rect x="786" y="169" width="238" height="14" rx="3" fill="#D97706"/>
+      <text x="1032" y="180" fill="#B45309" font-weight="700">203.8 tok/s</text>
+      <rect x="786" y="186" width="105" height="10" rx="2" fill="#94A3B8"/>
+      <text x="899" y="195" fill="#4B5563" font-size="10.5">90.3 llama.cpp (2.26×)</text>
+
+      <text x="774" y="224" text-anchor="end" fill="#1F2937">Code (T=0.6)</text>
+      <rect x="786" y="211" width="217" height="14" rx="3" fill="#D97706"/>
+      <text x="1011" y="222" fill="#B45309" font-weight="700">185.7 tok/s</text>
+      <rect x="786" y="228" width="115" height="10" rx="2" fill="#94A3B8"/>
+      <text x="909" y="237" fill="#4B5563" font-size="10.5">98.7 llama.cpp (1.88×)</text>
+
+      <text x="774" y="266" text-anchor="end" fill="#1F2937">41K Repo Decode</text>
+      <rect x="786" y="253" width="242" height="14" rx="3" fill="#D97706"/>
+      <text x="1036" y="264" fill="#B45309" font-weight="700">207.0 tok/s</text>
+      <rect x="786" y="270" width="141" height="10" rx="2" fill="#94A3B8"/>
+      <text x="935" y="279" fill="#4B5563" font-size="10.5">121.1 turbo-win (26K)</text>
+
+      <text x="774" y="308" text-anchor="end" fill="#1F2937">29.5K P2 (2M)</text>
+      <rect x="786" y="295" width="175" height="14" rx="3" fill="#D97706"/>
+      <text x="969" y="306" fill="#B45309" font-weight="700">149.9 tok/s (1.92×)</text>
+      <rect x="786" y="312" width="91" height="10" rx="2" fill="#94A3B8"/>
+      <text x="885" y="321" fill="#4B5563" font-size="10.5">77.9 turbo-win</text>
+
+      <rect x="628" y="336" width="532" height="26" rx="6" fill="#F3F0EA" stroke="#E5E0D8" stroke-width="1"/>
+      <text x="894" y="353" text-anchor="middle" fill="#374151" font-size="10.5">179.6K Warm TTFT: <tspan fill="#B45309" font-weight="700">1.45 s</tspan> (vs 212.4 s seppia)  ·  2M Pool: <tspan fill="#B45309" font-weight="700">955.8K KV</tspan>, 0 MiB spill</text>
+    </g>
+
+    <!-- Footer -->
+    <line x1="40" y1="376" x2="1160" y2="376" stroke="#E5E0D8" stroke-width="1"/>
+    <text x="40" y="396" fill="#4B5563" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11">Identical GGUF weights · Official Meta sampling (T=1.0, top_p=0.95, top_k=64) · Real Rust/CUDA repository corpus</text>
+    <text x="1160" y="396" text-anchor="end" fill="#4B5563" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11">GPQA-Diamond: 97.3–100% clean stop · RULER 179.7K exact</text>
+  </g>
+  <rect x="0.5" y="0.5" width="1199" height="409" rx="14" fill="none" stroke="#E5E0D8" stroke-width="1"/>
+</svg>

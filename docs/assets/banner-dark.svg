@@ -1,0 +1,127 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 260" width="1200" height="260" role="img" aria-label="Glimmer Forge: The #1 fastest way to run Muse Glimmer 1.5 30B on a single RTX 3090">
+  <defs>
+    <clipPath id="bf-dark">
+      <rect x="0" y="0" width="1200" height="260" rx="14"/>
+    </clipPath>
+    <linearGradient id="ember-glow-d" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#EA580C"/>
+      <stop offset="55%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#FDE68A"/>
+    </linearGradient>
+    <linearGradient id="prism-face-1" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FEF3C7"/>
+      <stop offset="55%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+    <linearGradient id="prism-face-2" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#B45309"/>
+    </linearGradient>
+    <linearGradient id="anvil-metal-d" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#374151"/>
+      <stop offset="100%" stop-color="#1F2937"/>
+    </linearGradient>
+    <radialGradient id="hearth-d" cx="18%" cy="56%" r="34%">
+      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.16"/>
+      <stop offset="60%" stop-color="#EA580C" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#111317" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <g clip-path="url(#bf-dark)">
+    <!-- Warm forged-iron background -->
+    <rect x="0" y="0" width="1200" height="260" fill="#111317"/>
+    <rect x="0" y="0" width="1200" height="260" fill="url(#hearth-d)"/>
+
+    <!-- Subtle decorative drafting arcs on right side -->
+    <g fill="none" stroke="#262B34" stroke-width="1">
+      <circle cx="1090" cy="130" r="145" stroke-dasharray="4 6"/>
+      <circle cx="1090" cy="130" r="96"/>
+      <path d="M 960 130 L 1200 130" stroke-opacity="0.5"/>
+      <path d="M 1090 10 L 1090 250" stroke-opacity="0.5"/>
+    </g>
+    <!-- Whimsical constellation of forged embers drifting right -->
+    <g>
+      <circle cx="238" cy="72" r="2.8" fill="#FDE68A"/>
+      <circle cx="268" cy="54" r="2.0" fill="#FBBF24" fill-opacity="0.9"/>
+      <circle cx="294" cy="78" r="1.5" fill="#F59E0B" fill-opacity="0.75"/>
+      <circle cx="204" cy="48" r="1.8" fill="#FBBF24" fill-opacity="0.8"/>
+      <path d="M 118 68 L 122 58 L 126 68 L 136 72 L 126 76 L 122 86 L 118 76 L 108 72 Z" fill="#FDE68A" fill-opacity="0.85"/>
+      <path d="M 278 36 L 280.5 30 L 283 36 L 289 38.5 L 283 41 L 280.5 47 L 278 41 L 272 38.5 Z" fill="#FBBF24" fill-opacity="0.75"/>
+      <!-- Right-side subtle star glimmer -->
+      <path d="M 1084 130 L 1090 112 L 1096 130 L 1114 136 L 1096 142 L 1090 160 L 1084 142 L 1066 136 Z" fill="#F59E0B" fill-opacity="0.22"/>
+      <circle cx="1032" cy="78" r="2.2" fill="#F59E0B" fill-opacity="0.45"/>
+      <circle cx="1138" cy="186" r="1.8" fill="#FBBF24" fill-opacity="0.45"/>
+      <circle cx="1014" cy="174" r="1.4" fill="#FDE68A" fill-opacity="0.35"/>
+    </g>
+
+    <!-- Bespoke Illustration: Blacksmith Anvil Forging a Faceted Glimmer Star -->
+    <g transform="translate(66, 36)">
+      <!-- Subtle warm base shadow -->
+      <ellipse cx="104" cy="184" rx="82" ry="8" fill="#000000" fill-opacity="0.45"/>
+
+      <!-- Forged Anvil (crafted silhouette: horn left, flat face, heel right, waist, base) -->
+      <!-- Base pedestal -->
+      <path d="M 46 182 L 154 182 L 146 164 L 54 164 Z" fill="#1F2937" stroke="#4B5563" stroke-width="1.5" stroke-linejoin="round"/>
+      <!-- Anvil waist -->
+      <path d="M 64 164 C 66 146, 68 138, 60 128 L 142 128 C 134 138, 136 146, 138 164 Z" fill="#18202C" stroke="#4B5563" stroke-width="1.5" stroke-linejoin="round"/>
+      <!-- Anvil top body + horn -->
+      <path d="M 14 112 C 30 105, 48 103, 62 103 L 166 103 C 172 103, 176 107, 176 112 L 176 122 C 176 126, 172 128, 166 128 L 54 128 C 38 128, 24 122, 14 112 Z" fill="url(#anvil-metal-d)" stroke="#6B7280" stroke-width="1.5" stroke-linejoin="round"/>
+      <!-- Top machined face highlight + hardy hole -->
+      <line x1="60" y1="106.5" x2="168" y2="106.5" stroke="#9CA3AF" stroke-width="1.2" stroke-opacity="0.65"/>
+      <rect x="148" y="109" width="9" height="5" rx="1" fill="#0D1117"/>
+      <!-- Warm reflected glow on anvil face under the glimmer -->
+      <ellipse cx="106" cy="103" rx="34" ry="3.5" fill="#F59E0B" fill-opacity="0.65"/>
+
+      <!-- Faceted Glimmer Star / Crystal sitting right above the anvil face -->
+      <g transform="translate(106, 62)">
+        <!-- Outer faceted diamond-star -->
+        <!-- Top-left facet -->
+        <polygon points="0,-42 -22,-8 0,0" fill="url(#prism-face-1)"/>
+        <!-- Top-right facet -->
+        <polygon points="0,-42 22,-8 0,0" fill="#FBBF24"/>
+        <!-- Bottom-left facet -->
+        <polygon points="-22,-8 0,34 0,0" fill="url(#prism-face-2)"/>
+        <!-- Bottom-right facet -->
+        <polygon points="22,-8 0,34 0,0" fill="#EA580C"/>
+        <!-- Horizontal star flare wings -->
+        <polygon points="-40,-8 -20,-13 -20,-3" fill="#FDE68A" fill-opacity="0.9"/>
+        <polygon points="40,-8 20,-13 20,-3" fill="#F59E0B" fill-opacity="0.9"/>
+        <!-- Crisp facet specular lines -->
+        <polyline points="0,-42 -22,-8 0,34 22,-8 0,-42" fill="none" stroke="#FEF3C7" stroke-width="1.2" stroke-linejoin="round"/>
+        <line x1="0" y1="-42" x2="0" y2="34" stroke="#FEF3C7" stroke-width="0.9" stroke-opacity="0.7"/>
+        <line x1="-22" y1="-8" x2="22" y2="-8" stroke="#FEF3C7" stroke-width="0.9" stroke-opacity="0.55"/>
+      </g>
+
+      <!-- Stylized forge hammer poised mid-strike (upper right of prism) -->
+      <g transform="translate(154, 42) rotate(-32)">
+        <!-- Handle -->
+        <rect x="6" y="-4" width="52" height="8" rx="3" fill="#78350F" stroke="#B45309" stroke-width="1.2"/>
+        <!-- Hammer head -->
+        <rect x="-12" y="-12" width="24" height="24" rx="4" fill="#374151" stroke="#9CA3AF" stroke-width="1.4"/>
+        <line x1="-10" y1="-8" x2="-10" y2="8" stroke="#FBBF24" stroke-width="1.8" stroke-linecap="round"/>
+      </g>
+
+      <!-- Flying strike sparks -->
+      <g stroke="url(#ember-glow-d)" stroke-width="2" stroke-linecap="round">
+        <line x1="70" y1="74" x2="54" y2="62"/>
+        <line x1="76" y1="86" x2="60" y2="84"/>
+        <line x1="138" y1="78" x2="154" y2="72"/>
+        <line x1="126" y1="30" x2="134" y2="16"/>
+        <line x1="88" y1="26" x2="80" y2="12"/>
+      </g>
+    </g>
+
+    <!-- Editorial Wordmark & Single Confident Tagline -->
+    <g transform="translate(314, 0)">
+      <text x="0" y="114" fill="#F9FAFB" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="56" font-weight="800" letter-spacing="-1.2">Glimmer <tspan fill="#FBBF24">Forge</tspan></text>
+
+      <text x="2" y="156" fill="#E5E7EB" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="20.5" font-weight="500">The #1 fastest way to run Muse Glimmer 1.5 30B on a single RTX 3090.</text>
+
+      <!-- Quiet architectural metadata strip (no boast boxes) -->
+      <line x1="2" y1="180" x2="660" y2="180" stroke="#262B34" stroke-width="1"/>
+      <text x="2" y="205" fill="#9CA3AF" font-family="ui-monospace, SFMono-Regular, 'Cascadia Code', Consolas, monospace" font-size="12.5" letter-spacing="0.4">Rust + sm_86 CUDA/PTX  ·  1M / 2M Unified KV  ·  DFlash-2  ·  Native LoRA  ·  ViT-G/14</text>
+    </g>
+  </g>
+  <rect x="0.5" y="0.5" width="1199" height="259" rx="14" fill="none" stroke="#262B34" stroke-width="1"/>
+</svg>

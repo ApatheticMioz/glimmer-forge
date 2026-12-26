@@ -1,3 +1,23 @@
+# Glimmer Forge v0.2.4 Release Notes
+
+Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
+
+## v0.2.4
+
+- Added the approved SVG graphics to `docs/assets/`: `banner-dark.svg`, `banner-light.svg`, `benchmarks-dark.svg`, and `benchmarks-light.svg`. The README embeds the banner at the top and the benchmarks chart in the Benchmarks section, with dark and light variants.
+- Rewrote `README.md` around one unified Benchmarks section (Tables 1-3). Historical release figures stay in this file and in `results/MANIFEST.json`.
+- Bumped the crate version in `Cargo.toml` and `Cargo.lock` from `0.2.3` to `0.2.4`.
+- No engine, kernel, or CUDA code changes in this release. The last uploaded prebuilt zip is still the `v0.2.3` zip listed under Verification in `README.md`; build `v0.2.4` from source until the `v0.2.4` zip is uploaded.
+
+## Verification (v0.2.4, Windows 11, RTX 3090 24 GB, `262.5 W`)
+
+- `python -I scripts/check_hygiene.py`: OK.
+- `GLIMMER_CHECK_ONLY=1 cargo check --all-targets --target-dir target/staging`: Finished.
+- `GLIMMER_CHECK_ONLY=1 cargo clippy --all-targets --target-dir target/staging -- -D warnings`: clean.
+- `target/staging` was deleted after the checks, so `target/release/glimmer-forge.exe` stays untouched.
+
+---
+
 # Glimmer Forge v0.2.3 Release Notes
 
 Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three first-class profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
