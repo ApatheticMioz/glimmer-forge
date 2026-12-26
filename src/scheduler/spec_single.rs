@@ -55,7 +55,7 @@ pub(super) fn planner_tree_floors(is_mixed: bool) -> [f32; 3] {
 
 /// Base maximum tree size for single-stream speculative verify.
 /// MixedIq: 16 below 32K, 12 at/above 32K. Q4TC: 32 below 64K, 24 in [64K, 128K),
-/// and 16 at/above 128K so 480K-1M stays on 1.0x global KV read.
+/// and 12 at/above 128K so 480K-1M fits inside 1x 12-warp global KV group (1.0x HBM read).
 pub(super) fn single_spec_base_max_n(is_mixed: bool, pos: usize) -> usize {
     if is_mixed {
         if pos < 32768 { 16 } else { 12 }
@@ -64,7 +64,7 @@ pub(super) fn single_spec_base_max_n(is_mixed: bool, pos: usize) -> usize {
     } else if pos < 131072 {
         24
     } else {
-        16
+        12
     }
 }
 
@@ -379,12 +379,12 @@ mod tests {
         assert_eq!(single_spec_base_max_n(true, 32767), 16);
         assert_eq!(single_spec_base_max_n(true, 32768), 12);
         assert_eq!(single_spec_base_max_n(true, 480_000), 12);
-        // Q4TC: 32 below 64K, 24 in [64K, 128K), 16 at/above 128K.
+        // Q4TC: 32 below 64K, 24 in [64K, 128K), 12 at/above 128K.
         assert_eq!(single_spec_base_max_n(false, 0), 32);
         assert_eq!(single_spec_base_max_n(false, 65535), 32);
         assert_eq!(single_spec_base_max_n(false, 65536), 24);
         assert_eq!(single_spec_base_max_n(false, 131071), 24);
-        assert_eq!(single_spec_base_max_n(false, 131072), 16);
-        assert_eq!(single_spec_base_max_n(false, 480_000), 16);
+        assert_eq!(single_spec_base_max_n(false, 131072), 12);
+        assert_eq!(single_spec_base_max_n(false, 480_000), 12);
     }
 }

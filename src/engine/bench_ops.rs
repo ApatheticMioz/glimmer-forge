@@ -107,7 +107,7 @@ impl GlimmerEngine {
 
             // 4. Long-context attention tests at M=1 and M=16.
             println!("\n--- PROF LONG-KV ATTN (single-layer ms, scaled x39 SWA / x13 GLB) ---");
-            for &m in &[1usize, 16usize] {
+            for &m in &[1usize, 12usize, 16usize] {
                 for &kv in &[256usize, 30914usize, 92160usize] {
                     if kv > 724 * 128 { continue; }
                     let base = kv.saturating_sub(m);

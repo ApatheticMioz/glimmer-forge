@@ -178,7 +178,7 @@ pub(crate) fn run_global_i8_section(
                 eng.scratch.fa8_scratch.ptr,
                 0,
                 0,
-                1,
+                -1,
                 out_i8.ptr,
                 m as i32,
                 max_kv as i32,

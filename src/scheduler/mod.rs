@@ -275,8 +275,12 @@ pub fn spawn_scheduler(
                                 }
                             }
                         }
+                        let prefill_rem = active[pidx].prompt_len.saturating_sub(active[pidx].pos);
                         if let Some(dr) = drafter.as_ref().filter(|_| {
-                            !dec_spec.is_empty() && dec_spec.len() + dec_plain.len() <= 16
+                            prefill_indices.len() == 1
+                                && prefill_rem > 16384
+                                && !dec_spec.is_empty()
+                                && dec_spec.len() + dec_plain.len() <= 16
                         }) {
                             if let Err(e) = step_batched_spec_wave(
                                 &mut eng, dr, &mut rkv, &mut active, &dec_spec, &dec_plain,
@@ -287,7 +291,6 @@ pub fn spawn_scheduler(
                                 finish_seq(&mut eng, drafter.as_ref(), &mut rkv, &mut active, pidx, &mut free_swa, &mut free_df, "error", &m_bg);
                             }
                         } else {
-                            let prefill_rem = active[pidx].prompt_len.saturating_sub(active[pidx].pos);
                             let n_decoding = active.iter().filter(|s| s.prefill_done).count();
                             let (chunk_budget, n_dec_burst) = asymmetric_interleave_plan(
                                 any_decoding,

@@ -6,7 +6,7 @@ use crate::spec::DraftTree;
 
 /// Soft marginal-gain floor applied once total allocated rows reach `n_spec * 4`,
 /// avoiding low-value tail nodes that bloat `M` past `32 -> 40 -> 48 -> 64`.
-pub const GROW_TAIL_LAMBDA: f32 = 0.06;
+pub const GROW_TAIL_LAMBDA: f32 = 0.04;
 
 /// Canonical padded batch size for `grow_together` / piggybacked prefill waves.
 /// Maps every wave into the 7 shapes `{16, 24, 32, 40, 48, 56, 64}` so CUDA Graph
@@ -181,6 +181,38 @@ pub fn grow_together(
     total_used
 }
 
+/// Fill any remaining free slots up to the current canonical CUDA Graph bucket
+/// (zero extra GPU cost vs dummy zero rows) with the highest-worth remaining candidates.
+pub fn fill_bucket_free_slots(
+    cursors: &mut [DraftGrowthCursor],
+    spec_budget: usize,
+    n_plain: usize,
+    mut total_used: usize,
+) -> usize {
+    let target_spec = canonical_pad_m(total_used + n_plain)
+        .min(spec_budget + n_plain)
+        .saturating_sub(n_plain);
+    while total_used < target_spec {
+        let mut best_i: Option<usize> = None;
+        let mut best_w = f32::NEG_INFINITY;
+        for (i, c) in cursors.iter().enumerate() {
+            if let Some(w) = c.peek_marginal() {
+                if w > best_w {
+                    best_w = w;
+                    best_i = Some(i);
+                }
+            }
+        }
+        let Some(i) = best_i else { break };
+        if cursors[i].take_next() {
+            total_used += 1;
+        } else {
+            break;
+        }
+    }
+    total_used
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,5 +295,20 @@ mod tests {
         assert_eq!(choose_grow_k_draft(16, 64), 4);
         assert_eq!(choose_grow_k_draft(17, 64), 0);
         assert_eq!(choose_grow_k_draft(0, 64), 0);
+    }
+
+    #[test]
+    fn fill_bucket_free_slots_fills_up_to_canonical_bucket() {
+        let mut cursors = vec![
+            synthetic_planner_tree(&[1.0, 0.50, 0.30, 0.10, 0.03, 0.02, 0.01]),
+            synthetic_planner_tree(&[1.0, 0.50, 0.30, 0.10, 0.035, 0.025, 0.015]),
+        ];
+        // total_used = 8, n_plain = 1 -> total = 9 -> canonical_pad_m(9) = 16 -> target_spec = 15 (capped at 14 available).
+        let used = grow_together(&mut cursors, 32, GROW_TAIL_LAMBDA);
+        assert_eq!(used, 8);
+        let filled = fill_bucket_free_slots(&mut cursors, 32, 1, used);
+        assert_eq!(filled, 14);
+        assert_eq!(cursors[0].used(), 7);
+        assert_eq!(cursors[1].used(), 7);
     }
 }

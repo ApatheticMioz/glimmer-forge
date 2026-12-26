@@ -16,8 +16,8 @@ use crate::ffi::{glimmer_compact_tree, glimmer_hidraft_commit_q_path, TokenMeta}
 use crate::radix::RadixKvManager;
 use crate::spec::{build_ze_tree, verify_ze_tree, DraftTree};
 use crate::spec_grow::{
-    canonical_pad_m, choose_grow_k_draft, dummy_token_meta, grow_together, DraftGrowthCursor,
-    GROW_TAIL_LAMBDA,
+    canonical_pad_m, choose_grow_k_draft, dummy_token_meta, fill_bucket_free_slots, grow_together,
+    DraftGrowthCursor, GROW_TAIL_LAMBDA,
 };
 use crate::tokenizer::Tokenizer;
 use anyhow::Result;
@@ -127,7 +127,7 @@ pub(super) fn step_batched_spec_wave(
             if pb.save_turn_ckpt_now {
                 save_prefill_checkpoint(eng, Some(df), rkv, seq, true);
             }
-            let raw_min = if n_spec + n_plain >= 4 { 16 } else { 24 };
+            let raw_min = if n_spec + n_plain >= 4 { 12 } else { 16 };
             pf_min = raw_min.min(pf_rem).min(pb.cap);
             pf_boundary = Some(pb);
         }
@@ -148,7 +148,13 @@ pub(super) fn step_batched_spec_wave(
         let rem_ctx = metrics.max_ctx.saturating_sub(seq.pos + 1);
         let rem_tok = seq.max_tokens.saturating_sub(seq.gen_tokens.len()).max(1);
         let max_nodes = if use_grow {
-            let cap = if seq.suffix.is_some() { 24 } else { 16 };
+            let cap = if seq.suffix.is_some() {
+                24
+            } else if max_spec_pos >= 16384 {
+                12
+            } else {
+                16
+            };
             cap.min(rem_ctx).min(rem_tok).max(1)
         } else {
             k_blk
@@ -214,7 +220,10 @@ pub(super) fn step_batched_spec_wave(
                 }
             }
         }
-        grow_together(&mut cursors, spec_budget, GROW_TAIL_LAMBDA);
+        let used = grow_together(&mut cursors, spec_budget, GROW_TAIL_LAMBDA);
+        if piggy_pf.is_none() {
+            fill_bucket_free_slots(&mut cursors, spec_budget, n_plain, used);
+        }
         trees.extend(cursors.into_iter().map(DraftGrowthCursor::finish));
     } else {
         for (k, &si) in spec_idx.iter().enumerate() {

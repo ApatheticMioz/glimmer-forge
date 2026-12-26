@@ -337,7 +337,8 @@ static int launch_paged_attn_core(
     }
 
     // 2B. INT8 TC Global Q4_1 Shared-KV Persistent Attention (M=2..256, max_kv_len > 256).
-    if (!is_swa && global_i8_en && M >= 2 && M <= 256 && max_kv_len > 256) {
+    // Guard MAX_GRPS=24: skip plain distinct-row decode batches (kv_group_size==1 && M>24).
+    if (!is_swa && global_i8_en && M >= 2 && M <= 256 && max_kv_len > 256 && (kv_group_size != 1 || M <= 24)) {
         ensure_attn_init(stream);
         launch_gqa16_global_i8_persistent(
             (const half*)Q, (const uint8_t*)kv_pool, page_tbl, (const TokenMeta*)meta,
@@ -347,8 +348,9 @@ static int launch_paged_attn_core(
         return 1;
     }
 
-    // Keep bit-exact tc kernel for M < 16 or short <= 256 parity path (selftest / spec-bench).
-    if (M < 16 || (M == 16 && max_kv_len <= 256)) {
+    // Keep bit-exact tc kernel for M < 16 (except M=12 shared-KV SWA long-ctx) or short <= 256 parity path.
+    if ((M < 16 && !(is_swa && M == 12 && max_kv_len > 256 && (kv_group_size == 4 || kv_group_size == -1)))
+        || (M == 16 && max_kv_len <= 256)) {
         int n_splits = (max_kv_len + 31) / 32;
         if (n_splits > 128) n_splits = 128;
         if (max_splits > 0 && n_splits > max_splits) n_splits = max_splits;
@@ -364,7 +366,7 @@ static int launch_paged_attn_core(
     }
 
     // 3A-var. Variable-group SWA Shared-KV FlashDecoding (kv_group_size == -1: consecutive runs sharing swa_slot, <= 8/CTA)
-    if (is_swa && kv_group_size == -1 && M >= 16 && M <= 64) {
+    if (is_swa && kv_group_size == -1 && M >= 12 && M <= 64) {
         const int eff_kv = max_kv_len < GL_SWA_WINDOW ? max_kv_len : GL_SWA_WINDOW;
         if (eff_kv >= 64) {
             const int est_grps = (M + 7) / 8;

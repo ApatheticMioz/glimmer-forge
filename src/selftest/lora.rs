@@ -269,7 +269,7 @@ fn check_stacked_lora_group(
         let h_f32_dev = DevBuf::alloc(m * total_rank * 4)?;
         let y_dev = DevBuf::from_slice(&y_init)?;
         // Mirror LoraGroup::use_tensor_core exactly (batch gate included).
-        let use_tc = (m >= 16
+        let use_tc = (m >= 32
             && m.is_multiple_of(16)
             && total_rank.is_multiple_of(8)
             && k_in.is_multiple_of(8)

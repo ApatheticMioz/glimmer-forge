@@ -149,20 +149,18 @@ pub struct LoraGroup {
 }
 
 impl LoraGroup {
-    /// Tensor-core (cuBLAS FP16/FP32-accum) regime: `M >= 16` and a
+    /// Tensor-core (cuBLAS FP16/FP32-accum) regime: `M >= 32` and a
     /// multiple of 16, with every dimension the GEMMs touch a multiple of
-    /// 8. Anything else takes the vectorized tiled-kernel regime, whose
-    /// grids guard `t < M` / `rr < total_rank` and so are `M`-agnostic.
+    /// 8. Anything else (including `M = 1..=24` and `M = 72`) takes the
+    /// vectorized tiled-kernel regime, whose grids guard `t < M` /
+    /// `rr < total_rank` and so are `M`-agnostic.
     ///
-    /// The multiple-of-16 batch gate is load-bearing, not cosmetic: the
-    /// stacked-group selftest only validates the cuBLAS regime at
-    /// `M = 16, 32, 64, 80`, and `M = 72` (the `M > 64` prefill shape,
-    /// where `use_swa_stage` also flips on) previously took the cuBLAS
-    /// path unchecked and diverged from `M = 64` by > 1.4 logits on
-    /// every row. Routing non-multiples of 16 through the tiled path
-    /// keeps `M = 72` on the same deterministic accumulation as `M < 16`.
+    /// Keeping `M = 16` on the tiled path guarantees exact cross-M parity
+    /// with `M = 1` on P3 (`EXACT_MATCH=true` across all LoRA scales and
+    /// temperatures) and avoids cuBLAS graph-capture overhead at `M = 16`,
+    /// while `M = 32, 48, 64, 80, 128..2048` keep full cuBLAS TC speed.
     pub fn use_tensor_core(&self, m: usize) -> bool {
-        m >= 16
+        m >= 32
             && m.is_multiple_of(16)
             && self.total_rank.is_multiple_of(8)
             && self.in_dim.is_multiple_of(8)
