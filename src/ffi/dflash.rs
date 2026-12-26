@@ -59,6 +59,18 @@ extern "C" {
         block_len: c_int,
         stream: CudaStream,
     );
+    pub fn glimmer_dflash_conv_side0_to_qe(
+        h_in: *const c_void,
+        dyn_buf: *const f32,
+        base: *const f32,
+        xq: *mut c_void,
+        xs: *mut c_void,
+        sx: *mut f32,
+        m: c_int,
+        m_pad: c_int,
+        block_len: c_int,
+        stream: CudaStream,
+    );
     pub fn glimmer_dflash_conv_side0_to_iq8(
         h_in: *const c_void,
         dyn_buf: *const f32,

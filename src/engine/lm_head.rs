@@ -9,12 +9,13 @@ use anyhow::{bail, Result};
 use std::ffi::c_void;
 
 use super::{GlimmerEngine, ModelBackend, MAX_TOPK};
+use crate::weights::WeightMat;
 
 impl GlimmerEngine {
     /// Enqueue the `lm_head` tail for `residual[start_row .. start_row + count]`.
     ///
-    /// The norm quantizes the slice into `act_xq[0..count]` (the layout both
-    /// `launch_q4tc` and `launch_iq` consume), `output` writes
+    /// The norm quantizes the slice into `act_xq[0..count]` (the layout
+    /// `launch_mat` / `launch_iq` consume), `output` writes
     /// `logits_raw[0..count]`, and `glimmer_logit_softcap_topk` writes
     /// `topk_ids`/`topk_vals` (plus `topk_lse` when `need_lse`) at
     /// `0..count`. Callers must D2H the slice before enqueueing the next
@@ -65,28 +66,37 @@ impl GlimmerEngine {
                     .add(start_row * cfg.n_embd * 2) as *const c_void;
                 match &self.backend {
                     ModelBackend::Q4Tc(weights) => {
-                        // `output` is a legacy Q4TcMatrix consumed by
-                        // `launch_q4tc`, which expects the Q8G256 act_xq
-                        // layout (`ratios`/`scales`/`sums`). The lm_head
-                        // therefore always norms via `glimmer_rmsnorm_to_q8`
-                        // — including on QE-repacked layer weights — exactly
-                        // as the pre-factor tails and the fused final-layer
-                        // branch did. `glimmer_rmsnorm_to_qe` would write the
-                        // QE act layout (`act_scales` only) that
-                        // `launch_q4tc` does not read, and there is no
-                        // `output_norm_f16` buffer to feed it.
-                        glimmer_rmsnorm_to_q8(
-                            res_ptr,
-                            weights.output_norm.as_ptr(),
-                            self.scratch.act_xq.ptr,
-                            self.scratch.act_ratios.as_mut_ptr(),
-                            self.scratch.act_scales.as_mut_ptr(),
-                            self.scratch.act_sums.ptr,
-                            count as i32,
-                            cnt_pad as i32,
-                            cfg.rms_eps,
-                            self.stream.raw,
-                        );
+                        // Norm into the activation layout the packed
+                        // `output` matrix consumes: QE layout (`xs` +
+                        // single per-token `sx`) when `output` is
+                        // `WeightMat::Qe`, Q8G256 otherwise (`GLIMMER_QE=0`).
+                        if matches!(weights.output, WeightMat::Qe(_)) {
+                            glimmer_rmsnorm_to_qe(
+                                res_ptr,
+                                weights.output_norm_f16.as_ptr(),
+                                self.scratch.act_xq.ptr,
+                                self.scratch.act_ratios.ptr,
+                                self.scratch.act_scales.as_mut_ptr(),
+                                count as i32,
+                                cnt_pad as i32,
+                                cfg.rms_eps,
+                                std::ptr::null_mut(),
+                                self.stream.raw,
+                            );
+                        } else {
+                            glimmer_rmsnorm_to_q8(
+                                res_ptr,
+                                weights.output_norm.as_ptr(),
+                                self.scratch.act_xq.ptr,
+                                self.scratch.act_ratios.as_mut_ptr(),
+                                self.scratch.act_scales.as_mut_ptr(),
+                                self.scratch.act_sums.ptr,
+                                count as i32,
+                                cnt_pad as i32,
+                                cfg.rms_eps,
+                                self.stream.raw,
+                            );
+                        }
                     }
                     ModelBackend::MixedIq(mixed) => {
                         let sx32 = self
@@ -118,7 +128,7 @@ impl GlimmerEngine {
             }
             match &self.backend {
                 ModelBackend::Q4Tc(weights) => {
-                    self.launch_q4tc(&weights.output, self.scratch.logits_raw.ptr, count, cnt_pad);
+                    self.launch_mat(&weights.output, self.scratch.logits_raw.ptr, count, cnt_pad);
                 }
                 ModelBackend::MixedIq(mixed) => {
                     self.launch_iq(&mixed.output, self.scratch.logits_raw.ptr, mixed.output.rows, count, cnt_pad);

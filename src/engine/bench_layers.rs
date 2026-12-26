@@ -453,6 +453,14 @@ impl GlimmerEngine {
                             self.scratch.act_scales.as_mut_ptr(), self.scratch.act_sums.ptr,
                             m as i32, m_pad as i32, cfg.post_norm_eps, cfg.rms_eps, 0, self.stream.raw,
                         );
+                    } else if use_qe {
+                        glimmer_post_norm_add_rmsnorm_to_qe(
+                            self.scratch.proj_out.ptr, layer.post_ffn_norm_f16.as_ptr(),
+                            w.output_norm_f16.as_ptr(), self.scratch.residual.ptr,
+                            std::ptr::null_mut(), self.scratch.act_xq.ptr, self.scratch.act_ratios.ptr,
+                            self.scratch.act_scales.as_mut_ptr(), m as i32, m_pad as i32,
+                            cfg.post_norm_eps, cfg.rms_eps, 0, std::ptr::null_mut(), self.stream.raw,
+                        );
                     } else {
                         glimmer_post_norm_add_rmsnorm_to_q8(
                             self.scratch.proj_out.ptr, layer.post_ffn_norm.as_ptr(), w.output_norm.as_ptr(),
@@ -551,15 +559,25 @@ impl GlimmerEngine {
             ModelBackend::Q4Tc(w) => {
                 if w8a8 {
                     unsafe {
-                        glimmer_rmsnorm_to_q8(
-                            self.scratch.residual.ptr, w.output_norm.as_ptr(),
-                            self.scratch.act_xq.ptr, self.scratch.act_ratios.as_mut_ptr(),
-                            self.scratch.act_scales.as_mut_ptr(), self.scratch.act_sums.ptr,
-                            logit_rows as i32, logit_m_pad as i32, w.cfg.rms_eps, self.stream.raw,
-                        );
+                        if matches!(w.output, crate::weights::WeightMat::Qe(_)) {
+                            glimmer_rmsnorm_to_qe(
+                                self.scratch.residual.ptr, w.output_norm_f16.as_ptr(),
+                                self.scratch.act_xq.ptr, self.scratch.act_ratios.ptr,
+                                self.scratch.act_scales.as_mut_ptr(),
+                                logit_rows as i32, logit_m_pad as i32, w.cfg.rms_eps,
+                                std::ptr::null_mut(), self.stream.raw,
+                            );
+                        } else {
+                            glimmer_rmsnorm_to_q8(
+                                self.scratch.residual.ptr, w.output_norm.as_ptr(),
+                                self.scratch.act_xq.ptr, self.scratch.act_ratios.as_mut_ptr(),
+                                self.scratch.act_scales.as_mut_ptr(), self.scratch.act_sums.ptr,
+                                logit_rows as i32, logit_m_pad as i32, w.cfg.rms_eps, self.stream.raw,
+                            );
+                        }
                     }
                 }
-                self.launch_q4tc(&w.output, self.scratch.logits_raw.ptr, logit_rows, logit_m_pad);
+                self.launch_mat(&w.output, self.scratch.logits_raw.ptr, logit_rows, logit_m_pad);
             }
         }
     }

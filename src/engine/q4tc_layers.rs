@@ -505,23 +505,47 @@ impl GlimmerEngine {
                         );
                     }
                 } else if !ctx.use_w8a8 && ctx.logit_rows == ctx.m {
-                    glimmer_post_norm_add_rmsnorm_to_q8(
-                        self.scratch.proj_out.ptr,
-                        layer.post_ffn_norm.as_ptr(),
-                        ctx.weights.output_norm.as_ptr(),
-                        self.scratch.residual.ptr,
-                        std::ptr::null_mut(),
-                        self.scratch.act_xq.ptr,
-                        self.scratch.act_ratios.as_mut_ptr(),
-                        self.scratch.act_scales.as_mut_ptr(),
-                        self.scratch.act_sums.ptr,
-                        ctx.m as i32,
-                        ctx.m_pad as i32,
-                        ctx.cfg.post_norm_eps,
-                        ctx.cfg.rms_eps,
-                        ctx.tap_t0,
-                        self.stream.raw,
-                    );
+                    // Final layer: quantize with `output_norm` into the
+                    // activation layout the packed `output` matrix consumes
+                    // (QE layout when `output` is `WeightMat::Qe`, Q8G256
+                    // when `GLIMMER_QE=0` legacy).
+                    if matches!(ctx.weights.output, crate::weights::WeightMat::Qe(_)) {
+                        glimmer_post_norm_add_rmsnorm_to_qe(
+                            self.scratch.proj_out.ptr,
+                            layer.post_ffn_norm_f16.as_ptr(),
+                            ctx.weights.output_norm_f16.as_ptr(),
+                            self.scratch.residual.ptr,
+                            std::ptr::null_mut(),
+                            self.scratch.act_xq.ptr,
+                            self.scratch.act_ratios.ptr,
+                            self.scratch.act_scales.as_mut_ptr(),
+                            ctx.m as i32,
+                            ctx.m_pad as i32,
+                            ctx.cfg.post_norm_eps,
+                            ctx.cfg.rms_eps,
+                            ctx.tap_t0,
+                            std::ptr::null_mut(),
+                            self.stream.raw,
+                        );
+                    } else {
+                        glimmer_post_norm_add_rmsnorm_to_q8(
+                            self.scratch.proj_out.ptr,
+                            layer.post_ffn_norm.as_ptr(),
+                            ctx.weights.output_norm.as_ptr(),
+                            self.scratch.residual.ptr,
+                            std::ptr::null_mut(),
+                            self.scratch.act_xq.ptr,
+                            self.scratch.act_ratios.as_mut_ptr(),
+                            self.scratch.act_scales.as_mut_ptr(),
+                            self.scratch.act_sums.ptr,
+                            ctx.m as i32,
+                            ctx.m_pad as i32,
+                            ctx.cfg.post_norm_eps,
+                            ctx.cfg.rms_eps,
+                            ctx.tap_t0,
+                            self.stream.raw,
+                        );
+                    }
                 } else {
                     if !tap_dst.is_null() {
                         // In W8A8 prefill mode with tap capture, still capture tap cleanly via fused kernel!

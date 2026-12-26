@@ -127,8 +127,8 @@ impl GlimmerEngine {
                         add(&mut flops, &mut bytes, r, c, b);
                     }
                 }
-                let o = &w.output;
-                add(&mut flops, &mut bytes, o.rows, o.cols, o.w.bytes + o.s.bytes + o.z.bytes);
+                let (r, c, b) = self.weight_mat_shape_bytes(&w.output);
+                add(&mut flops, &mut bytes, r, c, b);
             }
             ModelBackend::MixedIq(w) => {
                 for layer in &w.layers {

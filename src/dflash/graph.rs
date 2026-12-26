@@ -3,6 +3,7 @@
 use super::{DF_RANK, DF_TOP_K, DFlash2Drafter};
 use crate::cuda::cudaStreamSynchronize;
 use crate::engine::{GlimmerEngine, ModelBackend};
+use crate::weights::WeightMat;
 use crate::ffi::*;
 use anyhow::Result;
 use std::ffi::c_void;
@@ -97,7 +98,12 @@ impl DFlash2Drafter {
                 );
                 pmark!("L_attn");
 
-                if layer.wo.is_q4tc() {
+                if layer.wo.is_qe() {
+                    glimmer_quant_half_to_qe(
+                        self.attn_out.ptr, self.act_xq.ptr, self.act_ratios.ptr,
+                        self.act_scales.as_mut_ptr(), m as i32, 4096, m_pad as i32, stream,
+                    );
+                } else if layer.wo.is_q4tc() {
                     glimmer_quant_half_to_q8(
                         self.attn_out.ptr, self.act_xq.ptr, self.act_ratios.as_mut_ptr(),
                         self.act_scales.as_mut_ptr(), self.act_sums.ptr,
@@ -130,7 +136,12 @@ impl DFlash2Drafter {
                 self.launch_draft_mat(&layer.ffn_gu, self.ffn_gu.ptr, m, m_pad, stream);
                 pmark!("L_ffn_gu");
 
-                if layer.ffn_down.is_q4tc() {
+                if layer.ffn_down.is_qe() {
+                    glimmer_swiglu_to_qe(
+                        self.ffn_gu.ptr, self.act_xq.ptr, self.act_ratios.ptr,
+                        self.act_scales.as_mut_ptr(), m as i32, m_pad as i32, stream,
+                    );
+                } else if layer.ffn_down.is_q4tc() {
                     glimmer_swiglu_to_q8(
                         self.ffn_gu.ptr, self.act_xq.ptr, self.act_ratios.as_mut_ptr(),
                         self.act_scales.as_mut_ptr(), self.act_sums.ptr, m as i32, m_pad as i32, stream,
@@ -163,12 +174,23 @@ impl DFlash2Drafter {
             pmark!("H_selector_f16");
             match &eng.backend {
                 ModelBackend::Q4Tc(w) => {
-                    glimmer_quant_half_to_q8(
-                        self.norm_buf.ptr,
-                        self.act_xq.ptr, self.act_ratios.as_mut_ptr(), self.act_scales.as_mut_ptr(), self.act_sums.ptr,
-                        out_rows as i32, 6656, 1, 26, out_pad as i32, stream,
-                    );
-                    self.launch_q4tc(&w.output, eng.scratch.logits_raw.ptr, out_rows, out_pad, stream);
+                    match &w.output {
+                        WeightMat::Qe(q) => {
+                            glimmer_quant_half_to_qe(
+                                self.norm_buf.ptr, self.act_xq.ptr, self.act_ratios.ptr,
+                                self.act_scales.as_mut_ptr(), out_rows as i32, 6656, out_pad as i32, stream,
+                            );
+                            self.launch_q4tc_qe(q, eng.scratch.logits_raw.ptr, out_rows, out_pad, stream);
+                        }
+                        WeightMat::Legacy(tc) => {
+                            glimmer_quant_half_to_q8(
+                                self.norm_buf.ptr,
+                                self.act_xq.ptr, self.act_ratios.as_mut_ptr(), self.act_scales.as_mut_ptr(), self.act_sums.ptr,
+                                out_rows as i32, 6656, 1, 26, out_pad as i32, stream,
+                            );
+                            self.launch_q4tc(tc, eng.scratch.logits_raw.ptr, out_rows, out_pad, stream);
+                        }
+                    }
                 }
                 ModelBackend::MixedIq(w) => {
                     let sx32 = eng.scratch.iq_sx32.as_ref().expect("iq_sx32").as_mut_ptr();

@@ -11,7 +11,7 @@ use crate::cuda::{
 };
 use crate::engine::GlimmerEngine;
 use crate::ffi::*;
-use crate::weights::Q4TcMatrix;
+use crate::weights::{Q4TcMatrix, Q4TcQeMatrix, WeightMat};
 use anyhow::{bail, Result};
 use std::ffi::c_void;
 
@@ -25,6 +25,16 @@ impl DFlash2Drafter {
                 self.act_xq.ptr, self.act_ratios.as_ptr(), self.act_scales.as_ptr(), self.act_sums.ptr,
                 y_ptr, m as i32, mat.rows as i32, mat.cols as i32,
                 mat.slabs as i32, mat.groups_per_slab as i32, m_pad as i32, stream,
+            );
+        }
+    }
+
+    pub(super) fn launch_q4tc_qe(&self, mat: &Q4TcQeMatrix, y_ptr: *mut c_void, m: usize, m_pad: usize, stream: *mut c_void) {
+        unsafe {
+            glimmer_q4tcqe_matmul(
+                mat.w.ptr, mat.os.ptr, mat.grid.ptr,
+                self.act_xq.ptr, self.act_ratios.ptr, self.act_scales.as_ptr(),
+                y_ptr, m as i32, mat.rows as i32, mat.cols as i32, m_pad as i32, stream,
             );
         }
     }
@@ -97,8 +107,9 @@ impl DFlash2Drafter {
         }
     }
 
-    /// Conv-side0 for the matrix that consumes its output. `Q4Tc` matrices
-    /// take the fused Q8G256 path (`glimmer_dflash_conv_side0_to_q8`); `StdQ4K`
+    /// Conv-side0 for the matrix that consumes its output. Uniform matrices
+    /// take the fused Q4TC_QE path (`glimmer_dflash_conv_side0_to_qe`) or
+    /// the legacy Q8G256 path (`glimmer_dflash_conv_side0_to_q8`); `StdQ4K`
     /// matrices take the single fused IQ8 path
     /// (`glimmer_dflash_conv_side0_to_iq8`: conv + f16 rounding + IQ8 quant in
     /// one launch, no intermediate f16 buffer and no memset).
@@ -113,19 +124,29 @@ impl DFlash2Drafter {
         stream: *mut c_void,
     ) {
         unsafe {
-            if mat.is_q4tc() {
-                glimmer_dflash_conv_side0_to_q8(
-                    h_in, self.dyn_buf.ptr as *const f32, conv_base.ptr as *const f32,
-                    self.act_xq.ptr, self.act_ratios.as_mut_ptr(), self.act_scales.as_mut_ptr(), self.act_sums.ptr,
-                    m as i32, m_pad as i32, block_len as i32, stream,
-                );
-            } else {
-                let s = self.std_scratch();
-                glimmer_dflash_conv_side0_to_iq8(
-                    h_in, self.dyn_buf.ptr as *const f32, conv_base.ptr as *const f32,
-                    s.iq_xq.ptr, s.iq_sx32.as_mut_ptr(), s.iq_xsum16.ptr,
-                    m as i32, m_pad as i32, block_len as i32, stream,
-                );
+            match mat {
+                DraftWeightMat::Uniform(WeightMat::Qe(_)) => {
+                    glimmer_dflash_conv_side0_to_qe(
+                        h_in, self.dyn_buf.ptr as *const f32, conv_base.ptr as *const f32,
+                        self.act_xq.ptr, self.act_ratios.ptr, self.act_scales.as_mut_ptr(),
+                        m as i32, m_pad as i32, block_len as i32, stream,
+                    );
+                }
+                DraftWeightMat::Uniform(WeightMat::Legacy(_)) => {
+                    glimmer_dflash_conv_side0_to_q8(
+                        h_in, self.dyn_buf.ptr as *const f32, conv_base.ptr as *const f32,
+                        self.act_xq.ptr, self.act_ratios.as_mut_ptr(), self.act_scales.as_mut_ptr(), self.act_sums.ptr,
+                        m as i32, m_pad as i32, block_len as i32, stream,
+                    );
+                }
+                DraftWeightMat::StdQ4K(_) => {
+                    let s = self.std_scratch();
+                    glimmer_dflash_conv_side0_to_iq8(
+                        h_in, self.dyn_buf.ptr as *const f32, conv_base.ptr as *const f32,
+                        s.iq_xq.ptr, s.iq_sx32.as_mut_ptr(), s.iq_xsum16.ptr,
+                        m as i32, m_pad as i32, block_len as i32, stream,
+                    );
+                }
             }
         }
     }
@@ -140,7 +161,8 @@ impl DFlash2Drafter {
         stream: *mut c_void,
     ) {
         match mat {
-            DraftWeightMat::Uniform(tc) => self.launch_q4tc(tc, y_ptr, m, m_pad, stream),
+            DraftWeightMat::Uniform(WeightMat::Qe(q)) => self.launch_q4tc_qe(q, y_ptr, m, m_pad, stream),
+            DraftWeightMat::Uniform(WeightMat::Legacy(tc)) => self.launch_q4tc(tc, y_ptr, m, m_pad, stream),
             DraftWeightMat::StdQ4K(mix) => {
                 let s = self.std_scratch();
                 unsafe {
@@ -195,7 +217,15 @@ impl DFlash2Drafter {
 
             unsafe {
                 match &self.fc {
-                    DraftWeightMat::Uniform(tc) => {
+                    DraftWeightMat::Uniform(WeightMat::Qe(q)) => {
+                        glimmer_quant_half_to_qe(
+                            src, self.act_xq.ptr, self.act_ratios.ptr,
+                            self.act_scales.as_mut_ptr(),
+                            chunk as i32, 33280, m_pad as i32, stream,
+                        );
+                        self.launch_q4tc_qe(q, self.hidden.ptr, chunk, m_pad, stream);
+                    }
+                    DraftWeightMat::Uniform(WeightMat::Legacy(tc)) => {
                         glimmer_quant_half_to_q8(
                             src, self.act_xq.ptr, self.act_ratios.as_mut_ptr(),
                             self.act_scales.as_mut_ptr(), self.act_sums.ptr,
@@ -209,7 +239,18 @@ impl DFlash2Drafter {
                     }
                 }
                 match &self.kv_ctx_all5 {
-                    DraftWeightMat::Uniform(tc) => {
+                    DraftWeightMat::Uniform(WeightMat::Qe(q)) => {
+                        glimmer_rmsnorm_to_qe(
+                            self.hidden.ptr, self.enc_output_norm_f16.as_ptr(),
+                            self.act_xq.ptr, self.act_ratios.ptr,
+                            self.act_scales.as_mut_ptr(),
+                            chunk as i32, m_pad as i32, self.cfg.rms_eps,
+                            std::ptr::null_mut(), stream,
+                        );
+                        // ONE GEMM for ALL 5 draft layers!
+                        self.launch_q4tc_qe(q, self.qkv_buf.ptr, chunk, m_pad, stream);
+                    }
+                    DraftWeightMat::Uniform(WeightMat::Legacy(tc)) => {
                         glimmer_rmsnorm_to_q8(
                             self.hidden.ptr, self.enc_output_norm.as_ptr(),
                             self.act_xq.ptr, self.act_ratios.as_mut_ptr(),

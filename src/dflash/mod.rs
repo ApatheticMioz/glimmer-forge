@@ -35,6 +35,7 @@ pub struct DFlash2Drafter {
     pub std_scratch: Option<DraftStdQ4kScratch>,
     pub fc: DraftWeightMat,         // [6656, 33280]
     pub enc_output_norm: DevBuf,    // [6656] f32
+    pub enc_output_norm_f16: DevBuf, // [6656] fp16 (for `glimmer_rmsnorm_to_qe` on `kv_ctx_all5`)
     pub kv_ctx_all5: DraftWeightMat,// FUSED [10240, 6656] = all 5 layers' (K|V) in ONE GEMM!
     pub k_norms_all5: DevBuf,       // [5, 128] f32
     pub layers: Vec<DraftLayerWeights>,

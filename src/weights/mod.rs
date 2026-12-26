@@ -102,7 +102,8 @@ pub struct TargetWeights {
     pub tok_embd: Q4RowMatrix, // [202048, 6656]
     pub layers: Vec<LayerWeights>,
     pub output_norm: DevBuf,   // [6656] f32
-    pub output: Q4TcMatrix,    // [202048, 6656]
+    pub output_norm_f16: DevBuf, // [6656] fp16 (for `glimmer_rmsnorm_to_qe` / `glimmer_post_norm_add_rmsnorm_to_qe`)
+    pub output: WeightMat,     // [202048, 6656] (Qe when `qe_enabled()`, Legacy when `GLIMMER_QE=0`)
 }
 
 fn check_q4k_tensor_header(g: &GgufFile, name: &str) -> Result<()> {
@@ -156,12 +157,13 @@ impl TargetWeights {
         let tok_embd = pack_q4k_to_row(&emb_bytes, cfg.n_vocab, cfg.n_embd)?;
         drop(emb_bytes);
 
-        let out_bytes = read_q4k_uniform(g, "output.weight")?;
-        let output = pack_q4k_stacked_to_tc(&[(&out_bytes, cfg.n_vocab)], cfg.n_embd)?;
-        drop(out_bytes);
-        let output_norm = DevBuf::from_slice(&g.tensor_f32("output_norm.weight")?)?;
-
         let use_qe = qe_enabled()?;
+        let out_bytes = read_q4k_uniform(g, "output.weight")?;
+        let output = pack_q4k_stacked_to_mat(&[(&out_bytes, cfg.n_vocab)], cfg.n_embd, use_qe)?;
+        drop(out_bytes);
+        let out_norm_v = g.tensor_f32("output_norm.weight")?;
+        let output_norm = DevBuf::from_slice(&out_norm_v)?;
+        let output_norm_f16 = f32_to_f16_devbuf(&out_norm_v)?;
         let mut layers = Vec::with_capacity(cfg.n_layer);
         let q_dim = cfg.n_head * cfg.head_dim;
         let kv_dim = cfg.n_head_kv * cfg.head_dim;
@@ -241,6 +243,7 @@ impl TargetWeights {
             tok_embd,
             layers,
             output_norm,
+            output_norm_f16,
             output,
         })
     }
