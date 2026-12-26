@@ -11,7 +11,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License: MIT"></a>
   <a href="#build-from-source"><img src="https://img.shields.io/badge/CUDA-12%2F13%20sm__86-76B900.svg" alt="CUDA 12/13 sm_86"></a>
   <a href="#profiles"><img src="https://img.shields.io/badge/KV-1M%20%2F%202M-orange.svg" alt="1M / 2M KV"></a>
-  <a href="#verification"><img src="https://img.shields.io/badge/tests-94%2F94-success.svg" alt="94/94 tests"></a>
+  <a href="#verification"><img src="https://img.shields.io/badge/tests-96%2F96-success.svg" alt="96/96 tests"></a>
   <a href="#quickstart"><img src="https://img.shields.io/badge/release-CI--attested-0969DA.svg" alt="CI-attested"></a>
 </p>
 
@@ -377,7 +377,7 @@ cargo test --release
 |---|---|
 | `python -I scripts/check_hygiene.py` | OK |
 | `GLIMMER_CHECK_ONLY=1 cargo clippy --all-targets -- -D warnings` | 0 warnings |
-| `cargo test --release` | 94/94 passed |
+| `cargo test --release` | 96/96 passed |
 | `selftest` P1 (`93e73f6`) | `PASS`; `72/72` batched decode `max_diff=0.007049` (tol `0.15`); `16/16` graph parity `max_logit_diff=0.00000` |
 
 Release history:

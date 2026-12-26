@@ -242,7 +242,11 @@ static void q4tcqe_matmul_impl(
 
     if (total_nt <= 12) {
         if (n_tiles <= 600) {
-            launch_gemm_q4tcqe_tc_fast(W, OS, GRID, xq, xs, sx, Y, M, rows, n_groups, m_pad, 8, 4, glu, stream);
+            if (total_nt <= 8) {
+                launch_gemm_q4tcqe_tc_warpsplit(W, OS, GRID, xq, xs, sx, Y, M, rows, n_groups, m_pad, total_nt, glu, stream);
+            } else {
+                launch_gemm_q4tcqe_tc_fast(W, OS, GRID, xq, xs, sx, Y, M, rows, n_groups, m_pad, 8, 4, glu, stream);
+            }
         } else {
             launch_gemm_q4tcqe_tc_fast(W, OS, GRID, xq, xs, sx, Y, M, rows, n_groups, m_pad, 8, 8, glu, stream);
         }

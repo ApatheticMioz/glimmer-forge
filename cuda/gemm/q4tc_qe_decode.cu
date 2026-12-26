@@ -407,6 +407,10 @@ void launch_gemm_q4tcqe_tc_warpsplit(const void* W, const void* OS, const void* 
     else if (tn == 2) gemm_q4tcqe_tc_warpsplit_kernel<4, 2><<<(rows >> 4), 128, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint4*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
     else if (tn == 3) gemm_q4tcqe_tc_warpsplit_kernel<4, 3><<<(rows >> 4), 128, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint4*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
     else if (tn == 4) gemm_q4tcqe_tc_warpsplit_kernel<4, 4><<<(rows >> 4), 128, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint4*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
+    else if (tn == 5) gemm_q4tcqe_tc_warpsplit_kernel<4, 5><<<(rows >> 4), 128, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint4*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
+    else if (tn == 6) gemm_q4tcqe_tc_warpsplit_kernel<4, 6><<<(rows >> 4), 128, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint4*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
+    else if (tn == 7) gemm_q4tcqe_tc_warpsplit_kernel<4, 7><<<(rows >> 4), 128, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint4*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
+    else if (tn == 8) gemm_q4tcqe_tc_warpsplit_kernel<4, 8><<<(rows >> 4), 128, 0, stream>>>((const uint4*)W, (const uint2*)OS, (const float*)GRID, (const uint4*)xq, (const float*)xs, sx, (half*)Y, M, rows, n_groups, m_pad, glu);
     else q4tc_check_cuda(cudaErrorInvalidValue, "launch_gemm_q4tcqe_tc_warpsplit: unsupported tn");
 }
 
