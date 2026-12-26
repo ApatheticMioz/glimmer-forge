@@ -18,11 +18,11 @@ permissions:
 
 jobs:
   build-windows:
-    runs-on: windows-latest
+    runs-on: windows-2022
     env:
       GLIMMER_CUDA_ARCH: sm_86
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install CUDA Toolkit 13.1
         uses: Jimver/cuda-toolkit@v0.2.36
@@ -33,10 +33,62 @@ jobs:
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Set up MSVC Developer Shell
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: amd64
+      - name: Set up MSVC 2022 Developer Environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vsPath = $null
+          if (Test-Path -LiteralPath $vswhere) {
+            $vsPath = (& $vswhere -latest -products * -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+          }
+          if (-not $vsPath) {
+            foreach ($cand in @(
+              'C:\Program Files\Microsoft Visual Studio\2022\Enterprise',
+              'C:\Program Files\Microsoft Visual Studio\2022\Professional',
+              'C:\Program Files\Microsoft Visual Studio\2022\Community',
+              'C:\Program Files\Microsoft Visual Studio\2022\BuildTools'
+            )) {
+              if (Test-Path -LiteralPath (Join-Path $cand 'VC\Auxiliary\Build\vcvars64.bat')) {
+                $vsPath = $cand
+                break
+              }
+            }
+          }
+          if (-not $vsPath) { throw 'Visual Studio 2022 with Desktop C++ tools was not found.' }
+          $vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvars64.bat'
+          Write-Host "Using VS 2022 vcvars64: $vcvars"
+          $before = @{}
+          Get-ChildItem env: | ForEach-Object { $before[$_.Name] = $_.Value }
+          $afterLines = & cmd.exe /d /s /c "`"$vcvars`" >nul && set"
+          if ($LASTEXITCODE -ne 0) { throw "vcvars64.bat failed with exit code $LASTEXITCODE" }
+          $oldPathSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          foreach ($p in ($env:PATH -split ';')) { if ($p) { [void]$oldPathSet.Add($p.TrimEnd('\')) } }
+          foreach ($line in $afterLines) {
+            if ($line -match '^([^=]+)=(.*)$') {
+              $k = $matches[1]
+              $v = $matches[2]
+              if ($k -ieq 'PATH') {
+                $newEntries = foreach ($p in ($v -split ';')) {
+                  if ($p -and -not $oldPathSet.Contains($p.TrimEnd('\'))) { $p }
+                }
+                if ($newEntries) {
+                  $newEntries | Add-Content -Path $env:GITHUB_PATH -Encoding utf8
+                }
+              } elseif ($k -notin @('PROMPT','PSModulePath','__VSCMD_PREINIT_PATH')) {
+                if (-not $before.ContainsKey($k) -or $before[$k] -cne $v) {
+                  "$k=$v" | Add-Content -Path $env:GITHUB_ENV -Encoding utf8
+                }
+              }
+            }
+          }
+
+      - name: Verify toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          where.exe cl lib nvcc
+          nvcc --version
 
       - name: Build release binary
         run: cargo build --release --locked
@@ -44,21 +96,30 @@ jobs:
       - name: Package archive and checksums
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $tag = "${{ inputs.tag }}"
           if (-not $tag) { $tag = "${{ github.ref_name }}" }
           if (-not $tag -or $tag -eq "main") { $tag = "manual" }
           "RELEASE_TAG=$tag" >> $env:GITHUB_ENV
+          if (-not (Test-Path -LiteralPath 'target/release/glimmer-forge.exe')) {
+            throw 'target/release/glimmer-forge.exe not found'
+          }
           $stage = "dist/glimmer-forge-$tag-win-x64-sm86"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item target/release/glimmer-forge.exe $stage/
           Copy-Item LICENSE, NOTICE, README.md $stage/
+          $staged = Get-ChildItem -LiteralPath $stage -File | Sort-Object Name
+          Write-Host "Staged $($staged.Count) files:"
+          $staged | ForEach-Object { Write-Host ("  {0,-32} {1,12:N0} B" -f $_.Name, $_.Length) }
           $zip = "dist/glimmer-forge-$tag-win-x64-sm86.zip"
           Compress-Archive -Path "$stage/*" -DestinationPath $zip -Force
+          $zipSize = (Get-Item -LiteralPath $zip).Length
           $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
           "$hash  $(Split-Path -Leaf $zip)" | Set-Content -Encoding ascii dist/SHA256SUMS.txt
+          Write-Host "Archive: $zip ($zipSize B) SHA-256: $hash"
 
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             dist/*.zip
@@ -66,7 +127,7 @@ jobs:
 
       - name: Create or update GitHub Release
         if: startsWith(github.ref, 'refs/tags/v') || startsWith(inputs.tag, 'v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           files: |

@@ -164,7 +164,7 @@ Author-reported figures for other custom RTX 3090 engines, measured under each p
 
 ## Quickstart
 
-Prebuilt Windows releases (`glimmer-forge-v0.2.5-win-x64-sm86.zip` + `SHA256SUMS.txt`) are built from source on GitHub Actions (`windows-latest`, CUDA 13.1, `sm_86`) and signed with GitHub build-provenance attestations via `actions/attest-build-provenance@v2`.
+Prebuilt Windows releases (`glimmer-forge-v0.2.5-win-x64-sm86.zip` + `SHA256SUMS.txt`) are built from source on GitHub Actions (`windows-2022`, CUDA 13.1, `sm_86`) and signed with GitHub build-provenance attestations via `actions/attest-build-provenance@v4`.
 
 1. Download `glimmer-forge-v0.2.5-win-x64-sm86.zip` and `SHA256SUMS.txt` from [releases](https://github.com/ApatheticMioz/glimmer-forge/releases/latest) and verify provenance:
 

@@ -19,7 +19,7 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
   - Added `return_progress: true` / `prompt_progress` SSE chunks matching the `llama.cpp` JSON shape.
   - Asymmetric (`1×130K + 7×4K`) short TPOT dropped to `10.16 ms` (`3.8×` faster than `v0.2.4`, tied with `QEngine v2.7.0` `9.95 ms`).
 - **CI-Built Attested Releases (`607244a`):**
-  - Added `.github/workflows/release.yml` building `glimmer-forge-v0.2.5-win-x64-sm86.zip` + `SHA256SUMS.txt` on GitHub Actions `windows-latest` with `actions/attest-build-provenance@v2` (`gh attestation verify`).
+  - Added `.github/workflows/release.yml` building `glimmer-forge-v0.2.5-win-x64-sm86.zip` + `SHA256SUMS.txt` on GitHub Actions `windows-2022` with `actions/attest-build-provenance@v4` (`gh attestation verify`).
 - **Verified Same-Box Head-to-Head (`262.5 W` RTX 3090, 32 GB RAM, Win11):**
   - `club-3090` Narrative (Meta INT4 sampled): `200.8 tok/s` vs `QEngine v2.7.0` `151.7 tok/s` (`+32%`).
   - `480K` warm repeat TTFT: `53.3 ms` vs `QEngine v2.7.0` `77.6 ms` (`-31%`).
