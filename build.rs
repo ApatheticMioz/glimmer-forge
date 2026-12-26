@@ -208,12 +208,17 @@ fn main() {
     println!("cargo:rerun-if-env-changed=GLIMMER_CHECK_ONLY");
 
     // Recursive discovery first, so every .cu/.cuh gets a rerun directive
-    // even in GLIMMER_CHECK_ONLY mode.
+    // even in GLIMMER_CHECK_ONLY mode. Directory directives cover files
+    // added/removed after the last run (a new .cu is absent from the
+    // previous run's file directives and would otherwise never rerun).
     let cuda_dir = Path::new("cuda");
     let cu_files = discover_files(cuda_dir, "cu");
     let header_files = discover_files(cuda_dir, "cuh");
     for file in cu_files.iter().chain(header_files.iter()) {
         println!("cargo:rerun-if-changed={}", file.display());
+    }
+    for dir in discover_dirs(cuda_dir) {
+        println!("cargo:rerun-if-changed={}", dir.display());
     }
 
     if env::var("GLIMMER_CHECK_ONLY").as_deref() == Ok("1") {

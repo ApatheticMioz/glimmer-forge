@@ -47,6 +47,16 @@ pub(super) fn sample_with_guard(
     })
 }
 
+/// 16-aligned turn-checkpoint position leaving `1..=16` uncached tokens:
+/// `(prompt_len - 1) / 16 * 16`. Matches `RadixKvManager::find_best_match`,
+/// which caps a warm match at `tokens.len() - 1` (needs >= 1 uncached token
+/// for logits), so warm repeats re-prefill at most 16 tokens instead of
+/// 16..=31. `prompt_len % 16 == 0` gives `prompt_len - 16`; `% 16 == 1`
+/// gives `prompt_len - 1` (exactly 1 uncached token).
+pub(super) fn turn_ckpt_pos(prompt_len: usize) -> usize {
+    (prompt_len.saturating_sub(1) / 16) * 16
+}
+
 pub(super) fn step_prefill_chunk(
     eng: &mut GlimmerEngine,
     drafter: Option<&DFlash2Drafter>,
@@ -86,7 +96,7 @@ pub(super) fn step_prefill_chunk(
     // Pre-assistant-header turn checkpoint: guarantees 99.99% Radix cache hit on Turn 2+ even when
     // reasoning is ON AND even when seq.pos lands EXACTLY on turn_ckpt (`prompt_len % 1024 in 16..31`)!
     if !seq.turn_ckpt_saved && seq.prompt_len >= 512 && (seq.prompt_len - seq.cached_len) >= 512 {
-        let turn_ckpt = (seq.prompt_len.saturating_sub(16) / 16) * 16;
+        let turn_ckpt = turn_ckpt_pos(seq.prompt_len);
         if turn_ckpt >= 512 && turn_ckpt == seq.pos {
             let aligned = (seq.pos / 16) * 16;
             let hd_snap = if seq.hidraft_enabled && seq.hidraft_base.is_none() && seq.hidraft_tail.len() == aligned * HD_TOK_Q8_BYTES {
@@ -261,4 +271,25 @@ pub(super) fn ensure_seq_pages(eng: &mut GlimmerEngine, rkv: &mut RadixKvManager
         seq.page_tbl.extend_from_slice(&add);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::turn_ckpt_pos;
+
+    #[test]
+    fn turn_ckpt_pos_leaves_1_to_16_uncached_tokens() {
+        for prompt_len in 512..=545usize {
+            let ckpt = turn_ckpt_pos(prompt_len);
+            assert_eq!(ckpt % 16, 0, "prompt_len={prompt_len}");
+            assert!(ckpt < prompt_len, "prompt_len={prompt_len}");
+            assert!(
+                (1..=16).contains(&(prompt_len - ckpt)),
+                "prompt_len={prompt_len} ckpt={ckpt}"
+            );
+        }
+        // Edge cases: % 16 == 0 -> prompt_len - 16; % 16 == 1 -> prompt_len - 1.
+        assert_eq!(turn_ckpt_pos(512), 496);
+        assert_eq!(turn_ckpt_pos(513), 512);
+    }
 }

@@ -41,6 +41,20 @@ pub(super) fn warmup_draft_graphs(eng: &mut GlimmerEngine, drafter: &DFlash2Draf
     }
 }
 
+/// Growth floors for `HybridDraftPlanner::build_tree` (per-size worth
+/// thresholds for growing the hybrid tree through 8/16/24/32 nodes).
+/// On Q4TC_QE, `M=16 -> M=24` costs only ~+8% verify time, so floors are
+/// lowered to let nodes 17..24 grow when they add expected tokens;
+/// MixedIq verify is much costlier at `M=24..32`, so it keeps the
+/// conservative llama.cpp-era floors.
+pub(super) fn planner_tree_floors(is_mixed: bool) -> [f32; 3] {
+    if is_mixed {
+        [0.01, 0.5, 0.8]
+    } else {
+        [0.01, 0.14, 0.32]
+    }
+}
+
 pub(super) fn step_single_spec(
     eng: &mut GlimmerEngine,
     df: &DFlash2Drafter,
@@ -133,8 +147,9 @@ pub(super) fn step_single_spec(
         let tree_cand = if use_ze {
             build_ze_tree(seq.anchor, &lat, seq.pos + 1, &seq.params, 16, seq.pos)
         } else {
-            // Dynamic 8/16/24/32 hybrid tree with calibrated SPEC_TREE_GROW=[0.01, 0.5, 0.8] thresholds
-            // (matches glimmer-turbo v0.6.0 pruning so low-worth steps stay lean at 8-16 nodes).
+            // Dynamic 8/16/24/32 hybrid tree with backend-calibrated growth
+            // floors (`planner_tree_floors`: Q4TC_QE grows cheaply to 24;
+            // MixedIq keeps the conservative [0.01, 0.5, 0.8] floors).
             // Backend-cost-model-aware: MixedIq HTTP verify is slow at
             // 32 nodes, so cap it below; Q4Tc (fast TC LoRA) keeps 32/24.
             let base_max_n = match &eng.backend {
@@ -150,7 +165,7 @@ pub(super) fn step_single_spec(
                 .min(rem_tokens.max(1))
                 .min(rem_ctx.max(1));
             prof_max_n = max_n;
-            seq.planner.build_tree(seq.anchor, &lat, &seq.params, max_n, [0.01, 0.5, 0.8], &seq.history)
+            seq.planner.build_tree(seq.anchor, &lat, &seq.params, max_n, planner_tree_floors(eng.backend.is_mixed()), &seq.history)
         };
         if prof {
             prof_plan_ms = t_p.elapsed().as_secs_f64() * 1000.0;
@@ -337,4 +352,15 @@ pub(super) fn step_single_spec(
         emit_seq_token_isolated(seq, tok, nxt, eos, eot, eom, lr);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::planner_tree_floors;
+
+    #[test]
+    fn planner_tree_floors_lower_for_q4tc_qe() {
+        assert_eq!(planner_tree_floors(false), [0.01, 0.14, 0.32]);
+        assert_eq!(planner_tree_floors(true), [0.01, 0.5, 0.8]);
+    }
 }
