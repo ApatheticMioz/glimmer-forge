@@ -1,3 +1,45 @@
+# Glimmer Forge v0.2.5 Release Notes
+
+Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
+
+## v0.2.5 (`93e73f6`)
+
+- **Unified `uint4` `xq4` + Persistent `Q4TC_QE` Decode (`cd2ba62`):**
+  - Unified `uint4` `xq4` layout and persistent `Q4TC_QE` decode kernels for `M=17..96`.
+  - P1 offline all-52-layer `glimmer-forge bench`: `M=32` `23.73 ms` (`23.58 ms` on `93e73f6`), `M=64` `30.45 ms` (`30.15 ms` on `93e73f6`); P3 `M=64` `31.57 ms` (`31.27 ms` on `93e73f6`).
+- **INT8 TC Shared-KV + Zero-Spill `mbarrier` Global `Q4_1` Attention (`14c2ee3`, `93e73f6`):**
+  - Added INT8 Tensor-Core `m16n8k32` global `Q4_1` shared-KV attention (no `grid_barrier`) and 0-spill `mbarrier` global attention kernels.
+  - Restored P3 LoRA `EXACT_MATCH=true` parity (`175.7 tok/s` ZE, `845.3 tok/s` Code Edit).
+- **Scheduler, Mixed-Batch & SSE Progress (`607244a`, `1a5b4dc`, `93e73f6`):**
+  - Added `grow_together`, prefill piggybacking, variable-length SWA, and removed dead `draft_screen`.
+  - Added `return_progress: true` / `prompt_progress` SSE chunks matching the `llama.cpp` JSON shape.
+  - Asymmetric (`1×130K + 7×4K`) short TPOT dropped to `10.16 ms` (`3.8×` faster than `v0.2.4`, tied with `QEngine v2.7.0` `9.95 ms`).
+- **CI-Built Attested Releases (`607244a`):**
+  - Added `.github/workflows/release.yml` building `glimmer-forge-v0.2.5-win-x64-sm86.zip` + `SHA256SUMS.txt` on GitHub Actions `windows-latest` with `actions/attest-build-provenance@v2` (`gh attestation verify`).
+- **Verified Same-Box Head-to-Head (`262.5 W` RTX 3090, 32 GB RAM, Win11):**
+  - `club-3090` Narrative (Meta INT4 sampled): `200.8 tok/s` vs `QEngine v2.7.0` `151.7 tok/s` (`+32%`).
+  - `480K` warm repeat TTFT: `53.3 ms` vs `QEngine v2.7.0` `77.6 ms` (`-31%`).
+  - `179.6K` repo prefill wall: `88.9 s` vs `seppia v0.8.5` `211.1 s` (`2.4×`) vs `llama.cpp b13717` `211.3 s` (`2.4×`).
+  - WDDM shared spillover (`480K / 900K / N=8`): `102 MiB` flat vs `QEngine v2.7.0` `4,780–8,684 MiB` (`47–85×` less).
+  - Host RAM RSS (`480K / 900K`): `0.6–0.9 GiB` (`3.8 GiB` post-`N=8`) vs `QEngine v2.7.0` `6.8–9.4 GiB` (`10–15×` less).
+  - Active slots @ `900K`: `64 slots` (`0.6–1.0 GiB` free VRAM) vs `QEngine v2.7.0` `16 slots` (auto-dropped from 32).
+  - `N=8` multi-project (`12K` budget): `8/8 PASS` (`514.5 tok/s` steady) vs `QEngine v2.7.0` `7/8 FAIL` (`837.7 tok/s` steady, 1 empty).
+  - QEngine raw throughput leads: `480K` cold/warm decode `113.1/100.3` vs `81.0/89.8`, `900K` decode `85.4/89.5` vs `57.7/53.3`, Code `227.0` vs `181.8` (`UD` greedy) / `170.5` (Meta sampled).
+- **`spec-bench` (`EXACT_MATCH=true` on all 3 profiles):**
+  - P1: ZE `261.2–305.3 tok/s`, Code Edit `938.6–1,108.8 tok/s`.
+  - P2: ZE `199.2 tok/s`, Code Edit `487.3 tok/s`.
+  - P3: ZE `175.7 tok/s`, Code Edit `845.3 tok/s`.
+- **Docs & SVG Art:** refreshed `docs/assets/banner-{dark,light}.svg` (`v0.2.5`) and `docs/assets/benchmarks-{dark,light}.svg` showcasing real-world head-to-head and memory efficiency metrics.
+
+## Verification (v0.2.5, Windows 11, RTX 3090 24 GB, `262.5 W`)
+
+- `GLIMMER_CHECK_ONLY=1 cargo clippy --all-targets -- -D warnings`: clean.
+- `cargo test --release`: `94/94 passed`.
+- `python -I scripts/check_hygiene.py`: OK.
+- `selftest` P1 (`93e73f6`): `PASS`; `72/72` batched decode `max_diff=0.007049` (tol `0.15`); `16/16` graph parity `max_logit_diff=0.00000`.
+
+---
+
 # Glimmer Forge v0.2.4 Release Notes
 
 Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).

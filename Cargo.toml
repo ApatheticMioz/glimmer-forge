@@ -1,6 +1,6 @@
 [package]
 name = "glimmer-forge"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2021"
 description = "Glimmer Forge: native Rust + sm_86 CUDA inference engine for Meta Muse Glimmer 1.5 30B INT4 + DFlash-2 + ViT-G/14 with 1M unified context"
 license = "MIT"

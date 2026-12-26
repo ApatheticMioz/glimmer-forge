@@ -1,8 +1,10 @@
 {
   "engine": "Glimmer Forge (glimmer-forge)",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "repository": "https://github.com/ApatheticMioz/glimmer-forge",
   "hardware": "NVIDIA GeForce RTX 3090 24 GB (sm_86, 262.5 W / 350 W), Windows 11, CUDA 13.1, MSVC 19.44",
+  "release_source_commit": "93e73f6",
+  "release_archive_note": "v0.2.5 Windows archive (glimmer-forge-v0.2.5-win-x64-sm86.zip + SHA256SUMS.txt) is built and provenance-attested by GitHub Actions (.github/workflows/release.yml, actions/attest-build-provenance@v2) on tag push.",
   "locked_binary": {
     "filename": "glimmer-forge.exe",
     "sha256": "C2D631C7CF2C04D8195A239451D7821BF10F25A0F389F179DEA9BA7DD38A0688",
@@ -11,11 +13,17 @@
     "archive_sha256": "8B39F0B2ADBD343FBB10D59243381F3EAA4CCA3C6FA20A0020A1F2BA138110FC",
     "archive_bytes": 9746579,
     "compiler_warnings": 0,
-    "unit_tests": "74/74 passed",
-    "selftest": "P1 384/384 [PASS], 0 [FAIL] (128 slots, q4_1 SWA); 72/72 batched decode 0.000000; 16/16 graph parity max_logit_diff=0.00000",
-    "cuda_spill_audit": "0 spill stores / 0 spill loads / 0 stack frames across glimmer_iq.cu, glimmer_kernels.cu, glimmer_attn.cu, glimmer_w8a8.cu, glimmer_gemm.cu"
+    "unit_tests": "94/94 passed (v0.2.5 @ 93e73f6); 74/74 passed (v0.2.4)",
+    "selftest": "P1 93e73f6: PASS, 72/72 batched decode max_diff=0.007049 (tol 0.15), 16/16 graph parity max_logit_diff=0.00000",
+    "cuda_spill_audit": "0 spill stores / 0 spill loads / 0 stack frames across glimmer_iq.cu, glimmer_kernels.cu, glimmer_attn.cu, glimmer_w8a8.cu, glimmer_gemm.cu and v0.2.5 mbarrier global attention"
   },
-  "build_lineage_note": "v0.1.0 RC1 (1EE2ED85) -> RC2 (0844328F) -> RC3 (191B0409) -> RC4 (9906E753) -> v0.1.0 (8F783026) -> v0.1.1 (8CC25386) -> v0.2.0 (A16BE733) -> v0.2.1 (CEB07D2B) -> v0.2.2 (FA18842A) -> v0.2.3 (710E686A) -> v0.2.4 (C2D631C7). v0.2.3 adds exact int8 prescaling (Q2_K/IQ1_M), shape-aware iq_1wt_ldg_mma / iq_4ws_full_mma / iq_chunk_full_mma (compact uint2 s_q1m, 0 spills, 2 CTAs/SM), fused 8-way split-K Q8_0 K+V MMA for M>=2, and M=17..32 chunk routing for Q2_K/IQ1 wide_mat (M=32 54.01 ms, M=64 83.63 ms).",
+  "v025_benchmarks_262w": {
+    "commit": "93e73f6 (with Slice 3A cd2ba62)",
+    "roofline": "P1 M=32 23.73 ms (23.58 on 93e73f6), M=64 30.45 ms (30.15 on 93e73f6); P3 M=64 31.57 ms (31.27 on 93e73f6)",
+    "spec_bench": "P1 ZE 261.2-305.3 / CODE EDIT 938.6-1108.8; P2 ZE 199.2 / CODE EDIT 487.3; P3 ZE 175.7 / CODE EDIT 845.3 (all EXACT_MATCH=true)",
+    "qengine_v270_h2h": "Narrative 200.8 vs 151.7 (+32%), 480K warm TTFT 53.3 vs 77.6 ms (-31%), Asym short TPOT 10.16 vs 9.95 ms (tied), 179.6K prefill 88.9 vs 211.1 s seppia / 211.3 s llama.cpp, WDDM shared 102 MiB flat vs 4780-8684 MiB, Host RAM RSS 0.6-0.9 GiB vs 6.8-9.4 GiB, 900K slots 64 vs 16, N=8 multi-project 8/8 PASS (514.5 tok/s) vs 7/8 FAIL (837.7 tok/s); QEngine leads 480K decode 113.1/100.3 vs 81.0/89.8, 900K decode 85.4/89.5 vs 57.7/53.3, Code 227.0 vs 181.8/170.5"
+  },
+  "build_lineage_note": "v0.1.0 RC1 (1EE2ED85) -> RC2 (0844328F) -> RC3 (191B0409) -> RC4 (9906E753) -> v0.1.0 (8F783026) -> v0.1.1 (8CC25386) -> v0.2.0 (A16BE733) -> v0.2.1 (CEB07D2B) -> v0.2.2 (FA18842A) -> v0.2.3 (710E686A) -> v0.2.4 (C2D631C7) -> v0.2.5 (93e73f6, CI-attested).",
   "evidence_files": [
     {
       "file": "suite1_core_9906.json",
