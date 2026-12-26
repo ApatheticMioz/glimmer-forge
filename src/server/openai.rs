@@ -116,6 +116,7 @@ pub(crate) async fn chat_completions_handler(
     let max_tokens = req.max_completion_tokens.or(req.max_tokens).unwrap_or(8192);
     let stop_strings = parse_stops(&req.stop);
     let stream_mode = req.stream.unwrap_or(false);
+    let return_progress = req.return_progress.unwrap_or(false);
     let logprobs_top_n = match parse_openai_logprobs_params(req.logprobs.as_ref(), req.top_logprobs.as_ref()) {
         Ok(v) => v,
         Err((msg, param)) => return openai_invalid_request(msg, Some(param)),
@@ -132,6 +133,7 @@ pub(crate) async fn chat_completions_handler(
         json_mode,
         started_in_thinking: start_thinking,
         logprobs_top_n,
+        return_progress,
         tx,
     });
 
@@ -156,6 +158,7 @@ pub(crate) async fn chat_completions_handler(
 
     while let Some(ev) = rx.recv().await {
         match ev {
+            StreamEvent::PromptProgress { .. } => {}
             StreamEvent::Token { id, text, .. } => tokens.push((id, text)),
             StreamEvent::Done {
                 prompt_tokens: pt,

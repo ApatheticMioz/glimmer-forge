@@ -234,6 +234,14 @@ fn run_nonfinal_pass(
     for &seg in segments {
         let seq = &mut active[seg.idx];
         seq.pos += seg.take;
+        if seq.return_progress {
+            let _ = seq.tx.send(super::state::StreamEvent::PromptProgress {
+                total: seq.prompt_len,
+                cache: seq.cached_len,
+                processed: seq.pos.saturating_sub(seq.cached_len),
+                time_ms: seq.prefill_start.elapsed().as_millis() as u64,
+            });
+        }
     }
     for (idx, first, count) in built.injected {
         if count == 0 {
@@ -412,6 +420,14 @@ pub(super) fn step_packed_prefill(
         }
         seq.pos = seq.prompt_len;
         seq.prefill_done = true;
+        if seq.return_progress {
+            let _ = seq.tx.send(super::state::StreamEvent::PromptProgress {
+                total: seq.prompt_len,
+                cache: seq.cached_len,
+                processed: seq.pos.saturating_sub(seq.cached_len),
+                time_ms: seq.prefill_start.elapsed().as_millis() as u64,
+            });
+        }
         let row_ids = &ti[j * MAX_TOPK..(j + 1) * MAX_TOPK];
         let row_vals = &tv[j * MAX_TOPK..(j + 1) * MAX_TOPK];
         let first = sample_with_guard(row_ids, row_vals, &seq.params, seq.pos, &seq.json_guard, tok)?;

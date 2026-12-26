@@ -309,7 +309,7 @@ pub(crate) fn run_global_i8_section(
         for (si, &(cnt, poff, k_end)) in segs.iter().enumerate() {
             if si == 1 {
                 // Insert dummy padded row in the middle to verify skip guard.
-                q_h.extend(std::iter::repeat(0u16).take(4096));
+                q_h.extend(std::iter::repeat_n(0u16, 4096));
                 metas.push(TokenMeta {
                     pos: 0,
                     kv_pos: -1,

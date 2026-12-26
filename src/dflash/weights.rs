@@ -356,6 +356,7 @@ impl DFlash2Drafter {
             act_ratios: DevBuf::alloc(130 * max_m_pad * 4)?,
             act_scales: DevBuf::alloc(5 * max_m_pad * 4)?,
             act_sums: DevBuf::alloc(5 * max_nt * 64 * 8)?,
+            screen: None,
             draft_graphs: Mutex::new(HashMap::new()),
         };
 

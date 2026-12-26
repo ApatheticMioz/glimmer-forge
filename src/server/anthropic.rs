@@ -90,6 +90,7 @@ pub(crate) async fn anthropic_messages_handler(
         json_mode: false,
         started_in_thinking: anth_thinking,
         logprobs_top_n: None,
+        return_progress: false,
         tx,
     });
     let msg_id = format!("msg_{}", req_id);
@@ -110,6 +111,7 @@ pub(crate) async fn anthropic_messages_handler(
 
     while let Some(ev) = rx.recv().await {
         match ev {
+            StreamEvent::PromptProgress { .. } => {}
             StreamEvent::Token { id, text, .. } => tokens.push((id, text)),
             StreamEvent::Done {
                 prompt_tokens: pt,

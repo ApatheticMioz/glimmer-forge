@@ -4,8 +4,10 @@
 mod draft;
 mod graph;
 mod hidraft;
+mod screen;
 mod weights;
 
+pub use screen::DraftScreen;
 pub use weights::{DraftLayerWeights, DraftLattice, DraftStdQ4kScratch, DraftWeightMat};
 
 use crate::config::DraftConfig;
@@ -80,5 +82,18 @@ pub struct DFlash2Drafter {
     pub act_ratios: DevBuf,
     pub act_scales: DevBuf,
     pub act_sums: DevBuf,
+    pub screen: Option<DraftScreen>,
     pub draft_graphs: Mutex<HashMap<(usize, usize), GraphExec>>, // (batch_size, block_len)
+}
+
+impl DFlash2Drafter {
+    pub fn init_screen(&mut self, eng: &crate::engine::GlimmerEngine) -> anyhow::Result<()> {
+        if self.screen.is_none() {
+            self.screen = DraftScreen::try_init(eng)?;
+            if self.screen.is_some() {
+                self.draft_graphs.lock().unwrap().clear();
+            }
+        }
+        Ok(())
+    }
 }

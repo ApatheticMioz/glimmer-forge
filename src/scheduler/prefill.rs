@@ -210,6 +210,14 @@ pub(super) fn step_prefill_chunk(
     }
 
     seq.pos += chunk;
+    if seq.return_progress {
+        let _ = seq.tx.send(super::state::StreamEvent::PromptProgress {
+            total: seq.prompt_len,
+            cache: seq.cached_len,
+            processed: seq.pos.saturating_sub(seq.cached_len),
+            time_ms: seq.prefill_start.elapsed().as_millis() as u64,
+        });
+    }
     if is_boundary_checkpoint && !is_last {
         let aligned = (seq.pos / 16) * 16;
         // Zero-copy Arc wrap ONLY at final turn checkpoint (never consume hidraft_tail early at a system <|eot|>!)

@@ -10,6 +10,31 @@ use super::{joined_token_text, record_raw_turn};
 
 use crate::chat::StreamDelta;
 use crate::scheduler::StreamEvent;
+pub(crate) fn format_prompt_progress_chunk(
+    cid: &str,
+    created: u64,
+    model_id: &str,
+    total: usize,
+    cache: usize,
+    processed: usize,
+    time_ms: u64,
+) -> String {
+    json!({
+        "id": cid,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model_id,
+        "choices": [{ "index": 0, "delta": {}, "finish_reason": null }],
+        "prompt_progress": {
+            "total": total,
+            "cache": cache,
+            "processed": processed,
+            "time_ms": time_ms
+        }
+    })
+    .to_string()
+}
+
 pub(crate) fn openai_sse(
     st: std::sync::Arc<super::AppState>,
     mut rx: tokio::sync::mpsc::UnboundedReceiver<crate::scheduler::StreamEvent>,
@@ -24,6 +49,10 @@ pub(crate) fn openai_sse(
 
     let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
     let st_replay = st.clone();
+    let created = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     let sse_prefix = format!(
         "{{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{",
         cid, model_id
@@ -77,6 +106,19 @@ pub(crate) fn openai_sse(
                 }
             };
             match ev {
+                StreamEvent::PromptProgress {
+                    total,
+                    cache,
+                    processed,
+                    time_ms,
+                } => {
+                    let data = format_prompt_progress_chunk(
+                        &cid, created, &model_id, total, cache, processed, time_ms,
+                    );
+                    if sse_tx.send(Ok(Event::default().data(data))).is_err() {
+                        return;
+                    }
+                }
                 StreamEvent::Token { id, text, logprob } => {
                     tokens.push((id, text.clone()));
                     if let Some(lp) = logprob {
@@ -373,6 +415,7 @@ pub(crate) fn anthropic_sse(
                 }
             };
             match ev {
+                StreamEvent::PromptProgress { .. } => {}
                 StreamEvent::Token { id, text, .. } => {
                     tokens.push((id, text.clone()));
                     if !emit_deltas(
@@ -464,4 +507,42 @@ pub(crate) fn anthropic_sse(
         .keep_alive(KeepAlive::default())
         .into_response()
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_prompt_progress_chunk;
+    use crate::server::types::ChatCompletionReq;
+
+    #[test]
+    fn return_progress_req_and_sse_chunk_match_llama_cpp_shape() {
+        let req_default: ChatCompletionReq =
+            serde_json::from_str(r#"{"messages":[{"role":"user","content":"hi"}]}"#).unwrap();
+        assert_eq!(req_default.return_progress, None);
+
+        let req_on: ChatCompletionReq = serde_json::from_str(
+            r#"{"messages":[{"role":"user","content":"hi"}],"return_progress":true}"#,
+        )
+        .unwrap();
+        assert_eq!(req_on.return_progress, Some(true));
+
+        let raw = format_prompt_progress_chunk("chatcmpl-7", 1700000000, "muse", 512, 128, 256, 42);
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["id"], "chatcmpl-7");
+        assert_eq!(v["object"], "chat.completion.chunk");
+        assert_eq!(v["created"], 1700000000);
+        assert_eq!(v["model"], "muse");
+        assert_eq!(v["choices"][0]["index"], 0);
+        assert_eq!(v["choices"][0]["delta"], serde_json::json!({}));
+        assert!(v["choices"][0]["finish_reason"].is_null());
+        assert_eq!(
+            v["prompt_progress"],
+            serde_json::json!({
+                "total": 512,
+                "cache": 128,
+                "processed": 256,
+                "time_ms": 42
+            })
+        );
+    }
 }

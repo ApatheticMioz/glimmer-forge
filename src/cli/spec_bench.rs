@@ -8,7 +8,8 @@ use crate::tokenizer::Tokenizer;
 use anyhow::Result;
 
 pub fn run_spec_bench(eng: &mut GlimmerEngine, tok: &Tokenizer, draft_path: &std::path::Path, temp: f32, seed: u64, max_tokens: usize) -> Result<()> {
-let drafter = DFlash2Drafter::load(draft_path, 2)?;
+let mut drafter = DFlash2Drafter::load(draft_path, 2)?;
+drafter.init_screen(eng)?;
 let params = SampleParams { temperature: temp, top_p: 0.95, top_k: 64, min_p: 0.0, seed };
 
 println!("\n=== 1. EXACT ZERO-ENTROPY (ZE) DISTRIBUTION EXACTNESS TEST (T={}, seed={}) ===", temp, seed);

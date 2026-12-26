@@ -25,11 +25,18 @@ pub struct GenRequest {
     pub json_mode: bool,
     pub started_in_thinking: bool,
     pub logprobs_top_n: Option<usize>,
+    pub return_progress: bool,
     pub tx: mpsc::UnboundedSender<StreamEvent>,
 }
 
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
+    PromptProgress {
+        total: usize,
+        cache: usize,
+        processed: usize,
+        time_ms: u64,
+    },
     Token {
         id: u32,
         text: String,
@@ -108,6 +115,8 @@ pub(super) struct ActiveSeq {
     pub(super) gov: SpecGovernor,
     pub(super) tx: mpsc::UnboundedSender<StreamEvent>,
     pub(super) t_submit: Instant,
+    pub(super) prefill_start: Instant,
+    pub(super) return_progress: bool,
     pub(super) t_first_tok: Option<Instant>,
     pub(super) seen_thinking_switch: bool,
     pub(super) started_in_thinking: bool,

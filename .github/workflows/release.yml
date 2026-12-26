@@ -1,0 +1,66 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    env:
+      GLIMMER_CUDA_ARCH: sm_86
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install CUDA Toolkit 13.1
+        uses: Jimver/cuda-toolkit@v0.2.21
+        with:
+          cuda: '13.1.0'
+          sub-packages: '["nvcc","cudart","cublas","cublas_dev"]'
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up MSVC Developer Shell
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: amd64
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package archive and checksums
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if (-not $tag -or $tag -eq "main") { $tag = "manual" }
+          $stage = "dist/glimmer-forge-$tag-win-x64-sm86"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item target/release/glimmer-forge.exe $stage/
+          Copy-Item LICENSE, NOTICE, README.md $stage/
+          $zip = "dist/glimmer-forge-$tag-win-x64-sm86.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $zip -Force
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
+          "$hash  $(Split-Path -Leaf $zip)" | Set-Content -Encoding ascii dist/SHA256SUMS.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.zip
+            dist/SHA256SUMS.txt

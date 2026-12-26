@@ -29,6 +29,8 @@ pub struct ChatCompletionReq {
     #[serde(default)]
     pub stream: Option<bool>,
     #[serde(default)]
+    pub return_progress: Option<bool>,
+    #[serde(default)]
     pub stop: Option<Value>,
     #[serde(default)]
     pub tools: Option<Vec<Value>>,

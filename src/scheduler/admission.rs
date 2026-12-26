@@ -23,6 +23,7 @@ pub(super) type PreparedRequest = (Vec<u32>, Vec<(usize, Arc<EncodedImage>)>);
 
 pub(super) fn prepare_request(
     req: &GenRequest,
+    eng: &GlimmerEngine,
     tok: &Tokenizer,
     vision: Option<&VisionEncoder>,
     mmproj_swap_path: Option<&std::path::Path>,
@@ -97,7 +98,9 @@ pub(super) fn prepare_request(
                         Ok(e)
                     })();
                     if let Some((dpath, dslots)) = dflash_swap {
-                        *drafter = Some(DFlash2Drafter::load(dpath, dslots)?);
+                        let mut df = DFlash2Drafter::load(dpath, dslots)?;
+                        df.init_screen(eng)?;
+                        *drafter = Some(df);
                         tracing::info!("VisionSwap: reloaded DFlash drafter ({} slots) after vision encode", dslots);
                     }
                     let e = encoded?;
@@ -281,7 +284,7 @@ pub(super) fn admit_waiting(
         match req_rx.blocking_recv() {
             Some(req) => {
                 let t_sub = Instant::now();
-                match prepare_request(&req, tok, vision, mmproj_swap_path, draft_swap_ref, drafter, active, free_df, rkv, vis_cache, img_start_id, img_end_id) {
+                match prepare_request(&req, eng, tok, vision, mmproj_swap_path, draft_swap_ref, drafter, active, free_df, rkv, vis_cache, img_start_id, img_end_id) {
                     Ok((ptoks, vimgs)) => waiting.push_back((req, ptoks, vimgs, t_sub)),
                     Err(e) => { let _ = req.tx.send(StreamEvent::Error(format!("{}", e))); }
                 }
@@ -291,7 +294,7 @@ pub(super) fn admit_waiting(
     }
     while let Ok(req) = req_rx.try_recv() {
         let t_sub = Instant::now();
-        match prepare_request(&req, tok, vision, mmproj_swap_path, draft_swap_ref, drafter, active, free_df, rkv, vis_cache, img_start_id, img_end_id) {
+        match prepare_request(&req, eng, tok, vision, mmproj_swap_path, draft_swap_ref, drafter, active, free_df, rkv, vis_cache, img_start_id, img_end_id) {
             Ok((ptoks, vimgs)) => waiting.push_back((req, ptoks, vimgs, t_sub)),
             Err(e) => { let _ = req.tx.send(StreamEvent::Error(format!("{}", e))); }
         }
@@ -435,6 +438,15 @@ pub(super) fn admit_waiting(
         };
         let history = ptoks.clone();
 
+        let prefill_start = Instant::now();
+        if req.return_progress && matched > 0 {
+            let _ = req.tx.send(StreamEvent::PromptProgress {
+                total: prompt_len,
+                cache: matched,
+                processed: 0,
+                time_ms: 0,
+            });
+        }
         active.push(ActiveSeq {
             req_id: req.id,
             swa_slot,
@@ -480,6 +492,8 @@ pub(super) fn admit_waiting(
             gov: SpecGovernor::default(),
             tx: req.tx,
             t_submit: t_sub,
+            prefill_start,
+            return_progress: req.return_progress,
             t_first_tok: None,
             seen_thinking_switch: false,
             started_in_thinking: req.started_in_thinking,
