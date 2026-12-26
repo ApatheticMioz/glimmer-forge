@@ -1,0 +1,445 @@
+    use super::dequant_ref::dequantize_repacked_slab_row;
+    use super::pack::{read_u16_le, write_u16_le};
+    use super::*;
+    use half::f16;
+    use super::loader::inspect_mixed_gguf_header;
+    use crate::gguf::{GgufFile, TensorInfo};
+    use std::io::Write;
+    #[cfg(windows)]
+    use std::os::windows::fs::FileExt;
+    #[cfg(unix)]
+    use std::os::unix::fs::FileExt;
+
+    /// Resolve the ISTA GGUF path: `GLIMMER_ISTA_MODEL` env first, then the
+    /// settled model path. Callers fail loudly when the file is missing.
+    fn ista_gguf_path() -> std::path::PathBuf {
+        if let Ok(p) = std::env::var("GLIMMER_ISTA_MODEL") {
+            if !p.trim().is_empty() {
+                return std::path::PathBuf::from(p);
+            }
+        }
+        #[cfg(windows)]
+        return std::path::PathBuf::from(
+            r"D:\LLM\models\muse-glimmer-1.5\ista\Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf",
+        );
+        #[cfg(not(windows))]
+        return std::path::PathBuf::from(
+            "/mnt/d/LLM/models/muse-glimmer-1.5/ista/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf",
+        );
+    }
+
+    fn fill_deterministic_bytes(buf: &mut [u8], seed: u64) {
+        let mut s = seed ^ 0x9E37_79B9_7F4A_7C15;
+        for b in buf.iter_mut() {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            *b = (s & 0xFF) as u8;
+        }
+    }
+
+    fn make_valid_synthetic_tile_bytes(kind: BlockKind, seed_base: u64) -> Vec<u8> {
+        let b256 = kind.native_bytes_per_256();
+        let mut raw = vec![0u8; IQ_TILE * b256];
+        let d_pos = f16::from_f32(0.0625).to_le_bytes();
+        let d_neg = f16::from_f32(-0.03125).to_le_bytes();
+        let dmin_pos = f16::from_f32(0.015625).to_le_bytes();
+
+        for row in 0..IQ_TILE {
+            let blk = &mut raw[row * b256..(row + 1) * b256];
+            fill_deterministic_bytes(blk, seed_base + row as u64 * 97 + kind as u64 * 1009);
+            let d_bytes = if row % 2 == 0 { d_pos } else { d_neg };
+            match kind {
+                BlockKind::Q8_0 => {
+                    for ib in 0..8 {
+                        blk[ib * 34..ib * 34 + 2].copy_from_slice(&d_bytes);
+                    }
+                }
+                BlockKind::Q2_0 => {
+                    for ib in 0..4 {
+                        blk[ib * 18..ib * 18 + 2].copy_from_slice(&d_bytes);
+                    }
+                }
+                BlockKind::Q2K => {
+                    blk[80..82].copy_from_slice(&d_bytes);
+                    blk[82..84].copy_from_slice(&dmin_pos);
+                }
+                BlockKind::Q3K => {
+                    blk[108..110].copy_from_slice(&d_bytes);
+                }
+                BlockKind::Q4K => {
+                    blk[0..2].copy_from_slice(&d_bytes);
+                    blk[2..4].copy_from_slice(&dmin_pos);
+                    // Force non-uniform scales across the 8 sub-blocks
+                    blk[4..16].copy_from_slice(&[
+                        3, 19, 41, 63, 5, 22, 44, 60, 0x3A, 0x71, 0xC5, 0x9E,
+                    ]);
+                }
+                BlockKind::Iq4Xs => {
+                    blk[0..2].copy_from_slice(&d_bytes);
+                }
+                BlockKind::Iq2Xxs
+                | BlockKind::Iq2Xs
+                | BlockKind::Iq2S
+                | BlockKind::Iq3Xxs
+                | BlockKind::Iq3S
+                | BlockKind::Iq1S => {
+                    blk[0..2].copy_from_slice(&d_bytes);
+                }
+                BlockKind::Iq1M => {
+                    // Encode valid finite fp16 scale into top 4 bits of sc[0..3]
+                    let bits = f16::from_f32(0.05).to_bits();
+                    for i in 0..4 {
+                        let nib = (bits >> (4 * i)) & 0xF;
+                        let mut v = read_u16_le(blk, 48 + i * 2) & 0x0FFF;
+                        v |= nib << 12;
+                        write_u16_le(blk, 48 + i * 2, v);
+                    }
+                }
+            }
+        }
+        raw
+    }
+
+    #[test]
+    fn zero_growth_slab_sizes_match_native() {
+        for kind in BlockKind::ALL {
+            assert_eq!(kind.slab_bytes() % 16, 0, "{} slab not 16B aligned", kind.name());
+            assert_eq!(
+                kind.slab_bytes(),
+                IQ_TILE * kind.native_bytes_per_256(),
+                "{} slab bytes grew!",
+                kind.name()
+            );
+        }
+    }
+
+    #[test]
+    fn roundtrip_repack_and_dequant_parity_all_13_kinds_synthetic() {
+        for kind in BlockKind::ALL {
+            let b256 = kind.native_bytes_per_256();
+            // Test 32 rows x 512 cols (2 row-tiles x 2 col-groups, stacked from 2 parts!)
+            let part0 = make_valid_synthetic_tile_bytes(kind, 111);
+            let part1 = make_valid_synthetic_tile_bytes(kind, 222);
+            let mut part0_512 = Vec::with_capacity(16 * 2 * b256);
+            let mut part1_512 = Vec::with_capacity(16 * 2 * b256);
+            for r in 0..16 {
+                part0_512.extend_from_slice(&part0[r * b256..(r + 1) * b256]);
+                part0_512.extend_from_slice(&part1[r * b256..(r + 1) * b256]);
+                part1_512.extend_from_slice(&part1[r * b256..(r + 1) * b256]);
+                part1_512.extend_from_slice(&part0[r * b256..(r + 1) * b256]);
+            }
+
+            let packed = pack_mixed_stacked(&[(&part0_512, 16), (&part1_512, 16)], 512, kind)
+                .unwrap_or_else(|e| panic!("pack failed for {}: {}", kind.name(), e));
+            assert_eq!(
+                packed.len(),
+                part0_512.len() + part1_512.len(),
+                "zero-growth check failed for {}",
+                kind.name()
+            );
+
+            let slab_bytes = kind.slab_bytes();
+            let mut ref_row = [0.0f32; 512];
+            let mut rep_g = [0.0f32; 256];
+            let mut max_err = 0.0f32;
+
+            for row in 0..32 {
+                let src_row = if row < 16 {
+                    &part0_512[row * 2 * b256..(row + 1) * 2 * b256]
+                } else {
+                    &part1_512[(row - 16) * 2 * b256..(row - 15) * 2 * b256]
+                };
+                dequantize_row_ref(kind, src_row, &mut ref_row).unwrap();
+
+                let tile = row / IQ_TILE;
+                let r_in_tile = row % IQ_TILE;
+                for g in 0..2 {
+                    let slab_off = (tile * 2 + g) * slab_bytes;
+                    dequantize_repacked_slab_row(
+                        kind,
+                        &packed[slab_off..slab_off + slab_bytes],
+                        r_in_tile,
+                        &mut rep_g,
+                    )
+                    .unwrap();
+                    for c in 0..256 {
+                        let err = (ref_row[g * 256 + c] - rep_g[c]).abs();
+                        if err > max_err {
+                            max_err = err;
+                        }
+                    }
+                }
+            }
+            assert!(
+                max_err == 0.0,
+                "{}: max_abs_err = {} (expected 0.0)",
+                kind.name(),
+                max_err
+            );
+        }
+    }
+
+    #[test]
+    fn ista_gguf_header_731_tensors_and_real_block_parity_all_13_kinds() {
+        let path = ista_gguf_path();
+        assert!(
+            path.exists(),
+            "missing ISTA GGUF at {} (set GLIMMER_ISTA_MODEL to override)",
+            path.display()
+        );
+
+        let (g, sum) = inspect_mixed_gguf_header(&path).unwrap();
+        assert_eq!(sum.n_tensors, 731);
+        assert_eq!(sum.data_offset, 13_124_096);
+        assert_eq!(sum.file_len, 12_627_774_976);
+        assert_eq!(sum.gpu_weight_bytes, 9_924_987_904);
+        assert_eq!(sum.host_embd_bytes, 2_689_662_976);
+        assert_eq!(
+            sum.gpu_weight_bytes + sum.host_embd_bytes,
+            12_614_650_880
+        );
+
+        let gpu_gib = sum.gpu_weight_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        let emb_gib = sum.host_embd_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        assert!((gpu_gib - 9.2434).abs() < 1e-4, "gpu_gib={}", gpu_gib);
+        assert!((emb_gib - 2.5049).abs() < 1e-4, "emb_gib={}", emb_gib);
+
+        // Verify exact tensor counts per type from the canonical ISTA map
+        let expected_counts: &[(u32, usize)] = &[
+            (0, 313),
+            (30, 1),
+            (8, 104),
+            (10, 23),
+            (11, 30),
+            (12, 4),
+            (16, 19),
+            (17, 22),
+            (18, 61),
+            (19, 11),
+            (21, 65),
+            (22, 48),
+            (23, 9),
+            (29, 13),
+            (42, 8),
+        ];
+        for &(rt, cnt) in expected_counts {
+            let found = sum.type_counts.iter().find(|x| x.0 == rt).unwrap();
+            assert_eq!(found.1, cnt, "count mismatch for raw_type={}", rt);
+        }
+
+        // Read one real 16xK tile from disk for EVERY ONE of the 13 BlockKinds and verify exact repack parity!
+        let file = std::fs::File::open(path).unwrap();
+        let mut tested = [false; 13];
+        let mut entries: Vec<(&String, &TensorInfo)> = g.tensors.iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+
+        for (name, info) in entries {
+            let Some(kind) = BlockKind::from_raw_type(info.raw_type) else {
+                continue;
+            };
+            let idx = kind as usize;
+            if tested[idx] {
+                continue;
+            }
+            tested[idx] = true;
+
+            let cols = info.dims[0];
+            let rows = info.dims[1];
+            assert!(rows >= 16 && cols % 256 == 0, "{} bad dims {:?}", name, info.dims);
+            let n_groups = cols / 256;
+            let row_bytes = n_groups * kind.native_bytes_per_256();
+            let tile_bytes = 16 * row_bytes;
+            let mut raw = vec![0u8; tile_bytes];
+            let start = (g.data_offset + info.offset) as u64;
+            let mut done = 0usize;
+            while done < tile_bytes {
+                #[cfg(windows)]
+                let n = file.seek_read(&mut raw[done..], start + done as u64).unwrap();
+                #[cfg(unix)]
+                let n = file.read_at(&mut raw[done..], start + done as u64).unwrap();
+                assert!(n > 0);
+                done += n;
+            }
+
+            let packed = pack_mixed_stacked(&[(&raw, 16)], cols, kind).unwrap();
+            assert_eq!(packed.len(), tile_bytes);
+
+            let slab_bytes = kind.slab_bytes();
+            let mut ref_row = vec![0.0f32; cols];
+            let mut rep_g = [0.0f32; 256];
+            let mut max_err = 0.0f32;
+
+            for r in 0..16 {
+                dequantize_row_ref(kind, &raw[r * row_bytes..(r + 1) * row_bytes], &mut ref_row).unwrap();
+                for grp in 0..n_groups {
+                    let off = grp * slab_bytes;
+                    dequantize_repacked_slab_row(kind, &packed[off..off + slab_bytes], r, &mut rep_g).unwrap();
+                    for c in 0..256 {
+                        let e = (ref_row[grp * 256 + c] - rep_g[c]).abs();
+                        if e > max_err {
+                            max_err = e;
+                        }
+                    }
+                }
+            }
+            assert!(
+                max_err == 0.0,
+                "real ISTA tensor {} ({}) parity max_err={}",
+                name,
+                kind.name(),
+                max_err
+            );
+        }
+        assert!(tested.iter().all(|&t| t), "did not cover all 13 kinds: {:?}", tested);
+    }
+
+    #[test]
+    fn rejects_nonuniform_dflash_and_q8_mmproj_cleanly() {
+        let mut p = std::env::temp_dir();
+        p.push(format!("glimmer_iq_rej_{}.gguf", std::process::id()));
+        struct Guard(std::path::PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _g = Guard(p.clone());
+
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(b"GGUF");
+        hdr.extend_from_slice(&3u32.to_le_bytes());
+        hdr.extend_from_slice(&2u64.to_le_bytes());
+        hdr.extend_from_slice(&0u64.to_le_bytes());
+        for (name, tt, off) in [("blk.0.q.weight", 8u32, 0u64), ("blk.0.k.weight", 8u32, 64u64)] {
+            hdr.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            hdr.extend_from_slice(name.as_bytes());
+            hdr.extend_from_slice(&1u32.to_le_bytes());
+            hdr.extend_from_slice(&32u64.to_le_bytes());
+            hdr.extend_from_slice(&tt.to_le_bytes());
+            hdr.extend_from_slice(&off.to_le_bytes());
+        }
+        while hdr.len() % 32 != 0 {
+            hdr.push(0);
+        }
+        let mut f = std::fs::File::create(&p).unwrap();
+        f.write_all(&hdr).unwrap();
+        f.write_all(&[0u8; 128]).unwrap();
+        drop(f);
+
+        let gf = GgufFile::open(&p, false).unwrap();
+        assert!(validate_mmproj_compat(&gf).is_err());
+        assert!(
+            validate_dflash_q4k_compat(&gf).is_err(),
+            "Q8_0-only DFlash tensor types must be rejected loudly"
+        );
+        assert!(BlockKind::from_raw_type(306).is_none());
+        drop(gf);
+
+        let write_q4k_dflash = |tag: &str, rows: usize, nonuniform: bool, nan_header: bool| -> (std::path::PathBuf, Guard) {
+            let mut pd = std::env::temp_dir();
+            pd.push(format!("glimmer_iq_dflash_{}_{}.gguf", tag, std::process::id()));
+            let guard = Guard(pd.clone());
+            let mut hd = Vec::new();
+            hd.extend_from_slice(b"GGUF");
+            hd.extend_from_slice(&3u32.to_le_bytes());
+            hd.extend_from_slice(&1u64.to_le_bytes());
+            hd.extend_from_slice(&0u64.to_le_bytes());
+            let tname = "blk.0.attn_q.weight";
+            hd.extend_from_slice(&(tname.len() as u64).to_le_bytes());
+            hd.extend_from_slice(tname.as_bytes());
+            hd.extend_from_slice(&2u32.to_le_bytes());
+            hd.extend_from_slice(&256u64.to_le_bytes());
+            hd.extend_from_slice(&(rows as u64).to_le_bytes());
+            hd.extend_from_slice(&12u32.to_le_bytes());
+            hd.extend_from_slice(&0u64.to_le_bytes());
+            while hd.len() % 32 != 0 {
+                hd.push(0);
+            }
+            let mut fd = std::fs::File::create(&pd).unwrap();
+            fd.write_all(&hd).unwrap();
+            for _ in 0..rows {
+                let mut blk = vec![0u8; 144];
+                let d = if nan_header { f16::from_f32(f32::NAN) } else { f16::from_f32(0.0625) };
+                blk[0..2].copy_from_slice(&d.to_le_bytes());
+                blk[2..4].copy_from_slice(&f16::from_f32(0.015625).to_le_bytes());
+                if nonuniform {
+                    // Non-uniform sub-block scales/mins (standard ISTA Q4_K_M style).
+                    blk[4..16].copy_from_slice(&[3, 19, 41, 63, 5, 22, 44, 60, 0x3A, 0x71, 0xC5, 0x9E]);
+                } else {
+                    // Uniform across all 8 sub-blocks: scale=3, min=5.
+                    blk[4..16].copy_from_slice(&[3, 3, 3, 3, 5, 5, 5, 5, 0x53, 0x53, 0x53, 0x53]);
+                }
+                fd.write_all(&blk).unwrap();
+            }
+            drop(fd);
+            (pd, guard)
+        };
+
+        // Meta-style uniform Q4_K DFlash -> Q4Tc fast path (`Ok(true)`).
+        {
+            let (path, _guard) = write_q4k_dflash("uniform", 16, false, false);
+            let g = GgufFile::open(&path, false).unwrap();
+            assert!(
+                validate_dflash_q4k_compat(&g).unwrap(),
+                "uniform Meta-style DFlash Q4_K must select the Q4Tc fast path"
+            );
+        }
+
+        // ISTA-style standard non-uniform Q4_K DFlash -> MixedMatrix IQ path (`Ok(false)`).
+        {
+            let (path, _guard) = write_q4k_dflash("nonuniform", 16, true, false);
+            let g = GgufFile::open(&path, false).unwrap();
+            assert!(
+                !validate_dflash_q4k_compat(&g).unwrap(),
+                "standard non-uniform ISTA-style DFlash Q4_K must be accepted via MixedMatrix IQ path"
+            );
+        }
+
+        // Corrupt non-finite header must fail loudly.
+        {
+            let (path, _guard) = write_q4k_dflash("nan", 16, false, true);
+            let g = GgufFile::open(&path, false).unwrap();
+            assert!(validate_dflash_q4k_compat(&g).is_err());
+        }
+
+        // Malformed Q4_K shape (rows=1 is not a multiple of 16) must fail loudly, even if non-uniform.
+        {
+            let (path, _guard) = write_q4k_dflash("badshape", 1, true, false);
+            let g = GgufFile::open(&path, false).unwrap();
+            assert!(validate_dflash_q4k_compat(&g).is_err());
+        }
+    }
+
+    #[test]
+    fn q4k_bytes_is_uniform_checks_every_block() {
+        let make_block = |nonuniform: bool| -> Vec<u8> {
+            let mut blk = vec![0u8; 144];
+            blk[0..2].copy_from_slice(&f16::from_f32(0.0625).to_le_bytes());
+            blk[2..4].copy_from_slice(&f16::from_f32(0.015625).to_le_bytes());
+            if nonuniform {
+                blk[4..16].copy_from_slice(&[3, 19, 41, 63, 5, 22, 44, 60, 0x3A, 0x71, 0xC5, 0x9E]);
+            } else {
+                blk[4..16].copy_from_slice(&[3, 3, 3, 3, 5, 5, 5, 5, 0x53, 0x53, 0x53, 0x53]);
+            }
+            blk
+        };
+        // 3000 blocks: a 1024-sample stride (step 2) checks only even
+        // indices plus the last block, so a non-uniform block at odd index
+        // 2997 would slip through sampling; exhaustive check must catch it.
+        let mut uniform_bytes = Vec::with_capacity(3000 * 144);
+        for _ in 0..3000 {
+            uniform_bytes.extend_from_slice(&make_block(false));
+        }
+        assert!(crate::iq::q4k_bytes_is_uniform("t.weight", &uniform_bytes).unwrap());
+        let mut odd_bytes = uniform_bytes.clone();
+        odd_bytes[2997 * 144..2998 * 144].copy_from_slice(&make_block(true));
+        assert!(!crate::iq::q4k_bytes_is_uniform("t.weight", &odd_bytes).unwrap());
+        let mut first_bytes = uniform_bytes.clone();
+        first_bytes[..144].copy_from_slice(&make_block(true));
+        assert!(!crate::iq::q4k_bytes_is_uniform("t.weight", &first_bytes).unwrap());
+        let mut nan_bytes = uniform_bytes;
+        nan_bytes[10 * 144..10 * 144 + 2].copy_from_slice(&0x7C00u16.to_le_bytes());
+        assert!(crate::iq::q4k_bytes_is_uniform("t.weight", &nan_bytes).is_err());
+        assert!(crate::iq::q4k_bytes_is_uniform("t.weight", &[0u8; 10]).is_err());
+    }

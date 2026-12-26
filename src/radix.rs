@@ -10,7 +10,7 @@ use crate::cuda::{
     CUDA_MEMCPY_DEVICE_TO_HOST, CUDA_MEMCPY_HOST_TO_DEVICE,
 };
 use crate::dflash::{DFlash2Drafter, DF_RING_CAP};
-use crate::engine::{PagedKvPool, KV_GLOBAL_LAYER_BYTES, KV_GLOBAL_PAGE, KV_SWA_LAYER_BYTES};
+use crate::engine::{PagedKvPool, KV_GLOBAL_LAYER_BYTES, KV_GLOBAL_PAGE};
 use anyhow::{bail, Result};
 use rustc_hash::FxHashMap;
 use std::ffi::c_void;
@@ -320,7 +320,7 @@ impl RadixKvManager {
         let mut hd_restored = None;
         if let Some(snap) = self.swa_snaps.get_mut(&snap_hash) {
             snap.last_tick = tick;
-            let swa_slot_bytes = 33 * kv.n_swa_layers * KV_SWA_LAYER_BYTES;
+            let swa_slot_bytes = 33 * kv.n_swa_layers * kv.swa_layer_bytes;
             unsafe {
                 let dst = (kv.swa_pool.ptr as *mut u8).add(swa_slot * swa_slot_bytes) as *mut c_void;
                 cuda_check(
@@ -433,7 +433,7 @@ impl RadixKvManager {
         // pin up to 24x94 MiB in RSS. Long-context / multi-turn prefixes (>= 1024 tok) keep full caching.
         if aligned_len >= 1024 && !self.swa_snaps.contains_key(&cur_hash) {
             self.evict_swa_snap_if_full();
-            let swa_slot_bytes = 33 * kv.n_swa_layers * KV_SWA_LAYER_BYTES;
+            let swa_slot_bytes = 33 * kv.n_swa_layers * kv.swa_layer_bytes;
             let mut swa_bytes = vec![0u8; swa_slot_bytes];
             let mut dflash_k = None;
             let mut dflash_v = None;

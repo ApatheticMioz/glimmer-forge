@@ -46,6 +46,19 @@ static constexpr int KV_GLOBAL_HEAD_BYTES = 20480; // 8192 + 8192 + 2048 + 2048
 static constexpr int KV_GLOBAL_LAYER_BYTES = 2 * KV_GLOBAL_HEAD_BYTES; // 40,960
 static constexpr int KV_SWA_HEAD_BYTES    = 17408; // 8192 + 8192 + 512 + 512
 static constexpr int KV_SWA_LAYER_BYTES   = 2 * KV_SWA_HEAD_BYTES; // 34,816
+// Q4_1 SWA (64-token page, global-pool packing): per K or V plane, the
+// qs rows come FIRST and the half2(d, m) dm array follows immediately:
+//   qs: 64 * 64 B = 4096 B, dm: 64 * 4 * 4 B = 1024 B -> 5120 B/plane.
+// So within a plane, dm is at +KV_SWA_Q4_1_QS_BYTES (4096), and the V
+// plane's dm is at +KV_SWA_Q4_1_PLANE_BYTES + KV_SWA_Q4_1_QS_BYTES
+// (9216) -- NOT at +8192, which would land inside the V qs rows
+// (5120..9215) and race with them. Per head = K plane + V plane =
+// 10,240 B; per layer = 2 heads = 20,480 B (320 B/layer/token). A
+// 10,240 B/layer figure would omit the V plane.
+static constexpr int KV_SWA_Q4_1_QS_BYTES    = 4096;  // 64 tokens * 64 B qs
+static constexpr int KV_SWA_Q4_1_PLANE_BYTES = 5120;  // 4096 + 1024
+static constexpr int KV_SWA_Q4_1_HEAD_BYTES   = 10240; // 2 * 5120
+static constexpr int KV_SWA_Q4_1_LAYER_BYTES  = 20480; // 2 * 10240
 
 // Activation Q8G256 buffer layout (device pointers passed together):
 //   M_pad = ((M + 7) / 8) * 8, n_tok_tiles = M_pad / 8
@@ -92,6 +105,33 @@ __device__ __forceinline__ float warp_reduce_max(float v) {
 
 __device__ __forceinline__ int8_t clamp_s8(int v) {
     return (int8_t)(v < -127 ? -127 : (v > 127 ? 127 : v));
+}
+
+// Q4_1 token store, mirroring the global-pool quant loop: one warp owns one
+// K or V tensor (src_arr[128] in shared memory), lane `l` handles dim 32*g+l
+// for each of the 4 groups of 32. Writes 64-byte qs rows (off*64) and the
+// half2(d, m) dm entry for the token's page position.
+__device__ __forceinline__ void quant_store_q4_1_token(
+    const float* __restrict__ src_arr, uint8_t* __restrict__ dst_qs,
+    half2* __restrict__ dst_dm, int off_in_page, int l
+) {
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        float val = src_arr[g * 32 + l];
+        float vmax = warp_reduce_max(val);
+        float vmin = -warp_reduce_max(-val);
+        float d = (vmax - vmin) * (1.0f / 15.0f);
+        float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
+        int q = __float2int_rn((val - vmin) * inv_d);
+        q = q < 0 ? 0 : (q > 15 ? 15 : q);
+        int q_hi = __shfl_down_sync(0xffffffffu, q, 16);
+        if (l < 16) {
+            dst_qs[off_in_page * 64 + g * 16 + l] = (uint8_t)(q | (q_hi << 4));
+        }
+        if (l == 0) {
+            dst_dm[off_in_page * 4 + g] = __floats2half2_rn(d, vmin);
+        }
+    }
 }
 
 // Precomputed pow(500000.0, -(2*tid)/128.0) / (2*pi) in FP64 -> 100% exact RoPE through 1M+ ctx at 0.05 ms!

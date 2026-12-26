@@ -437,26 +437,6 @@ impl GgufFile {
         Ok((info, buf))
     }
 
-    /// Read a Q4_K weight tensor and verify it matches the uniform group-256 layout
-    /// assumed by the sm_86 Q4G256 kernels.
-    pub fn tensor_q4k_uniform_bytes(&self, name: &str) -> Result<(&TensorInfo, Vec<u8>)> {
-        let info = self
-            .tensors
-            .get(name)
-            .ok_or_else(|| anyhow!("missing tensor: {}", name))?;
-        if info.ggml_type != GgmlType::Q4K {
-            bail!(
-                "tensor '{}' has quantization type {} (raw_type={}), but glimmer-forge requires uniform group-256 Q4_K weights (incompatible files such as Q4_0 or mixed Q4_K_M/Q6_K tensors are not supported)",
-                name,
-                ggml_type_name(info.raw_type),
-                info.raw_type
-            );
-        }
-        let (info, bytes) = self.tensor_bytes(name)?;
-        validate_uniform_q4k_bytes(name, &bytes)?;
-        Ok((info, bytes))
-    }
-
     pub fn tensor_f32(&self, name: &str) -> Result<Vec<f32>> {
         let (info, bytes) = self.tensor_bytes(name)?;
         if info.ggml_type != GgmlType::F32 {
@@ -796,13 +776,13 @@ mod tests {
         }
 
         let gguf = GgufFile::open(&path, false).unwrap();
-        assert!(gguf.tensor_q4k_uniform_bytes("uniform.weight").is_ok());
-
-        let err_nu = gguf.tensor_q4k_uniform_bytes("nonuniform.weight").unwrap_err();
+        let (_, good) = gguf.tensor_bytes("uniform.weight").unwrap();
+        validate_uniform_q4k_bytes("uniform.weight", &good).unwrap();
+        let (_, bad) = gguf.tensor_bytes("nonuniform.weight").unwrap();
+        let err_nu = validate_uniform_q4k_bytes("nonuniform.weight", &bad).unwrap_err();
         assert!(err_nu.to_string().contains("non-uniform Q4_K"));
-
-        let err_q40 = gguf.tensor_q4k_uniform_bytes("q4_0.weight").unwrap_err();
-        let msg = err_q40.to_string();
-        assert!(msg.contains("Q4_0") && msg.contains("raw_type=2"), "unexpected err: {}", msg);
+        let q40 = gguf.tensors.get("q4_0.weight").unwrap();
+        assert_eq!(q40.raw_type, 2);
+        assert_eq!(ggml_type_name(q40.raw_type), "Q4_0");
     }
 }

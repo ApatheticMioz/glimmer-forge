@@ -1,0 +1,660 @@
+//! `forward_step*` entry points, CUDA graph capture/replay, and the eager
+//! prefill pipeline.
+
+use crate::cuda::{cudaMemcpyAsync, cuda_check, DevBuf, Event, GraphExec, CUDA_MEMCPY_DEVICE_TO_HOST};
+use crate::ffi::*;
+use anyhow::{bail, Result};
+use std::ffi::c_void;
+
+use super::GlimmerEngine;
+
+use super::MAX_TOPK;
+impl GlimmerEngine {
+
+    pub(crate) fn enqueue_forward(&self, m: usize, max_kv_len: usize, logit_rows: usize) -> Result<()> {
+        self.scratch.set_active_slot(0);
+        self.enqueue_forward_with_taps(m, max_kv_len, logit_rows, false, m >= 16, 0, 0, 1, std::ptr::null(), false)
+    }
+
+    /// Detect if a batch is a single contiguous causal prefill chunk: one
+    /// sequence, one page table (`page_off`), one SWA ring slot, no tree,
+    /// with `pos` and `kv_pos` both consecutive and every row attending
+    /// exactly the causal prefix (`kv_len == kv_pos + 1`).
+    ///
+    /// The `pos` / `kv_len` checks are load-bearing, not cosmetic: the
+    /// prefill paths (`use_swa_stage` staging by local `t`, the
+    /// `gqa16_prefill_v2` stage read by `k - stage_pos0`, FA8 chunking by
+    /// `page_off_prefill`) all assume a single contiguous causal prefix.
+    /// A batch with consecutive `kv_pos` and a shared `page_off`/`swa_slot`
+    /// but non-consecutive `pos` or `kv_len != kv_pos + 1` (e.g. a
+    /// multi-sequence decode batch whose per-sequence page tables / SWA
+    /// slots happen to coincide) must NOT take that path. `decode_plain`
+    /// is currently saved only by `page_off` strictly increasing across
+    /// sequences (one or more global pages each) and unique SWA slots;
+    /// do not rely on that alone.
+    pub(crate) fn detect_causal_prefill(meta: &[TokenMeta]) -> (bool, i32, i32) {
+        if meta.len() < 16 {
+            return (false, 0, 0);
+        }
+        let m0 = meta[0];
+        if m0.tree_base_kv >= 0 {
+            return (false, 0, 0);
+        }
+        for (i, &tm) in meta.iter().enumerate() {
+            if tm.tree_base_kv >= 0
+                || tm.page_off != m0.page_off
+                || tm.swa_slot != m0.swa_slot
+                || tm.pos != m0.pos + i as i32
+                || tm.kv_pos != m0.kv_pos + i as i32
+                || tm.kv_len != tm.kv_pos + 1
+            {
+                return (false, 0, 0);
+            }
+        }
+        (true, m0.page_off, m0.kv_pos)
+    }
+
+    /// Detect if consecutive groups of 16, 8, 4, or 2 queries share the exact same `(page_off, swa_slot)`
+    /// (enables 2x-16x Register-Q Shared-KV FlashDecoding on BOTH all 39 SWA layers AND all 13 Global layers!).
+    pub(crate) fn detect_kv_group_size(meta: &[TokenMeta]) -> i32 {
+        let m = meta.len();
+        for g in [16usize, 8, 4, 2] {
+            if m >= g && m.is_multiple_of(g) && meta.chunks(g).all(|ch| {
+                let p0 = ch[0].page_off;
+                let s0 = ch[0].swa_slot;
+                let tb0 = ch[0].tree_base_kv;
+                ch.iter().all(|tm| tm.page_off == p0 && tm.swa_slot == s0 && (tm.tree_base_kv >= 0) == (tb0 >= 0))
+            }) {
+                return g as i32;
+            }
+        }
+        1
+    }
+
+    /// Run the 52 transformer layers ONCE with `logit_rows == 0`, leaving
+    /// `residual[0..m]` clean and unquantized for later `lm_head` slicing.
+    /// Split from the chunked tail so a caller can re-slice the *same*
+    /// residual with different partitions (Check A in
+    /// `selftest/lm_head_chunk.rs`) without re-running the layers.
+    /// `vis_buf` ownership stays with the caller: it is dropped after this
+    /// returns, exactly as the pre-split chunked path did.
+    pub(crate) fn forward_logit_rows0_once(
+        &mut self,
+        tokens: &[i32],
+        meta: &[TokenMeta],
+        page_table: &[i32],
+        max_kv_len: usize,
+        capture_taps: bool,
+        vis_embds_ptr: *const c_void,
+    ) -> Result<()> {
+        let m = tokens.len();
+        if m == 0 || m > self.scratch.max_batch {
+            bail!("invalid batch size {} (max {})", m, self.scratch.max_batch);
+        }
+        let (is_causal_prefill, page_off_prefill, stage_pos0) =
+            Self::detect_causal_prefill(meta);
+        let kv_group_size = if is_causal_prefill {
+            1
+        } else {
+            Self::detect_kv_group_size(meta)
+        };
+        let eager_slot = self.pf_slot;
+        if self.pf_used[eager_slot as usize] {
+            if let Some(ev) = &self.pf_ev[eager_slot as usize] {
+                ev.synchronize()?;
+            }
+        }
+        self.scratch.set_active_slot(eager_slot);
+        self.scratch.stage_inputs_async(
+            eager_slot,
+            bytemuck::cast_slice(tokens),
+            bytemuck::cast_slice(meta),
+            bytemuck::cast_slice(page_table),
+            self.stream.raw,
+        )?;
+        self.enqueue_forward_with_taps(
+            m,
+            max_kv_len,
+            0,
+            capture_taps,
+            is_causal_prefill,
+            page_off_prefill,
+            stage_pos0,
+            kv_group_size,
+            vis_embds_ptr,
+            false,
+        )?;
+        if self.pf_ev[eager_slot as usize].is_none() {
+            self.pf_ev[eager_slot as usize] = Some(Event::new(false)?);
+        }
+        self.pf_ev[eager_slot as usize]
+            .as_ref()
+            .unwrap()
+            .record(self.stream.raw)?;
+        self.pf_used[eager_slot as usize] = true;
+        self.pf_slot = eager_slot ^ 1;
+        Ok(())
+    }
+
+    /// Run `enqueue_lm_head_slice` for each `(start, count)` in `slices`
+    /// (in order, contiguous, each `1..=max_logit_rows`), D2H-ing and
+    /// syncing after every slice before the next overwrites the shared
+    /// `topk_ids`/`topk_vals` scratch. Replaces `residual` never: the
+    /// slices only read `residual` and write `act_xq`/`logits_raw`/
+    /// `topk_*`, so the same residual may be collected again with a
+    /// different partition. On return, `last_topk_lse` holds the
+    /// concatenated LSE values iff `need_lse`.
+    pub(crate) fn collect_lm_head_slices(
+        &mut self,
+        slices: &[(usize, usize)],
+        total_m: usize,
+        need_lse: bool,
+    ) -> Result<(Vec<i32>, Vec<f32>)> {
+        if total_m == 0 || slices.is_empty() {
+            bail!("invalid lm_head slice collection for total_m {total_m}");
+        }
+        if need_lse {
+            self.scratch.ensure_lse_scratch()?;
+        }
+        let mut expected_start = None;
+        for &(start, cnt) in slices {
+            if cnt == 0 || cnt > self.scratch.max_logit_rows {
+                bail!(
+                    "invalid lm_head slice count {} (max {})",
+                    cnt,
+                    self.scratch.max_logit_rows
+                );
+            }
+            if start + cnt > total_m {
+                bail!(
+                    "invalid lm_head slice [{start}..{}] for total_m {total_m}",
+                    start + cnt
+                );
+            }
+            if let Some(prev_end) = expected_start {
+                if start != prev_end {
+                    bail!(
+                        "lm_head slices not contiguous: expected start {prev_end}, got {start}"
+                    );
+                }
+            }
+            expected_start = Some(start + cnt);
+        }
+        let total_rows: usize = slices.iter().map(|&(_, cnt)| cnt).sum();
+        let mut all_ids: Vec<i32> = Vec::with_capacity(total_rows * MAX_TOPK);
+        let mut all_vals: Vec<f32> = Vec::with_capacity(total_rows * MAX_TOPK);
+        self.last_topk_lse.clear();
+        for &(start, cnt) in slices {
+            self.enqueue_lm_head_slice(start, cnt, total_m, false, need_lse)?;
+            let n_bytes = cnt * MAX_TOPK * 4;
+            unsafe {
+                cuda_check(
+                    cudaMemcpyAsync(
+                        self.scratch.topk_ids_host.ptr as *mut c_void,
+                        self.scratch.topk_ids.ptr,
+                        n_bytes,
+                        CUDA_MEMCPY_DEVICE_TO_HOST,
+                        self.stream.raw,
+                    ),
+                    "topk_ids pinned D2H (chunked)",
+                )?;
+                cuda_check(
+                    cudaMemcpyAsync(
+                        self.scratch.topk_vals_host.ptr as *mut c_void,
+                        self.scratch.topk_vals.ptr,
+                        n_bytes,
+                        CUDA_MEMCPY_DEVICE_TO_HOST,
+                        self.stream.raw,
+                    ),
+                    "topk_vals pinned D2H (chunked)",
+                )?;
+                if need_lse {
+                    let lse_host = self
+                        .scratch
+                        .topk_lse_host
+                        .as_ref()
+                        .expect("LSE host scratch not allocated")
+                        .ptr as *mut c_void;
+                    let lse_dev = self
+                        .scratch
+                        .topk_lse
+                        .as_ref()
+                        .expect("LSE device scratch not allocated")
+                        .ptr;
+                    cuda_check(
+                        cudaMemcpyAsync(
+                            lse_host,
+                            lse_dev,
+                            cnt * 4,
+                            CUDA_MEMCPY_DEVICE_TO_HOST,
+                            self.stream.raw,
+                        ),
+                        "topk_lse pinned D2H (chunked)",
+                    )?;
+                }
+            }
+            // Sync before the next chunk overwrites topk_ids/vals.
+            self.stream.sync()?;
+            let ids_slice: &[i32] =
+                bytemuck::cast_slice(&self.scratch.topk_ids_host.as_slice()[..n_bytes]);
+            let vals_slice: &[f32] =
+                bytemuck::cast_slice(&self.scratch.topk_vals_host.as_slice()[..n_bytes]);
+            all_ids.extend_from_slice(ids_slice);
+            all_vals.extend_from_slice(vals_slice);
+            if need_lse {
+                let lse_host = self
+                    .scratch
+                    .topk_lse_host
+                    .as_ref()
+                    .expect("LSE host scratch not allocated");
+                let lse_slice: &[f32] =
+                    bytemuck::cast_slice(&lse_host.as_slice()[..cnt * 4]);
+                self.last_topk_lse.extend_from_slice(lse_slice);
+            }
+        }
+        Ok((all_ids, all_vals))
+    }
+
+    /// Run a forward step with optional pre-computed vision embeddings (for negative token IDs `-1, -2, ...`)
+    /// and explicit `need_lse` gating (DO_LSE=false when `need_lse == false`, zero logprob overhead).
+    pub fn forward_step_mixed_with_lse(
+        &mut self,
+        tokens: &[i32],
+        meta: &[TokenMeta],
+        page_table: &[i32],
+        max_kv_len: usize,
+        logit_rows: usize,
+        use_graph: bool,
+        capture_taps: bool,
+        vis_embds_f16: Option<&[u16]>,
+        need_lse: bool,
+    ) -> Result<(Vec<i32>, Vec<f32>)> {
+        static PROF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let prof = *PROF.get_or_init(|| std::env::var_os("GLIMMER_PROFILE").is_some());
+        let t_start = if prof { Some(std::time::Instant::now()) } else { None };
+        let m = tokens.len();
+        if m == 0 || m > self.scratch.max_batch {
+            bail!("invalid batch size {} (max {})", m, self.scratch.max_batch);
+        }
+        if logit_rows > m {
+            bail!("invalid logit_rows {} (batch {})", logit_rows, m);
+        }
+        // `logit_rows > max_logit_rows` is now the single-pass chunked
+        // lm_head path (see below), not an error: the 52 layers run once
+        // for all `m` tokens and only the lm_head/top-k tail is chunked.
+        if need_lse {
+            self.scratch.ensure_lse_scratch()?;
+        }
+
+        let vis_buf = if let Some(ve) = vis_embds_f16 {
+            if !ve.is_empty() { Some(DevBuf::from_slice_async(ve, self.stream.raw)?) } else { None }
+        } else {
+            None
+        };
+        let vis_ptr = vis_buf.as_ref().map(|b| b.ptr as *const c_void).unwrap_or(std::ptr::null());
+
+        let (is_causal_prefill, page_off_prefill, stage_pos0) = Self::detect_causal_prefill(meta);
+        let kv_group_size = if is_causal_prefill { 1 } else { Self::detect_kv_group_size(meta) };
+        if logit_rows > self.scratch.max_logit_rows {
+            // Single-pass chunked lm_head (M = 65..=max_batch, zero extra
+            // VRAM): run the 52 transformer layers ONCE with
+            // `logit_rows == 0` so `residual[0..m]` stays clean, then
+            // chunk only the lm_head/top-k tail over `logits_raw` (64
+            // rows). Eager `pf_slot` staging, not a CUDA Graph: graph
+            // capture would need a fixed (M, kv_bucket) key and cannot
+            // contain the per-chunk D2H/sync below, and at ~60 ms for 52
+            // layers eager launch overhead is <0.5 ms.
+            let mut slices = Vec::new();
+            let mut start = m - logit_rows;
+            while start < m {
+                let cnt = (m - start).min(self.scratch.max_logit_rows);
+                slices.push((start, cnt));
+                start += cnt;
+            }
+            self.forward_logit_rows0_once(
+                tokens,
+                meta,
+                page_table,
+                max_kv_len,
+                capture_taps,
+                vis_ptr,
+            )?;
+            drop(vis_buf);
+            return self.collect_lm_head_slices(&slices, m, need_lse);
+        }
+        let decode_graph_path = use_graph && m <= 64 && logit_rows == m && !is_causal_prefill && vis_ptr.is_null();
+        let eager_slot: u8;
+        if decode_graph_path {
+            self.scratch.set_active_slot(0);
+            self.scratch
+                .tokens_dev
+                .copy_from_host_async(bytemuck::cast_slice(tokens), self.stream.raw)?;
+            self.scratch
+                .meta_dev
+                .copy_from_host_async(bytemuck::cast_slice(meta), self.stream.raw)?;
+            if !page_table.is_empty() {
+                self.scratch
+                    .page_tbl_dev
+                    .copy_from_host_async(bytemuck::cast_slice(page_table), self.stream.raw)?;
+            }
+            eager_slot = 0;
+        } else {
+            eager_slot = self.pf_slot;
+            if self.pf_used[eager_slot as usize] {
+                if let Some(ev) = &self.pf_ev[eager_slot as usize] {
+                    ev.synchronize()?;
+                }
+            }
+            self.scratch.set_active_slot(eager_slot);
+            self.scratch.stage_inputs_async(
+                eager_slot,
+                bytemuck::cast_slice(tokens),
+                bytemuck::cast_slice(meta),
+                bytemuck::cast_slice(page_table),
+                self.stream.raw,
+            )?;
+        }
+
+        let t_staged = if prof { Some(std::time::Instant::now()) } else { None };
+        if decode_graph_path {
+            // Lean kv_bucket keeps n_splits minimal for short ctx (M=1=18.7ms, N=64=1,386 tok/s!)
+            // while clamping >=16K to 16384 so 16K..1M shares ONE graph with zero re-compile stalls!
+            let kv_bucket = if max_kv_len < 512 {
+                256
+            } else if max_kv_len <= 4096 {
+                max_kv_len.next_power_of_two()
+            } else if max_kv_len < 16384 {
+                max_kv_len.div_ceil(4096) * 4096
+            } else {
+                16384
+            };
+            let key = (m, kv_bucket, capture_taps, kv_group_size, need_lse);
+            let is_canonical_m = matches!(m, 1 | 2 | 3 | 4 | 6 | 8 | 12 | 16 | 20 | 24 | 28 | 32 | 48 | 64);
+            if self.graphs.contains_key(&key) {
+                self.graphs.get(&key).unwrap().launch(self.stream.raw)?;
+            } else if is_canonical_m {
+                let g = GraphExec::capture(self.stream.raw, || {
+                    self.enqueue_forward_with_taps(
+                        m, kv_bucket, logit_rows, capture_taps, false, 0, 0, kv_group_size, std::ptr::null(), need_lse,
+                    )
+                })?;
+                self.graphs.insert(key, g);
+                self.graphs.get(&key).unwrap().launch(self.stream.raw)?;
+            } else {
+                // Transient ramp-down batch size: run eagerly to avoid 150ms WDDM graph compile!
+                self.enqueue_forward_with_taps(
+                    m, max_kv_len, logit_rows, capture_taps, is_causal_prefill, page_off_prefill, stage_pos0, kv_group_size, vis_ptr, need_lse,
+                )?;
+            }
+        } else {
+            self.enqueue_forward_with_taps(
+                m, max_kv_len, logit_rows, capture_taps, is_causal_prefill, page_off_prefill, stage_pos0, kv_group_size, vis_ptr, need_lse,
+            )?;
+            if !decode_graph_path {
+                if self.pf_ev[eager_slot as usize].is_none() {
+                    self.pf_ev[eager_slot as usize] = Some(Event::new(false)?);
+                }
+                self.pf_ev[eager_slot as usize].as_ref().unwrap().record(self.stream.raw)?;
+                self.pf_used[eager_slot as usize] = true;
+                self.pf_slot = eager_slot ^ 1;
+            }
+        }
+
+        if logit_rows == 0 {
+            if !vis_ptr.is_null() {
+                self.stream.sync()?;
+            }
+            drop(vis_buf);
+            self.last_topk_lse.clear();
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let t_launched = if prof { Some(std::time::Instant::now()) } else { None };
+
+        let n_elems = logit_rows * MAX_TOPK;
+        let n_bytes = n_elems * 4;
+        let lse_bytes = logit_rows * 4;
+        unsafe {
+            cuda_check(
+                cudaMemcpyAsync(
+                    self.scratch.topk_ids_host.ptr as *mut c_void,
+                    self.scratch.topk_ids.ptr,
+                    n_bytes,
+                    CUDA_MEMCPY_DEVICE_TO_HOST,
+                    self.stream.raw,
+                ),
+                "topk_ids pinned D2H",
+            )?;
+            cuda_check(
+                cudaMemcpyAsync(
+                    self.scratch.topk_vals_host.ptr as *mut c_void,
+                    self.scratch.topk_vals.ptr,
+                    n_bytes,
+                    CUDA_MEMCPY_DEVICE_TO_HOST,
+                    self.stream.raw,
+                ),
+                "topk_vals pinned D2H",
+            )?;
+            if need_lse {
+                let lse_host = self
+                    .scratch
+                    .topk_lse_host
+                    .as_ref()
+                    .expect("LSE host scratch not allocated")
+                    .ptr as *mut c_void;
+                let lse_dev = self
+                    .scratch
+                    .topk_lse
+                    .as_ref()
+                    .expect("LSE device scratch not allocated")
+                    .ptr;
+                cuda_check(
+                    cudaMemcpyAsync(
+                        lse_host,
+                        lse_dev,
+                        lse_bytes,
+                        CUDA_MEMCPY_DEVICE_TO_HOST,
+                        self.stream.raw,
+                    ),
+                    "topk_lse pinned D2H",
+                )?;
+            }
+        }
+        let t_queued = if prof { Some(std::time::Instant::now()) } else { None };
+        self.stream.sync()?;
+        let t_synced = if prof { Some(std::time::Instant::now()) } else { None };
+        drop(vis_buf);
+        if let (Some(ts), Some(tst), Some(tl), Some(tq), Some(tsy)) = (t_start, t_staged, t_launched, t_queued, t_synced) {
+            eprintln!(
+                "PROF_FWD m={} kv={} graph={} staged_ms={:.3} launch_ms={:.3} d2hq_ms={:.3} sync_ms={:.3} total_ms={:.3}",
+                m, max_kv_len, decode_graph_path,
+                (tst - ts).as_secs_f64() * 1000.0,
+                (tl - tst).as_secs_f64() * 1000.0,
+                (tq - tl).as_secs_f64() * 1000.0,
+                (tsy - tq).as_secs_f64() * 1000.0,
+                (tsy - ts).as_secs_f64() * 1000.0,
+            );
+        }
+
+        let ids_slice: &[i32] = bytemuck::cast_slice(&self.scratch.topk_ids_host.as_slice()[..n_bytes]);
+        let vals_slice: &[f32] = bytemuck::cast_slice(&self.scratch.topk_vals_host.as_slice()[..n_bytes]);
+        self.last_topk_lse.clear();
+        if need_lse {
+            let lse_host = self
+                .scratch
+                .topk_lse_host
+                .as_ref()
+                .expect("LSE host scratch not allocated");
+            let lse_slice: &[f32] = bytemuck::cast_slice(&lse_host.as_slice()[..lse_bytes]);
+            self.last_topk_lse.extend_from_slice(lse_slice);
+        }
+        Ok((ids_slice.to_vec(), vals_slice.to_vec()))
+    }
+
+    pub fn forward_step_mixed(
+        &mut self,
+        tokens: &[i32],
+        meta: &[TokenMeta],
+        page_table: &[i32],
+        max_kv_len: usize,
+        logit_rows: usize,
+        use_graph: bool,
+        capture_taps: bool,
+        vis_embds_f16: Option<&[u16]>,
+    ) -> Result<(Vec<i32>, Vec<f32>)> {
+        self.forward_step_mixed_with_lse(
+            tokens, meta, page_table, max_kv_len, logit_rows, use_graph, capture_taps, vis_embds_f16, false,
+        )
+    }
+
+    /// Single-pass forward producing logits for *every* token
+    /// (`logit_rows == tokens.len()`), eager (no CUDA Graph). When
+    /// `tokens.len() > scratch.max_logit_rows` the 52 layers still run
+    /// once and only the `lm_head`/top-k tail is chunked over the
+    /// 64-row `logits_raw` scratch (see `forward_step_mixed_with_lse` /
+    /// `enqueue_lm_head_slice`); at or below `max_logit_rows` this is
+    /// exactly the existing single-tail path. Callers that may take the
+    /// graph path for `M <= 64` should keep using
+    /// `forward_step_ex_with_lse` there.
+    pub fn forward_step_all_logits(
+        &mut self,
+        tokens: &[i32],
+        meta: &[TokenMeta],
+        page_table: &[i32],
+        max_kv_len: usize,
+        capture_taps: bool,
+        need_lse: bool,
+    ) -> Result<(Vec<i32>, Vec<f32>)> {
+        self.forward_step_mixed_with_lse(
+            tokens,
+            meta,
+            page_table,
+            max_kv_len,
+            tokens.len(),
+            false,
+            capture_taps,
+            None,
+            need_lse,
+        )
+    }
+
+    pub fn forward_step_ex_with_lse(
+        &mut self,
+        tokens: &[i32],
+        meta: &[TokenMeta],
+        page_table: &[i32],
+        max_kv_len: usize,
+        logit_rows: usize,
+        use_graph: bool,
+        capture_taps: bool,
+        need_lse: bool,
+    ) -> Result<(Vec<i32>, Vec<f32>)> {
+        self.forward_step_mixed_with_lse(
+            tokens, meta, page_table, max_kv_len, logit_rows, use_graph, capture_taps, None, need_lse,
+        )
+    }
+
+    pub fn forward_step_ex(
+        &mut self,
+        tokens: &[i32],
+        meta: &[TokenMeta],
+        page_table: &[i32],
+        max_kv_len: usize,
+        logit_rows: usize,
+        use_graph: bool,
+        capture_taps: bool,
+    ) -> Result<(Vec<i32>, Vec<f32>)> {
+        self.forward_step_mixed_with_lse(
+            tokens, meta, page_table, max_kv_len, logit_rows, use_graph, capture_taps, None, false,
+        )
+    }
+
+    pub fn forward_step(
+        &mut self,
+        tokens: &[i32],
+        meta: &[TokenMeta],
+        page_table: &[i32],
+        max_kv_len: usize,
+        logit_rows: usize,
+        use_graph: bool,
+    ) -> Result<(Vec<i32>, Vec<f32>)> {
+        self.forward_step_ex(tokens, meta, page_table, max_kv_len, logit_rows, use_graph, false)
+    }
+
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GlimmerEngine;
+    use crate::ffi::TokenMeta;
+
+    fn row(pos: i32, kv_pos: i32, kv_len: i32, page_off: i32, swa_slot: i32) -> TokenMeta {
+        TokenMeta {
+            pos,
+            kv_pos,
+            kv_len,
+            page_off,
+            swa_slot,
+            tree_base_kv: -1,
+            tree_mask: 0,
+        }
+    }
+
+    /// Single-sequence causal prefix (the `lm_head_chunk` / prefill shape).
+    fn causal_chunk(start: i32, n: usize) -> Vec<TokenMeta> {
+        (0..n as i32)
+            .map(|i| row(start + i, start + i, start + i + 1, 0, 0))
+            .collect()
+    }
+
+    #[test]
+    fn detect_causal_prefill_accepts_single_sequence_prefix() {
+        assert_eq!(GlimmerEngine::detect_causal_prefill(&causal_chunk(0, 72)), (true, 0, 0));
+        // Continuation chunk away from position 0: stage_pos0 must be kv_pos.
+        assert_eq!(GlimmerEngine::detect_causal_prefill(&causal_chunk(100, 32)), (true, 0, 100));
+    }
+
+    #[test]
+    fn detect_causal_prefill_rejects_below_16_and_tree() {
+        assert_eq!(GlimmerEngine::detect_causal_prefill(&causal_chunk(0, 15)), (false, 0, 0));
+        let mut meta = causal_chunk(0, 32);
+        meta[7].tree_base_kv = 0;
+        assert_eq!(GlimmerEngine::detect_causal_prefill(&meta), (false, 0, 0));
+    }
+
+    #[test]
+    fn detect_causal_prefill_rejects_decode_plain_shape_at_m72() {
+        // `decode_plain`: one token per sequence, `pos == kv_pos == j`
+        // (consecutive — the trap), `kv_len == kv_pos + 1`, but a distinct
+        // `page_off` (flat page-table offset) and `swa_slot` per sequence.
+        let meta: Vec<TokenMeta> = (0..72i32)
+            .map(|j| row(j, j, j + 1, j, j))
+            .collect();
+        assert_eq!(GlimmerEngine::detect_causal_prefill(&meta), (false, 0, 0));
+    }
+
+    #[test]
+    fn detect_causal_prefill_rejects_shared_slot_with_pos_gap() {
+        // Shared page_off/swa_slot and consecutive kv_pos, but `pos` jumps:
+        // not one contiguous chunk (RoPE positions would be wrong).
+        let mut meta = causal_chunk(0, 32);
+        meta[16].pos = 100;
+        assert_eq!(GlimmerEngine::detect_causal_prefill(&meta), (false, 0, 0));
+    }
+
+    #[test]
+    fn detect_causal_prefill_rejects_shared_slot_with_history_kv_len() {
+        // Shared page_off/swa_slot and consecutive pos/kv_pos, but rows
+        // attend history beyond the causal prefix (`kv_len != kv_pos + 1`).
+        let mut meta = causal_chunk(0, 32);
+        meta[16].kv_len = 100;
+        assert_eq!(GlimmerEngine::detect_causal_prefill(&meta), (false, 0, 0));
+    }
+
+    #[test]
+    fn detect_causal_prefill_rejects_kv_pos_gap() {
+        let mut meta = causal_chunk(0, 32);
+        meta[16].kv_pos = 17;
+        meta[16].kv_len = 18;
+        assert_eq!(GlimmerEngine::detect_causal_prefill(&meta), (false, 0, 0));
+    }
+}

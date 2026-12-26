@@ -1,0 +1,465 @@
+//! Muse ATEM prompt rendering: `PromptPart`, content-part extraction,
+//! and `render_muse_chat_chunks*` (with raw-turn replay).
+
+use base64::Engine as _;
+use serde_json::Value;
+use super::control::{declared_tool_names, esc_attr, esc_header, esc_text, ChatMessage};
+use super::raw_turn_cache::{
+    assistant_turn_fingerprint, canonical_assistant_turn_fingerprint, RawTurnCache,
+};
+use super::render_tools::{build_tool_id_map, render_tools_block, render_valid_recipients};
+
+#[derive(Debug, Clone)]
+pub enum PromptPart {
+    TextChunk(String),
+    ImageBytes(Vec<u8>),
+}
+
+/// Extract text + any inline base64 images from an OpenAI/Anthropic message `content` field.
+pub(crate) fn extract_content_parts(content: &Value, out: &mut Vec<PromptPart>, cur_text: &mut String) {
+    match content {
+        Value::String(s) => cur_text.push_str(&esc_text(s)),
+        Value::Array(arr) => {
+            for item in arr {
+                let typ = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                match typ {
+                    "text" | "input_text" | "output_text" => {
+                        if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                            cur_text.push_str(&esc_text(t));
+                        }
+                    }
+                    "image_url" | "input_image" => {
+                        let url = item
+                            .get("image_url")
+                            .and_then(|u| u.get("url").or(Some(u)))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if let Some(b64) = decode_data_uri_base64(url) {
+                            if !cur_text.is_empty() {
+                                out.push(PromptPart::TextChunk(std::mem::take(cur_text)));
+                            }
+                            out.push(PromptPart::ImageBytes(b64));
+                        }
+                    }
+                    "image" => {
+                        // Anthropic format: {type:"image", source:{type:"base64", data:"..."}}
+                        if let Some(data) = item
+                            .get("source")
+                            .and_then(|s| s.get("data"))
+                            .and_then(|v| v.as_str())
+                        {
+                            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data.trim()) {
+                                if !cur_text.is_empty() {
+                                    out.push(PromptPart::TextChunk(std::mem::take(cur_text)));
+                                }
+                                out.push(PromptPart::ImageBytes(bytes));
+                            }
+                        }
+                    }
+                    // Handled structurally by assistant/user role loops
+                    "thinking" | "tool_use" | "tool_result" => {}
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn decode_data_uri_base64(url: &str) -> Option<Vec<u8>> {
+    if let Some(idx) = url.find("base64,") {
+        let raw = &url[idx + 7..];
+        base64::engine::general_purpose::STANDARD.decode(raw.trim()).ok()
+    } else if std::env::var("GLIMMER_ALLOW_LOCAL_FILES").ok().as_deref() == Some("1") {
+        if url.starts_with("file://") {
+            std::fs::read(url.trim_start_matches("file://")).ok()
+        } else if std::path::Path::new(url).exists() {
+            std::fs::read(url).ok()
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+pub(crate) fn render_atem_call(name: &str, args: &Value, buf: &mut String) {
+    buf.push_str("<atem:function_calls>\n<atem:invoke name=\"");
+    buf.push_str(&esc_attr(name));
+    buf.push_str("\">\n");
+    if let Some(obj) = args.as_object() {
+        for (k, v) in obj {
+            buf.push_str("<atem:parameter name=\"");
+            buf.push_str(&esc_attr(k));
+            buf.push_str("\">");
+            match v {
+                Value::Bool(true) => buf.push_str("true"),
+                Value::Bool(false) => buf.push_str("false"),
+                Value::Null => buf.push_str("null"),
+                Value::String(sv) => buf.push_str(&esc_text(sv)),
+                Value::Number(n) => buf.push_str(&n.to_string()),
+                Value::Array(_) | Value::Object(_) => {
+                    if let Ok(js) = serde_json::to_string(v) {
+                        buf.push_str(&esc_text(&js));
+                    }
+                }
+            }
+            buf.push_str("</atem:parameter>\n");
+        }
+    }
+    buf.push_str("</atem:invoke>\n</atem:function_calls>");
+}
+
+/// Render messages in O(N) single pass into per-message `PromptPart` chunks so `Tokenizer::encode_chunks_cached`
+/// achieves O(1) warm re-tokenization even on 450K-token OpenCode conversations!
+#[cfg(test)]
+pub fn render_muse_chat_chunks(
+    messages: &[ChatMessage],
+    tools: Option<&[Value]>,
+    enable_thinking: bool,
+    reasoning_strength: u32,
+) -> Vec<PromptPart> {
+    render_muse_chat_chunks_with_replay(messages, tools, enable_thinking, reasoning_strength, None)
+}
+
+/// Same as `render_muse_chat_chunks`, but optionally replays exact raw Muse assistant outputs
+/// from `raw_cache` so multi-turn Radix KV prefixes never diverge on lossy OpenAI round-trips.
+pub fn render_muse_chat_chunks_with_replay(
+    messages: &[ChatMessage],
+    tools: Option<&[Value]>,
+    enable_thinking: bool,
+    reasoning_strength: u32,
+    raw_cache: Option<&RawTurnCache>,
+) -> Vec<PromptPart> {
+    let mut parts: Vec<PromptPart> = Vec::with_capacity(messages.len() + 2);
+    let tool_id_map = build_tool_id_map(messages);
+    let has_tools = tools.map(|t| !t.is_empty()).unwrap_or(false);
+
+    // 1. Collect system prompt(s) first (or synthesize Meta Muse Glimmer 1.5 default system prompt)
+    let mut sys_text = String::new();
+    let mut has_sys = false;
+    for m in messages {
+        if m.role == "system" || m.role == "developer" {
+            if has_sys {
+                sys_text.push_str("\n\n");
+            }
+            if let Some(s) = m.content.as_str() {
+                sys_text.push_str(&esc_text(s));
+            } else if let Some(arr) = m.content.as_array() {
+                for item in arr {
+                    if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                        sys_text.push_str(&esc_text(t));
+                    }
+                }
+            }
+            has_sys = true;
+        }
+    }
+    let mut sys_chunk = String::with_capacity(sys_text.len() + 512);
+    sys_chunk.push_str("<|start|>system<|message|>");
+    if has_sys {
+        if !sys_text.contains("Meta Superintelligence Labs") {
+            sys_chunk.push_str("You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\n");
+        }
+        sys_chunk.push_str(&sys_text);
+        if let Some(tlist) = tools {
+            if !tlist.is_empty() {
+                sys_chunk.push_str(&render_tools_block(tlist));
+            }
+        }
+        if enable_thinking && !sys_text.to_ascii_lowercase().contains("reasoning strength:") {
+            sys_chunk.push_str(&format!("\n\nReasoning strength: {}.", reasoning_strength));
+        }
+    } else if enable_thinking {
+        sys_chunk.push_str("You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.");
+        if let Some(tlist) = tools {
+            if !tlist.is_empty() {
+                sys_chunk.push_str(&render_tools_block(tlist));
+            }
+        }
+        sys_chunk.push_str(&format!("\n\nReasoning strength: {}.", reasoning_strength));
+    } else {
+        sys_chunk.push_str("You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.");
+        if let Some(tlist) = tools {
+            if !tlist.is_empty() {
+                sys_chunk.push_str(&render_tools_block(tlist));
+            }
+        }
+    }
+    // Meta Muse Glimmer 1.5 valid-recipients footer (both with AND without tools!)
+    if (enable_thinking || has_tools) && !sys_text.contains("# Valid recipients:") {
+        sys_chunk.push_str(&render_valid_recipients(tools));
+    }
+    sys_chunk.push_str("<|eot|>");
+    parts.push(PromptPart::TextChunk(sys_chunk));
+
+    // 2. Render each non-system message as its own independent cacheable chunk!
+    let non_sys: Vec<&ChatMessage> = messages
+        .iter()
+        .filter(|m| m.role != "system" && m.role != "developer")
+        .collect();
+
+    for (idx, m) in non_sys.iter().enumerate() {
+        let same_next_role = idx + 1 < non_sys.len() && non_sys[idx + 1].role == m.role;
+        let end_tok = if same_next_role { "<|eom|>" } else { "<|eot|>" };
+        let mut buf = String::with_capacity(256);
+
+        match m.role.as_str() {
+            "user" => {
+                // Check if this Anthropic user message is purely `tool_result` blocks (or mixed!)
+                let has_tool_results = m
+                    .content
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .any(|it| it.get("type").and_then(|v| v.as_str()) == Some("tool_result"))
+                    })
+                    .unwrap_or(false);
+
+                if has_tool_results {
+                    if let Some(arr) = m.content.as_array() {
+                        let mut non_tool_items = Vec::new();
+                        for item in arr {
+                            if item.get("type").and_then(|v| v.as_str()) == Some("tool_result") {
+                                let tid = item
+                                    .get("tool_use_id")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("tool");
+                                let tname = tool_id_map.get(tid).map(|s| s.as_str()).unwrap_or(tid);
+                                buf.push_str(&format!(
+                                    "<|start|>tool {}<|message|><tool_output name=\"{}\">\n",
+                                    esc_header(tname),
+                                    esc_attr(tname)
+                                ));
+                                if let Some(c) = item.get("content") {
+                                    extract_content_parts(c, &mut parts, &mut buf);
+                                }
+                                buf.push_str("\n</tool_output><|eot|>");
+                            } else {
+                                non_tool_items.push(item.clone());
+                            }
+                        }
+                        if !non_tool_items.is_empty() {
+                            buf.push_str("<|start|>user<|message|>");
+                            extract_content_parts(&Value::Array(non_tool_items), &mut parts, &mut buf);
+                            buf.push_str("<|eot|>");
+                        }
+                    }
+                    if !buf.is_empty() {
+                        parts.push(PromptPart::TextChunk(buf));
+                    }
+                } else {
+                    buf.push_str("<|start|>user<|message|>");
+                    extract_content_parts(&m.content, &mut parts, &mut buf);
+                    buf.push_str("<|eot|>");
+                    parts.push(PromptPart::TextChunk(buf));
+                }
+            }
+            "assistant" => {
+                // Collect any Anthropic `thinking` and `tool_use` blocks if present
+                let mut anth_thinking = String::new();
+                let mut anth_tool_uses: Vec<(String, Value)> = Vec::new();
+                if let Value::Array(arr) = &m.content {
+                    for item in arr {
+                        match item.get("type").and_then(|v| v.as_str()) {
+                            Some("thinking") => {
+                                if let Some(t) = item.get("thinking").and_then(|v| v.as_str()) {
+                                    if !anth_thinking.is_empty() {
+                                        anth_thinking.push_str("\n\n");
+                                    }
+                                    anth_thinking.push_str(t);
+                                }
+                            }
+                            Some("tool_use") => {
+                                let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                                if !name.is_empty() {
+                                    let inp = item
+                                        .get("input")
+                                        .cloned()
+                                        .unwrap_or_else(|| serde_json::json!({}));
+                                    anth_tool_uses.push((name.to_string(), inp));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                let rc_opt = m
+                    .reasoning_content
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or(if anth_thinking.is_empty() { None } else { Some(anth_thinking.as_str()) });
+
+                // Check if this exact assistant turn was generated by this server instance.
+                // If so, replay the exact raw Muse tokens (preserving `to=tool` vs `to=<func_name>`,
+                // `<|eot|>` vs `<|eom|>`, exact parameter ordering/formatting, and whitespace).
+                let mut replayed = false;
+                if let Some(rcache) = raw_cache {
+                    let mut plain_body = String::new();
+                    let mut has_image = false;
+                    match &m.content {
+                        Value::String(s) => plain_body.push_str(s),
+                        Value::Array(arr) => {
+                            for item in arr {
+                                match item.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+                                    "text" | "output_text" => {
+                                        if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                                            plain_body.push_str(t);
+                                        }
+                                    }
+                                    "image_url" | "input_image" | "image" => has_image = true,
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    if !has_image {
+                        let mut fp_calls: Vec<(String, String)> = Vec::new();
+                        if let Some(ref tcs) = m.tool_calls {
+                            for tc in tcs {
+                                let f = tc.get("function").unwrap_or(tc);
+                                let name = f.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                                if name.is_empty() {
+                                    continue;
+                                }
+                                let args_s = match f.get("arguments") {
+                                    Some(Value::String(s)) => s.clone(),
+                                    Some(v) => serde_json::to_string(v).unwrap_or_else(|_| "{}".into()),
+                                    None => "{}".into(),
+                                };
+                                fp_calls.push((name.to_string(), args_s));
+                            }
+                        } else if !anth_tool_uses.is_empty() {
+                            for (name, inp) in &anth_tool_uses {
+                                let args_s = serde_json::to_string(inp).unwrap_or_else(|_| "{}".into());
+                                fp_calls.push((name.clone(), args_s));
+                            }
+                        }
+                        let fp = assistant_turn_fingerprint(
+                            rc_opt.unwrap_or(""),
+                            &plain_body,
+                            &fp_calls,
+                        );
+                        // Exact first, then canonical (shared with record_raw_turn):
+                        // whitespace / segment-join / JSON re-serialization /
+                        // `X.X` -> `X` differences must not drop the replay.
+                        let declared = declared_tool_names(tools);
+                        let canonical_fp = canonical_assistant_turn_fingerprint(
+                            rc_opt.unwrap_or(""),
+                            &plain_body,
+                            &fp_calls,
+                            &declared,
+                        );
+                        let entry = rcache
+                            .get(fp)
+                            .or_else(|| if canonical_fp != fp { rcache.get(canonical_fp) } else { None });
+                        if let Some(entry) = entry {
+                            let hdr = if entry.started_in_thinking {
+                                "<|start|>assistant to=self<|message|>"
+                            } else {
+                                "<|start|>assistant to=user<|message|>"
+                            };
+                            buf.push_str(hdr);
+                            buf.push_str(&entry.raw);
+                            buf.push_str(end_tok);
+                            parts.push(PromptPart::TextChunk(std::mem::take(&mut buf)));
+                            replayed = true;
+                        }
+                    }
+                }
+                if replayed {
+                    continue;
+                }
+
+                // 1) Reasoning block uses `<|eom|>` (exact match to Muse's live generated stream -> 99%+ Radix KV reuse!)
+                if let Some(rc) = rc_opt {
+                    buf.push_str("<|start|>assistant to=self<|message|>");
+                    buf.push_str(&esc_text(rc));
+                    buf.push_str("<|eom|>");
+                }
+
+                // 2) Extract plain body text
+                let mut body_text = String::new();
+                extract_content_parts(&m.content, &mut parts, &mut body_text);
+
+                // 3) Collect OpenAI or Anthropic tool calls
+                let mut calls: Vec<(String, Value)> = Vec::new();
+                if let Some(ref tcs) = m.tool_calls {
+                    for tc in tcs {
+                        let f = tc.get("function").unwrap_or(tc);
+                        let name = f.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let parsed = match f.get("arguments") {
+                            Some(Value::String(s)) => serde_json::from_str(s).unwrap_or(Value::Null),
+                            Some(v) => v.clone(),
+                            None => Value::Null,
+                        };
+                        calls.push((name.to_string(), parsed));
+                    }
+                } else if !anth_tool_uses.is_empty() {
+                    calls = anth_tool_uses;
+                }
+
+                if !calls.is_empty() {
+                    if !body_text.is_empty() {
+                        buf.push_str("<|start|>assistant to=commentary<|message|>");
+                        buf.push_str(&body_text);
+                        buf.push_str("<|eom|>");
+                    }
+                    let n_calls = calls.len();
+                    for (ci, (name, args)) in calls.iter().enumerate() {
+                        buf.push_str("<|start|>assistant to=");
+                        buf.push_str(&esc_header(name));
+                        buf.push_str("<|message|>");
+                        render_atem_call(name, args, &mut buf);
+                        buf.push_str(if ci + 1 == n_calls { end_tok } else { "<|eom|>" });
+                    }
+                } else {
+                    buf.push_str("<|start|>assistant to=user<|message|>");
+                    buf.push_str(&body_text);
+                    buf.push_str("<|eot|>");
+                }
+                parts.push(PromptPart::TextChunk(buf));
+            }
+            "tool" => {
+                let tname = m
+                    .name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        m.tool_call_id
+                            .as_deref()
+                            .and_then(|id| tool_id_map.get(id).map(|s| s.as_str()))
+                    })
+                    .or(m.tool_call_id.as_deref())
+                    .unwrap_or("tool");
+                buf.push_str(&format!(
+                    "<|start|>tool {}<|message|><tool_output name=\"{}\">\n",
+                    esc_header(tname),
+                    esc_attr(tname)
+                ));
+                extract_content_parts(&m.content, &mut parts, &mut buf);
+                buf.push_str("\n</tool_output><|eot|>");
+                parts.push(PromptPart::TextChunk(buf));
+            }
+            other => {
+                buf.push_str(&format!("<|start|>{}<|message|>", esc_header(other)));
+                extract_content_parts(&m.content, &mut parts, &mut buf);
+                buf.push_str("<|eot|>");
+                parts.push(PromptPart::TextChunk(buf));
+            }
+        }
+    }
+
+    // 3. Generation prompt header: reasoning ON opens `assistant to=self`, reasoning OFF opens `assistant to=user`
+    if enable_thinking {
+        parts.push(PromptPart::TextChunk("<|start|>assistant to=self<|message|>".to_string()));
+    } else {
+        parts.push(PromptPart::TextChunk("<|start|>assistant to=user<|message|>".to_string()));
+    }
+    parts
+}

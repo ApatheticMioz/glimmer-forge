@@ -1,0 +1,467 @@
+//! SSE streaming adapters for OpenAI and Anthropic handlers.
+
+use crate::chat::{parse_assistant_tokens_ex, MuseStreamParser};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::IntoResponse;
+use serde_json::{json, Value};
+use std::convert::Infallible;
+use tokio::sync::mpsc;
+use super::{joined_token_text, record_raw_turn};
+
+use crate::chat::StreamDelta;
+use crate::scheduler::StreamEvent;
+pub(crate) fn openai_sse(
+    st: std::sync::Arc<super::AppState>,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<crate::scheduler::StreamEvent>,
+    req_id: u64,
+    cid: String,
+    model_id: String,
+    start_thinking: bool,
+    has_tools: bool,
+    want_logprobs: bool,
+    tools_owned: Option<Vec<serde_json::Value>>,
+) -> axum::response::Response {
+
+    let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
+    let st_replay = st.clone();
+    let sse_prefix = format!(
+        "{{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{",
+        cid, model_id
+    );
+    let ctrl_ids = st.control_ids;
+    tokio::spawn(async move {
+        let mut tokens: Vec<(u32, String)> = Vec::new();
+        let mut streamed_rc = String::new();
+        let mut streamed_content = String::new();
+        let mut parser = MuseStreamParser::new_with_control_ids(start_thinking, has_tools, ctrl_ids);
+        let mut pending_lps: Vec<crate::scheduler::TokenLogprob> = Vec::new();
+        let send_delta = |key: &str, val: &str, lps: Option<Vec<crate::scheduler::TokenLogprob>>| -> bool {
+            if let Ok(esc) = serde_json::to_string(val) {
+                let lp_str = match lps {
+                    Some(items) => match serde_json::to_string(&items) {
+                        Ok(j) => format!(",\"logprobs\":{{\"content\":{}}}", j),
+                        Err(_) => ",\"logprobs\":null".to_string(),
+                    },
+                    None => ",\"logprobs\":null".to_string(),
+                };
+                let mut s = String::with_capacity(sse_prefix.len() + key.len() + esc.len() + lp_str.len() + 32);
+                s.push_str(&sse_prefix);
+                s.push('"');
+                s.push_str(key);
+                s.push_str("\":");
+                s.push_str(&esc);
+                s.push('}');
+                s.push_str(&lp_str);
+                s.push_str(",\"finish_reason\":null}]}");
+                return sse_tx.send(Ok(Event::default().data(s))).is_ok();
+            }
+            true
+        };
+
+        loop {
+            let ev = tokio::select! {
+                biased;
+                _ = sse_tx.closed() => break,
+                maybe_ev = rx.recv() => match maybe_ev {
+                    Some(ev) => ev,
+                    None => {
+                        // Scheduler dropped the request sender without a terminal Done/Error.
+                        // Emit an explicit error + [DONE] so clients never observe a truncated
+                        // chunked SSE body instead of a clean terminal frame.
+                        tracing::error!("SSE request stream closed without a terminal event (req {})", req_id);
+                        let err = json!({"error": {"message": "request stream closed unexpectedly"}});
+                        let _ = sse_tx.send(Ok(Event::default().data(err.to_string())));
+                        let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
+                        break;
+                    }
+                }
+            };
+            match ev {
+                StreamEvent::Token { id, text, logprob } => {
+                    tokens.push((id, text.clone()));
+                    if let Some(lp) = logprob {
+                        pending_lps.push(lp);
+                    }
+                    let deltas = parser.push_token(id, &text);
+                    for d in deltas {
+                        let lps = if want_logprobs {
+                            Some(std::mem::take(&mut pending_lps))
+                        } else {
+                            None
+                        };
+                        let ok = match d {
+                            StreamDelta::Reasoning(s) => {
+                                streamed_rc.push_str(&s);
+                                send_delta("reasoning_content", &s, lps)
+                            }
+                            StreamDelta::Content(s) => {
+                                streamed_content.push_str(&s);
+                                send_delta("content", &s, lps)
+                            }
+                        };
+                        if !ok {
+                            return;
+                        }
+                    }
+                }
+                StreamEvent::Done {
+                    prompt_tokens,
+                    cached_tokens,
+                    completion_tokens,
+                    ttft_ms,
+                    gen_ms,
+                    draft_n_accepted,
+                    finish_reason,
+                    logprobs: _,
+                } => {
+                    for d in parser.finish() {
+                        let lps = if want_logprobs {
+                            Some(std::mem::take(&mut pending_lps))
+                        } else {
+                            None
+                        };
+                        let ok = match d {
+                            StreamDelta::Reasoning(s) => {
+                                streamed_rc.push_str(&s);
+                                send_delta("reasoning_content", &s, lps)
+                            }
+                            StreamDelta::Content(s) => {
+                                streamed_content.push_str(&s);
+                                send_delta("content", &s, lps)
+                            }
+                        };
+                        if !ok {
+                            return;
+                        }
+                    }
+                    let raw_buf = joined_token_text(&tokens);
+                    let parsed = parse_assistant_tokens_ex(
+                        &tokens,
+                        ctrl_ids,
+                        start_thinking,
+                        tools_owned.as_deref(),
+                        req_id,
+                    );
+                    if finish_reason != "length" {
+                        record_raw_turn(
+                            &st_replay.raw_turn_cache,
+                            start_thinking,
+                            &raw_buf,
+                            Some(&streamed_rc),
+                            Some(&streamed_content),
+                            &parsed,
+                            tools_owned.as_deref(),
+                        );
+                    }
+                    let mut fin = finish_reason;
+                    if !parsed.tool_calls.is_empty() {
+                        fin = "tool_calls".to_string();
+                        for (i, tc) in parsed.tool_calls.iter().enumerate() {
+                            let lp_val = if want_logprobs {
+                                json!({ "content": std::mem::take(&mut pending_lps) })
+                            } else {
+                                Value::Null
+                            };
+                            let tc_chunk = json!({
+                                "id": cid,
+                                "object": "chat.completion.chunk",
+                                "model": model_id,
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": {
+                                        "tool_calls": [{
+                                            "index": i,
+                                            "id": tc.id,
+                                            "type": "function",
+                                            "function": { "name": tc.name, "arguments": tc.arguments }
+                                        }]
+                                    },
+                                    "logprobs": lp_val,
+                                    "finish_reason": null
+                                }]
+                            });
+                            if sse_tx.send(Ok(Event::default().data(tc_chunk.to_string()))).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    if want_logprobs && !pending_lps.is_empty() {
+                        let flush_chunk = json!({
+                            "id": cid,
+                            "object": "chat.completion.chunk",
+                            "model": model_id,
+                            "choices": [{
+                                "index": 0,
+                                "delta": {},
+                                "logprobs": { "content": std::mem::take(&mut pending_lps) },
+                                "finish_reason": null
+                            }]
+                        });
+                        if sse_tx.send(Ok(Event::default().data(flush_chunk.to_string()))).is_err() {
+                            return;
+                        }
+                    }
+                    let reasoning_toks = parser.reasoning_tokens.min(completion_tokens);
+                    let choice0 = json!({"index": 0, "delta": {}, "logprobs": Value::Null, "finish_reason": fin});
+                    let final_chunk = json!({
+                        "id": cid, "object": "chat.completion.chunk", "model": model_id,
+                        "choices": [choice0],
+                        "usage": {
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": completion_tokens,
+                            "total_tokens": prompt_tokens + completion_tokens,
+                            "prompt_tokens_details": { "cached_tokens": cached_tokens },
+                            "completion_tokens_details": { "reasoning_tokens": reasoning_toks }
+                        },
+                        "timings": {
+                            "prompt_n": prompt_tokens.saturating_sub(cached_tokens),
+                            "cache_n": cached_tokens,
+                            "prompt_ms": (ttft_ms * 10.0).round() / 10.0,
+                            "predicted_n": completion_tokens,
+                            "draft_n_accepted": draft_n_accepted,
+                            "predicted_ms": (gen_ms * 10.0).round() / 10.0,
+                            "ttft_ms": (ttft_ms * 10.0).round() / 10.0,
+                            "gen_ms": (gen_ms * 10.0).round() / 10.0,
+                            "predicted_per_second": if gen_ms > 0.1 { ((completion_tokens as f64 * 1000.0 / gen_ms) * 10.0).round() / 10.0 } else { 0.0 }
+                        }
+                    });
+                    let _ = sse_tx.send(Ok(Event::default().data(final_chunk.to_string())));
+                    let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
+                    break;
+                }
+                StreamEvent::Error(e) => {
+                    tracing::error!("SSE request error: {}", e);
+                    let err = json!({"error": {"message": e}});
+                    let _ = sse_tx.send(Ok(Event::default().data(err.to_string())));
+                    let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
+                    break;
+                }
+            }
+        }
+    });
+    let stream = tokio_stream::wrappers::UnboundedReceiverStream::new(sse_rx);
+    Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
+
+}
+
+pub(crate) fn anthropic_sse(
+    st: std::sync::Arc<super::AppState>,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<crate::scheduler::StreamEvent>,
+    req_id: u64,
+    msg_id: String,
+    model_id: String,
+    anth_thinking: bool,
+    has_tools: bool,
+    tools_owned: Option<Vec<serde_json::Value>>,
+) -> axum::response::Response {
+
+    let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
+    let st_replay = st.clone();
+    let ctrl_ids = st.control_ids;
+    tokio::spawn(async move {
+        let start_ev = json!({
+            "type": "message_start",
+            "message": {
+                "id": msg_id, "type": "message", "role": "assistant", "model": model_id,
+                "content": [], "stop_reason": null, "stop_sequence": null,
+                "usage": {"input_tokens": 0, "output_tokens": 0}
+            }
+        });
+        if sse_tx
+            .send(Ok(Event::default().event("message_start").data(start_ev.to_string())))
+            .is_err()
+        {
+            return;
+        }
+
+        let mut tokens: Vec<(u32, String)> = Vec::new();
+        let mut parser = MuseStreamParser::new_with_control_ids(anth_thinking, has_tools, ctrl_ids);
+        let mut streamed_rc = String::new();
+        let mut streamed_content = String::new();
+        let mut block_idx: usize = 0;
+        let mut open_block: Option<&'static str> = None; // Some("thinking") | Some("text")
+
+        let emit_deltas = |deltas: Vec<StreamDelta>,
+                           open_block: &mut Option<&'static str>,
+                           block_idx: &mut usize,
+                           streamed_rc: &mut String,
+                           streamed_content: &mut String|
+         -> bool {
+            for d in deltas {
+                match d {
+                    StreamDelta::Reasoning(s) => {
+                        streamed_rc.push_str(&s);
+                        if *open_block != Some("thinking") {
+                            if open_block.is_some() {
+                                let bstop = json!({"type":"content_block_stop","index":*block_idx});
+                                if sse_tx
+                                    .send(Ok(Event::default().event("content_block_stop").data(bstop.to_string())))
+                                    .is_err()
+                                {
+                                    return false;
+                                }
+                                *block_idx += 1;
+                            }
+                            *open_block = Some("thinking");
+                            let bstart = json!({"type":"content_block_start","index":*block_idx,"content_block":{"type":"thinking","thinking":""}});
+                            if sse_tx
+                                .send(Ok(Event::default().event("content_block_start").data(bstart.to_string())))
+                                .is_err()
+                            {
+                                return false;
+                            }
+                        }
+                        let delta = json!({"type":"content_block_delta","index":*block_idx,"delta":{"type":"thinking_delta","thinking":s}});
+                        if sse_tx
+                            .send(Ok(Event::default().event("content_block_delta").data(delta.to_string())))
+                            .is_err()
+                        {
+                            return false;
+                        }
+                    }
+                    StreamDelta::Content(s) => {
+                        streamed_content.push_str(&s);
+                        if *open_block != Some("text") {
+                            if open_block.is_some() {
+                                let bstop = json!({"type":"content_block_stop","index":*block_idx});
+                                if sse_tx
+                                    .send(Ok(Event::default().event("content_block_stop").data(bstop.to_string())))
+                                    .is_err()
+                                {
+                                    return false;
+                                }
+                                *block_idx += 1;
+                            }
+                            *open_block = Some("text");
+                            let bstart = json!({"type":"content_block_start","index":*block_idx,"content_block":{"type":"text","text":""}});
+                            if sse_tx
+                                .send(Ok(Event::default().event("content_block_start").data(bstart.to_string())))
+                                .is_err()
+                            {
+                                return false;
+                            }
+                        }
+                        let delta = json!({"type":"content_block_delta","index":*block_idx,"delta":{"type":"text_delta","text":s}});
+                        if sse_tx
+                            .send(Ok(Event::default().event("content_block_delta").data(delta.to_string())))
+                            .is_err()
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        };
+
+        loop {
+            let ev = tokio::select! {
+                biased;
+                _ = sse_tx.closed() => break,
+                maybe_ev = rx.recv() => match maybe_ev {
+                    Some(ev) => ev,
+                    None => {
+                        // Scheduler dropped the sender without a terminal event: send an explicit
+                        // Anthropic error frame instead of closing the SSE stream silently.
+                        tracing::error!("Anthropic SSE stream closed without a terminal event (req {})", req_id);
+                        let err = json!({"type":"error","error":{"type":"api_error","message":"request stream closed unexpectedly"}});
+                        let _ = sse_tx.send(Ok(Event::default().event("error").data(err.to_string())));
+                        break;
+                    }
+                }
+            };
+            match ev {
+                StreamEvent::Token { id, text, .. } => {
+                    tokens.push((id, text.clone()));
+                    if !emit_deltas(
+                        parser.push_token(id, &text),
+                        &mut open_block,
+                        &mut block_idx,
+                        &mut streamed_rc,
+                        &mut streamed_content,
+                    ) {
+                        return;
+                    }
+                }
+                StreamEvent::Done {
+                    prompt_tokens,
+                    cached_tokens,
+                    completion_tokens,
+                    finish_reason,
+                    ..
+                } => {
+                    if !emit_deltas(
+                        parser.finish(),
+                        &mut open_block,
+                        &mut block_idx,
+                        &mut streamed_rc,
+                        &mut streamed_content,
+                    ) {
+                        return;
+                    }
+                    if open_block.is_some() {
+                        let bstop = json!({"type":"content_block_stop","index":block_idx});
+                        let _ = sse_tx.send(Ok(Event::default().event("content_block_stop").data(bstop.to_string())));
+                        block_idx += 1;
+                    }
+                    let raw = joined_token_text(&tokens);
+                    let parsed = parse_assistant_tokens_ex(
+                        &tokens,
+                        ctrl_ids,
+                        anth_thinking,
+                        tools_owned.as_deref(),
+                        req_id,
+                    );
+                    if finish_reason != "length" {
+                        record_raw_turn(
+                            &st_replay.raw_turn_cache,
+                            anth_thinking,
+                            &raw,
+                            Some(&streamed_rc),
+                            Some(&streamed_content),
+                            &parsed,
+                            tools_owned.as_deref(),
+                        );
+                    }
+                    let mut stop_reason = if finish_reason == "length" { "max_tokens" } else { "end_turn" };
+                    if !parsed.tool_calls.is_empty() {
+                        stop_reason = "tool_use";
+                        for tc in parsed.tool_calls {
+                            let bstart = json!({"type":"content_block_start","index":block_idx,"content_block":{"type":"tool_use","id":tc.id,"name":tc.name,"input":{}}});
+                            let _ = sse_tx.send(Ok(Event::default().event("content_block_start").data(bstart.to_string())));
+                            let d = json!({"type":"content_block_delta","index":block_idx,"delta":{"type":"input_json_delta","partial_json":tc.arguments}});
+                            let _ = sse_tx.send(Ok(Event::default().event("content_block_delta").data(d.to_string())));
+                            let bstop = json!({"type":"content_block_stop","index":block_idx});
+                            let _ = sse_tx.send(Ok(Event::default().event("content_block_stop").data(bstop.to_string())));
+                            block_idx += 1;
+                        }
+                    }
+                    let mdelta = json!({
+                        "type": "message_delta",
+                        "delta": {"stop_reason": stop_reason, "stop_sequence": null},
+                        "usage": {
+                            "input_tokens": prompt_tokens.saturating_sub(cached_tokens),
+                            "cache_read_input_tokens": cached_tokens,
+                            "output_tokens": completion_tokens
+                        }
+                    });
+                    let _ = sse_tx.send(Ok(Event::default().event("message_delta").data(mdelta.to_string())));
+                    let _ = sse_tx.send(Ok(Event::default().event("message_stop").data(json!({"type":"message_stop"}).to_string())));
+                    break;
+                }
+                StreamEvent::Error(e) => {
+                    let err = json!({"type":"error","error":{"type":"api_error","message":e}});
+                    let _ = sse_tx.send(Ok(Event::default().event("error").data(err.to_string())));
+                    break;
+                }
+            }
+        }
+    });
+    let stream = tokio_stream::wrappers::UnboundedReceiverStream::new(sse_rx);
+    Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
+
+}

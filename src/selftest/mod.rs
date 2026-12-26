@@ -1,7 +1,12 @@
 //! Full kernel exactness self-test entry point and shared helpers.
 
 mod attn_logprobs;
-mod gemm;
+mod dflash_conv;
+mod gemm_iq;
+mod gemm_q4tc;
+mod lm_head_chunk;
+mod lora;
+mod swa_q4;
 
 use crate::cuda::{cuda_check, cudaDeviceSynchronize, Event};
 use crate::dflash::HD_MAX_SCORE_PAGES;
@@ -122,8 +127,17 @@ pub fn run_selftest(eng: &mut GlimmerEngine) -> Result<()> {
         (rng >> 32) as u32
     };
 
-    gemm::run_gemm_section(eng, &mut next_u32)?;
+    // Kernel unit parity first: LORA_X / LORA-STACKED, DF_CONV_SIDE0_TO_IQ8,
+    // and the SWA Q4_1 store/read/commit parity must all run (and fail loudly
+    // on their own) before the end-to-end M=72 lm_head chunk section, so a
+    // Check B divergence can never mask a unit-kernel bug -- and vice versa.
+    gemm_q4tc::run_q4tc_section(eng, &mut next_u32)?;
+    gemm_iq::run_iq_section(eng, &mut next_u32)?;
+    dflash_conv::run_dflash_conv_section(eng, &mut next_u32)?;
+    lora::run_activation_lora_section(eng, &mut next_u32)?;
     attn_logprobs::run_attn_logprobs_section(eng, &mut next_u32)?;
+    swa_q4::run_swa_q4_section(eng, &mut next_u32)?;
+    lm_head_chunk::run_lm_head_chunk_parity_section(eng)?;
 
     // 5. Test real model decode WITH and WITHOUT CUDA graph on "The capital of France is"!
     //    Uses identical kv_bucket=256 for eager vs graph to verify exact CUDA Graph capture parity,

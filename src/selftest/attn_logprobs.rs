@@ -232,6 +232,7 @@ pub(crate) fn run_attn_logprobs_section(
                     swa_nlayers as i32,
                     500000.0,
                     1e-5,
+                    eng.kv.swa_q4(),
                     stream.raw,
                 );
             }
@@ -282,6 +283,7 @@ pub(crate) fn run_attn_logprobs_section(
                 swa_nlayers as i32,
                 500000.0,
                 1e-5,
+                eng.kv.swa_q4(),
                 stream.raw,
             );
         }
@@ -300,6 +302,7 @@ pub(crate) fn run_attn_logprobs_section(
                 0, 0, 1,
                 out_tc.ptr,
                 m_tree as i32, total_kv as i32, 64, 1, swa_lidx as i32, swa_nlayers as i32, kq_scale,
+                eng.kv.swa_q4(),
                 stream.raw,
             );
             glimmer_paged_attn(
@@ -313,6 +316,7 @@ pub(crate) fn run_attn_logprobs_section(
                 0, 0, 16,
                 out_sh.ptr,
                 m_tree as i32, total_kv as i32, 64, 1, swa_lidx as i32, swa_nlayers as i32, kq_scale,
+                eng.kv.swa_q4(),
                 stream.raw,
             );
         }
@@ -361,6 +365,7 @@ pub(crate) fn run_attn_logprobs_section(
                 eng.scratch.act_scales.as_mut_ptr(),
                 eng.scratch.act_sums.ptr,
                 m_tree as i32, m_pad as i32, total_kv as i32, 64, 1, swa_lidx as i32, swa_nlayers as i32, kq_scale,
+                eng.kv.swa_q4(),
                 stream.raw,
             );
         }
@@ -388,6 +393,7 @@ pub(crate) fn run_attn_logprobs_section(
                 ref_sc.as_mut_ptr(),
                 m_tree as i32,
                 m_pad as i32,
+                std::ptr::null_mut(),
                 stream.raw,
             );
             glimmer_paged_attn_gate_qe(
@@ -404,7 +410,9 @@ pub(crate) fn run_attn_logprobs_section(
                 eng.scratch.act_xq.ptr,
                 eng.scratch.act_ratios.ptr,
                 eng.scratch.act_scales.as_mut_ptr(),
+                std::ptr::null_mut(),
                 m_tree as i32, m_pad as i32, total_kv as i32, 64, 1, swa_lidx as i32, swa_nlayers as i32, kq_scale,
+                eng.kv.swa_q4(),
                 stream.raw,
             );
         }
@@ -449,7 +457,9 @@ pub(crate) fn run_attn_logprobs_section(
                     eng.scratch.qkvg.ptr, l0_qn_ptr, l0_kn_ptr,
                     eng.scratch.meta_dev.ptr, eng.scratch.page_tbl_dev.as_ptr(),
                     eng.scratch.q_buf.ptr, eng.kv.swa_pool.ptr,
-                    kv as i32, 1, swa_lidx as i32, swa_nlayers as i32, 500000.0, 1e-5, stream.raw,
+                    kv as i32, 1, swa_lidx as i32, swa_nlayers as i32, 500000.0, 1e-5,
+                    eng.kv.swa_q4(),
+                    stream.raw,
                 );
             }
             let q_tail = DevBuf::alloc(m * 4096 * 2)?;
@@ -467,12 +477,16 @@ pub(crate) fn run_attn_logprobs_section(
                 glimmer_paged_attn(
                     q_tail.ptr, eng.kv.swa_pool.ptr, eng.scratch.page_tbl_dev.as_ptr(), meta_tail.ptr,
                     eng.scratch.part_o.as_mut_ptr(), eng.scratch.part_l.as_mut_ptr(), eng.scratch.fa8_scratch.ptr,
-                    (kv - m) as i32, 1, 1, out_v2.ptr, m as i32, kv as i32, 64, 1, swa_lidx as i32, swa_nlayers as i32, kq_scale, stream.raw,
+                    (kv - m) as i32, 1, 1, out_v2.ptr, m as i32, kv as i32, 64, 1, swa_lidx as i32, swa_nlayers as i32, kq_scale,
+                    eng.kv.swa_q4(),
+                    stream.raw,
                 );
                 glimmer_paged_attn(
                     q_tail.ptr, eng.kv.swa_pool.ptr, eng.scratch.page_tbl_dev.as_ptr(), meta_tail.ptr,
                     eng.scratch.part_o.as_mut_ptr(), eng.scratch.part_l.as_mut_ptr(), eng.scratch.fa8_scratch.ptr,
-                    0, 0, 1, out_ref.ptr, m as i32, kv as i32, 64, 1, swa_lidx as i32, swa_nlayers as i32, kq_scale, stream.raw,
+                    0, 0, 1, out_ref.ptr, m as i32, kv as i32, 64, 1, swa_lidx as i32, swa_nlayers as i32, kq_scale,
+                    eng.kv.swa_q4(),
+                    stream.raw,
                 );
             }
             stream.sync()?;
@@ -514,7 +528,9 @@ pub(crate) fn run_attn_logprobs_section(
                         eng.scratch.qkvg.ptr, l0_qn_ptr, l0_kn_ptr,
                         eng.scratch.meta_dev.ptr, eng.scratch.page_tbl_dev.as_ptr(),
                         eng.scratch.q_buf.ptr, eng.kv.global_pool.ptr,
-                        cnt as i32, 0, glb_lidx as i32, glb_nlayers as i32, 500000.0, 1e-5, stream.raw,
+                        cnt as i32, 0, glb_lidx as i32, glb_nlayers as i32, 500000.0, 1e-5,
+                        eng.kv.swa_q4(),
+                        stream.raw,
                     );
                 }
                 stream.sync()?;
@@ -533,12 +549,16 @@ pub(crate) fn run_attn_logprobs_section(
                     glimmer_paged_attn(
                         q_sub.ptr, eng.kv.global_pool.ptr, eng.scratch.page_tbl_dev.as_ptr(), meta_sub.ptr,
                         eng.scratch.part_o.as_mut_ptr(), eng.scratch.part_l.as_mut_ptr(), eng.scratch.fa8_scratch.ptr,
-                        0, 1, 1, out_v2.ptr, m as i32, kv_check as i32, 64, 0, glb_lidx as i32, glb_nlayers as i32, kq_scale, stream.raw,
+                        0, 1, 1, out_v2.ptr, m as i32, kv_check as i32, 64, 0, glb_lidx as i32, glb_nlayers as i32, kq_scale,
+                        eng.kv.swa_q4(),
+                        stream.raw,
                     );
                     glimmer_paged_attn(
                         q_sub.ptr, eng.kv.global_pool.ptr, eng.scratch.page_tbl_dev.as_ptr(), meta_sub.ptr,
                         eng.scratch.part_o.as_mut_ptr(), eng.scratch.part_l.as_mut_ptr(), eng.scratch.fa8_scratch.ptr,
-                        0, 0, 1, out_ref.ptr, m as i32, kv_check as i32, 64, 0, glb_lidx as i32, glb_nlayers as i32, kq_scale, stream.raw,
+                        0, 0, 1, out_ref.ptr, m as i32, kv_check as i32, 64, 0, glb_lidx as i32, glb_nlayers as i32, kq_scale,
+                        eng.kv.swa_q4(),
+                        stream.raw,
                     );
                 }
                 stream.sync()?;
