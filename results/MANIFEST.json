@@ -1,21 +1,21 @@
 {
   "engine": "Glimmer Forge (glimmer-forge)",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "repository": "https://github.com/ApatheticMioz/glimmer-forge",
   "hardware": "NVIDIA GeForce RTX 3090 24 GB (sm_86, 262.5 W / 350 W), Windows 11, CUDA 13.1, MSVC 19.44",
   "locked_binary": {
     "filename": "glimmer-forge.exe",
-    "sha256": "710E686A23F89774ABA4C194457765530A2B211ABC6FB92896182A7034CC46BA",
-    "size_bytes": 15713280,
-    "archive": "glimmer-forge-v0.2.3-win-cu131-sm86.zip",
-    "archive_sha256": "DBCA0B5EF7FC5F39EEDC9399E9714454C87214A190B8441711CC6B74C22025AF",
-    "archive_bytes": 6805980,
+    "sha256": "C2D631C7CF2C04D8195A239451D7821BF10F25A0F389F179DEA9BA7DD38A0688",
+    "size_bytes": 22813696,
+    "archive": "glimmer-forge-v0.2.4-win-cu131-sm86.zip",
+    "archive_sha256": "8B39F0B2ADBD343FBB10D59243381F3EAA4CCA3C6FA20A0020A1F2BA138110FC",
+    "archive_bytes": 9746579,
     "compiler_warnings": 0,
-    "unit_tests": "41/41 passed (cargo test --release)",
-    "selftest": "passed (0 FAIL, 16/16 exact graph parity)",
+    "unit_tests": "74/74 passed",
+    "selftest": "P1 384/384 [PASS], 0 [FAIL] (128 slots, q4_1 SWA); 72/72 batched decode 0.000000; 16/16 graph parity max_logit_diff=0.00000",
     "cuda_spill_audit": "0 spill stores / 0 spill loads / 0 stack frames across glimmer_iq.cu, glimmer_kernels.cu, glimmer_attn.cu, glimmer_w8a8.cu, glimmer_gemm.cu"
   },
-  "build_lineage_note": "v0.1.0 RC1 (1EE2ED85) -> RC2 (0844328F) -> RC3 (191B0409) -> RC4 (9906E753) -> v0.1.0 (8F783026) -> v0.1.1 (8CC25386) -> v0.2.0 (A16BE733) -> v0.2.1 (CEB07D2B) -> v0.2.2 (FA18842A) -> v0.2.3 (710E686A). v0.2.3 adds exact int8 prescaling (Q2_K/IQ1_M), shape-aware iq_1wt_ldg_mma / iq_4ws_full_mma / iq_chunk_full_mma (compact uint2 s_q1m, 0 spills, 2 CTAs/SM), fused 8-way split-K Q8_0 K+V MMA for M>=2, and M=17..32 chunk routing for Q2_K/IQ1 wide_mat (M=32 54.01 ms, M=64 83.63 ms).",
+  "build_lineage_note": "v0.1.0 RC1 (1EE2ED85) -> RC2 (0844328F) -> RC3 (191B0409) -> RC4 (9906E753) -> v0.1.0 (8F783026) -> v0.1.1 (8CC25386) -> v0.2.0 (A16BE733) -> v0.2.1 (CEB07D2B) -> v0.2.2 (FA18842A) -> v0.2.3 (710E686A) -> v0.2.4 (C2D631C7). v0.2.3 adds exact int8 prescaling (Q2_K/IQ1_M), shape-aware iq_1wt_ldg_mma / iq_4ws_full_mma / iq_chunk_full_mma (compact uint2 s_q1m, 0 spills, 2 CTAs/SM), fused 8-way split-K Q8_0 K+V MMA for M>=2, and M=17..32 chunk routing for Q2_K/IQ1 wide_mat (M=32 54.01 ms, M=64 83.63 ms).",
   "evidence_files": [
     {
       "file": "suite1_core_9906.json",

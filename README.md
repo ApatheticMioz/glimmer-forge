@@ -141,7 +141,7 @@ These figures come from each project author, under that project's OS, power cap,
 
 ## Quickstart
 
-1. Download the prebuilt Windows binary from [Releases](https://github.com/ApatheticMioz/glimmer-forge/releases/latest). The v0.2.4 zip is not uploaded yet. Build v0.2.4 from source with the steps under Build from Source, and use the v0.2.3 zip hash under Verification to check the last uploaded prebuilt zip.
+1. Download `glimmer-forge-v0.2.4-win-cu131-sm86.zip` from [v0.2.4 release](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.2.4) (`9,746,579` bytes, SHA-256 `8B39F0B2ADBD343FBB10D59243381F3EAA4CCA3C6FA20A0020A1F2BA138110FC`).
 2. Extract `glimmer-forge.exe` and run one of the profile commands under Profiles.
 3. Check the server and send a request:
 
@@ -331,11 +331,19 @@ v0.2.4 source verification runs with `GLIMMER_CHECK_ONLY=1` and `--target-dir ta
 | GLIMMER_CHECK_ONLY=1 cargo clippy --all-targets --target-dir target/staging -- -D warnings | Clean |
 | cargo test --release | 74/74 passed |
 
-Prebuilt zip (v0.2.3, last uploaded zip): the v0.2.4 zip is not uploaded yet. Use the source build above for v0.2.4, and use this v0.2.3 zip hash to check the last uploaded prebuilt zip.
+Prebuilt artifacts (v0.2.4):
 
 | Artifact | Bytes | SHA-256 |
 |---|---:|---|
-| glimmer-forge-v0.2.3-win-cu131-sm86.zip | 6,805,980 | DBCA0B5EF7FC5F39EEDC9399E9714454C87214A190B8441711CC6B74C22025AF |
+| glimmer-forge.exe | 22,813,696 | C2D631C7CF2C04D8195A239451D7821BF10F25A0F389F179DEA9BA7DD38A0688 |
+| glimmer-forge-v0.2.4-win-cu131-sm86.zip | 9,746,579 | 8B39F0B2ADBD343FBB10D59243381F3EAA4CCA3C6FA20A0020A1F2BA138110FC |
+
+Release history:
+
+| Version | Binary SHA-256 | Summary |
+|---|---|---|
+| v0.2.4 | C2D631C7 | Stacked FP16 TC + fused LoRA `-7.4×` overhead, MixedIq/DFlash-2 speedups, fair dynamic speculation, `N=128` + `--swa-kv-type q4_1`, 52-layer roofline profiler, modular Rust/CUDA architecture |
+| v0.2.3 | 710E686A | Exact int8 prescaling (Q2_K/IQ1_M), shape-aware MixedIq MMA, fused 8-way split-K Q8_0 K+V MMA for M>=2 |
 
 Full historical results, binary lineage, and compiler audits are in RELEASE_NOTES.md and results/MANIFEST.json.
 

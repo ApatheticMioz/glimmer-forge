@@ -15,7 +15,7 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
 - **Modular Architecture & Hygiene (`7023654`, `48281fc`):**
   - Split all 10 Rust and 5 CUDA monoliths into focused modules, added `AGENTS.md`, `src/CONTEXT.md`, `cuda/CONTEXT.md`, `scripts/check_hygiene.py`, bounded parallel `nvcc` in `build.rs`, and `74/74` unit tests (`selftest` P1 `128` slots `q4_1` SWA: `384/384 [PASS], 0 [FAIL]`, `72/72` batched decode `0.000000`, `16/16` graph parity `0.00000`).
 - **Docs & Assets (`303552c`):**
-  - Dark/light SVG header banner and real-world benchmark chart in `docs/assets/`, unified `README.md`, crate bumped to `0.2.4`. The last uploaded prebuilt zip is still the `v0.2.3` zip listed under Verification in `README.md`; build `v0.2.4` from source until the `v0.2.4` zip is uploaded.
+  - Dark/light SVG header banner and real-world benchmark chart in `docs/assets/`, unified `README.md`, crate bumped to `0.2.4`. Prebuilt release binary `glimmer-forge.exe`: `22,813,696` B, SHA-256 `C2D631C7CF2C04D8195A239451D7821BF10F25A0F389F179DEA9BA7DD38A0688`. Prebuilt archive `glimmer-forge-v0.2.4-win-cu131-sm86.zip`: `9,746,579` B, SHA-256 `8B39F0B2ADBD343FBB10D59243381F3EAA4CCA3C6FA20A0020A1F2BA138110FC`.
 
 ## Verification (v0.2.4, Windows 11, RTX 3090 24 GB, `262.5 W`)
 
