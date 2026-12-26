@@ -17,6 +17,51 @@ use crate::tokenizer::Tokenizer;
 use anyhow::Result;
 use std::sync::atomic::Ordering;
 
+/// Choose the draft block length `k_blk` for a batched verify wave of
+/// `n_spec` speculating sequences plus `n_plain` piggybacked plain tokens
+/// (total verify rows `n_spec * k_blk + n_plain <= 64`). Returns `0` when
+/// the wave does not fit even at `k_blk = 4`.
+///
+/// Q4TC (fast Tensor-Core verify): `k_blk=16` for `n_spec <= 4` when it
+/// fits and `max_pos < 32768`, else `k_blk=8` for `n_spec <= 8`, else
+/// `k_blk=4` for `n_spec <= 16`. MixedIq: `k_blk=8` only for
+/// `n_spec <= 4` or long-ctx (`max_pos >= 32768`) `n_spec <= 8`, else 4.
+pub(super) fn choose_batched_k_blk(
+    is_mixed: bool,
+    n_spec: usize,
+    n_plain: usize,
+    max_pos: usize,
+    df_max_m: usize,
+) -> usize {
+    if n_spec == 0 || n_spec > 16 {
+        return 0;
+    }
+    if is_mixed {
+        if (n_spec <= 4 || (n_spec <= 8 && max_pos >= 32768))
+            && n_spec * 8 + n_plain <= 64
+            && n_spec * 8 <= df_max_m
+        {
+            return 8;
+        }
+    } else {
+        if n_spec <= 4
+            && n_spec * 16 + n_plain <= 64
+            && n_spec * 16 <= df_max_m
+            && max_pos < 32768
+        {
+            return 16;
+        }
+        if n_spec <= 8 && n_spec * 8 + n_plain <= 64 && n_spec * 8 <= df_max_m {
+            return 8;
+        }
+    }
+    if n_spec * 4 + n_plain <= 64 && n_spec * 4 <= df_max_m {
+        4
+    } else {
+        0
+    }
+}
+
 pub(super) fn step_batched_spec(
     eng: &mut GlimmerEngine,
     df: &DFlash2Drafter,
@@ -36,7 +81,8 @@ pub(super) fn step_batched_spec(
         if s.dflash_slot.is_some()
             && s.df_taps_seeded >= 1
             && !s.json_guard.enabled
-            && s.pos + 9 < metrics.max_ctx
+            // k_blk up to 16 needs pos + k_blk + 1 <= max_ctx.
+            && s.pos + 17 < metrics.max_ctx
         {
             spec_idx.push(i);
         } else {
@@ -57,9 +103,12 @@ pub(super) fn step_batched_spec(
     for chunk in spec_idx.chunks(16) {
         let chunk_max_pos = chunk.iter().map(|&i| active[i].pos).max().unwrap_or(0);
         let remaining_plain = plain_idx.len().saturating_sub(plain_cursor);
-        let want_k8 = (chunk.len() <= 4 || (chunk.len() <= 8 && chunk_max_pos >= 32768)) && chunk.len() * 8 <= 64;
-        let k_blk = if want_k8 && chunk.len() * 8 + remaining_plain <= 64 { 8 } else { 4 };
-        let take = remaining_plain.min(64usize.saturating_sub(chunk.len() * k_blk));
+        let k_blk = choose_batched_k_blk(eng.backend.is_mixed(), chunk.len(), remaining_plain, chunk_max_pos, df.max_m);
+        // Wave re-chooses k_blk for its actual piggyback set; size the
+        // piggyback with the same tier (4 when the wave does not fit at
+        // all, so the wave plain-decodes instead of overshooting M=64).
+        let k_for_take = if k_blk == 0 { 4 } else { k_blk };
+        let take = remaining_plain.min(64usize.saturating_sub(chunk.len() * k_for_take));
         let piggy = &plain_idx[plain_cursor..plain_cursor + take];
         step_batched_spec_wave(eng, df, rkv, active, chunk, piggy, tok, eos, eot, eom, metrics)?;
         plain_cursor += take;
@@ -94,19 +143,16 @@ fn step_batched_spec_wave(
         return Ok(());
     }
 
-    // Context-aware k_blk:
-    //   - N=2..4 or long-ctx (>=32K) -> k_blk=8 (Shared-KV <8> 8x reuse, N=2 ~192 tok/s!)
-    //   - N=5..8 short-ctx -> k_blk=4 (M=32 -> 525+ tok/s!)
-    let k_blk = if (n_spec <= 4 || (n_spec <= 8 && max_spec_pos >= 32768)) && n_spec * 8 + n_plain <= 64 {
-        8
-    } else if n_spec * 4 + n_plain <= 64 {
-        4
-    } else {
+    // Context- and backend-aware k_blk (see `choose_batched_k_blk`):
+    // Q4TC takes k_blk=16 for N<=4 and k_blk=8 for N<=8; MixedIq keeps
+    // k_blk=8 only for N<=4 or long-ctx N<=8.
+    let k_blk = choose_batched_k_blk(eng.backend.is_mixed(), n_spec, n_plain, max_spec_pos, df.max_m);
+    if k_blk == 0 {
         // Wave does not fit even at k_blk=4: plain-decode only this wave.
         let mut wave_idx = spec_idx.to_vec();
         wave_idx.extend_from_slice(plain_idx);
         return step_batched_decode_plain(eng, Some(df), rkv, active, &wave_idx, tok, eos, eot, eom, metrics, df.max_slots);
-    };
+    }
 
     // Per-slot SuffixDrafterV5 check (zero DFlash draft cost for code-editing swarm slots with suffix hits!)
     let mut suf_trees: Vec<Option<DraftTree>> = Vec::with_capacity(n_spec);
@@ -556,4 +602,43 @@ pub(super) fn decode_after_prefill_mixed(
                 }
             }
         }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::choose_batched_k_blk;
+
+    #[test]
+    fn q4tc_takes_k16_for_n2_and_n4_short_ctx() {
+        assert_eq!(choose_batched_k_blk(false, 2, 0, 0, 64), 16);
+        assert_eq!(choose_batched_k_blk(false, 4, 0, 0, 64), 16);
+        assert_eq!(choose_batched_k_blk(false, 4, 0, 32767, 64), 16);
+        // Long ctx or plain-token overflow falls back to k_blk=8.
+        assert_eq!(choose_batched_k_blk(false, 2, 0, 32768, 64), 8);
+        assert_eq!(choose_batched_k_blk(false, 4, 1, 0, 64), 8);
+        // Draft max_m too small for k_blk=16 falls back to k_blk=8.
+        assert_eq!(choose_batched_k_blk(false, 4, 0, 0, 32), 8);
+    }
+
+    #[test]
+    fn q4tc_takes_k8_for_n8_and_k4_for_n16() {
+        assert_eq!(choose_batched_k_blk(false, 5, 0, 0, 64), 8);
+        assert_eq!(choose_batched_k_blk(false, 8, 0, 0, 64), 8);
+        assert_eq!(choose_batched_k_blk(false, 8, 0, 40000, 64), 8);
+        assert_eq!(choose_batched_k_blk(false, 16, 0, 0, 64), 4);
+        // No fit even at k_blk=4.
+        assert_eq!(choose_batched_k_blk(false, 16, 1, 0, 64), 0);
+        assert_eq!(choose_batched_k_blk(false, 0, 0, 0, 64), 0);
+    }
+
+    #[test]
+    fn mixediq_keeps_k8_only_for_n4_or_long_ctx_n8() {
+        assert_eq!(choose_batched_k_blk(true, 4, 0, 0, 64), 8);
+        assert_eq!(choose_batched_k_blk(true, 4, 0, 40000, 64), 8);
+        assert_eq!(choose_batched_k_blk(true, 8, 0, 0, 64), 4);
+        assert_eq!(choose_batched_k_blk(true, 8, 0, 32767, 64), 4);
+        assert_eq!(choose_batched_k_blk(true, 8, 0, 32768, 64), 8);
+        assert_eq!(choose_batched_k_blk(true, 16, 0, 0, 64), 4);
+        assert_eq!(choose_batched_k_blk(true, 2, 0, 0, 64), 8);
+    }
 }

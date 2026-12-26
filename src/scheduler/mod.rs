@@ -6,6 +6,7 @@ mod decode_plain;
 mod draft_pool;
 mod logprobs;
 mod prefill;
+mod prefill_pack;
 mod spec_batch;
 mod spec_single;
 mod state;
@@ -16,7 +17,8 @@ pub use state::{EngineSchedulerHandle, GenRequest, ServerMetrics, StreamEvent};
 use admission::{admit_waiting, finish_seq, isolate_batched_decode_error, reap_finished, spawn_deferred_suffixes};
 use draft_pool::{age_draft_fairness, rebalance_draft_slots};
 use decode_plain::{prepare_plain_decode, step_batched_decode_plain};
-use prefill::{step_batched_short_prefill, step_prefill_chunk};
+use prefill::step_prefill_chunk;
+use prefill_pack::step_packed_prefill;
 use spec_batch::{decode_after_prefill_mixed, flush_all_hidraft_pending, step_batched_spec};
 use spec_single::{step_single_spec, warmup_draft_graphs};
 use state::{ActiveSeq, PendingRequest};
@@ -148,26 +150,43 @@ pub fn spawn_scheduler(
                     .collect();
 
                 if !prefill_indices.is_empty() {
-                    // Check if we can pack multiple short text prompts (no vision, total <= 512) into ONE batched prefill!
-                    let short_batch: Vec<usize> = prefill_indices
+                    // Pack concurrent text prompts (no vision, no HiDraft,
+                    // prompt_len <= 4096) into ONE 16-aligned batched prefill
+                    // whenever >= 2 are waiting, regardless of `any_decoding`.
+                    // Longer / HiDraft prompts keep the exact per-sequence
+                    // `step_prefill_chunk` path below.
+                    let mut packable: Vec<usize> = prefill_indices
                         .iter()
                         .copied()
-                        .filter(|&i| active[i].vis_images.is_empty() && (active[i].prompt_len - active[i].pos) <= 128)
+                        .filter(|&i| {
+                            active[i].vis_images.is_empty()
+                                && !active[i].hidraft_enabled
+                                && active[i].prompt_len <= 4096
+                        })
                         .collect();
+                    // SRPF: shortest remaining prefill first.
+                    packable.sort_unstable_by_key(|&i| active[i].prompt_len.saturating_sub(active[i].pos));
 
-                    if short_batch.len() >= 2 && (any_decoding || short_batch.len() > max_df_slots || drafter.is_none()) {
-                        if let Err(e) = step_batched_short_prefill(
+                    if packable.len() >= 2 {
+                        let pack_budget = if !any_decoding || packable.len() >= 4 {
+                            eng.scratch.max_batch.min(eng.scratch.taps_rows)
+                        } else {
+                            mixed_batch_budget.max(512).min(eng.scratch.max_batch).min(eng.scratch.taps_rows)
+                        };
+                        if let Err(e) = step_packed_prefill(
                             &mut eng,
                             drafter.as_ref(),
+                            &mut rkv,
                             &mut active,
-                            &short_batch,
+                            &packable,
                             &tok,
                             eos,
                             eot,
                             eom,
+                            pack_budget,
                         ) {
-                            tracing::error!("batched short prefill error: {}", e);
-                            let mut rev = short_batch.clone();
+                            tracing::error!("packed prefill error: {}", e);
+                            let mut rev = packable.clone();
                             rev.sort_unstable_by(|a, b| b.cmp(a));
                             for idx in rev {
                                 if idx < active.len() {
@@ -175,6 +194,22 @@ pub fn spawn_scheduler(
                                     finish_seq(&mut eng, drafter.as_ref(), &mut rkv, &mut active, idx, &mut free_swa, &mut free_df, "error", &m_bg);
                                 }
                             }
+                        }
+                        if any_decoding {
+                            decode_after_prefill_mixed(
+                                &mut eng,
+                                drafter.as_ref(),
+                                &mut rkv,
+                                &mut active,
+                                &mut free_swa,
+                                &mut free_df,
+                                &tok,
+                                eos,
+                                eot,
+                                eom,
+                                &m_bg,
+                                max_df_slots,
+                            );
                         }
                     } else {
                         // Shortest-Remaining-Prefill-First (SRPF): prevents short 4K/16K workers from starving behind 300K prefills!
