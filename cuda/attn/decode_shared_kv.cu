@@ -9,9 +9,7 @@
 //          - Q_PER_CTA in {4, 8, 16}: loads 16 keys of K+V ONCE for up to 16 tree/burst queries!
 //            * All 39 SWA-2048 layers: 16x less SWA Q8_0 bandwidth (-13 ms/step at ctx >= 2K!)
 //            * All 13 Global layers:   16x less Global Q4_1 bandwidth (2x vs Q=8, 2x occupancy!)
-//          - PV MMA: FP32-accum when FP32_PV (SWA / <=4096-key global, matching
-//            gqa16_splitkv_tc_kernel precision); else FP16-accum flushed to FP32 accO
-//            (4x higher sm_86 PV throughput for long-context global layers!)
+//          - Full K=16 FP16-accum PV MMA flushed to FP32 accO (4x higher sm_86 PV throughput!)
 // ============================================================================
 // 2-stage ping-pong load helper: dequantize 16 keys for tile `kb` into
 // `s_K[buf]` / `s_V[buf]` (17.4 KB for both buffers). `ring_kb` /
@@ -111,7 +109,7 @@ __device__ __forceinline__ void load_shared_kv_tile(
     }
 }
 
-template <int IS_SWA, int Q_PER_CTA, bool FP32_PV>
+template <int IS_SWA, int Q_PER_CTA>
 __global__ void __launch_bounds__(Q_PER_CTA * 32, (Q_PER_CTA == 16) ? 1 : (16 / Q_PER_CTA))
 gqa16_splitkv_shared_kernel(
     const half* __restrict__ Q,
@@ -328,10 +326,7 @@ gqa16_splitkv_shared_kernel(
                 accO[dt][2] *= sc1; accO[dt][3] *= sc1;
             }
 
-            // K=16 PV: FP32-accum directly into accO when FP32_PV (same a0..a3 /
-            // b0..b1 layout and d01->[0],[1] / d23->[2],[3] output mapping as
-            // gqa16_splitkv_tc_kernel at decode_gqa16.cu:557-562); else FP16-accum
-            // flushed immediately to FP32 accO (4x higher PV throughput on sm_86!)
+            // Full K=16 FP16-accum PV flushed immediately to FP32 accO (4x higher PV throughput on sm_86!)
             half2 pa0 = __floats2half2_rn(pl0, pl1);
             half2 pa1 = __floats2half2_rn(pl2, pl3);
             half2 pa2 = __floats2half2_rn(ph0, ph1);
@@ -348,26 +343,17 @@ gqa16_splitkv_shared_kernel(
                 half2 bv1 = __halves2half2(s_V[buf][2 * c + 8][d], s_V[buf][2 * c + 9][d]);
                 uint32_t b0 = *reinterpret_cast<uint32_t*>(&bv0);
                 uint32_t b1 = *reinterpret_cast<uint32_t*>(&bv1);
-                if constexpr (FP32_PV) {
-                    asm volatile(
-                        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
-                        : "+f"(accO[dt][0]), "+f"(accO[dt][1]), "+f"(accO[dt][2]), "+f"(accO[dt][3])
-                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
-                    );
-                } else {
-                    uint32_t d01 = 0u, d23 = 0u;
-                    asm volatile(
-                        "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
-                        "{%0, %1}, {%2, %3, %4, %5}, {%6, %7}, {%0, %1};\n"
-                        : "+r"(d01), "+r"(d23)
-                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
-                    );
-                    float2 o01 = __half22float2(*reinterpret_cast<const half2*>(&d01));
-                    float2 o23 = __half22float2(*reinterpret_cast<const half2*>(&d23));
-                    accO[dt][0] += o01.x; accO[dt][1] += o01.y;
-                    accO[dt][2] += o23.x; accO[dt][3] += o23.y;
-                }
+                uint32_t d01 = 0u, d23 = 0u;
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
+                    "{%0, %1}, {%2, %3, %4, %5}, {%6, %7}, {%0, %1};\n"
+                    : "+r"(d01), "+r"(d23)
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+                );
+                float2 o01 = __half22float2(*reinterpret_cast<const half2*>(&d01));
+                float2 o23 = __half22float2(*reinterpret_cast<const half2*>(&d23));
+                accO[dt][0] += o01.x; accO[dt][1] += o01.y;
+                accO[dt][2] += o23.x; accO[dt][3] += o23.y;
             }
         }
         if (has_next) {
@@ -412,7 +398,7 @@ gqa16_splitkv_shared_kernel(
 // Explicit instantiations of the template specializations launched from
 // dispatch.cu (which sees only the declarations in common.cuh).
 template __global__ void
-gqa16_splitkv_shared_kernel<0, 2, true>(
+gqa16_splitkv_shared_kernel<0, 2>(
     const half* __restrict__ Q,
     const uint8_t* __restrict__ kv_pool,
     const int32_t* __restrict__ page_tbl,
@@ -424,7 +410,7 @@ gqa16_splitkv_shared_kernel<0, 2, true>(
 );
 
 template __global__ void
-gqa16_splitkv_shared_kernel<0, 4, true>(
+gqa16_splitkv_shared_kernel<0, 4>(
     const half* __restrict__ Q,
     const uint8_t* __restrict__ kv_pool,
     const int32_t* __restrict__ page_tbl,
@@ -436,7 +422,7 @@ gqa16_splitkv_shared_kernel<0, 4, true>(
 );
 
 template __global__ void
-gqa16_splitkv_shared_kernel<0, 8, true>(
+gqa16_splitkv_shared_kernel<0, 8>(
     const half* __restrict__ Q,
     const uint8_t* __restrict__ kv_pool,
     const int32_t* __restrict__ page_tbl,
@@ -448,7 +434,7 @@ gqa16_splitkv_shared_kernel<0, 8, true>(
 );
 
 template __global__ void
-gqa16_splitkv_shared_kernel<0, 16, true>(
+gqa16_splitkv_shared_kernel<0, 16>(
     const half* __restrict__ Q,
     const uint8_t* __restrict__ kv_pool,
     const int32_t* __restrict__ page_tbl,
@@ -460,7 +446,7 @@ gqa16_splitkv_shared_kernel<0, 16, true>(
 );
 
 template __global__ void
-gqa16_splitkv_shared_kernel<1, 2, true>(
+gqa16_splitkv_shared_kernel<1, 2>(
     const half* __restrict__ Q,
     const uint8_t* __restrict__ kv_pool,
     const int32_t* __restrict__ page_tbl,
@@ -472,7 +458,7 @@ gqa16_splitkv_shared_kernel<1, 2, true>(
 );
 
 template __global__ void
-gqa16_splitkv_shared_kernel<1, 4, true>(
+gqa16_splitkv_shared_kernel<1, 4>(
     const half* __restrict__ Q,
     const uint8_t* __restrict__ kv_pool,
     const int32_t* __restrict__ page_tbl,
@@ -484,7 +470,7 @@ gqa16_splitkv_shared_kernel<1, 4, true>(
 );
 
 template __global__ void
-gqa16_splitkv_shared_kernel<1, 8, true>(
+gqa16_splitkv_shared_kernel<1, 8>(
     const half* __restrict__ Q,
     const uint8_t* __restrict__ kv_pool,
     const int32_t* __restrict__ page_tbl,
@@ -494,52 +480,3 @@ gqa16_splitkv_shared_kernel<1, 8, true>(
     half* __restrict__ out_direct,
     int M, int n_splits, int layer_idx, int n_layers, float kq_scale, int swa_q4
 );
-
-template __global__ void
-gqa16_splitkv_shared_kernel<0, 2, false>(
-    const half* __restrict__ Q,
-    const uint8_t* __restrict__ kv_pool,
-    const int32_t* __restrict__ page_tbl,
-    const TokenMeta* __restrict__ meta,
-    float* __restrict__ part_O,
-    float* __restrict__ part_L,
-    half* __restrict__ out_direct,
-    int M, int n_splits, int layer_idx, int n_layers, float kq_scale, int swa_q4
-);
-
-template __global__ void
-gqa16_splitkv_shared_kernel<0, 4, false>(
-    const half* __restrict__ Q,
-    const uint8_t* __restrict__ kv_pool,
-    const int32_t* __restrict__ page_tbl,
-    const TokenMeta* __restrict__ meta,
-    float* __restrict__ part_O,
-    float* __restrict__ part_L,
-    half* __restrict__ out_direct,
-    int M, int n_splits, int layer_idx, int n_layers, float kq_scale, int swa_q4
-);
-
-template __global__ void
-gqa16_splitkv_shared_kernel<0, 8, false>(
-    const half* __restrict__ Q,
-    const uint8_t* __restrict__ kv_pool,
-    const int32_t* __restrict__ page_tbl,
-    const TokenMeta* __restrict__ meta,
-    float* __restrict__ part_O,
-    float* __restrict__ part_L,
-    half* __restrict__ out_direct,
-    int M, int n_splits, int layer_idx, int n_layers, float kq_scale, int swa_q4
-);
-
-template __global__ void
-gqa16_splitkv_shared_kernel<0, 16, false>(
-    const half* __restrict__ Q,
-    const uint8_t* __restrict__ kv_pool,
-    const int32_t* __restrict__ page_tbl,
-    const TokenMeta* __restrict__ meta,
-    float* __restrict__ part_O,
-    float* __restrict__ part_L,
-    half* __restrict__ out_direct,
-    int M, int n_splits, int layer_idx, int n_layers, float kq_scale, int swa_q4
-);
-

@@ -324,12 +324,13 @@ static int launch_paged_attn_core(
     }
 
     // Keep the bit-exact single-query tc kernel for the short-context exact/ZE
-    // parity path: short `< 256` tokens keeps the bit-exact
+    // parity path: short `<= 256` tokens keeps the bit-exact
     // `gqa16_splitkv_tc_kernel` parity path for `selftest` (`GRAPH PARITY`
-    // & `spec-bench`), while all real prompts (`>= 256` tokens, including
+    // & `spec-bench`); `<= 256` covers `kv_bucket = 256` for `max_kv_len < 512`,
+    // while all real prompts (`> 256` tokens, including
     // `club-3090` Code/Narrative, 1K..480K) use 16x Shared-KV
     // `gqa16_splitkv_shared_kernel` (cutting ~3.5 ms/step on every `M=16` verify!).
-    if (M < 16 || (M == 16 && max_kv_len < 256)) {
+    if (M < 16 || (M == 16 && max_kv_len <= 256)) {
         // Exact tree-verify / decode parity path: single-query 3B kernel matches raw M=1 bit-for-bit
         // using compact logical key ordinals (see compact_ord_to_slot) and pos-derived split chunks.
         int n_splits = (max_kv_len + 31) / 32;
@@ -376,64 +377,39 @@ static int launch_paged_attn_core(
             dim3 sgrid(n_qgrps, GL_N_HEAD_KV, n_splits);
             if (is_swa) {
                 if (eff_grp == 8) {
-                    gqa16_splitkv_shared_kernel<1, 8, true><<<sgrid, 256, 0, stream>>>(
+                    gqa16_splitkv_shared_kernel<1, 8><<<sgrid, 256, 0, stream>>>(
                         (const half*)Q, (const uint8_t*)kv_pool, page_tbl, (const TokenMeta*)meta,
                         part_O, part_L, (half*)out, M, n_splits, layer_idx, n_layers, kq_scale, swa_q4
                     );
                 } else if (eff_grp == 4) {
-                    gqa16_splitkv_shared_kernel<1, 4, true><<<sgrid, 128, 0, stream>>>(
+                    gqa16_splitkv_shared_kernel<1, 4><<<sgrid, 128, 0, stream>>>(
                         (const half*)Q, (const uint8_t*)kv_pool, page_tbl, (const TokenMeta*)meta,
                         part_O, part_L, (half*)out, M, n_splits, layer_idx, n_layers, kq_scale, swa_q4
                     );
                 } else {
-                    gqa16_splitkv_shared_kernel<1, 2, true><<<sgrid, 64, 0, stream>>>(
-                        (const half*)Q, (const uint8_t*)kv_pool, page_tbl, (const TokenMeta*)meta,
-                        part_O, part_L, (half*)out, M, n_splits, layer_idx, n_layers, kq_scale, swa_q4
-                    );
-                }
-            } else if (max_kv_len <= 4096) {
-                // Short/medium global: FP32-accum PV matches the tc kernel's
-                // precision at negligible PV cost (< 0.15 ms at <= 4096 keys).
-                if (eff_grp == 16) {
-                    gqa16_splitkv_shared_kernel<0, 16, true><<<sgrid, 512, 0, stream>>>(
-                        (const half*)Q, (const uint8_t*)kv_pool, page_tbl, (const TokenMeta*)meta,
-                        part_O, part_L, (half*)out, M, n_splits, layer_idx, n_layers, kq_scale, swa_q4
-                    );
-                } else if (eff_grp == 8) {
-                    gqa16_splitkv_shared_kernel<0, 8, true><<<sgrid, 256, 0, stream>>>(
-                        (const half*)Q, (const uint8_t*)kv_pool, page_tbl, (const TokenMeta*)meta,
-                        part_O, part_L, (half*)out, M, n_splits, layer_idx, n_layers, kq_scale, swa_q4
-                    );
-                } else if (eff_grp == 4) {
-                    gqa16_splitkv_shared_kernel<0, 4, true><<<sgrid, 128, 0, stream>>>(
-                        (const half*)Q, (const uint8_t*)kv_pool, page_tbl, (const TokenMeta*)meta,
-                        part_O, part_L, (half*)out, M, n_splits, layer_idx, n_layers, kq_scale, swa_q4
-                    );
-                } else {
-                    gqa16_splitkv_shared_kernel<0, 2, true><<<sgrid, 64, 0, stream>>>(
+                    gqa16_splitkv_shared_kernel<1, 2><<<sgrid, 64, 0, stream>>>(
                         (const half*)Q, (const uint8_t*)kv_pool, page_tbl, (const TokenMeta*)meta,
                         part_O, part_L, (half*)out, M, n_splits, layer_idx, n_layers, kq_scale, swa_q4
                     );
                 }
             } else {
-                // Long-context global (> 4096 keys): keep 142-TFLOPS FP16-accum PV.
                 if (eff_grp == 16) {
-                    gqa16_splitkv_shared_kernel<0, 16, false><<<sgrid, 512, 0, stream>>>(
+                    gqa16_splitkv_shared_kernel<0, 16><<<sgrid, 512, 0, stream>>>(
                         (const half*)Q, (const uint8_t*)kv_pool, page_tbl, (const TokenMeta*)meta,
                         part_O, part_L, (half*)out, M, n_splits, layer_idx, n_layers, kq_scale, swa_q4
                     );
                 } else if (eff_grp == 8) {
-                    gqa16_splitkv_shared_kernel<0, 8, false><<<sgrid, 256, 0, stream>>>(
+                    gqa16_splitkv_shared_kernel<0, 8><<<sgrid, 256, 0, stream>>>(
                         (const half*)Q, (const uint8_t*)kv_pool, page_tbl, (const TokenMeta*)meta,
                         part_O, part_L, (half*)out, M, n_splits, layer_idx, n_layers, kq_scale, swa_q4
                     );
                 } else if (eff_grp == 4) {
-                    gqa16_splitkv_shared_kernel<0, 4, false><<<sgrid, 128, 0, stream>>>(
+                    gqa16_splitkv_shared_kernel<0, 4><<<sgrid, 128, 0, stream>>>(
                         (const half*)Q, (const uint8_t*)kv_pool, page_tbl, (const TokenMeta*)meta,
                         part_O, part_L, (half*)out, M, n_splits, layer_idx, n_layers, kq_scale, swa_q4
                     );
                 } else {
-                    gqa16_splitkv_shared_kernel<0, 2, false><<<sgrid, 64, 0, stream>>>(
+                    gqa16_splitkv_shared_kernel<0, 2><<<sgrid, 64, 0, stream>>>(
                         (const half*)Q, (const uint8_t*)kv_pool, page_tbl, (const TokenMeta*)meta,
                         part_O, part_L, (half*)out, M, n_splits, layer_idx, n_layers, kq_scale, swa_q4
                     );
