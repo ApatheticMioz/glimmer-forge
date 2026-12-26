@@ -3,7 +3,7 @@
 use super::admission::finish_seq;
 use super::logprobs::emit_seq_token_isolated;
 use super::prefill::{ensure_seq_pages, sample_with_guard};
-use super::spec_batch::flush_all_hidraft_pending;
+use super::spec_mixed::flush_all_hidraft_pending;
 use super::state::{ActiveSeq, ServerMetrics, StreamEvent};
 use crate::dflash::DFlash2Drafter;
 use crate::engine::{GlimmerEngine, MAX_TOPK};

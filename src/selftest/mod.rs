@@ -2,7 +2,6 @@
 
 mod attn_logprobs;
 mod dflash_conv;
-mod draft_screen;
 mod gemm_iq;
 mod gemm_q4tc;
 mod global_i8;
@@ -140,7 +139,6 @@ pub fn run_selftest(eng: &mut GlimmerEngine) -> Result<()> {
     global_i8::run_global_i8_section(eng, &mut next_u32)?;
     attn_logprobs::run_attn_logprobs_section(eng, &mut next_u32)?;
     swa_q4::run_swa_q4_section(eng, &mut next_u32)?;
-    draft_screen::run_draft_screen_section(eng)?;
     lm_head_chunk::run_lm_head_chunk_parity_section(eng)?;
 
     // 5. Test real model decode WITH and WITHOUT CUDA graph on "The capital of France is"!

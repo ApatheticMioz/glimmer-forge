@@ -57,6 +57,127 @@ pub(super) fn turn_ckpt_pos(prompt_len: usize) -> usize {
     (prompt_len.saturating_sub(1) / 16) * 16
 }
 
+/// Pure boundary plan for the next prefill chunk of `seq` up to `max_len`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PrefillBoundary {
+    pub cap: usize,
+    pub save_turn_ckpt_now: bool,
+    pub is_boundary: bool,
+    pub is_turn_ckpt: bool,
+}
+
+/// Compute the safe chunk cap stopping at 16-aligned vision-end, shared `<|eot|>`,
+/// or pre-assistant-header turn-checkpoint boundaries for Radix reuse.
+pub(super) fn prefill_boundary_cap(seq: &ActiveSeq, max_len: usize, eot: u32) -> PrefillBoundary {
+    let mut eff_chunk = (seq.prompt_len.saturating_sub(seq.pos)).min(max_len);
+    let mut is_boundary = false;
+    let mut is_turn_ckpt = false;
+    let mut save_turn_ckpt_now = false;
+    if !seq.vis_images.is_empty() {
+        for (vstart, enc) in &seq.vis_images {
+            let vend_aligned = ((*vstart + enc.n_tokens + 1) / 16) * 16;
+            if vend_aligned > seq.pos && vend_aligned <= seq.pos + eff_chunk && vend_aligned < seq.prompt_len {
+                eff_chunk = vend_aligned - seq.pos;
+                is_boundary = true;
+                break;
+            }
+        }
+    }
+    if !is_boundary && seq.prompt_len >= 1024 {
+        let search_end = seq.prompt_len.saturating_sub(16);
+        if let Some(last_eot) = seq.prompt_tokens[..search_end].iter().rposition(|&t| t == eot) {
+            let eot_aligned = ((last_eot + 1) / 16) * 16;
+            if eot_aligned >= 512 && eot_aligned > seq.pos && eot_aligned <= seq.pos + eff_chunk && eot_aligned < seq.prompt_len {
+                eff_chunk = eot_aligned - seq.pos;
+                is_boundary = true;
+            }
+        }
+    }
+    if !seq.turn_ckpt_saved && seq.prompt_len >= 512 && (seq.prompt_len - seq.cached_len) >= 512 {
+        let turn_ckpt = turn_ckpt_pos(seq.prompt_len);
+        if turn_ckpt >= 512 && turn_ckpt == seq.pos {
+            save_turn_ckpt_now = true;
+        } else if !is_boundary && turn_ckpt >= 512 && turn_ckpt > seq.pos && turn_ckpt <= seq.pos + eff_chunk && turn_ckpt < seq.prompt_len {
+            eff_chunk = turn_ckpt - seq.pos;
+            is_boundary = true;
+            is_turn_ckpt = true;
+        }
+    }
+    PrefillBoundary { cap: eff_chunk, save_turn_ckpt_now, is_boundary, is_turn_ckpt }
+}
+
+pub(super) fn save_prefill_checkpoint(
+    eng: &mut GlimmerEngine,
+    drafter: Option<&DFlash2Drafter>,
+    rkv: &mut RadixKvManager,
+    seq: &mut ActiveSeq,
+    is_turn_ckpt: bool,
+) {
+    let aligned = (seq.pos / 16) * 16;
+    // Zero-copy Arc wrap ONLY at final turn checkpoint (never consume hidraft_tail early at a system <|eot|>!)
+    let hd_snap = if is_turn_ckpt
+        && seq.hidraft_enabled
+        && seq.hidraft_base.is_none()
+        && seq.hidraft_tail.len() == aligned * HD_TOK_Q8_BYTES
+    {
+        let arc = Arc::new(std::mem::take(&mut seq.hidraft_tail));
+        seq.hidraft_base = Some(Arc::clone(&arc));
+        Some(arc)
+    } else {
+        None
+    };
+    let _ = rkv.insert_prefix(
+        &mut eng.kv,
+        if seq.dflash_slot.is_some() && seq.df_taps_seeded > 0 { drafter } else { None },
+        &seq.prompt_tokens[..seq.pos],
+        &seq.page_tbl,
+        seq.swa_slot,
+        seq.dflash_slot.unwrap_or(0),
+        hd_snap,
+        eng.stream.raw,
+    );
+    if is_turn_ckpt {
+        seq.turn_ckpt_saved = true;
+    }
+    // Release in-flight hold immediately once shared prefix boundary is cached so Swarm workers wake up!
+    rkv.in_flight.retain(|inf| inf.req_id != seq.req_id);
+}
+
+pub(super) fn finish_prefill_seq(
+    eng: &mut GlimmerEngine,
+    drafter: Option<&DFlash2Drafter>,
+    rkv: &mut RadixKvManager,
+    seq: &mut ActiveSeq,
+    ti_row: &[i32],
+    tv_row: &[f32],
+    lse_val: Option<f32>,
+    tok: &Tokenizer,
+    eos: u32,
+    eot: u32,
+    eom: u32,
+) -> Result<()> {
+    seq.prefill_done = true;
+    let first = sample_with_guard(ti_row, tv_row, &seq.params, seq.pos, &seq.json_guard, tok)?;
+    seq.anchor = first;
+    seq.first_emitted = true;
+    let lr = lse_val.map(|lse| (ti_row, tv_row, lse));
+    emit_seq_token_isolated(seq, tok, first, eos, eot, eom, lr);
+    rkv.in_flight.retain(|inf| inf.req_id != seq.req_id);
+    if seq.prompt_len >= 512 && !seq.turn_ckpt_saved {
+        let _ = rkv.insert_prefix(
+            &mut eng.kv,
+            if seq.dflash_slot.is_some() && seq.df_taps_seeded > 0 { drafter } else { None },
+            &seq.prompt_tokens,
+            &seq.page_tbl,
+            seq.swa_slot,
+            seq.dflash_slot.unwrap_or(0),
+            None,
+            eng.stream.raw,
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn step_prefill_chunk(
     eng: &mut GlimmerEngine,
     drafter: Option<&DFlash2Drafter>,
@@ -68,63 +189,11 @@ pub(super) fn step_prefill_chunk(
     eot: u32,
     eom: u32,
 ) -> Result<()> {
-    let chunk = (seq.prompt_len - seq.pos).min(chunk_budget);
-    // Stop at image-end or long shared-<|eot|> boundary (16-tok aligned) to snapshot prefix for multi-turn/Swarm Radix reuse!
-    let mut eff_chunk = chunk;
-    let mut is_boundary_checkpoint = false;
-    let mut is_turn_ckpt = false;
-    if !seq.vis_images.is_empty() {
-        for (vstart, enc) in &seq.vis_images {
-            let vend_aligned = ((*vstart + enc.n_tokens + 1) / 16) * 16;
-            if vend_aligned > seq.pos && vend_aligned <= seq.pos + eff_chunk && vend_aligned < seq.prompt_len {
-                eff_chunk = vend_aligned - seq.pos;
-                is_boundary_checkpoint = true;
-                break;
-            }
-        }
+    let pb = prefill_boundary_cap(seq, chunk_budget, eot);
+    if pb.save_turn_ckpt_now {
+        save_prefill_checkpoint(eng, drafter, rkv, seq, true);
     }
-    if !is_boundary_checkpoint && seq.prompt_len >= 1024 {
-        let search_end = seq.prompt_len.saturating_sub(16);
-        if let Some(last_eot) = seq.prompt_tokens[..search_end].iter().rposition(|&t| t == eot) {
-            let eot_aligned = ((last_eot + 1) / 16) * 16;
-            if eot_aligned >= 512 && eot_aligned > seq.pos && eot_aligned <= seq.pos + eff_chunk && eot_aligned < seq.prompt_len {
-                eff_chunk = eot_aligned - seq.pos;
-                is_boundary_checkpoint = true;
-            }
-        }
-    }
-    // Pre-assistant-header turn checkpoint: guarantees 99.99% Radix cache hit on Turn 2+ even when
-    // reasoning is ON AND even when seq.pos lands EXACTLY on turn_ckpt (`prompt_len % 1024 in 16..31`)!
-    if !seq.turn_ckpt_saved && seq.prompt_len >= 512 && (seq.prompt_len - seq.cached_len) >= 512 {
-        let turn_ckpt = turn_ckpt_pos(seq.prompt_len);
-        if turn_ckpt >= 512 && turn_ckpt == seq.pos {
-            let aligned = (seq.pos / 16) * 16;
-            let hd_snap = if seq.hidraft_enabled && seq.hidraft_base.is_none() && seq.hidraft_tail.len() == aligned * HD_TOK_Q8_BYTES {
-                let arc = Arc::new(std::mem::take(&mut seq.hidraft_tail));
-                seq.hidraft_base = Some(Arc::clone(&arc));
-                Some(arc)
-            } else {
-                None
-            };
-            let _ = rkv.insert_prefix(
-                &mut eng.kv,
-                if seq.dflash_slot.is_some() && seq.df_taps_seeded > 0 { drafter } else { None },
-                &seq.prompt_tokens[..seq.pos],
-                &seq.page_tbl,
-                seq.swa_slot,
-                seq.dflash_slot.unwrap_or(0),
-                hd_snap,
-                eng.stream.raw,
-            );
-            seq.turn_ckpt_saved = true;
-            rkv.in_flight.retain(|inf| inf.req_id != seq.req_id);
-        } else if !is_boundary_checkpoint && turn_ckpt >= 512 && turn_ckpt > seq.pos && turn_ckpt <= seq.pos + eff_chunk && turn_ckpt < seq.prompt_len {
-            eff_chunk = turn_ckpt - seq.pos;
-            is_boundary_checkpoint = true;
-            is_turn_ckpt = true;
-        }
-    }
-    let chunk = eff_chunk;
+    let chunk = pb.cap;
     let is_last = seq.pos + chunk == seq.prompt_len;
     // Capture taps for ALL chunks when HiDraft is enabled (prompt > 2K), or trailing DF_RING_CAP tokens otherwise!
     let in_tail_ring = seq.pos + chunk + DF_RING_CAP > seq.prompt_len;
@@ -218,55 +287,12 @@ pub(super) fn step_prefill_chunk(
             time_ms: seq.prefill_start.elapsed().as_millis() as u64,
         });
     }
-    if is_boundary_checkpoint && !is_last {
-        let aligned = (seq.pos / 16) * 16;
-        // Zero-copy Arc wrap ONLY at final turn checkpoint (never consume hidraft_tail early at a system <|eot|>!)
-        let hd_snap = if is_turn_ckpt && seq.hidraft_enabled && seq.hidraft_base.is_none() && seq.hidraft_tail.len() == aligned * HD_TOK_Q8_BYTES {
-            let arc = Arc::new(std::mem::take(&mut seq.hidraft_tail));
-            seq.hidraft_base = Some(Arc::clone(&arc));
-            Some(arc)
-        } else {
-            None
-        };
-        let _ = rkv.insert_prefix(
-            &mut eng.kv,
-            if seq.dflash_slot.is_some() && seq.df_taps_seeded > 0 { drafter } else { None },
-            &seq.prompt_tokens[..seq.pos],
-            &seq.page_tbl,
-            seq.swa_slot,
-            seq.dflash_slot.unwrap_or(0),
-            hd_snap,
-            eng.stream.raw,
-        );
-        if is_turn_ckpt {
-            seq.turn_ckpt_saved = true;
-        }
-        // Release in-flight hold immediately once shared prefix boundary is cached so Swarm workers wake up!
-        rkv.in_flight.retain(|inf| inf.req_id != seq.req_id);
+    if pb.is_boundary && !is_last {
+        save_prefill_checkpoint(eng, drafter, rkv, seq, pb.is_turn_ckpt);
     }
     if is_last {
-        seq.prefill_done = true;
-        // Emit first token IMMEDIATELY before any Radix work!
-        let first = sample_with_guard(&ti, &tv, &seq.params, seq.pos, &seq.json_guard, tok)?;
-        seq.anchor = first;
-        seq.first_emitted = true;
-        let lr = if need_lse { Some((ti.as_slice(), tv.as_slice(), eng.last_topk_lse[0])) } else { None };
-        emit_seq_token_isolated(seq, tok, first, eos, eot, eom, lr);
-
-        rkv.in_flight.retain(|inf| inf.req_id != seq.req_id);
-        // Skip duplicate 57 MiB D2H snapshot inside gen_ms when turn_ckpt was already saved <= 32 tok ago!
-        if seq.prompt_len >= 512 && !seq.turn_ckpt_saved {
-            let _ = rkv.insert_prefix(
-                &mut eng.kv,
-                if seq.dflash_slot.is_some() && seq.df_taps_seeded > 0 { drafter } else { None },
-                &seq.prompt_tokens,
-                &seq.page_tbl,
-                seq.swa_slot,
-                seq.dflash_slot.unwrap_or(0),
-                None,
-                eng.stream.raw,
-            );
-        }
+        let lse_val = if need_lse { Some(eng.last_topk_lse[0]) } else { None };
+        finish_prefill_seq(eng, drafter, rkv, seq, &ti, &tv, lse_val, tok, eos, eot, eom)?;
     }
     Ok(())
 }

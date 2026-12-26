@@ -68,6 +68,20 @@ impl GlimmerEngine {
                 return g as i32;
             }
         }
+        // Variable-group SWA sentinel (-1): heterogeneous grow_together / piggybacked prefill
+        // runs sharing swa_slot (skips dummy rows in gqa16_splitkv_shared_kernel<1, 8, true>).
+        if (16..=64).contains(&m)
+            && meta.windows(2).any(|w| {
+                w[0].swa_slot >= 0
+                    && w[0].page_off >= 0
+                    && w[0].kv_len > 0
+                    && w[1].swa_slot == w[0].swa_slot
+                    && w[1].page_off >= 0
+                    && w[1].kv_len > 0
+            })
+        {
+            return -1;
+        }
         1
     }
 
@@ -369,7 +383,7 @@ impl GlimmerEngine {
                 16384
             };
             let key = (m, kv_bucket, capture_taps, kv_group_size, need_lse);
-            let is_canonical_m = matches!(m, 1 | 2 | 3 | 4 | 6 | 8 | 12 | 16 | 20 | 24 | 28 | 32 | 48 | 64);
+            let is_canonical_m = matches!(m, 1 | 2 | 3 | 4 | 6 | 8 | 12 | 16 | 20 | 24 | 28 | 32 | 40 | 48 | 56 | 64);
             if self.graphs.contains_key(&key) {
                 self.graphs.get(&key).unwrap().launch(self.stream.raw)?;
             } else if is_canonical_m {

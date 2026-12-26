@@ -109,7 +109,7 @@ __device__ __forceinline__ void load_shared_kv_tile(
     }
 }
 
-template <int IS_SWA, int Q_PER_CTA>
+template <int IS_SWA, int Q_PER_CTA, bool VAR_GRP>
 __global__ void __launch_bounds__(Q_PER_CTA * 32, (Q_PER_CTA == 16) ? 1 : (16 / Q_PER_CTA))
 gqa16_splitkv_shared_kernel(
     const half* __restrict__ Q,
@@ -121,47 +121,96 @@ gqa16_splitkv_shared_kernel(
     half* __restrict__ out_direct,
     int M, int n_splits, int layer_idx, int n_layers, float kq_scale, int swa_q4
 ) {
-    const int q_beg = blockIdx.x * Q_PER_CTA;
     const int hkv   = blockIdx.y;
     const int split = blockIdx.z;
-    if (q_beg >= M) return;
-    const int q_cnt = (M - q_beg < Q_PER_CTA) ? (M - q_beg) : Q_PER_CTA;
+    const int tid   = threadIdx.x;
+    const int warp  = tid >> 5;   // 0 .. Q_PER_CTA-1 -> owns query q_beg + warp!
+    const int lane  = tid & 31;
+    const int r     = lane >> 2;
+    const int c     = lane & 3;
+    int q_beg = blockIdx.x * Q_PER_CTA;
+    int q_cnt = (M - q_beg < Q_PER_CTA) ? (M - q_beg) : Q_PER_CTA;
+    if constexpr (VAR_GRP) {
+        if (blockIdx.x == 0) {
+            for (int di = 0; di < M; ++di) {
+                const TokenMeta td = meta[di];
+                if (td.swa_slot < 0 || td.page_off < 0 || td.kv_len <= 0) {
+                    if (n_splits == 1) {
+                        half* od = out_direct + ((size_t)di * GL_N_HEAD + hkv * 16) * GL_HEAD_DIM;
+                        for (int x = tid; x < 16 * GL_HEAD_DIM; x += Q_PER_CTA * 32) od[x] = __float2half(0.0f);
+                    } else if (tid < 16) {
+                        part_L[((size_t)di * n_splits + split) * GL_N_HEAD + hkv * 16 + tid] = -1e30f;
+                    }
+                }
+            }
+        }
+        __shared__ int s_grp[2];
+        if (tid == 0) {
+            int g = 0, i = 0, fb = -1, fc = 0;
+            while (i < M) {
+                const TokenMeta tm = meta[i];
+                if (tm.swa_slot < 0 || tm.page_off < 0 || tm.kv_len <= 0) { ++i; continue; }
+                const int s0 = tm.swa_slot;
+                int j = i + 1;
+                while (j < M && (j - i) < Q_PER_CTA) {
+                    const TokenMeta tj = meta[j];
+                    if (tj.swa_slot != s0 || tj.page_off < 0 || tj.kv_len <= 0) break;
+                    ++j;
+                }
+                if (g == (int)blockIdx.x) { fb = i; fc = j - i; break; }
+                ++g;
+                i = j;
+            }
+            s_grp[0] = fb;
+            s_grp[1] = fc;
+        }
+        __syncthreads();
+        q_beg = s_grp[0];
+        q_cnt = s_grp[1];
+        if (q_beg < 0) return;
+    } else {
+        if (q_beg >= M) return;
+    }
 
-    const int tid  = threadIdx.x;
-    const int warp = tid >> 5;   // 0 .. Q_PER_CTA-1 -> owns query q_beg + warp!
-    const int lane = tid & 31;
-    const int r    = lane >> 2;
-    const int c    = lane & 3;
     const int q_idx = q_beg + warp;
-    const bool q_valid = (warp < q_cnt);
-
+    bool q_valid = (warp < q_cnt);
     __shared__ TokenMeta s_tm[Q_PER_CTA];
-    if (lane == 0 && q_valid) s_tm[warp] = meta[q_idx];
-    const int grp_kv_id = IS_SWA ? meta[q_beg].swa_slot : meta[q_beg].page_off;
-
-    // Compute tight [k_lo, k_hi) span covering ALL queries in this shared group (P1-1: non-monotonic ZE trees)
+    if (q_valid) {
+        const TokenMeta tmw = meta[q_idx];
+        const bool is_dummy = (tmw.swa_slot < 0 || tmw.page_off < 0 || tmw.kv_len <= 0);
+        if (is_dummy) {
+            q_valid = false;
+            if (n_splits == 1) {
+                half* od = out_direct + ((size_t)q_idx * GL_N_HEAD + hkv * 16) * GL_HEAD_DIM;
+                for (int x = lane; x < 16 * GL_HEAD_DIM; x += 32) od[x] = __float2half(0.0f);
+            } else if (lane < 16) {
+                part_L[((size_t)q_idx * n_splits + split) * GL_N_HEAD + hkv * 16 + lane] = -1e30f;
+            }
+        } else if (lane == 0) {
+            s_tm[warp] = tmw;
+        }
+    }
+    int grp_kv_id = -1;
     int k_lo = 0;
     int k_hi = 0;
     {
-        if constexpr (IS_SWA == 1) {
-            int min_ref = 0x7fffffff;
-            for (int qi = 0; qi < q_cnt; ++qi) {
-                const TokenMeta tmq = meta[q_beg + qi];
+        int min_ref = 0x7fffffff;
+        for (int qi = 0; qi < q_cnt; ++qi) {
+            const TokenMeta tmq = meta[q_beg + qi];
+            if (tmq.swa_slot < 0 || tmq.page_off < 0 || tmq.kv_len <= 0) continue;
+            if (grp_kv_id < 0) grp_kv_id = IS_SWA ? tmq.swa_slot : tmq.page_off;
+            int kh = (tmq.tree_base_kv >= 0) ? tmq.kv_len : (tmq.kv_pos + 1);
+            if (tmq.kv_len < kh) kh = tmq.kv_len;
+            if (kh > k_hi) k_hi = kh;
+            if constexpr (IS_SWA == 1) {
                 const int ref = (tmq.tree_base_kv >= 0) ? tmq.pos : tmq.kv_pos;
                 if (ref < min_ref) min_ref = ref;
-                int kh = (tmq.tree_base_kv >= 0) ? tmq.kv_len : (tmq.kv_pos + 1);
-                if (tmq.kv_len < kh) kh = tmq.kv_len;
-                if (kh > k_hi) k_hi = kh;
             }
+        }
+        if (grp_kv_id < 0) return;
+        if constexpr (IS_SWA == 1) {
             const int slo = min_ref - GL_SWA_WINDOW + 1;
             k_lo = (slo > 0) ? slo : 0;
-        } else {
-            for (int qi = 0; qi < q_cnt; ++qi) {
-                const TokenMeta tmq = meta[q_beg + qi];
-                int kh = (tmq.tree_base_kv >= 0) ? tmq.kv_len : (tmq.kv_pos + 1);
-                if (tmq.kv_len < kh) kh = tmq.kv_len;
-                if (kh > k_hi) k_hi = kh;
-            }
         }
     }
     const int total_k = (k_hi > k_lo) ? (k_hi - k_lo) : 0;
@@ -470,7 +519,19 @@ gqa16_splitkv_shared_kernel<1, 4>(
 );
 
 template __global__ void
-gqa16_splitkv_shared_kernel<1, 8>(
+gqa16_splitkv_shared_kernel<1, 8, false>(
+    const half* __restrict__ Q,
+    const uint8_t* __restrict__ kv_pool,
+    const int32_t* __restrict__ page_tbl,
+    const TokenMeta* __restrict__ meta,
+    float* __restrict__ part_O,
+    float* __restrict__ part_L,
+    half* __restrict__ out_direct,
+    int M, int n_splits, int layer_idx, int n_layers, float kq_scale, int swa_q4
+);
+
+template __global__ void
+gqa16_splitkv_shared_kernel<1, 8, true>(
     const half* __restrict__ Q,
     const uint8_t* __restrict__ kv_pool,
     const int32_t* __restrict__ page_tbl,

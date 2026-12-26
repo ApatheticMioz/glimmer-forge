@@ -197,7 +197,7 @@ __global__ void qk_norm_rope_kv_store_kernel(
             }
         } else if (is_swa == 1) {
             const int swa_slot = meta[t].swa_slot;
-            if (swa_slot < 0) return;
+            if (swa_slot < 0 || meta[t].page_off < 0 || kv_pos < 0 || meta[t].kv_len <= 0) return;
             const int ring_pos = kv_pos % (33 * KV_SWA_PAGE);
             const int page_in_slot = ring_pos / KV_SWA_PAGE;
             const int off_in_page  = ring_pos % KV_SWA_PAGE;
@@ -238,7 +238,7 @@ __global__ void qk_norm_rope_kv_store_kernel(
             }
         } else {
             const int page_off = meta[t].page_off;
-            if (page_off < 0 || kv_pos < 0) return;
+            if (page_off < 0 || meta[t].swa_slot < 0 || kv_pos < 0 || meta[t].kv_len <= 0) return;
             const int logical_page = kv_pos / KV_GLOBAL_PAGE;
             const int off_in_page  = kv_pos % KV_GLOBAL_PAGE;
             const int phys_page = page_tbl[page_off + logical_page];
@@ -354,7 +354,7 @@ __global__ void swa_commit_stage_kernel(
     const int tid = threadIdx.x; // 0..127
     if (t >= M) return;
     const int swa_slot = meta[t].swa_slot;
-    if (swa_slot < 0) return;
+    if (swa_slot < 0 || meta[t].page_off < 0 || meta[t].kv_pos < 0 || meta[t].kv_len <= 0) return;
 
     const int sp = t / KV_SWA_PAGE;
     const int soff = t % KV_SWA_PAGE;

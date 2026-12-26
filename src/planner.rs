@@ -427,6 +427,21 @@ impl HybridDraftPlanner {
         history: &[u32],
         min_joint_p: f32,
     ) -> DraftTree {
+        self.build_tree_with_worths(anchor, lat, params, max_nodes, floors, history, min_joint_p).0
+    }
+
+    /// Build a hybrid draft tree and return the per-node marginal expected gain
+    /// recorded when each node was added (`worths[0] = 1.0`).
+    pub fn build_tree_with_worths(
+        &mut self,
+        anchor: u32,
+        lat: &DraftLattice,
+        params: &SampleParams,
+        max_nodes: usize,
+        floors: [f32; 3],
+        history: &[u32],
+        min_joint_p: f32,
+    ) -> (DraftTree, Vec<f32>) {
         let most = max_nodes.clamp(2, 32);
         let max_depth = (lat.block_len.saturating_sub(1)).min(ROWS);
         let greedy = params.temperature <= 1e-5;
@@ -441,6 +456,7 @@ impl HybridDraftPlanner {
         let mut drawn_child: Vec<i32> = Vec::with_capacity(most);
         let mut odds: Vec<Vec<(u32, f64)>> = Vec::with_capacity(most);
         let mut branches: Vec<Branch> = Vec::with_capacity(most);
+        let mut worths: Vec<f32> = Vec::with_capacity(most);
 
         let plant = |id: u32,
                      parent: i32,
@@ -495,6 +511,7 @@ impl HybridDraftPlanner {
             anchor, -1, 0, 1.0, self,
             &mut tokens, &mut depths, &mut masks, &mut children, &mut drawn_child, &mut odds, &mut branches,
         );
+        worths.push(1.0);
 
         for count in 1..most {
             let mut at = 0usize;
@@ -558,16 +575,20 @@ impl HybridDraftPlanner {
                 child_id, at as i32, before, child_worth, self,
                 &mut tokens, &mut depths, &mut masks, &mut children, &mut drawn_child, &mut odds, &mut branches,
             );
+            worths.push(best_worth);
         }
 
-        DraftTree {
-            tokens,
-            depths,
-            masks,
-            children,
-            drawn: drawn_child,
-            odds,
-        }
+        (
+            DraftTree {
+                tokens,
+                depths,
+                masks,
+                children,
+                drawn: drawn_child,
+                odds,
+            },
+            worths,
+        )
     }
 
     /// Distribution-exact hybrid verification of a `DraftTree`!

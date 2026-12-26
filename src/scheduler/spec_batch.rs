@@ -1,70 +1,27 @@
-//! Batched Exact ZE DFlash-2 speculative stepping and HiDraft pending flush.
+//! Batched Exact ZE / Hybrid DFlash-2 speculative stepping with cross-stream
+//! `grow_together` tree competition and optional asymmetric prefill piggybacking.
 
-use super::admission::finish_seq;
 use super::decode_plain::step_batched_decode_plain;
-use super::spec_single::step_single_spec;
 use super::logprobs::emit_seq_token_isolated;
-use super::prefill::{ensure_seq_pages, sample_with_guard};
+use super::prefill::{
+    ensure_seq_pages, finish_prefill_seq, prefill_boundary_cap, sample_with_guard,
+    save_prefill_checkpoint, PrefillBoundary,
+};
 use super::spec_kblk::choose_batched_k_blk;
-use super::state::flush_hidraft_pending;
-use super::state::{ActiveSeq, ServerMetrics};
-use super::state::StreamEvent;
-use crate::cuda::{cudaMemcpyAsync, cuda_check, CUDA_MEMCPY_DEVICE_TO_DEVICE};
-use crate::dflash::{DFlash2Drafter, HD_LOCAL_TOKENS, HD_PAGE, HD_TOK_Q8_BYTES};
+use super::spec_mixed::{flush_all_hidraft_pending, pack_tap_rows, prepare_hidraft_ctx, try_suffix_for_limit};
+use super::state::{ActiveSeq, ServerMetrics, StreamEvent};
+use crate::dflash::{DFlash2Drafter, DF_RING_CAP, HD_TOK_Q8_BYTES};
 use crate::engine::{GlimmerEngine, MAX_TOPK};
 use crate::ffi::{glimmer_compact_tree, glimmer_hidraft_commit_q_path, TokenMeta};
 use crate::radix::RadixKvManager;
 use crate::spec::{build_ze_tree, verify_ze_tree, DraftTree};
+use crate::spec_grow::{
+    canonical_pad_m, choose_grow_k_draft, dummy_token_meta, grow_together, DraftGrowthCursor,
+    GROW_TAIL_LAMBDA,
+};
 use crate::tokenizer::Tokenizer;
 use anyhow::Result;
 use std::sync::atomic::Ordering;
-
-/// D2D-pack `n_keep` tap rows from `taps_buf` at `off` to `pack_cursor`.
-/// Callers pack in strictly increasing `off` order with `pack_cursor <= off`,
-/// so a single contiguous copy is safe when the destination range ends at
-/// or before `off`; otherwise copy row-by-row forward (destination rows
-/// precede their source rows, so forward order never clobbers unread data).
-fn pack_tap_rows(
-    taps_ptr: *mut std::ffi::c_void,
-    stream: *mut std::ffi::c_void,
-    pack_cursor: usize,
-    off: usize,
-    n_keep: usize,
-    tap_row_bytes: usize,
-) -> Result<()> {
-    if pack_cursor == off || n_keep == 0 {
-        return Ok(());
-    }
-    unsafe {
-        let base_u8 = taps_ptr as *mut u8;
-        if pack_cursor + n_keep <= off {
-            cuda_check(
-                cudaMemcpyAsync(
-                    base_u8.add(pack_cursor * tap_row_bytes) as *mut std::ffi::c_void,
-                    base_u8.add(off * tap_row_bytes) as *const std::ffi::c_void,
-                    n_keep * tap_row_bytes,
-                    CUDA_MEMCPY_DEVICE_TO_DEVICE,
-                    stream,
-                ),
-                "batched tap pack",
-            )?;
-        } else {
-            for r in 0..n_keep {
-                cuda_check(
-                    cudaMemcpyAsync(
-                        base_u8.add((pack_cursor + r) * tap_row_bytes) as *mut std::ffi::c_void,
-                        base_u8.add((off + r) * tap_row_bytes) as *const std::ffi::c_void,
-                        tap_row_bytes,
-                        CUDA_MEMCPY_DEVICE_TO_DEVICE,
-                        stream,
-                    ),
-                    "batched tap pack row",
-                )?;
-            }
-        }
-    }
-    Ok(())
-}
 
 pub(super) fn step_batched_spec(
     eng: &mut GlimmerEngine,
@@ -81,11 +38,12 @@ pub(super) fn step_batched_spec(
     let mut spec_idx: Vec<usize> = Vec::with_capacity(active.len());
     let mut plain_idx: Vec<usize> = Vec::with_capacity(active.len());
     for (i, s) in active.iter().enumerate() {
-        if !s.prefill_done { continue; }
+        if !s.prefill_done {
+            continue;
+        }
         if s.dflash_slot.is_some()
             && s.df_taps_seeded >= 1
             && !s.json_guard.enabled
-            // k_blk up to 16 needs pos + k_blk + 1 <= max_ctx.
             && s.pos + 17 < metrics.max_ctx
         {
             spec_idx.push(i);
@@ -94,27 +52,22 @@ pub(super) fn step_batched_spec(
         }
     }
     let decoding_count = spec_idx.len() + plain_idx.len();
-    // decoding_count > 32: plain batched decode saturates Tensor Cores
-    // without verify overhead (suffix bursts still work at N <= 32).
     if decoding_count > 32 || spec_idx.is_empty() {
         let dec_all: Vec<usize> = active.iter().enumerate().filter(|(_, s)| s.prefill_done).map(|(i, _)| i).collect();
-        if dec_all.is_empty() { return Ok(()); }
+        if dec_all.is_empty() {
+            return Ok(());
+        }
         return step_batched_decode_plain(eng, Some(df), rkv, active, &dec_all, tok, eos, eot, eom, metrics, df.max_slots);
     }
-    // Wave: <= 16 spec seqs per verify (M <= 64); plain seqs piggyback
-    // only up to each wave's budget, leftovers via plain decode below.
     let mut plain_cursor = 0usize;
     for chunk in spec_idx.chunks(16) {
         let chunk_max_pos = chunk.iter().map(|&i| active[i].pos).max().unwrap_or(0);
         let remaining_plain = plain_idx.len().saturating_sub(plain_cursor);
         let k_blk = choose_batched_k_blk(eng.backend.is_mixed(), chunk.len(), remaining_plain, chunk_max_pos, df.max_m);
-        // Wave re-chooses k_blk for its actual piggyback set; size the
-        // piggyback with the same tier (4 when the wave does not fit at
-        // all, so the wave plain-decodes instead of overshooting M=64).
         let k_for_take = if k_blk == 0 { 4 } else { k_blk };
         let take = remaining_plain.min(64usize.saturating_sub(chunk.len() * k_for_take));
         let piggy = &plain_idx[plain_cursor..plain_cursor + take];
-        step_batched_spec_wave(eng, df, rkv, active, chunk, piggy, tok, eos, eot, eom, metrics)?;
+        step_batched_spec_wave(eng, df, rkv, active, chunk, piggy, None, tok, eos, eot, eom, metrics)?;
         plain_cursor += take;
     }
     if plain_cursor < plain_idx.len() {
@@ -124,13 +77,14 @@ pub(super) fn step_batched_spec(
     Ok(())
 }
 
-fn step_batched_spec_wave(
+pub(super) fn step_batched_spec_wave(
     eng: &mut GlimmerEngine,
     df: &DFlash2Drafter,
     rkv: &mut RadixKvManager,
     active: &mut [ActiveSeq],
     spec_idx: &[usize],
     plain_idx: &[usize],
+    piggy_pf: Option<usize>,
     tok: &Tokenizer,
     eos: u32,
     eot: u32,
@@ -139,28 +93,50 @@ fn step_batched_spec_wave(
 ) -> Result<()> {
     let n_spec = spec_idx.len();
     let n_plain = plain_idx.len();
-    let mut max_spec_pos = 0usize;
-    for &i in spec_idx {
-        max_spec_pos = max_spec_pos.max(active[i].pos);
-    }
     if n_spec == 0 {
         return Ok(());
     }
+    flush_all_hidraft_pending(eng, Some(df), active, true)?;
 
-    // Context- and backend-aware k_blk (see `choose_batched_k_blk`):
-    // Q4TC takes k_blk=16 for N<=4 and k_blk=8 for N<=8; MixedIq keeps
-    // k_blk=8 only for N<=4 or long-ctx N<=8.
-    let k_blk = choose_batched_k_blk(eng.backend.is_mixed(), n_spec, n_plain, max_spec_pos, df.max_m);
+    static USE_ZE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let use_ze = *USE_ZE.get_or_init(|| std::env::var("GLIMMER_TREE_MODE").ok().as_deref() == Some("ze"));
+    let use_grow = piggy_pf.is_some() || (!use_ze && !eng.backend.is_mixed() && n_spec >= 2);
+    let max_spec_pos = spec_idx.iter().map(|&i| active[i].pos).max().unwrap_or(0);
+
+    let k_blk = if use_grow {
+        choose_grow_k_draft(n_spec, df.max_m)
+    } else {
+        choose_batched_k_blk(eng.backend.is_mixed(), n_spec, n_plain, max_spec_pos, df.max_m)
+    };
     if k_blk == 0 {
-        // Wave does not fit even at k_blk=4: plain-decode only this wave.
         let mut wave_idx = spec_idx.to_vec();
         wave_idx.extend_from_slice(plain_idx);
         return step_batched_decode_plain(eng, Some(df), rkv, active, &wave_idx, tok, eos, eot, eom, metrics, df.max_slots);
     }
 
-    // Per-slot SuffixDrafterV5 check (zero DFlash draft cost for code-editing swarm slots with suffix hits!)
-    let mut suf_trees: Vec<Option<DraftTree>> = Vec::with_capacity(n_spec);
+    // Reserve minimum prefill rows when piggybacking an asymmetric prefill chunk.
+    let mut pf_rem = 0usize;
+    let mut pf_boundary: Option<PrefillBoundary> = None;
+    let mut pf_min = 0usize;
+    if let Some(pidx) = piggy_pf {
+        let seq = &mut active[pidx];
+        pf_rem = seq.prompt_len.saturating_sub(seq.pos);
+        if pf_rem > 0 {
+            ensure_seq_pages(eng, rkv, seq, pf_rem.min(64) + 1, metrics.max_ctx)?;
+            let pb = prefill_boundary_cap(seq, pf_rem.min(64), eot);
+            if pb.save_turn_ckpt_now {
+                save_prefill_checkpoint(eng, Some(df), rkv, seq, true);
+            }
+            let raw_min = if n_spec + n_plain >= 4 { 16 } else { 24 };
+            pf_min = raw_min.min(pf_rem).min(pb.cap);
+            pf_boundary = Some(pb);
+        }
+    }
+    let spec_budget = 64usize.saturating_sub(n_plain + pf_min);
+
+    let mut suf_drafts: Vec<Option<Vec<u32>>> = Vec::with_capacity(n_spec);
     let mut used_suf: Vec<bool> = Vec::with_capacity(n_spec);
+    let mut seq_max_nodes: Vec<usize> = Vec::with_capacity(n_spec);
     let mut anchors = Vec::with_capacity(n_spec);
     let mut pos0s = Vec::with_capacity(n_spec);
     let mut dslots = Vec::with_capacity(n_spec);
@@ -169,48 +145,32 @@ fn step_batched_spec_wave(
 
     for &si in spec_idx {
         let seq = &mut active[si];
-        ensure_seq_pages(eng, rkv, seq, k_blk + 1, metrics.max_ctx)?;
-        let suf_hit = if let Some(ref mut sf) = seq.suffix {
-            sf.try_draft(&seq.history, seq.anchor, k_blk - 1)
-                .map(|d| DraftTree::from_linear(seq.anchor, &d))
+        let rem_ctx = metrics.max_ctx.saturating_sub(seq.pos + 1);
+        let rem_tok = seq.max_tokens.saturating_sub(seq.gen_tokens.len()).max(1);
+        let max_nodes = if use_grow {
+            let cap = if seq.suffix.is_some() { 24 } else { 16 };
+            cap.min(rem_ctx).min(rem_tok).max(1)
         } else {
-            None
+            k_blk
+        };
+        seq_max_nodes.push(max_nodes);
+        ensure_seq_pages(eng, rkv, seq, max_nodes + 1, metrics.max_ctx)?;
+        let suf_hit = if use_grow {
+            try_suffix_for_limit(seq, max_nodes, k_blk)
+        } else {
+            seq.suffix.as_mut().and_then(|sf| sf.try_draft(&seq.history, seq.anchor, k_blk - 1))
         };
         if suf_hit.is_some() {
-            suf_trees.push(suf_hit);
+            suf_drafts.push(suf_hit);
             used_suf.push(true);
         } else {
-            suf_trees.push(None);
+            suf_drafts.push(None);
             used_suf.push(false);
-            let dslot = seq.dflash_slot.unwrap();
-            let (df_pos0, df_ctx_len, df_ctx_beg) = if seq.hidraft_enabled && seq.pos >= HD_LOCAL_TOKENS + HD_PAGE {
-                if seq.hidraft_staged_len == 0 || seq.hidraft_staged_len + k_blk > 2048 {
-                    // A prior deferred capture may still be pending (e.g. a
-                    // preceding wave in this step_batched_spec call): flush
-                    // this sequence's slice into hidraft_tail before scoring.
-                    if seq.hidraft_pending_bytes > 0 {
-                        flush_hidraft_pending(eng, df, seq, true)?;
-                    }
-                    let hd_base: &[u8] = seq.hidraft_base.as_deref().map(|v| v.as_slice()).unwrap_or(&[]);
-                    let st = df.hidraft_score_and_stage(
-                        eng, seq.swa_slot, dslot, &seq.page_tbl, seq.pos,
-                        hd_base, &seq.hidraft_tail, &mut seq.hidraft_planned_pages, &mut seq.hidraft_far_staged,
-                    )?;
-                    if st > 0 {
-                        seq.hidraft_staged_len = st;
-                    }
-                }
-                if seq.hidraft_staged_len > 0 {
-                    (seq.hidraft_staged_len, seq.hidraft_staged_len, 0)
-                } else {
-                    (seq.pos, seq.pos, seq.df_ring_start)
-                }
-            } else {
-                (seq.pos, seq.pos, seq.df_ring_start)
-            };
+            let hd_room = if use_grow { max_nodes.min(16) } else { k_blk };
+            let (df_pos0, df_ctx_len, df_ctx_beg) = prepare_hidraft_ctx(eng, df, seq, hd_room)?;
             anchors.push(seq.anchor);
             pos0s.push(df_pos0);
-            dslots.push(dslot);
+            dslots.push(seq.dflash_slot.unwrap());
             ctx_lens.push(df_ctx_len);
             ctx_begs.push(df_ctx_beg);
         }
@@ -225,53 +185,80 @@ fn step_batched_spec_wave(
         Vec::new()
     };
 
-    // Build per-sequence HybridDraftPlanner trees (ZE only under
-    // GLIMMER_TREE_MODE=ze) + append any plain piggyback tokens into ONE
-    // verify batch (<= 64 tokens!). A planner tree is kept only when it
-    // fills exactly k_blk nodes, so every sequence in the wave has
-    // identical n_nodes == k_blk and detect_kv_group_size groups the wave
-    // at k_blk; shorter planner trees fall back to build_ze_tree.
-    static USE_ZE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let use_ze = *USE_ZE.get_or_init(|| std::env::var("GLIMMER_TREE_MODE").ok().as_deref() == Some("ze"));
-    let mut trees = Vec::with_capacity(n_spec);
+    // Build per-sequence trees (cross-stream grow_together or fixed k_blk).
     let mut used_planner: Vec<bool> = Vec::with_capacity(n_spec);
-    let mut all_toks: Vec<i32> = Vec::with_capacity(n_spec * k_blk + n_plain);
-    let mut all_meta: Vec<TokenMeta> = Vec::with_capacity(n_spec * k_blk + n_plain);
+    let mut trees: Vec<DraftTree> = Vec::with_capacity(n_spec);
+    let mut df_cursor = 0usize;
+    if use_grow {
+        let mut cursors: Vec<DraftGrowthCursor> = Vec::with_capacity(n_spec);
+        for (k, &si) in spec_idx.iter().enumerate() {
+            let seq = &mut active[si];
+            if let Some(d) = suf_drafts[k].take() {
+                used_planner.push(false);
+                cursors.push(DraftGrowthCursor::from_suffix_linear(seq.anchor, &d, seq_max_nodes[k]));
+            } else {
+                let lat = &lattices[df_cursor];
+                df_cursor += 1;
+                let df_max = seq_max_nodes[k].clamp(1, 16);
+                if use_ze {
+                    used_planner.push(false);
+                    let zt = build_ze_tree(seq.anchor, lat, seq.pos + 1, &seq.params, k_blk, seq.pos);
+                    cursors.push(DraftGrowthCursor::from_ze_tree(zt, df_max));
+                } else {
+                    used_planner.push(true);
+                    let (pt, worths) = seq.planner.build_tree_with_worths(
+                        seq.anchor, lat, &seq.params, df_max, [0.0, 0.0, 0.0], &seq.history,
+                        crate::spec::draft_min_joint_p(),
+                    );
+                    cursors.push(DraftGrowthCursor::from_planner_tree(pt, worths, df_max));
+                }
+            }
+        }
+        grow_together(&mut cursors, spec_budget, GROW_TAIL_LAMBDA);
+        trees.extend(cursors.into_iter().map(DraftGrowthCursor::finish));
+    } else {
+        for (k, &si) in spec_idx.iter().enumerate() {
+            let seq = &mut active[si];
+            let tree = if let Some(d) = suf_drafts[k].take() {
+                used_planner.push(false);
+                DraftTree::from_linear(seq.anchor, &d)
+            } else {
+                let lat = &lattices[df_cursor];
+                df_cursor += 1;
+                if use_ze {
+                    used_planner.push(false);
+                    build_ze_tree(seq.anchor, lat, seq.pos + 1, &seq.params, k_blk, seq.pos)
+                } else {
+                    let planned = seq.planner.build_tree(seq.anchor, lat, &seq.params, k_blk, [0.0, 0.0, 0.0], &seq.history);
+                    if planned.tokens.len() == k_blk {
+                        used_planner.push(true);
+                        planned
+                    } else {
+                        used_planner.push(false);
+                        build_ze_tree(seq.anchor, lat, seq.pos + 1, &seq.params, k_blk, seq.pos)
+                    }
+                }
+            };
+            trees.push(tree);
+        }
+    }
+
+    let mut all_toks: Vec<i32> = Vec::with_capacity(64);
+    let mut all_meta: Vec<TokenMeta> = Vec::with_capacity(64);
     let mut flat_ptbl: Vec<i32> = Vec::new();
     let mut tree_offs = Vec::with_capacity(n_spec);
     let mut page_offs = Vec::with_capacity(n_spec);
     let mut plain_offs = Vec::with_capacity(n_plain);
     let mut max_kv = 0usize;
-    let mut df_cursor = 0usize;
 
     for (k, &si) in spec_idx.iter().enumerate() {
-        let seq = &mut active[si];
-        let tree = if let Some(st) = suf_trees[k].take() {
-            used_planner.push(false);
-            st
-        } else {
-            let lat = &lattices[df_cursor];
-            df_cursor += 1;
-            if use_ze {
-                used_planner.push(false);
-                build_ze_tree(seq.anchor, lat, seq.pos + 1, &seq.params, k_blk, seq.pos)
-            } else {
-                let planned = seq.planner.build_tree(seq.anchor, lat, &seq.params, k_blk, [0.0, 0.0, 0.0], &seq.history);
-                if planned.tokens.len() == k_blk {
-                    used_planner.push(true);
-                    planned
-                } else {
-                    used_planner.push(false);
-                    build_ze_tree(seq.anchor, lat, seq.pos + 1, &seq.params, k_blk, seq.pos)
-                }
-            }
-        };
+        let seq = &active[si];
+        let tree = &trees[k];
         let n_nodes = tree.tokens.len();
         let p_off = flat_ptbl.len() as i32;
         flat_ptbl.extend_from_slice(&seq.page_tbl);
         page_offs.push(p_off);
         tree_offs.push(all_toks.len());
-
         for j in 0..n_nodes {
             all_toks.push(tree.tokens[j] as i32);
             all_meta.push(TokenMeta {
@@ -285,7 +272,6 @@ fn step_batched_spec_wave(
             });
         }
         max_kv = max_kv.max(seq.pos + n_nodes);
-        trees.push(tree);
     }
 
     for &pi in plain_idx {
@@ -306,21 +292,52 @@ fn step_batched_spec_wave(
         max_kv = max_kv.max(seq.pos + 1);
     }
 
-    let total_m = all_toks.len();
-    let need_lse = spec_idx.iter().chain(plain_idx.iter()).any(|&idx| active[idx].logprobs_top_n.is_some());
+    // Append all remaining budget to piggybacked causal prefill rows.
+    let mut pf_off = 0usize;
+    let mut pf_take = 0usize;
+    if let (Some(pidx), Some(pb)) = (piggy_pf, pf_boundary) {
+        let avail = 64usize.saturating_sub(all_toks.len());
+        pf_take = avail.min(pf_rem).min(pb.cap);
+        if pf_take > 0 {
+            let seq = &active[pidx];
+            let p_off = flat_ptbl.len() as i32;
+            flat_ptbl.extend_from_slice(&seq.page_tbl);
+            pf_off = all_toks.len();
+            for j in 0..pf_take {
+                let abs_p = seq.pos + j;
+                all_toks.push(seq.prompt_tokens[abs_p] as i32);
+                all_meta.push(TokenMeta {
+                    pos: abs_p as i32,
+                    kv_pos: abs_p as i32,
+                    kv_len: (abs_p + 1) as i32,
+                    page_off: p_off,
+                    swa_slot: seq.swa_slot as i32,
+                    tree_base_kv: -1,
+                    tree_mask: 0,
+                });
+            }
+            max_kv = max_kv.max(seq.pos + pf_take);
+        }
+    }
+
+    // Pad variable-size grow_together / piggyback waves to the 7 canonical shapes.
+    let total_m = if use_grow { canonical_pad_m(all_toks.len()) } else { all_toks.len() };
+    while all_toks.len() < total_m {
+        all_toks.push(0);
+        all_meta.push(dummy_token_meta());
+    }
+
+    let need_lse = spec_idx
+        .iter()
+        .chain(plain_idx.iter())
+        .chain(piggy_pf.iter())
+        .any(|&idx| active[idx].logprobs_top_n.is_some());
     let (ti, tv) = eng.forward_step_ex_with_lse(&all_toks, &all_meta, &flat_ptbl, max_kv, total_m, true, true, need_lse)?;
 
-    // Verify each speculative sequence, compact KV/taps, and pack ALL
-    // committed taps (HiDraft and non-HiDraft alike, plus newly promoted
-    // plain-seq taps) into taps_buf[0..total_packed] in ONE forward pass
-    // (pack_cursor <= off throughout). Injection happens ONCE after the
-    // plain loop below: a single zero-sync deferred call when any HiDraft
-    // sequence is staged, else a single inject_taps call.
     let tap_row_bytes = 33280 * 2;
     let mut pack_cursor = 0usize;
     let mut all_tap_pos: Vec<i32> = Vec::with_capacity(total_m);
     let mut all_tap_slots: Vec<i32> = Vec::with_capacity(total_m);
-    // (active index, packed row_start, n_keep) per HiDraft-staged sequence.
     let mut hd_pending: Vec<(usize, usize, usize)> = Vec::new();
     let mut hd_pending_k: Vec<bool> = vec![false; n_spec];
 
@@ -348,8 +365,7 @@ fn step_batched_spec_wave(
                     tap_base, df.path_dev.as_ptr(),
                     n_keep as i32, seq.pos as i32, seq.swa_slot as i32, page_offs[k],
                     eng.kv.n_swa_layers as i32, eng.kv.n_global_layers as i32,
-                    eng.kv.swa_q4(),
-                    eng.stream.raw,
+                    eng.kv.swa_q4(), eng.stream.raw,
                 );
             }
         }
@@ -360,11 +376,7 @@ fn step_batched_spec_wave(
                     if is_contig { std::ptr::null() } else { df.path_dev.as_ptr() },
                     eng.kv.hidraft_q_ring.ptr,
                     eng.kv.hidraft_q_pos.as_mut_ptr(),
-                    seq.swa_slot as i32,
-                    off as i32,
-                    seq.pos as i32,
-                    n_keep as i32,
-                    eng.stream.raw,
+                    seq.swa_slot as i32, off as i32, seq.pos as i32, n_keep as i32, eng.stream.raw,
                 );
             }
         }
@@ -374,10 +386,6 @@ fn step_batched_spec_wave(
         pack_tap_rows(eng.scratch.taps_buf.ptr, eng.stream.raw, pack_cursor, off, n_keep, tap_row_bytes)?;
         pack_cursor += n_keep;
         if is_hd {
-            // HiDraft-staged: ring positions are synthetic (staged_len + j);
-            // the capture slice for this sequence is recorded now and
-            // materialised into hidraft_pending_off/bytes only after the
-            // single deferred injection at the end of the wave.
             let staged_base = seq.hidraft_staged_len;
             for j in 0..n_keep {
                 all_tap_pos.push((staged_base + j) as i32);
@@ -413,15 +421,15 @@ fn step_batched_spec_wave(
         metrics.spec_steps_total.fetch_add(1, Ordering::Relaxed);
         metrics.spec_accepted_total.fetch_add(n_keep as u64, Ordering::Relaxed);
         metrics.gen_tokens_total.fetch_add(n_keep as u64, Ordering::Relaxed);
-
         if let Some(ref mut sf) = seq.suffix {
             if used_suf[k] {
                 sf.on_verify(accepted.len(), bonus);
             }
         }
-        if !used_suf[k] { seq.gov.record(n_keep); }
+        if !used_suf[k] {
+            seq.gov.record(n_keep);
+        }
         seq.df_ema = seq.gov.ema_committed;
-
         if !stopped {
             seq.anchor = bonus;
             let last_node = *path.last().unwrap();
@@ -434,7 +442,6 @@ fn step_batched_spec_wave(
         }
     }
 
-    // Process piggybacked plain tokens (and seed taps for any newly promoted dflash_slot!)
     for (k, &pi) in plain_idx.iter().enumerate() {
         let off = plain_offs[k];
         let seq = &mut active[pi];
@@ -457,21 +464,30 @@ fn step_batched_spec_wave(
         emit_seq_token_isolated(seq, tok, nxt, eos, eot, eom, lr);
     }
 
+    // Pack piggybacked prefill tail-ring taps BEFORE advancing seq.pos.
+    if let (Some(pidx), true) = (piggy_pf, pf_take > 0) {
+        let seq = &mut active[pidx];
+        if let Some(dslot) = seq.dflash_slot {
+            let prompt_len = seq.prompt_len;
+            for j in 0..pf_take {
+                let abs_p = seq.pos + j;
+                if abs_p + DF_RING_CAP >= prompt_len {
+                    pack_tap_rows(eng.scratch.taps_buf.ptr, eng.stream.raw, pack_cursor, pf_off + j, 1, tap_row_bytes)?;
+                    pack_cursor += 1;
+                    all_tap_pos.push(abs_p as i32);
+                    all_tap_slots.push(dslot as i32);
+                    if seq.df_taps_seeded == 0 {
+                        seq.df_ring_start = abs_p;
+                    }
+                    seq.df_taps_seeded += 1;
+                }
+            }
+        }
+    }
+
     if !all_tap_pos.is_empty() {
         if !hd_pending.is_empty() {
-            // ONE deferred injection for the whole wave: one fc GEMM, one
-            // kv_ctx_all5 GEMM, one ring write, one capture_q8 and one
-            // async D2H, with zero cudaStreamSynchronize(). total_packed
-            // <= total_m <= 64 == df.max_m, so the capture lands as a
-            // single chunk in hd_cap_host; each HiDraft sequence later
-            // reads only its own [off..off + bytes] slice.
-            df.inject_taps_deferred(
-                eng.scratch.taps_buf.ptr,
-                &all_tap_pos,
-                &all_tap_slots,
-                true,
-                eng.stream.raw,
-            )?;
+            df.inject_taps_deferred(eng.scratch.taps_buf.ptr, &all_tap_pos, &all_tap_slots, true, eng.stream.raw)?;
             for &(si, row_start, n_keep) in &hd_pending {
                 active[si].hidraft_pending_off = row_start * HD_TOK_Q8_BYTES;
                 active[si].hidraft_pending_bytes = n_keep * HD_TOK_Q8_BYTES;
@@ -486,129 +502,29 @@ fn step_batched_spec_wave(
             df.inject_taps(eng.scratch.taps_buf.ptr, &all_tap_pos, &all_tap_slots, eng.stream.raw)?;
         }
     }
-    Ok(())
-}
 
-/// Flush every sequence's deferred HiDraft capture slice into its
-/// `hidraft_tail`. The caller must guarantee the capture D2H is complete
-/// (sync_stream, or a prior stream sync such as draft_block/forward_step).
-pub(super) fn flush_all_hidraft_pending(
-    eng: &GlimmerEngine,
-    drafter: Option<&DFlash2Drafter>,
-    active: &mut [ActiveSeq],
-    sync_stream: bool,
-) -> Result<()> {
-    let Some(df) = drafter else {
-        return Ok(());
-    };
-    let any_pending = active.iter().any(|s| s.hidraft_pending_bytes > 0);
-    if !any_pending {
-        return Ok(());
-    }
-    if sync_stream {
-        eng.stream.sync()?;
-    }
-    for s in active.iter_mut() {
-        if s.hidraft_pending_bytes > 0 {
-            df.read_hd_cap_host_slice(s.hidraft_pending_off, s.hidraft_pending_bytes, &mut s.hidraft_tail);
-            s.hidraft_pending_off = 0;
-            s.hidraft_pending_bytes = 0;
+    if let (Some(pidx), Some(pb), true) = (piggy_pf, pf_boundary, pf_take > 0) {
+        let seq = &mut active[pidx];
+        seq.pos += pf_take;
+        if seq.return_progress {
+            let _ = seq.tx.send(StreamEvent::PromptProgress {
+                total: seq.prompt_len,
+                cache: seq.cached_len,
+                processed: seq.pos.saturating_sub(seq.cached_len),
+                time_ms: seq.prefill_start.elapsed().as_millis() as u64,
+            });
+        }
+        let is_last = seq.pos == seq.prompt_len;
+        if pb.is_boundary && pf_take == pb.cap && !is_last {
+            save_prefill_checkpoint(eng, Some(df), rkv, seq, pb.is_turn_ckpt);
+        }
+        if is_last {
+            let last_row = pf_off + pf_take - 1;
+            let row_ids = &ti[last_row * MAX_TOPK..(last_row + 1) * MAX_TOPK];
+            let row_vals = &tv[last_row * MAX_TOPK..(last_row + 1) * MAX_TOPK];
+            let lse_val = if seq.logprobs_top_n.is_some() { Some(eng.last_topk_lse[last_row]) } else { None };
+            finish_prefill_seq(eng, Some(df), rkv, seq, row_ids, row_vals, lse_val, tok, eos, eot, eom)?;
         }
     }
     Ok(())
-}
-
-pub(super) fn decode_after_prefill_mixed(
-    eng: &mut GlimmerEngine,
-    drafter: Option<&DFlash2Drafter>,
-    rkv: &mut RadixKvManager,
-    active: &mut Vec<ActiveSeq>,
-    free_swa: &mut Vec<usize>,
-    free_df: &mut Vec<usize>,
-    tok: &Tokenizer,
-    eos: u32,
-    eot: u32,
-    eom: u32,
-    metrics: &ServerMetrics,
-    max_df_slots: usize,
-) {
-
-        let dec_indices: Vec<usize> = active
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.prefill_done)
-            .map(|(i, _)| i)
-            .collect();
-        if let Some(dr) = drafter.filter(|_| {
-            dec_indices.len() == 1
-                && active[dec_indices[0]].dflash_slot.is_some()
-        }) {
-            let didx = dec_indices[0];
-            if let Err(e) = step_single_spec(
-                eng,
-                dr,
-                rkv,
-                &mut active[didx],
-                tok,
-                eos,
-                eot,
-                eom,
-                metrics,
-            ) {
-                let _ = active[didx].tx.send(StreamEvent::Error(format!("mixed spec error: {}", e)));
-                finish_seq(eng, drafter, rkv, active, didx, free_swa, free_df, "error", metrics);
-            }
-        } else if let Some(dr) = drafter.filter(|_| {
-            (2..=32).contains(&dec_indices.len())
-                && {
-                    let n_spec = dec_indices.iter().filter(|&&i| active[i].dflash_slot.is_some() && active[i].df_taps_seeded >= 1 && !active[i].json_guard.enabled).count();
-                    n_spec >= 1 && (n_spec * 2 >= dec_indices.len() || n_spec >= 4)
-                }
-        }) {
-            if let Err(e) = step_batched_spec(
-                eng,
-                dr,
-                rkv,
-                active,
-                tok,
-                eos,
-                eot,
-                eom,
-                metrics,
-            ) {
-                tracing::error!("mixed batched spec error: {}", e);
-                let mut rev: Vec<usize> = active.iter().enumerate().filter(|(_, s)| s.prefill_done).map(|(i, _)| i).collect();
-                rev.sort_unstable_by(|a, b| b.cmp(a));
-                for idx in rev {
-                    if idx < active.len() {
-                        let _ = active[idx].tx.send(StreamEvent::Error(format!("mixed batched spec error: {}", e)));
-                        finish_seq(eng, drafter, rkv, active, idx, free_swa, free_df, "error", metrics);
-                    }
-                }
-            }
-        } else if !dec_indices.is_empty() {
-            if let Err(e) = step_batched_decode_plain(
-                eng,
-                drafter,
-                rkv,
-                active,
-                &dec_indices,
-                tok,
-                eos,
-                eot,
-                eom,
-                metrics,
-                max_df_slots,
-            ) {
-                tracing::error!("mixed decode error: {}", e);
-                let mut rev = dec_indices.clone();
-                rev.sort_unstable_by(|a, b| b.cmp(a));
-                for idx in rev {
-                    if idx < active.len() {
-                        let _ = active[idx].tx.send(StreamEvent::Error(format!("decode error: {}", e)));
-                        finish_seq(eng, drafter, rkv, active, idx, free_swa, free_df, "error", metrics);
-                    }
-                }
-            }
-        }
 }

@@ -321,6 +321,15 @@ gqa16_splitkv_tc_kernel(
     const int lane = tid & 31;
     const int r = lane >> 2;
     const int c = lane & 3;
+    if (tm.swa_slot < 0 || tm.page_off < 0 || tm.kv_len <= 0) {
+        if (n_splits == 1) {
+            half* od = out_direct + ((size_t)t * GL_N_HEAD + hkv * 16) * GL_HEAD_DIM;
+            for (int i = tid; i < 16 * GL_HEAD_DIM; i += 128) od[i] = __float2half(0.0f);
+        } else if (tid < 16) {
+            part_L[((size_t)t * n_splits + split) * GL_N_HEAD + hkv * 16 + tid] = -1e30f;
+        }
+        return;
+    }
 
     const bool is_tree = (tm.tree_base_kv >= 0);
     const int ref_pos = is_tree ? tm.pos : tm.kv_pos;

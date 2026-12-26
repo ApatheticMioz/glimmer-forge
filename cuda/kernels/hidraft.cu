@@ -30,7 +30,7 @@ __global__ void hidraft_tap_q_kernel(
     const int tid = threadIdx.x; // 0..63 (each thread copies 1 half2 = 2 dims)
     if (t >= M) return;
     const TokenMeta tm = meta[t];
-    if (tm.swa_slot < 0) return;
+    if (tm.swa_slot < 0 || tm.page_off < 0 || tm.kv_len <= 0) return;
 
     const half2* src = reinterpret_cast<const half2*>(q_buf + ((size_t)t * GL_N_HEAD + h) * GL_HEAD_DIM);
     if (tm.tree_base_kv >= 0) {

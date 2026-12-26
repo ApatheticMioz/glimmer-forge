@@ -1,0 +1,267 @@
+//! Cross-stream best-first speculative tree growth (`grow_together`),
+//! canonical CUDA Graph batch padding, and dummy-row metadata helpers.
+
+use crate::ffi::TokenMeta;
+use crate::spec::DraftTree;
+
+/// Soft marginal-gain floor applied once total allocated rows reach `n_spec * 4`,
+/// avoiding low-value tail nodes that bloat `M` past `32 -> 40 -> 48 -> 64`.
+pub const GROW_TAIL_LAMBDA: f32 = 0.06;
+
+/// Canonical padded batch size for `grow_together` / piggybacked prefill waves.
+/// Maps every wave into the 7 shapes `{16, 24, 32, 40, 48, 56, 64}` so CUDA Graph
+/// caches stay bounded at `<= 7` entries per `(kv_bucket, capture_taps, grp, lse)`.
+#[inline]
+pub fn canonical_pad_m(used: usize) -> usize {
+    if used <= 16 {
+        16
+    } else {
+        used.div_ceil(8).saturating_mul(8).min(64)
+    }
+}
+
+/// Sentinel metadata for padded dummy rows. All KV stores and attention kernels
+/// treat `swa_slot < 0 || page_off < 0 || kv_len <= 0` as strict no-ops.
+#[inline]
+pub fn dummy_token_meta() -> TokenMeta {
+    TokenMeta {
+        pos: 0,
+        kv_pos: -1,
+        kv_len: 0,
+        page_off: -1,
+        swa_slot: -1,
+        tree_base_kv: -1,
+        tree_mask: 0,
+    }
+}
+
+/// Draft-lattice block length for `grow_together` waves.
+/// `N = 1..4` drafts `16`, `N = 5..8` drafts `8`, `N = 9..16` drafts `4`
+/// (always bounded by `n_spec * k_draft <= df_max_m`).
+pub fn choose_grow_k_draft(n_spec: usize, df_max_m: usize) -> usize {
+    if n_spec == 0 || n_spec > 16 {
+        return 0;
+    }
+    if n_spec <= 4 && n_spec * 16 <= df_max_m {
+        16
+    } else if n_spec <= 8 && n_spec * 8 <= df_max_m {
+        8
+    } else if n_spec * 4 <= df_max_m {
+        4
+    } else {
+        0
+    }
+}
+
+/// Incremental best-first growth cursor over one stream's candidate draft tree.
+/// Every stream starts with its 1-node `[anchor]` root and yields one node at a
+/// time in planner-worth order. Truncating at any prefix `used` produces a valid,
+/// topologically sorted, distribution-exact `DraftTree` once `finish()` clears
+/// any `drawn` reference that points past `used`.
+pub struct DraftGrowthCursor {
+    tree: DraftTree,
+    worths: Vec<f32>,
+    used: usize,
+    max_nodes: usize,
+}
+
+impl DraftGrowthCursor {
+    /// Wrap a `HybridDraftPlanner::build_tree_with_worths` tree.
+    pub fn from_planner_tree(tree: DraftTree, worths: Vec<f32>, max_nodes: usize) -> Self {
+        debug_assert!(!tree.tokens.is_empty());
+        debug_assert_eq!(tree.tokens.len(), worths.len());
+        let cap = max_nodes.max(1).min(tree.tokens.len());
+        Self { tree, worths, used: 1, max_nodes: cap }
+    }
+
+    /// Wrap a `SuffixDrafterV5` linear continuation with high marginal gains
+    /// (`0.92 * 0.98^j`) so copy/code streams naturally win up to `16..=24` rows.
+    pub fn from_suffix_linear(anchor: u32, draft: &[u32], max_nodes: usize) -> Self {
+        let cap_draft = max_nodes.saturating_sub(1).min(draft.len());
+        let tree = DraftTree::from_linear(anchor, &draft[..cap_draft]);
+        let mut worths = Vec::with_capacity(1 + cap_draft);
+        worths.push(1.0);
+        for j in 0..cap_draft {
+            worths.push(0.92 * 0.98_f32.powi(j as i32));
+        }
+        Self { tree, worths, used: 1, max_nodes: 1 + cap_draft }
+    }
+
+    /// Wrap a legacy ZE tree (`GLIMMER_TREE_MODE=ze`) with a depth-decaying proxy.
+    pub fn from_ze_tree(tree: DraftTree, max_nodes: usize) -> Self {
+        let cap = max_nodes.max(1).min(tree.tokens.len());
+        let worths: Vec<f32> = tree
+            .depths
+            .iter()
+            .map(|&d| if d == 0 { 1.0 } else { 0.85_f32.powi(d as i32) })
+            .collect();
+        Self { tree, worths, used: 1, max_nodes: cap }
+    }
+
+    #[inline]
+    pub fn used(&self) -> usize {
+        self.used
+    }
+
+    /// Expected marginal accepted-token gain of appending this cursor's next node.
+    #[inline]
+    pub fn peek_marginal(&self) -> Option<f32> {
+        if self.used < self.max_nodes && self.used < self.tree.tokens.len() {
+            Some(self.worths[self.used])
+        } else {
+            None
+        }
+    }
+
+    /// Commit the next node from this cursor into the stream's verified tree.
+    #[inline]
+    pub fn take_next(&mut self) -> bool {
+        if self.peek_marginal().is_some() {
+            self.used += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Materialize the truncated `DraftTree` while preserving distribution-exactness:
+    /// removes pruned child edges and resets any `drawn` pointer >= `used` so
+    /// `HybridDraftPlanner::verify_tree` falls back to exact full-`p` sampling there.
+    pub fn finish(mut self) -> DraftTree {
+        let n = self.used;
+        self.tree.tokens.truncate(n);
+        self.tree.depths.truncate(n);
+        self.tree.masks.truncate(n);
+        self.tree.children.truncate(n);
+        self.tree.drawn.truncate(n);
+        self.tree.odds.truncate(n);
+        for i in 0..n {
+            self.tree.children[i].retain(|&ch| ch < n);
+            if self.tree.drawn[i] >= n as i32 {
+                self.tree.drawn[i] = -1;
+                self.tree.odds[i].clear();
+            }
+        }
+        self.tree
+    }
+}
+
+/// Greedily allocate `spec_budget` verify rows across all speculative streams
+/// by marginal expected gain. Stops when `total_used == spec_budget`, when all
+/// cursors are exhausted, or when `total_used >= cursors.len() * 4` and the best
+/// remaining marginal gain drops below `tail_lambda`.
+pub fn grow_together(
+    cursors: &mut [DraftGrowthCursor],
+    spec_budget: usize,
+    tail_lambda: f32,
+) -> usize {
+    let mut total_used: usize = cursors.iter().map(|c| c.used()).sum();
+    let soft_floor_start = cursors.len() * 4;
+    while total_used < spec_budget {
+        let mut best_i: Option<usize> = None;
+        let mut best_w = f32::NEG_INFINITY;
+        for (i, c) in cursors.iter().enumerate() {
+            if let Some(w) = c.peek_marginal() {
+                if w > best_w {
+                    best_w = w;
+                    best_i = Some(i);
+                }
+            }
+        }
+        let Some(i) = best_i else { break };
+        if total_used >= soft_floor_start && best_w < tail_lambda {
+            break;
+        }
+        if cursors[i].take_next() {
+            total_used += 1;
+        } else {
+            break;
+        }
+    }
+    total_used
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_planner_tree(worths: &[f32]) -> DraftGrowthCursor {
+        let n = worths.len();
+        let mut tree = DraftTree::from_linear(1, &(10..10 + (n - 1) as u32).collect::<Vec<_>>());
+        tree.drawn[0] = 1;
+        tree.odds[0] = vec![(10, 0.7), (11, 0.3)];
+        if n > 2 {
+            tree.drawn[1] = 2;
+            tree.odds[1] = vec![(11, 0.5), (12, 0.5)];
+        }
+        DraftGrowthCursor::from_planner_tree(tree, worths.to_vec(), 16)
+    }
+
+    #[test]
+    fn grow_together_favors_suffix_and_high_worth_streams() {
+        let suf_draft: Vec<u32> = (100..123).collect();
+        let mut cursors = vec![
+            DraftGrowthCursor::from_suffix_linear(99, &suf_draft, 24),
+            synthetic_planner_tree(&[1.0, 0.45, 0.25, 0.12, 0.05, 0.02]),
+        ];
+        let used = grow_together(&mut cursors, 28, GROW_TAIL_LAMBDA);
+        assert!(used <= 28);
+        assert_eq!(cursors[0].used(), 24);
+        assert!(cursors[1].used() >= 2 && cursors[1].used() <= 4);
+    }
+
+    #[test]
+    fn grow_together_stops_at_tail_lambda_after_soft_floor() {
+        let mut cursors = vec![
+            synthetic_planner_tree(&[1.0, 0.50, 0.30, 0.10, 0.04, 0.02]),
+            synthetic_planner_tree(&[1.0, 0.50, 0.30, 0.10, 0.04, 0.02]),
+        ];
+        let used = grow_together(&mut cursors, 32, 0.06);
+        // Both streams take their 0.50, 0.30, 0.10 nodes (8 total == 2*4 soft floor);
+        // 0.04 tail nodes are pruned cleanly.
+        assert_eq!(used, 8);
+        assert_eq!(cursors[0].used(), 4);
+        assert_eq!(cursors[1].used(), 4);
+    }
+
+    #[test]
+    fn cursor_finish_resets_truncated_drawn_child() {
+        let mut c = synthetic_planner_tree(&[1.0, 0.8, 0.6, 0.4]);
+        assert!(c.take_next()); // used = 2 (nodes 0, 1)
+        let t = c.finish();
+        assert_eq!(t.tokens.len(), 2);
+        assert_eq!(t.children[0], vec![1]);
+        assert!(t.children[1].is_empty());
+        assert_eq!(t.drawn[0], 1);
+        assert!(!t.odds[0].is_empty());
+        // Node 1's drawn child was 2 (>= 2), so it must reset to -1 with empty odds.
+        assert_eq!(t.drawn[1], -1);
+        assert!(t.odds[1].is_empty());
+    }
+
+    #[test]
+    fn canonical_pad_m_maps_to_seven_buckets() {
+        assert_eq!(canonical_pad_m(1), 16);
+        assert_eq!(canonical_pad_m(16), 16);
+        assert_eq!(canonical_pad_m(17), 24);
+        assert_eq!(canonical_pad_m(24), 24);
+        assert_eq!(canonical_pad_m(25), 32);
+        assert_eq!(canonical_pad_m(33), 40);
+        assert_eq!(canonical_pad_m(41), 48);
+        assert_eq!(canonical_pad_m(49), 56);
+        assert_eq!(canonical_pad_m(57), 64);
+        assert_eq!(canonical_pad_m(64), 64);
+    }
+
+    #[test]
+    fn choose_grow_k_draft_matches_spec_tiers() {
+        assert_eq!(choose_grow_k_draft(1, 64), 16);
+        assert_eq!(choose_grow_k_draft(4, 64), 16);
+        assert_eq!(choose_grow_k_draft(5, 64), 8);
+        assert_eq!(choose_grow_k_draft(8, 64), 8);
+        assert_eq!(choose_grow_k_draft(9, 64), 4);
+        assert_eq!(choose_grow_k_draft(16, 64), 4);
+        assert_eq!(choose_grow_k_draft(17, 64), 0);
+        assert_eq!(choose_grow_k_draft(0, 64), 0);
+    }
+}

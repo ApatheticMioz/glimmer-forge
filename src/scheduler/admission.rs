@@ -23,7 +23,6 @@ pub(super) type PreparedRequest = (Vec<u32>, Vec<(usize, Arc<EncodedImage>)>);
 
 pub(super) fn prepare_request(
     req: &GenRequest,
-    eng: &GlimmerEngine,
     tok: &Tokenizer,
     vision: Option<&VisionEncoder>,
     mmproj_swap_path: Option<&std::path::Path>,
@@ -98,9 +97,7 @@ pub(super) fn prepare_request(
                         Ok(e)
                     })();
                     if let Some((dpath, dslots)) = dflash_swap {
-                        let mut df = DFlash2Drafter::load(dpath, dslots)?;
-                        df.init_screen(eng)?;
-                        *drafter = Some(df);
+                        *drafter = Some(DFlash2Drafter::load(dpath, dslots)?);
                         tracing::info!("VisionSwap: reloaded DFlash drafter ({} slots) after vision encode", dslots);
                     }
                     let e = encoded?;
@@ -284,7 +281,7 @@ pub(super) fn admit_waiting(
         match req_rx.blocking_recv() {
             Some(req) => {
                 let t_sub = Instant::now();
-                match prepare_request(&req, eng, tok, vision, mmproj_swap_path, draft_swap_ref, drafter, active, free_df, rkv, vis_cache, img_start_id, img_end_id) {
+                match prepare_request(&req, tok, vision, mmproj_swap_path, draft_swap_ref, drafter, active, free_df, rkv, vis_cache, img_start_id, img_end_id) {
                     Ok((ptoks, vimgs)) => waiting.push_back((req, ptoks, vimgs, t_sub)),
                     Err(e) => { let _ = req.tx.send(StreamEvent::Error(format!("{}", e))); }
                 }
@@ -294,7 +291,7 @@ pub(super) fn admit_waiting(
     }
     while let Ok(req) = req_rx.try_recv() {
         let t_sub = Instant::now();
-        match prepare_request(&req, eng, tok, vision, mmproj_swap_path, draft_swap_ref, drafter, active, free_df, rkv, vis_cache, img_start_id, img_end_id) {
+        match prepare_request(&req, tok, vision, mmproj_swap_path, draft_swap_ref, drafter, active, free_df, rkv, vis_cache, img_start_id, img_end_id) {
             Ok((ptoks, vimgs)) => waiting.push_back((req, ptoks, vimgs, t_sub)),
             Err(e) => { let _ = req.tx.send(StreamEvent::Error(format!("{}", e))); }
         }

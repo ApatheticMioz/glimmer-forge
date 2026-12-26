@@ -337,7 +337,6 @@ static int launch_paged_attn_core(
     }
 
     // 2B. INT8 TC Global Q4_1 Shared-KV Persistent Attention (M=2..256, max_kv_len > 256).
-    //     Preserves bit-exact tc kernel for M==1 and short <= 256 selftest/spec-bench parity.
     if (!is_swa && global_i8_en && M >= 2 && M <= 256 && max_kv_len > 256) {
         ensure_attn_init(stream);
         launch_gqa16_global_i8_persistent(
@@ -348,37 +347,42 @@ static int launch_paged_attn_core(
         return 1;
     }
 
-    // Keep the bit-exact single-query tc kernel for the short-context exact/ZE
-    // parity path: short `<= 256` tokens keeps the bit-exact
-    // `gqa16_splitkv_tc_kernel` parity path for `selftest` (`GRAPH PARITY`
-    // & `spec-bench`); `<= 256` covers `kv_bucket = 256` for `max_kv_len < 512`,
-    // while all real prompts (`> 256` tokens, including
-    // `club-3090` Code/Narrative, 1K..480K) use 16x Shared-KV
-    // `gqa16_splitkv_shared_kernel` (cutting ~3.5 ms/step on every `M=16` verify!).
+    // Keep bit-exact tc kernel for M < 16 or short <= 256 parity path (selftest / spec-bench).
     if (M < 16 || (M == 16 && max_kv_len <= 256)) {
-        // Exact tree-verify / decode parity path: single-query 3B kernel matches raw M=1 bit-for-bit
-        // using compact logical key ordinals (see compact_ord_to_slot) and pos-derived split chunks.
         int n_splits = (max_kv_len + 31) / 32;
         if (n_splits > 128) n_splits = 128;
         if (max_splits > 0 && n_splits > max_splits) n_splits = max_splits;
         if (n_splits < 1) n_splits = 1;
         dim3 grid(M, GL_N_HEAD_KV, n_splits);
-        if (is_swa) {
-            gqa16_splitkv_tc_kernel<1><<<grid, 128, 0, stream>>>(
-                (const half*)Q, (const uint8_t*)kv_pool, page_tbl, (const TokenMeta*)meta,
-                part_O, part_L, (half*)out, M, n_splits, layer_idx, n_layers, kq_scale, swa_q4
-            );
-        } else {
-            gqa16_splitkv_tc_kernel<0><<<grid, 128, 0, stream>>>(
-                (const half*)Q, (const uint8_t*)kv_pool, page_tbl, (const TokenMeta*)meta,
-                part_O, part_L, (half*)out, M, n_splits, layer_idx, n_layers, kq_scale, swa_q4
-            );
-        }
-        if (n_splits > 1 && !defer_combine) {
-            dim3 cgrid(M, GL_N_HEAD);
-            gqa16_splitkv_combine_kernel<<<cgrid, 128, 0, stream>>>(part_O, part_L, (half*)out, M, n_splits);
-        }
+        if (is_swa)
+            gqa16_splitkv_tc_kernel<1><<<grid, 128, 0, stream>>>((const half*)Q, (const uint8_t*)kv_pool, page_tbl, (const TokenMeta*)meta, part_O, part_L, (half*)out, M, n_splits, layer_idx, n_layers, kq_scale, swa_q4);
+        else
+            gqa16_splitkv_tc_kernel<0><<<grid, 128, 0, stream>>>((const half*)Q, (const uint8_t*)kv_pool, page_tbl, (const TokenMeta*)meta, part_O, part_L, (half*)out, M, n_splits, layer_idx, n_layers, kq_scale, swa_q4);
+        if (n_splits > 1 && !defer_combine)
+            gqa16_splitkv_combine_kernel<<<dim3(M, GL_N_HEAD), 128, 0, stream>>>(part_O, part_L, (half*)out, M, n_splits);
         return n_splits;
+    }
+
+    // 3A-var. Variable-group SWA Shared-KV FlashDecoding (kv_group_size == -1: consecutive runs sharing swa_slot, <= 8/CTA)
+    if (is_swa && kv_group_size == -1 && M >= 16 && M <= 64) {
+        const int eff_kv = max_kv_len < GL_SWA_WINDOW ? max_kv_len : GL_SWA_WINDOW;
+        if (eff_kv >= 64) {
+            const int est_grps = (M + 7) / 8;
+            int n_splits = (328 + est_grps * GL_N_HEAD_KV - 1) / (est_grps * GL_N_HEAD_KV);
+            const int max_useful = (eff_kv + 23) / 24;
+            if (n_splits > max_useful) n_splits = max_useful;
+            if (n_splits > 16) n_splits = 16;
+            if (n_splits > max_splits) n_splits = max_splits;
+            if (n_splits < 1) n_splits = 1;
+            dim3 sgrid(M, GL_N_HEAD_KV, n_splits);
+            gqa16_splitkv_shared_kernel<1, 8, true><<<sgrid, 256, 0, stream>>>(
+                (const half*)Q, (const uint8_t*)kv_pool, page_tbl, (const TokenMeta*)meta,
+                part_O, part_L, (half*)out, M, n_splits, layer_idx, n_layers, kq_scale, swa_q4
+            );
+            if (n_splits > 1 && !defer_combine)
+                gqa16_splitkv_combine_kernel<<<dim3(M, GL_N_HEAD), 128, 0, stream>>>(part_O, part_L, (half*)out, M, n_splits);
+            return n_splits;
+        }
     }
 
     // 3A. Unified Register-Q Shared-KV FlashDecoding (BOTH all 39 SWA Q8_0 layers AND all 13 Global Q4_1 layers!)

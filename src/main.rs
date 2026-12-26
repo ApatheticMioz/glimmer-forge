@@ -15,6 +15,7 @@ mod scheduler;
 mod selftest;
 mod server;
 mod spec;
+mod spec_grow;
 mod tokenizer;
 mod vision;
 mod weights;

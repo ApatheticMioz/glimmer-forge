@@ -30,11 +30,7 @@ let draft_swap_cfg = if !no_draft {
     None
 };
 let drafter = match draft_swap_cfg.as_ref() {
-    Some((path, ds)) => {
-        let mut df = DFlash2Drafter::load(path, *ds)?;
-        df.init_screen(&eng)?;
-        Some(df)
-    }
+    Some((path, ds)) => Some(DFlash2Drafter::load(path, *ds)?),
     None => None,
 };
 

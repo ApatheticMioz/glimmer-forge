@@ -172,72 +172,67 @@ impl DFlash2Drafter {
                 out_rows as i32, DF_RANK as i32, 6656, stream,
             );
             pmark!("H_selector_f16");
-            if let Some(screen) = &self.screen {
-                screen.forward(eng, self.norm_buf.ptr, out_rows, out_pad, stream);
-                pmark!("H_lmhead_screen_topk");
-            } else {
-                match &eng.backend {
-                    ModelBackend::Q4Tc(w) => {
-                        match &w.output {
-                            WeightMat::Qe(q) => {
-                                glimmer_quant_half_to_qe(
-                                    self.norm_buf.ptr, self.act_xq.ptr, self.act_ratios.ptr,
-                                    self.act_scales.as_mut_ptr(), out_rows as i32, 6656, out_pad as i32, stream,
-                                );
-                                self.launch_q4tc_qe(q, eng.scratch.logits_raw.ptr, out_rows, out_pad, stream);
-                            }
-                            WeightMat::Legacy(tc) => {
-                                glimmer_quant_half_to_q8(
-                                    self.norm_buf.ptr,
-                                    self.act_xq.ptr, self.act_ratios.as_mut_ptr(), self.act_scales.as_mut_ptr(), self.act_sums.ptr,
-                                    out_rows as i32, 6656, 1, 26, out_pad as i32, stream,
-                                );
-                                self.launch_q4tc(tc, eng.scratch.logits_raw.ptr, out_rows, out_pad, stream);
-                            }
+            match &eng.backend {
+                ModelBackend::Q4Tc(w) => {
+                    match &w.output {
+                        WeightMat::Qe(q) => {
+                            glimmer_quant_half_to_qe(
+                                self.norm_buf.ptr, self.act_xq.ptr, self.act_ratios.ptr,
+                                self.act_scales.as_mut_ptr(), out_rows as i32, 6656, out_pad as i32, stream,
+                            );
+                            self.launch_q4tc_qe(q, eng.scratch.logits_raw.ptr, out_rows, out_pad, stream);
+                        }
+                        WeightMat::Legacy(tc) => {
+                            glimmer_quant_half_to_q8(
+                                self.norm_buf.ptr,
+                                self.act_xq.ptr, self.act_ratios.as_mut_ptr(), self.act_scales.as_mut_ptr(), self.act_sums.ptr,
+                                out_rows as i32, 6656, 1, 26, out_pad as i32, stream,
+                            );
+                            self.launch_q4tc(tc, eng.scratch.logits_raw.ptr, out_rows, out_pad, stream);
                         }
                     }
-                    ModelBackend::MixedIq(w) => {
-                        let sx32 = eng.scratch.iq_sx32.as_ref().expect("iq_sx32").as_mut_ptr();
-                        let xsum16 = eng.scratch.iq_xsum16.as_ref().expect("iq_xsum16").ptr;
-                        glimmer_iq_quant_half(
-                            self.norm_buf.ptr,
-                            eng.scratch.act_xq.ptr,
-                            sx32,
-                            xsum16,
-                            out_rows as i32,
-                            6656,
-                            out_pad as i32,
-                            stream,
-                        );
-                        glimmer_iq_matmul(
-                            w.output.data.ptr,
-                            w.output.rows as i32,
-                            w.output.cols as i32,
-                            w.output.kind as i32,
-                            eng.scratch.act_xq.ptr,
-                            sx32,
-                            xsum16,
-                            eng.scratch.logits_raw.ptr,
-                            w.output.rows as i32,
-                            out_rows as i32,
-                            out_pad as i32,
-                            stream,
-                        );
-                    }
                 }
-
-                pmark!("H_lmhead");
-                glimmer_logit_softcap_topk(
-                    eng.scratch.logits_raw.ptr,
-                    eng.scratch.topk_tmp_ids.as_mut_ptr(), eng.scratch.topk_tmp_vals.as_mut_ptr(),
-                    std::ptr::null_mut(), std::ptr::null_mut(),
-                    eng.scratch.topk_ids.as_mut_ptr(), eng.scratch.topk_vals.as_mut_ptr(),
-                    std::ptr::null_mut(),
-                    out_rows as i32, eng.cfg().n_vocab as i32, DF_TOP_K as i32,
-                    1.0, 0.0, stream,
-                );
-                pmark!("H_topk");
+                ModelBackend::MixedIq(w) => {
+                    let sx32 = eng.scratch.iq_sx32.as_ref().expect("iq_sx32").as_mut_ptr();
+                    let xsum16 = eng.scratch.iq_xsum16.as_ref().expect("iq_xsum16").ptr;
+                    glimmer_iq_quant_half(
+                        self.norm_buf.ptr,
+                        eng.scratch.act_xq.ptr,
+                        sx32,
+                        xsum16,
+                        out_rows as i32,
+                        6656,
+                        out_pad as i32,
+                        stream,
+                    );
+                    glimmer_iq_matmul(
+                        w.output.data.ptr,
+                        w.output.rows as i32,
+                        w.output.cols as i32,
+                        w.output.kind as i32,
+                        eng.scratch.act_xq.ptr,
+                        sx32,
+                        xsum16,
+                        eng.scratch.logits_raw.ptr,
+                        w.output.rows as i32,
+                        out_rows as i32,
+                        out_pad as i32,
+                        stream,
+                    );
+                }
             }
+
+            pmark!("H_lmhead");
+            glimmer_logit_softcap_topk(
+                eng.scratch.logits_raw.ptr,
+                eng.scratch.topk_tmp_ids.as_mut_ptr(), eng.scratch.topk_tmp_vals.as_mut_ptr(),
+                std::ptr::null_mut(), std::ptr::null_mut(),
+                eng.scratch.topk_ids.as_mut_ptr(), eng.scratch.topk_vals.as_mut_ptr(),
+                std::ptr::null_mut(),
+                out_rows as i32, eng.cfg().n_vocab as i32, DF_TOP_K as i32,
+                1.0, 0.0, stream,
+            );
+            pmark!("H_topk");
 
             glimmer_dflash_selector_lattice(
                 self.tokens_dev.as_ptr(),

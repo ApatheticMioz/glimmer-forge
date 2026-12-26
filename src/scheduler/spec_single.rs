@@ -43,21 +43,26 @@ pub(super) fn warmup_draft_graphs(eng: &mut GlimmerEngine, drafter: &DFlash2Draf
 
 /// Growth floors for `HybridDraftPlanner::build_tree` (per-size worth
 /// thresholds for growing the hybrid tree through 8/16/24/32 nodes).
-/// Both backends use the conservative `[0.01, 0.5, 0.8]` floors.
-pub(super) fn planner_tree_floors(_is_mixed: bool) -> [f32; 3] {
-    [0.01, 0.5, 0.8]
+/// Q4TC uses `[0.01, 0.14, 0.32]` (Slice 3A/3B make M=24/32 fast on short/mid ctx);
+/// MixedIq keeps the conservative `[0.01, 0.5, 0.8]` floors.
+pub(super) fn planner_tree_floors(is_mixed: bool) -> [f32; 3] {
+    if is_mixed {
+        [0.01, 0.5, 0.8]
+    } else {
+        [0.01, 0.14, 0.32]
+    }
 }
 
 /// Base maximum tree size for single-stream speculative verify.
-/// MixedIq: 16 below 32K, 12 at/above 32K. Q4TC: 32 below 32K, 16
-/// at/above 32K, so long-context verify stays on the `M=16` shared-KV
-/// path (`kv_group_size=16`, one global KV read) instead of `M=24`,
-/// which would halve `kv_group_size` to 8 and read global KV 3x.
+/// MixedIq: 16 below 32K, 12 at/above 32K. Q4TC: 32 below 64K, 24 in [64K, 128K),
+/// and 16 at/above 128K so 480K-1M stays on 1.0x global KV read.
 pub(super) fn single_spec_base_max_n(is_mixed: bool, pos: usize) -> usize {
     if is_mixed {
         if pos < 32768 { 16 } else { 12 }
-    } else if pos < 32768 {
+    } else if pos < 65536 {
         32
+    } else if pos < 131072 {
+        24
     } else {
         16
     }
@@ -362,8 +367,8 @@ mod tests {
     use super::{planner_tree_floors, single_spec_base_max_n};
 
     #[test]
-    fn planner_tree_floors_conservative_for_both_backends() {
-        assert_eq!(planner_tree_floors(false), [0.01, 0.5, 0.8]);
+    fn planner_tree_floors_tuned_per_backend() {
+        assert_eq!(planner_tree_floors(false), [0.01, 0.14, 0.32]);
         assert_eq!(planner_tree_floors(true), [0.01, 0.5, 0.8]);
     }
 
@@ -374,10 +379,12 @@ mod tests {
         assert_eq!(single_spec_base_max_n(true, 32767), 16);
         assert_eq!(single_spec_base_max_n(true, 32768), 12);
         assert_eq!(single_spec_base_max_n(true, 480_000), 12);
-        // Q4TC: 32 below 32K, 16 at/above 32K (never 24).
+        // Q4TC: 32 below 64K, 24 in [64K, 128K), 16 at/above 128K.
         assert_eq!(single_spec_base_max_n(false, 0), 32);
-        assert_eq!(single_spec_base_max_n(false, 32767), 32);
-        assert_eq!(single_spec_base_max_n(false, 32768), 16);
+        assert_eq!(single_spec_base_max_n(false, 65535), 32);
+        assert_eq!(single_spec_base_max_n(false, 65536), 24);
+        assert_eq!(single_spec_base_max_n(false, 131071), 24);
+        assert_eq!(single_spec_base_max_n(false, 131072), 16);
         assert_eq!(single_spec_base_max_n(false, 480_000), 16);
     }
 }
