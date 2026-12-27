@@ -130,6 +130,10 @@ pub struct GlimmerEngine {
     pub scratch: ScratchArena,
     pub stream: Stream,
     pub graphs: HashMap<(usize, usize, bool, i32, bool), GraphExec>, // (M, kv_bucket, capture_taps, kv_group_size, need_lse)
+    pub graph_used: HashMap<(usize, usize, bool, i32, bool), u64>, // last use of each graph, for LRU eviction
+    pub graph_tick: u64,
+    pub graph_cap: usize,
+    pub graph_min_free: usize, // free VRAM (bytes) the graph cache must leave alone
     pub last_topk_lse: Vec<f32>,
     pub pf_slot: u8,
     pub pf_used: [bool; 2],
@@ -180,6 +184,10 @@ impl GlimmerEngine {
             scratch,
             stream,
             graphs: HashMap::new(),
+            graph_used: HashMap::new(),
+            graph_tick: 0,
+            graph_cap: graph::max_graphs(),
+            graph_min_free: 512 * 1024 * 1024,
             last_topk_lse: Vec::new(),
             pf_slot: 0,
             pf_used: [false, false],
