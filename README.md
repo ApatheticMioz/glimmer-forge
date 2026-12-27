@@ -202,7 +202,8 @@ The OpenAI and Anthropic streaming APIs, ATEM tool-call parsing, and the 16-toke
 | Method and Path | Purpose |
 |---|---|
 | GET /health, GET /v1/health | Status, active model, max_ctx, max_slots, active_seqs, live VRAM used / free (GB) |
-| GET /metrics | Counters: requests, active / waiting seqs, prompt / cached / generated tokens, speculative accept rate |
+| GET /metrics | Prometheus text with vLLM metric names (`vllm:*`) plus `forge:*`: running / waiting seqs, prompt / cached / generated tokens, time to first token, prefill time, VRAM |
+| GET /metrics.json | The same counters as JSON, including the speculative accept rate |
 | GET /v1/models | Lists the configured --alias and max_model_len |
 | POST /v1/chat/completions | OpenAI chat completions (SSE or non-streaming, tools, base64 images, logprobs, reasoning_effort, `return_progress`) |
 | POST /v1/messages | Anthropic Messages API (SSE or non-streaming, thinking, tool_use / tool_result, base64 image, cache_read_input_tokens) |

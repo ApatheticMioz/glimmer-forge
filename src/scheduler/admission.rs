@@ -312,6 +312,14 @@ pub(super) fn finish_seq(
     let now = Instant::now();
     let ttft_ms = seq.t_first_tok.map(|t| (t - seq.t_submit).as_secs_f64() * 1000.0).unwrap_or(0.0);
     let gen_ms = seq.t_first_tok.map(|t| (now - t).as_secs_f64() * 1000.0).unwrap_or(0.0);
+    if let Some(t) = seq.t_first_tok {
+        let us = |from: Instant| t.saturating_duration_since(from).as_micros() as u64;
+        metrics.ttft_us_total.fetch_add(us(seq.t_submit), Ordering::Relaxed);
+        metrics.prefill_us_total.fetch_add(us(seq.prefill_start), Ordering::Relaxed);
+        metrics.prefill_computed_tokens_total
+            .fetch_add(seq.prompt_len.saturating_sub(seq.cached_len) as u64, Ordering::Relaxed);
+        metrics.first_tokens_total.fetch_add(1, Ordering::Relaxed);
+    }
     let draft_n_accepted = seq.gen_tokens.len().saturating_sub(seq.decode_steps.max(1));
     // Flush held trailing multibyte bytes unconditionally (also on errored seqs, which previously
     // dropped dangling bytes silently); Done is still sent only if !errored.

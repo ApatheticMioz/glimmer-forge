@@ -64,6 +64,11 @@ pub struct ServerMetrics {
     pub gen_tokens_total: AtomicU64,
     pub spec_steps_total: AtomicU64,
     pub spec_accepted_total: AtomicU64,
+    // Added when a request ends (finish_seq): requests that got a first token, and their times.
+    pub first_tokens_total: AtomicU64,
+    pub ttft_us_total: AtomicU64,
+    pub prefill_us_total: AtomicU64,
+    pub prefill_computed_tokens_total: AtomicU64,
     pub max_ctx: usize,
     pub max_slots: usize,
     pub model_name: String,

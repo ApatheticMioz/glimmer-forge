@@ -22,7 +22,7 @@ mod stream;
 mod types;
 
 use anthropic::anthropic_messages_handler;
-use health::{health_handler, metrics_handler, models_handler};
+use health::{health_handler, metrics_handler, metrics_json_handler, models_handler};
 use openai::chat_completions_handler;
 
 #[allow(unused_imports)]
@@ -138,6 +138,7 @@ pub async fn run_http_server(addr: SocketAddr, state: Arc<AppState>) -> anyhow::
         .route("/health", get(health_handler))
         .route("/v1/health", get(health_handler))
         .route("/metrics", get(metrics_handler))
+        .route("/metrics.json", get(metrics_json_handler))
         .route("/v1/models", get(models_handler))
         .route("/v1/chat/completions", post(chat_completions_handler))
         .route("/v1/messages", post(anthropic_messages_handler))
