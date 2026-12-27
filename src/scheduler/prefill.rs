@@ -6,7 +6,7 @@ use crate::chat::FastJsonGuard;
 use crate::dflash::{DFlash2Drafter, DF_RING_CAP, HD_TOK_Q8_BYTES};
 use crate::engine::{GlimmerEngine, KV_GLOBAL_PAGE};
 use crate::ffi::TokenMeta;
-use crate::radix::RadixKvManager;
+use crate::radix::{RadixKvManager, SNAP_MIN_TOKENS};
 use crate::spec::{exp_race_draw, target_dist, SampleParams};
 use crate::tokenizer::Tokenizer;
 use anyhow::Result;
@@ -47,14 +47,42 @@ pub(super) fn sample_with_guard(
     })
 }
 
-/// 16-aligned turn-checkpoint position leaving `1..=16` uncached tokens:
-/// `(prompt_len - 1) / 16 * 16`. Matches `RadixKvManager::find_best_match`,
-/// which caps a warm match at `tokens.len() - 1` (needs >= 1 uncached token
-/// for logits), so warm repeats re-prefill at most 16 tokens instead of
-/// 16..=31. `prompt_len % 16 == 0` gives `prompt_len - 16`; `% 16 == 1`
-/// gives `prompt_len - 1` (exactly 1 uncached token).
-pub(super) fn turn_ckpt_pos(prompt_len: usize) -> usize {
-    (prompt_len.saturating_sub(1) / 16) * 16
+/// Longest tail searched for the `< |eot|>` that precedes the generation
+/// header (`< |eot|>< |start|>assistant to=self< |message|>`, 6 tokens).
+/// Below 16, so the turn checkpoint never falls before the shared
+/// `< |eot|>` boundary in `prefill_boundary_cap`.
+const GEN_HEADER_MAX: usize = 15;
+
+/// 16-aligned turn-checkpoint position, placed before the end of the last
+/// message. The closing `< |eot|>` and the generation header are not part
+/// of the next prompt when a client extends its last message (whole chat
+/// in one user message), so searching only the last `GEN_HEADER_MAX`
+/// tokens for `< |eot|>` keeps the checkpoint on the shared content and
+/// leaves `1..=16` content tokens uncached (matching
+/// `RadixKvManager::find_best_match`, which caps a warm match at
+/// `tokens.len() - 1` for logits).
+pub(super) fn turn_ckpt_pos(prompt: &[u32], eot: u32) -> usize {
+    let tail_start = prompt.len().saturating_sub(GEN_HEADER_MAX);
+    let end = prompt[tail_start..]
+        .iter()
+        .rposition(|&t| t == eot)
+        .map_or(prompt.len(), |i| tail_start + i);
+    (end.saturating_sub(1) / 16) * 16
+}
+
+/// The turn checkpoint to save for `prompt`, if any: `>= SNAP_MIN_TOKENS`
+/// and strictly beyond what a warm match already cached (`cached_len`,
+/// i.e. `matched`). This is the single eligibility rule shared by the
+/// chunked path (`prefill_boundary_cap`) and packed prefill, so a warm
+/// turn whose uncached tail is `< 512` tokens still checkpoints whenever
+/// its checkpoint outruns the cached prefix.
+pub(super) fn turn_ckpt_target(prompt: &[u32], eot: u32, cached_len: usize) -> Option<usize> {
+    let ckpt = turn_ckpt_pos(prompt, eot);
+    if ckpt >= SNAP_MIN_TOKENS && ckpt > cached_len {
+        Some(ckpt)
+    } else {
+        None
+    }
 }
 
 /// Pure boundary plan for the next prefill chunk of `seq` up to `max_len`.
@@ -79,28 +107,49 @@ pub(super) fn prefill_boundary_cap(seq: &ActiveSeq, max_len: usize, eot: u32) ->
             if vend_aligned > seq.pos && vend_aligned <= seq.pos + eff_chunk && vend_aligned < seq.prompt_len {
                 eff_chunk = vend_aligned - seq.pos;
                 is_boundary = true;
+                // `vend_aligned == eot` edge: the image is the last
+                // content and the token at `vend_aligned` is the closing
+                // `< |eot|>` (its index is already 16-aligned). The
+                // vision boundary is then exactly the pre-`< |eot|>`
+                // checkpoint; `turn_ckpt_pos` would place it 16 tokens
+                // earlier (inside the image), so mark it as the turn
+                // checkpoint here or the checkpoint is skipped entirely.
+                if seq.prompt_tokens.get(vend_aligned) == Some(&eot)
+                    && vend_aligned >= SNAP_MIN_TOKENS
+                    && vend_aligned > seq.cached_len
+                {
+                    is_turn_ckpt = true;
+                }
                 break;
             }
         }
     }
-    if !is_boundary && seq.prompt_len >= 1024 {
+    if !is_boundary && seq.prompt_len >= SNAP_MIN_TOKENS {
         let search_end = seq.prompt_len.saturating_sub(16);
         if let Some(last_eot) = seq.prompt_tokens[..search_end].iter().rposition(|&t| t == eot) {
             let eot_aligned = ((last_eot + 1) / 16) * 16;
-            if eot_aligned >= 512 && eot_aligned > seq.pos && eot_aligned <= seq.pos + eff_chunk && eot_aligned < seq.prompt_len {
+            if eot_aligned >= SNAP_MIN_TOKENS && eot_aligned > seq.pos && eot_aligned <= seq.pos + eff_chunk && eot_aligned < seq.prompt_len {
                 eff_chunk = eot_aligned - seq.pos;
                 is_boundary = true;
             }
         }
     }
-    if !seq.turn_ckpt_saved && seq.prompt_len >= 512 && (seq.prompt_len - seq.cached_len) >= 512 {
-        let turn_ckpt = turn_ckpt_pos(seq.prompt_len);
-        if turn_ckpt >= 512 && turn_ckpt == seq.pos {
-            save_turn_ckpt_now = true;
-        } else if !is_boundary && turn_ckpt >= 512 && turn_ckpt > seq.pos && turn_ckpt <= seq.pos + eff_chunk && turn_ckpt < seq.prompt_len {
-            eff_chunk = turn_ckpt - seq.pos;
-            is_boundary = true;
-            is_turn_ckpt = true;
+    if !seq.turn_ckpt_saved {
+        if let Some(turn_ckpt) = turn_ckpt_target(&seq.prompt_tokens, eot, seq.cached_len) {
+            if turn_ckpt == seq.pos {
+                save_turn_ckpt_now = true;
+            } else if (!is_boundary || turn_ckpt == seq.pos + eff_chunk)
+                && turn_ckpt > seq.pos
+                && turn_ckpt <= seq.pos + eff_chunk
+                && turn_ckpt < seq.prompt_len
+            {
+                // After a short last message this can be the shared
+                // `< |eot|>` boundary itself: save it once, as the turn
+                // checkpoint, so it keeps the HiDraft tail.
+                eff_chunk = turn_ckpt - seq.pos;
+                is_boundary = true;
+                is_turn_ckpt = true;
+            }
         }
     }
     PrefillBoundary { cap: eff_chunk, save_turn_ckpt_now, is_boundary, is_turn_ckpt }
@@ -126,16 +175,30 @@ pub(super) fn save_prefill_checkpoint(
     } else {
         None
     };
-    let _ = rkv.insert_prefix(
-        &mut eng.kv,
-        if seq.dflash_slot.is_some() && seq.df_taps_seeded > 0 { drafter } else { None },
-        &seq.prompt_tokens[..seq.pos],
-        &seq.page_tbl,
-        seq.swa_slot,
-        seq.dflash_slot.unwrap_or(0),
-        hd_snap,
-        eng.stream.raw,
-    );
+    let insert = if is_turn_ckpt {
+        rkv.insert_prefix_turn_ckpt(
+            &mut eng.kv,
+            if seq.dflash_slot.is_some() && seq.df_taps_seeded > 0 { drafter } else { None },
+            &seq.prompt_tokens[..seq.pos],
+            &seq.page_tbl,
+            seq.swa_slot,
+            seq.dflash_slot.unwrap_or(0),
+            hd_snap,
+            eng.stream.raw,
+        )
+    } else {
+        rkv.insert_prefix(
+            &mut eng.kv,
+            if seq.dflash_slot.is_some() && seq.df_taps_seeded > 0 { drafter } else { None },
+            &seq.prompt_tokens[..seq.pos],
+            &seq.page_tbl,
+            seq.swa_slot,
+            seq.dflash_slot.unwrap_or(0),
+            hd_snap,
+            eng.stream.raw,
+        )
+    };
+    let _ = insert;
     if is_turn_ckpt {
         seq.turn_ckpt_saved = true;
     }
@@ -163,7 +226,10 @@ pub(super) fn finish_prefill_seq(
     let lr = lse_val.map(|lse| (ti_row, tv_row, lse));
     emit_seq_token_isolated(seq, tok, first, eos, eot, eom, lr);
     rkv.in_flight.retain(|inf| inf.req_id != seq.req_id);
-    if seq.prompt_len >= 512 && !seq.turn_ckpt_saved {
+    // Full-prompt insert only when no turn checkpoint was saved: a
+    // generation-header snapshot here would be redundant (and pollute
+    // the SnapCache) once the pre-`< |eot|>` checkpoint exists.
+    if seq.prompt_len >= SNAP_MIN_TOKENS && !seq.turn_ckpt_saved {
         let _ = rkv.insert_prefix(
             &mut eng.kv,
             if seq.dflash_slot.is_some() && seq.df_taps_seeded > 0 { drafter } else { None },
@@ -309,21 +375,65 @@ pub(super) fn ensure_seq_pages(eng: &mut GlimmerEngine, rkv: &mut RadixKvManager
 
 #[cfg(test)]
 mod tests {
-    use super::turn_ckpt_pos;
+    use super::{turn_ckpt_pos, turn_ckpt_target, SNAP_MIN_TOKENS};
+
+    const EOT: u32 = 999;
+    /// Real generation header: `< |eot|>< |start|>assistant to=self< |message|>`
+    /// (6 tokens, the first is the closing `< |eot|>`).
+    const HEADER: [u32; 6] = [EOT, 1, 2, 3, 4, 5];
 
     #[test]
-    fn turn_ckpt_pos_leaves_1_to_16_uncached_tokens() {
+    fn turn_ckpt_pos_without_header_leaves_1_to_16_uncached_tokens() {
         for prompt_len in 512..=545usize {
-            let ckpt = turn_ckpt_pos(prompt_len);
+            let ckpt = turn_ckpt_pos(&vec![10; prompt_len], EOT);
             assert_eq!(ckpt % 16, 0, "prompt_len={prompt_len}");
-            assert!(ckpt < prompt_len, "prompt_len={prompt_len}");
-            assert!(
-                (1..=16).contains(&(prompt_len - ckpt)),
-                "prompt_len={prompt_len} ckpt={ckpt}"
-            );
+            assert!((1..=16).contains(&(prompt_len - ckpt)), "prompt_len={prompt_len} ckpt={ckpt}");
         }
         // Edge cases: % 16 == 0 -> prompt_len - 16; % 16 == 1 -> prompt_len - 1.
-        assert_eq!(turn_ckpt_pos(512), 496);
-        assert_eq!(turn_ckpt_pos(513), 512);
+        assert_eq!(turn_ckpt_pos(&[10; 512], EOT), 496);
+        assert_eq!(turn_ckpt_pos(&[10; 513], EOT), 512);
+    }
+
+    #[test]
+    fn turn_ckpt_pos_survives_an_extended_last_message() {
+        // The whole chat is one growing user message: the next prompt
+        // keeps everything up to the last content token, which may merge
+        // with the appended text. The checkpoint must stay on the shared
+        // content, before the closing `< |eot|>` and 6-token header.
+        for content_len in 1024..=1055usize {
+            let content: Vec<u32> = (0..content_len as u32).map(|i| 10 + i % 50).collect();
+            let first = [&content[..], &HEADER[..]].concat();
+            let next = [&content[..content_len - 1], &[70, 71, 72][..], &HEADER[..]].concat();
+            let ckpt = turn_ckpt_pos(&first, EOT);
+            assert_eq!(ckpt % 16, 0, "content_len={content_len}");
+            assert!((1..=16).contains(&(content_len - ckpt)), "content_len={content_len} ckpt={ckpt}");
+            assert_eq!(first[..ckpt], next[..ckpt], "content_len={content_len}");
+        }
+    }
+
+    #[test]
+    fn turn_ckpt_pos_ignores_header_and_uses_last_tail_eot() {
+        // Prompt ends with the real 6-token header; the checkpoint is
+        // computed from the content end, not the prompt end.
+        let mut prompt = vec![10u32; 1190];
+        prompt[1184] = EOT;
+        prompt.extend_from_slice(&[1, 2, 3, 4, 5]);
+        assert_eq!(turn_ckpt_pos(&prompt, EOT), 1168);
+        // No `< |eot|>` in the tail: fall back to the prompt end.
+        assert_eq!(turn_ckpt_pos(&vec![10; 1200], EOT), 1184);
+    }
+
+    #[test]
+    fn turn_ckpt_target_warm_turn_below_512_remaining() {
+        // Hidden Bug #4: prompt_len - cached_len < 512 must not skip the
+        // checkpoint when the checkpoint outruns the cached prefix.
+        let prompt = vec![10u32; 600];
+        assert_eq!(turn_ckpt_target(&prompt, EOT, 500), Some(592));
+        assert_eq!(turn_ckpt_target(&prompt, EOT, 592), None, "ckpt must outrun matched");
+        assert_eq!(turn_ckpt_target(&prompt, EOT, 600), None);
+        assert_eq!(turn_ckpt_target(&vec![10; 511], EOT, 0), None, "below SNAP_MIN_TOKENS");
+        assert_eq!(turn_ckpt_target(&vec![10; 512], EOT, 0), None, "ckpt 496 < SNAP_MIN_TOKENS");
+        assert_eq!(turn_ckpt_target(&vec![10; 513], EOT, 0), Some(512), "ckpt >= SNAP_MIN_TOKENS");
+        assert_eq!(SNAP_MIN_TOKENS, 512);
     }
 }

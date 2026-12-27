@@ -89,6 +89,25 @@ fn prefill_boundary_cap_respects_eot_turn_ckpt_and_vision() {
     assert!(pb_tc.save_turn_ckpt_now);
     assert_eq!(pb_tc.cap, 16);
 
+    // Generation header after the last message, with the real 6-token
+    // header (`< |eot|>` at 1184, then 5 header tokens): checkpoint at
+    // 1168, not (1190 - 1) / 16 * 16 = 1184.
+    let mut toks_hdr = vec![10u32; 1190];
+    toks_hdr[1184] = eot;
+    toks_hdr[1185..].copy_from_slice(&[1, 2, 3, 4, 5]);
+    let (seq_h, _rx4) = test_seq(toks_hdr.clone(), 1130);
+    let pb_h = prefill_boundary_cap(&seq_h, 64, eot);
+    assert_eq!(pb_h.cap, 1168 - 1130);
+    assert!(pb_h.is_boundary && pb_h.is_turn_ckpt);
+
+    // Short last message: the shared `< |eot|>` at 1167 (plus the
+    // closing `< |eot|>` at 1184) makes 1168 both boundary and turn ckpt.
+    toks_hdr[1167] = eot;
+    let (seq_s, _rx5) = test_seq(toks_hdr, 1130);
+    let pb_s = prefill_boundary_cap(&seq_s, 64, eot);
+    assert_eq!(pb_s.cap, 1168 - 1130);
+    assert!(pb_s.is_boundary && pb_s.is_turn_ckpt);
+
     // Vision end boundary aligns down to 16 tokens.
     let (mut seq_v, _rx3) = test_seq(toks, 100);
     seq_v.vis_images.push((
@@ -106,6 +125,49 @@ fn prefill_boundary_cap_respects_eot_turn_ckpt_and_vision() {
     // (104 + 20 + 1) / 16 * 16 = 112 -> cap = 12.
     assert_eq!(pb_v.cap, 12);
     assert!(pb_v.is_boundary);
+}
+
+#[test]
+fn prefill_boundary_cap_vend_aligned_equals_eot_is_turn_ckpt() {
+    // Image is the last content: vstart + n_tokens + 1 == 1184, the
+    // closing `< |eot|>` index, already 16-aligned (`1184 % 16 == 0`).
+    let eot = 999u32;
+    let mut toks = vec![10u32; 1190];
+    toks[1184] = eot;
+    toks[1185..].copy_from_slice(&[1, 2, 3, 4, 5]);
+    let (mut seq, _rx) = test_seq(toks, 1130);
+    seq.vis_images.push((
+        1040,
+        Arc::new(EncodedImage {
+            n_tokens: 143, // 1040 + 143 + 1 == 1184 == eot index
+            grid_w: 4,
+            grid_h: 5,
+            content_hash: 0,
+            token_ids: vec![],
+            embds_f16: vec![],
+        }),
+    ));
+    let pb = prefill_boundary_cap(&seq, 64, eot);
+    assert_eq!(pb.cap, 1184 - 1130);
+    assert!(pb.is_boundary);
+    assert!(pb.is_turn_ckpt, "vend_aligned == eot must save as turn checkpoint");
+}
+
+#[test]
+fn prefill_boundary_cap_warm_turn_below_512_remaining_still_checkpoints() {
+    // Hidden Bug #4: prompt_len - cached_len == 100 < 512, but the
+    // checkpoint (592) outruns the matched prefix (500), so it must save.
+    let eot = 999u32;
+    let mut seq = test_seq(vec![10u32; 600], 500).0;
+    seq.cached_len = 500;
+    let pb = prefill_boundary_cap(&seq, 128, eot);
+    assert_eq!(pb.cap, 592 - 500);
+    assert!(pb.is_boundary && pb.is_turn_ckpt);
+    let mut seq_at = test_seq(vec![10u32; 600], 592).0;
+    seq_at.cached_len = 500;
+    let pb_at = prefill_boundary_cap(&seq_at, 64, eot);
+    assert!(pb_at.save_turn_ckpt_now);
+    assert_eq!(pb_at.cap, 8);
 }
 
 #[test]

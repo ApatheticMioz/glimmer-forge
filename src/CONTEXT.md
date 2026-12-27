@@ -10,7 +10,7 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   every top-level module (`main.rs:3-19`: `chat`, `cli`, `config`, `cuda`,
   `dflash`, `engine`, `ffi`, `gguf`, `iq`, `planner`, `radix`, `scheduler`,
   `selftest`, `server`, `spec`, `tokenizer`, `vision`, `weights`).
-  Submodules live under `src/iq/`, `src/scheduler/`, `src/dflash/`,
+  Submodules live under `src/iq/`, `src/radix/`, `src/scheduler/`, `src/dflash/`,
   `src/weights/`, `src/cli/`, `src/selftest/`, `src/chat/`, `src/server/`,
   `src/engine/`, and `src/ffi/`.
 - `chat/` (via `src/chat/mod.rs` re-exports, so `crate::chat::*` is
@@ -65,6 +65,12 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   `gemm_iq` (MixedIq GEMM/fused activation parity, 1E-1F), `lora`
   (activation->matmul parity 2-3 and LoRA epilogue kernels, 4), and
   `attn_logprobs`.
+- `radix/` (via `src/radix/mod.rs` re-exports: `hash_span`, `InFlightPrefix`,
+  `RadixKvManager`, `SNAP_MIN_TOKENS`): `blocks` (refcounted 128-token global
+  Q4_1 pages and 16-token sub-page radix blocks), `snaps` (byte-budgeted LRU
+  `SnapCache` with `SNAP_MIN_TOKENS = 512` and `turn_ckpt` eviction priority),
+  and `restore` (`find_best_match`, CoW restore, `insert_prefix*`, and DFlash
+  upgrade).
 - `cuda.rs` owns CUDA runtime/stream handling; `engine/` (`GlimmerEngine`)
   owns model execution; `scheduler/` owns request scheduling; `server/` owns
   the HTTP surface; `iq/` owns MixedIq packing/tables/reference dequant.

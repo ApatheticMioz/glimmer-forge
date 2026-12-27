@@ -6,7 +6,7 @@ use crate::chat::{FastJsonGuard, PromptPart};
 use crate::dflash::{DFlash2Drafter, DF_RING_CAP, HD_TOK_Q8_BYTES};
 use crate::engine::{GlimmerEngine, KV_GLOBAL_PAGE};
 use crate::planner::HybridDraftPlanner;
-use crate::radix::{hash_span, InFlightPrefix, RadixKvManager};
+use crate::radix::{hash_span, InFlightPrefix, RadixKvManager, SNAP_MIN_TOKENS};
 use crate::spec::{AsyncSuffixDrafter, SpecGovernor};
 use crate::tokenizer::Tokenizer;
 use crate::vision::{EncodedImage, VisionEncoder};
@@ -204,8 +204,12 @@ pub(super) fn finish_seq(
     }
     rkv.in_flight.retain(|inf| inf.req_id != seq.req_id);
 
-    // Cache multi-turn prefixes >= 512 tokens into 16-tok CoW Radix cache without evicting short vision checkpoints!
-    if seq.prefill_done && seq.history.len() >= 512 {
+    // Cache multi-turn prefixes >= SNAP_MIN_TOKENS into the 16-tok CoW
+    // Radix cache, but not when a turn checkpoint was already saved: the
+    // full history (including the generation header) is a redundant
+    // snapshot that would pollute the SnapCache and risk evicting the
+    // live turn checkpoint.
+    if seq.prefill_done && seq.history.len() >= SNAP_MIN_TOKENS && !seq.turn_ckpt_saved {
         let _ = rkv.insert_prefix(
             &mut eng.kv,
             if seq.dflash_slot.is_some() && seq.df_taps_seeded > 0 && seq.hidraft_staged_len == 0 { drafter } else { None },

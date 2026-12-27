@@ -10,12 +10,12 @@
 //! `prompt_len > 4096`) keep the exact per-sequence `step_prefill_chunk`
 //! path in `prefill.rs`.
 
-use super::prefill::sample_with_guard;
+use super::prefill::{sample_with_guard, save_prefill_checkpoint, turn_ckpt_target};
 use super::state::ActiveSeq;
 use crate::dflash::{DFlash2Drafter, DF_RING_CAP};
 use crate::engine::{GlimmerEngine, MAX_TOPK};
 use crate::ffi::TokenMeta;
-use crate::radix::RadixKvManager;
+use crate::radix::{RadixKvManager, SNAP_MIN_TOKENS};
 use crate::tokenizer::Tokenizer;
 use anyhow::Result;
 
@@ -47,26 +47,44 @@ fn in_tail_ring(pos: usize, prompt_len: usize) -> bool {
     pos + DF_RING_CAP >= prompt_len
 }
 
-/// Plan the Phase-1 body pass over SRPF-ordered descriptors
-/// `(idx, rem, page_len)`: each take is `pack_body_take(rem)` capped by the
-/// remaining `budget` rounded down to a multiple of 16, and adding a
-/// sequence stops once its `page_len` would push the flat page table past
-/// `ptbl_cap`.
-pub(super) fn plan_body_pass(
+/// Remaining tokens to `seq`'s turn checkpoint, when one is still owed.
+/// `None` when there is no eligible checkpoint or it is already saved;
+/// `Some(0)` when `pos` is already on the checkpoint (save it, pass no
+/// tokens). This is the packed-prefill view of the shared
+/// `turn_ckpt_target` rule in `prefill.rs`.
+pub(super) fn packed_ckpt_rem(seq: &ActiveSeq, eot: u32) -> Option<usize> {
+    if seq.turn_ckpt_saved {
+        return None;
+    }
+    turn_ckpt_target(&seq.prompt_tokens, eot, seq.cached_len)
+        .filter(|&ckpt| ckpt >= seq.pos)
+        .map(|ckpt| ckpt - seq.pos)
+}
+
+/// A packed body never overshoots a checkpoint it must save, so
+/// `1024..=4096`-token prompts checkpoint before the generation header
+/// instead of only inserting the full prompt at finish.
+pub(super) fn plan_body_pass_with_ckpts(
     descs: &[(usize, usize, usize)],
+    ckpt_rems: &[Option<usize>],
     budget: usize,
     ptbl_cap: usize,
 ) -> Vec<PackSegment> {
     let mut plan = Vec::new();
     let mut remaining = budget;
     let mut flat_len = 0usize;
-    for &(idx, rem, page_len) in descs {
+    for (i, &(idx, rem, page_len)) in descs.iter().enumerate() {
         let body = pack_body_take(rem);
         if body == 0 {
             continue;
         }
-        let take = body.min((remaining / PACK_ALIGN) * PACK_ALIGN);
-        if take == 0 || flat_len + page_len > ptbl_cap {
+        let take = body
+            .min(ckpt_rems.get(i).copied().flatten().unwrap_or(body))
+            .min((remaining / PACK_ALIGN) * PACK_ALIGN);
+        if take == 0 {
+            continue; // Already on its checkpoint: save it below, plan others.
+        }
+        if flat_len + page_len > ptbl_cap {
             break;
         }
         flat_len += page_len;
@@ -76,24 +94,69 @@ pub(super) fn plan_body_pass(
     plan
 }
 
-/// Plan the Phase-2 tail pass over descriptors `(idx, rem, page_len)`:
-/// sequences with `1 < rem <= PACK_ALIGN` contribute `rem - 1` non-final
-/// tokens (leaving the final token for the batched final pass). Stops once
-/// the flat page table would exceed `ptbl_cap`.
-pub(super) fn plan_tail_pass(descs: &[(usize, usize, usize)], ptbl_cap: usize) -> Vec<PackSegment> {
+/// Plan the Phase-2 tail pass (sequences with `1 < rem <= PACK_ALIGN`
+/// contribute `rem - 1` non-final tokens, capped at the turn
+/// checkpoint), stopping once `ptbl_cap` would be exceeded.
+pub(super) fn plan_tail_pass_with_ckpts(
+    descs: &[(usize, usize, usize)],
+    ckpt_rems: &[Option<usize>],
+    ptbl_cap: usize,
+) -> Vec<PackSegment> {
     let mut plan = Vec::new();
     let mut flat_len = 0usize;
-    for &(idx, rem, page_len) in descs {
+    for (i, &(idx, rem, page_len)) in descs.iter().enumerate() {
         if rem <= 1 || rem > PACK_ALIGN {
             continue;
+        }
+        let take = (rem - 1).min(ckpt_rems.get(i).copied().flatten().unwrap_or(rem - 1));
+        if take == 0 {
+            continue; // Already on its checkpoint: save it below, plan others.
         }
         if flat_len + page_len > ptbl_cap {
             break;
         }
         flat_len += page_len;
-        plan.push(PackSegment { idx, start: 0, take: rem - 1 });
+        plan.push(PackSegment { idx, start: 0, take });
     }
     plan
+}
+
+/// Record `count` injected DFlash taps, upgrading a sequence whose
+/// `df_taps_seeded == 0` on a subsequent pass: the first non-zero pass
+/// anchors `df_ring_start`, later passes only accumulate the count
+/// (first-wins on the ring start, never first-wins on losing the taps).
+pub(super) fn note_packed_taps(seq: &mut ActiveSeq, first_injected: Option<usize>, count: usize) {
+    if count == 0 {
+        return;
+    }
+    if seq.df_taps_seeded == 0 {
+        if let Some(p) = first_injected {
+            seq.df_ring_start = p;
+        }
+    }
+    seq.df_taps_seeded += count;
+}
+
+/// Save the turn checkpoint for every packed sequence whose `pos` has
+/// landed exactly on its `turn_ckpt_target`, using the same
+/// `PrefillDriver` contract (`save_prefill_checkpoint`) as the chunked
+/// path. Called after each non-final pass.
+fn save_packed_turn_ckpts(
+    eng: &mut GlimmerEngine,
+    drafter: Option<&DFlash2Drafter>,
+    rkv: &mut RadixKvManager,
+    active: &mut [ActiveSeq],
+    indices: &[usize],
+    eot: u32,
+) {
+    for &idx in indices {
+        let at_ckpt = !active[idx].turn_ckpt_saved
+            && turn_ckpt_target(&active[idx].prompt_tokens, eot, active[idx].cached_len)
+                == Some(active[idx].pos);
+        if at_ckpt {
+            save_prefill_checkpoint(eng, drafter, rkv, &mut active[idx], true);
+        }
+    }
 }
 
 /// Build the token/meta/page-table/tap arrays for a non-final pass.
@@ -244,16 +307,7 @@ fn run_nonfinal_pass(
         }
     }
     for (idx, first, count) in built.injected {
-        if count == 0 {
-            continue;
-        }
-        let seq = &mut active[idx];
-        if seq.df_taps_seeded == 0 {
-            if let Some(p) = first {
-                seq.df_ring_start = p;
-            }
-        }
-        seq.df_taps_seeded += count;
+        note_packed_taps(&mut active[idx], first, count);
     }
     Ok(())
 }
@@ -295,11 +349,16 @@ pub(super) fn step_packed_prefill(
         })
         .collect();
     if !body_descs.is_empty() {
-        let mut segments = plan_body_pass(&body_descs, pack_budget, cap);
+        let ckpt_rems: Vec<Option<usize>> =
+            body_descs.iter().map(|&(idx, _, _)| packed_ckpt_rem(&active[idx], eot)).collect();
+        let mut segments = plan_body_pass_with_ckpts(&body_descs, &ckpt_rems, pack_budget, cap);
         for seg in &mut segments {
             seg.start = active[seg.idx].pos;
         }
         run_nonfinal_pass(eng, drafter, active, &segments)?;
+        // Turn checkpoints landed on by this pass are saved before any
+        // later pass can overshoot them (Hidden Bug #1).
+        save_packed_turn_ckpts(eng, drafter, rkv, active, indices, eot);
     }
 
     // Phase 2a: tiny tails (1 < rem <= 16) so every finishing sequence
@@ -317,12 +376,18 @@ pub(super) fn step_packed_prefill(
         })
         .collect();
     if !tail_descs.is_empty() {
-        let mut segments = plan_tail_pass(&tail_descs, cap);
+        let ckpt_rems: Vec<Option<usize>> =
+            tail_descs.iter().map(|&(idx, _, _)| packed_ckpt_rem(&active[idx], eot)).collect();
+        let mut segments = plan_tail_pass_with_ckpts(&tail_descs, &ckpt_rems, cap);
         for seg in &mut segments {
             seg.start = active[seg.idx].pos;
         }
         run_nonfinal_pass(eng, drafter, active, &segments)?;
+        save_packed_turn_ckpts(eng, drafter, rkv, active, indices, eot);
     }
+    // A body pass capped by budget can leave a sequence exactly on its
+    // checkpoint without any tail pass: save those too.
+    save_packed_turn_ckpts(eng, drafter, rkv, active, indices, eot);
 
     // Phase 2b: one batched final-token pass for all sequences at
     // `pos + 1 == prompt_len`.
@@ -410,10 +475,7 @@ pub(super) fn step_packed_prefill(
     for (j, &idx) in finishing.iter().enumerate() {
         let seq = &mut active[idx];
         if fin_tap_slots[j] >= 0 {
-            if seq.df_taps_seeded == 0 {
-                seq.df_ring_start = seq.prompt_len - 1;
-            }
-            seq.df_taps_seeded += 1;
+            note_packed_taps(seq, Some(seq.prompt_len - 1), 1);
         } else {
             seq.df_ring_start = seq.prompt_len;
             seq.df_taps_seeded = 0;
@@ -440,11 +502,14 @@ pub(super) fn step_packed_prefill(
         };
         super::logprobs::emit_seq_token_isolated(seq, tok, first, eos, eot, eom, lr);
     }
-    // Prefix-cache finishing prompts >= 1024 tokens, then release the
-    // in-flight hold (mirrors `step_prefill_chunk`'s `is_last` path).
+    // Fallback full-prompt insert for finishing prompts >=
+    // SNAP_MIN_TOKENS that never saved a turn checkpoint (e.g. the
+    // checkpoint was already cached), then release the in-flight hold.
+    // A turn checkpoint already saved suppresses this redundant
+    // generation-header snapshot.
     for &idx in &finishing {
         let seq = &active[idx];
-        if seq.prompt_len >= 1024 && !seq.turn_ckpt_saved {
+        if seq.prompt_len >= SNAP_MIN_TOKENS && !seq.turn_ckpt_saved {
             let _ = rkv.insert_prefix(
                 &mut eng.kv,
                 if seq.dflash_slot.is_some() && seq.df_taps_seeded > 0 {
@@ -506,7 +571,7 @@ mod tests {
     #[test]
     fn plan_body_pass_respects_budget_and_ptbl_cap() {
         let descs = [(0, 100, 10), (1, 100, 10), (2, 100, 10)];
-        let plan = plan_body_pass(&descs, 112, 10_000);
+        let plan = plan_body_pass_with_ckpts(&descs, &[None, None, None], 112, 10_000);
         assert_eq!(
             plan.iter().map(|s| (s.idx, s.take)).collect::<Vec<_>>(),
             [(0, 96), (1, 16)]
@@ -514,7 +579,7 @@ mod tests {
         assert!(plan.iter().all(|s| s.take.is_multiple_of(PACK_ALIGN)));
         assert!(plan.iter().map(|s| s.take).sum::<usize>() <= 112);
         // ptbl_cap stops adding sequences even when budget remains.
-        let plan = plan_body_pass(&descs, 10_000, 15);
+        let plan = plan_body_pass_with_ckpts(&descs, &[None, None, None], 10_000, 15);
         assert_eq!(plan.len(), 1);
         assert_eq!(plan[0].take, 96);
     }
@@ -522,7 +587,7 @@ mod tests {
     #[test]
     fn plan_tail_pass_takes_rem_minus_one_for_finishing_only() {
         let descs = [(0, 16, 4), (1, 1, 4), (2, 9, 4), (3, 17, 4)];
-        let plan = plan_tail_pass(&descs, 10_000);
+        let plan = plan_tail_pass_with_ckpts(&descs, &[None, None, None, None], 10_000);
         assert_eq!(
             plan.iter().map(|s| (s.idx, s.take)).collect::<Vec<_>>(),
             [(0, 15), (2, 8)]
@@ -532,11 +597,99 @@ mod tests {
     #[test]
     fn packed_body_metadata_detects_kv_group_16() {
         let descs = [(0, 200, 8), (1, 160, 8)];
-        let mut plan = plan_body_pass(&descs, 10_000, 10_000);
+        let mut plan = plan_body_pass_with_ckpts(&descs, &[None, None], 10_000, 10_000);
         plan[0].start = 0;
         plan[1].start = 0;
         let meta = meta_for(&plan, &[0, 8]);
         assert_eq!(GlimmerEngine::detect_kv_group_size(&meta), 16);
+    }
+
+    #[test]
+    fn plan_body_pass_with_ckpts_caps_at_turn_ckpt_and_skips_on_it() {
+        // rem 2006 body take would be 2000, overshooting ckpt at 1984.
+        let plan = plan_body_pass_with_ckpts(&[(0, 2006, 8)], &[Some(1984)], 10_000, 10_000);
+        assert_eq!(plan.iter().map(|s| (s.idx, s.take)).collect::<Vec<_>>(), [(0, 1984)]);
+        // Already on the checkpoint: no segment, so the caller saves it.
+        let plan = plan_body_pass_with_ckpts(&[(0, 22, 8), (1, 100, 8)], &[Some(0), None], 10_000, 10_000);
+        assert_eq!(plan.iter().map(|s| (s.idx, s.take)).collect::<Vec<_>>(), [(1, 96)]);
+        // Tail capped at the checkpoint, not at rem - 1.
+        let plan = plan_tail_pass_with_ckpts(&[(0, 10, 4)], &[Some(4)], 10_000);
+        assert_eq!(plan.iter().map(|s| (s.idx, s.take)).collect::<Vec<_>>(), [(0, 4)]);
+    }
+
+    #[test]
+    fn packed_prefill_1024_to_4096_lands_on_turn_ckpt_before_header() {
+        const EOT: u32 = 999;
+        // Prompts with the real 6-token header: content ends at the
+        // `< |eot|>` at prompt_len - 7, then 5 header tokens.
+        for prompt_len in [512usize, 513, 600, 1023, 1024, 2006, 2048, 4096] {
+            let mut prompt = vec![10u32; prompt_len];
+            let eot_pos = prompt_len - 6;
+            prompt[eot_pos] = EOT;
+            prompt[eot_pos + 1..].copy_from_slice(&[1, 2, 3, 4, 5]);
+            let ckpt = super::super::prefill::turn_ckpt_pos(&prompt, EOT);
+            assert!(ckpt >= SNAP_MIN_TOKENS - 16, "prompt_len={prompt_len} ckpt={ckpt}");
+            let mut pos = 0usize;
+            let mut saved = false;
+            while pos < prompt_len {
+                if pos == ckpt && !saved {
+                    saved = true;
+                    continue;
+                }
+                let rem = prompt_len - pos;
+                if rem == 1 {
+                    pos += 1;
+                    break;
+                }
+                let rem_to_ckpt = if saved { None } else { ckpt.checked_sub(pos) };
+                let body = plan_body_pass_with_ckpts(&[(0, rem, 1)], &[rem_to_ckpt], 10_000, 10_000);
+                if let Some(seg) = body.first() {
+                    pos += seg.take;
+                    continue;
+                }
+                let tail = plan_tail_pass_with_ckpts(&[(0, rem, 1)], &[rem_to_ckpt], 10_000);
+                assert!(!tail.is_empty(), "prompt_len={prompt_len} pos={pos} rem={rem}");
+                pos += tail[0].take;
+            }
+            assert_eq!(pos, prompt_len, "prompt_len={prompt_len}");
+            assert!(saved, "prompt_len={prompt_len} ckpt={ckpt} never landed");
+        }
+    }
+
+    #[test]
+    fn note_packed_taps_upgrades_zero_seeded_sequence() {
+        use super::super::state::{ActiveSeq, StreamEvent};
+        use crate::chat::FastJsonGuard;
+        use crate::planner::HybridDraftPlanner;
+        use crate::spec::{SampleParams, SpecGovernor};
+        use std::time::Instant;
+        use tokio::sync::mpsc;
+        let (tx, _rx) = mpsc::unbounded_channel::<StreamEvent>();
+        let mut seq = ActiveSeq {
+            req_id: 1, swa_slot: 0, dflash_slot: Some(0), df_ring_start: 0, df_taps_seeded: 0,
+            df_wait_steps: 0, df_tenure_steps: 0, df_ema: 2.5, hidraft_enabled: false,
+            hidraft_base: None, hidraft_tail: Vec::new(), hidraft_pending_bytes: 0,
+            hidraft_pending_off: 0, hidraft_staged_len: 0, hidraft_planned_pages: Vec::new(),
+            hidraft_far_staged: false, turn_ckpt_saved: false, page_tbl: Vec::new(),
+            prompt_tokens: vec![10; 600], vis_images: Vec::new(), prompt_len: 600,
+            cached_len: 0, pos: 0, prefill_done: false, anchor: 0, gen_tokens: Vec::new(),
+            decode_steps: 0, logprobs_top_n: None, logprobs: Vec::new(), history: Vec::new(),
+            gen_text: String::new(), utf8_pending: Vec::new(), max_tokens: 4,
+            params: SampleParams { temperature: 0.0, top_p: 1.0, top_k: 64, min_p: 0.0, seed: 1 },
+            stop_strings: Vec::new(), json_guard: FastJsonGuard::new(false), suffix: None,
+            planner: HybridDraftPlanner::new(1), gov: SpecGovernor::default(), tx,
+            t_submit: Instant::now(), prefill_start: Instant::now(), return_progress: false,
+            t_first_tok: None, seen_thinking_switch: false, started_in_thinking: true,
+            stopped_by_emit: false, errored: false, first_emitted: false,
+        };
+        note_packed_taps(&mut seq, None, 0);
+        assert_eq!(seq.df_taps_seeded, 0);
+        // Subsequent pass with taps upgrades a zero-seeded sequence.
+        note_packed_taps(&mut seq, Some(100), 16);
+        assert_eq!((seq.df_ring_start, seq.df_taps_seeded), (100, 16));
+        // Later passes accumulate without moving the ring start.
+        note_packed_taps(&mut seq, Some(200), 8);
+        assert_eq!((seq.df_ring_start, seq.df_taps_seeded), (100, 24));
     }
 
     #[test]
