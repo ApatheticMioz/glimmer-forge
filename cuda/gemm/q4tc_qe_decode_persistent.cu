@@ -1,8 +1,8 @@
 #include "q4tc_qe_persistent.cuh"
 
-// Q4TC-QE persistent cp.async.cg + mbarrier decode specializations (M = 9..96, rows % 128 == 0).
+// Q4TC-QE persistent cp.async.cg + mbarrier decode specializations (M = 9..64, rows % 128 == 0).
 // Shapes:
-//   M = 33..96:  128x64 (NS=8, 68,736 B) for qkvg/wo; 256x64 (NS=7, 91,264 B) for ffn_gu/ffn_down (ks_ov=2.0 <= 64)
+//   M = 33..64:  128x64 (NS=8, 68,736 B) for qkvg/wo; 256x64 (NS=7, 91,264 B) for ffn_gu/ffn_down
 //   M = 17..32:  256x32 (NS=8, 86,656 B) for ffn_gu/ffn_down (qkvg/wo stay on warpsplit)
 //   M =  9..16:  256x16 (NS=8, 78,208 B) for ffn_gu (rows > 8704; ffn_down stays on warpsplit)
 
@@ -10,7 +10,7 @@ void launch_gemm_q4tcqe_decode_persistent(const void* W, const void* OS, const v
     const void* xq, const void* xs, const float* sx, void* Y,
     int M, int rows, int cols, int m_pad, int total_nt, int n_tiles,
     int shape_tok, int glu, cudaStream_t stream) {
-    const double ks_ov = (M <= 64) ? 2.0 : 4.0;
+    const double ks_ov = 2.0;
     if (shape_tok == 64) {
         launch_q4tcqe_persistent_cfg<4, 2, 2, 4, 8>(
             W, OS, GRID, xq, xs, sx, Y,
