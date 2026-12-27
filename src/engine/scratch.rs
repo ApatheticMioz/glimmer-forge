@@ -6,6 +6,7 @@ use crate::ffi::TokenMeta;
 use anyhow::{bail, Result};
 use std::ffi::c_void;
 
+use super::kv_groups::KV_GROUP_TABLE_ROWS;
 use super::MAX_TOPK;
 use crate::ffi::*;
 /// Pre-allocated GPU scratch arena for forward pass up to `max_batch` tokens.
@@ -13,7 +14,7 @@ pub struct ScratchArena {
     pub max_batch: usize,
     pub max_splits: usize,
     pub tokens_dev: DevBuf,   // [max_batch] i32
-    pub meta_dev: DevBuf,     // [max_batch] TokenMeta
+    pub meta_dev: DevBuf,     // [max_batch + KV_GROUP_TABLE_ROWS] TokenMeta
     pub page_tbl_dev: DevBuf, // [65536] i32
     // Double-buffered eager-prefill input staging (pinned H2D + device slots)
     pub tokens_dev_b: DevBuf,
@@ -91,7 +92,7 @@ impl ScratchArena {
 
         let ptbl_bytes = page_tbl_cap.max(131072) * 4;
         let tok_bytes = max_batch * 4;
-        let meta_bytes = max_batch * std::mem::size_of::<TokenMeta>();
+        let meta_bytes = (max_batch + KV_GROUP_TABLE_ROWS) * std::mem::size_of::<TokenMeta>();
         const TAP_ROWS_CAP: usize = 2592; // == DFlash DF_RING_CAP
         let taps_rows = max_batch.min(TAP_ROWS_CAP);
         let arena = Self {

@@ -18,6 +18,7 @@ mod bench_roofline;
 mod forward_iq;
 mod forward_q4tc;
 mod graph;
+mod kv_groups;
 mod lm_head;
 mod kv_pool;
 mod q4tc_layers;
@@ -26,6 +27,8 @@ mod scratch;
 pub use kv_pool::{PagedKvPool, SwaKvType};
 pub use scratch::ScratchArena;
 pub(crate) use forward_q4tc::Q4tcLayerCtx;
+#[cfg(test)]
+pub(crate) use kv_groups::detect_kv_group_size;
 
 pub const KV_GLOBAL_PAGE: usize = 128;
 pub const KV_GLOBAL_LAYER_BYTES: usize = 40960;

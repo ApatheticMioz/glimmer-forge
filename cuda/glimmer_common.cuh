@@ -120,6 +120,16 @@ struct TokenMeta {
     uint64_t tree_mask;    // bit j set iff tree node j is an ancestor of this node (inclusive)
 };
 
+// Host-built plan of the variable-group shared-KV kernel, staged right behind the batch's M TokenMeta rows
+// (kv_group_size < 0). Must stay byte-identical to `KvGroupTable` in src/engine/kv_groups.rs.
+struct KvGroupTable {
+    int32_t n_groups;
+    int32_t first_dummy;  // first padding row, >= M if none
+    uint8_t beg[64];
+    uint8_t cnt[64];
+    uint8_t pad[24];
+};
+
 // Warp reduction helpers
 __device__ __forceinline__ float warp_reduce_sum(float v) {
     #pragma unroll
