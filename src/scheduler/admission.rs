@@ -501,7 +501,7 @@ pub(super) fn admit_waiting(
             let _ = req.tx.send(StreamEvent::PromptProgress {
                 total: prompt_len,
                 cache: matched,
-                processed: 0,
+                processed: matched,
                 time_ms: 0,
             });
         }

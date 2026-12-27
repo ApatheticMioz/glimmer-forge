@@ -536,7 +536,7 @@ pub(super) fn step_batched_spec_wave(
             let _ = seq.tx.send(StreamEvent::PromptProgress {
                 total: seq.prompt_len,
                 cache: seq.cached_len,
-                processed: seq.pos.saturating_sub(seq.cached_len),
+                processed: seq.pos,
                 time_ms: seq.prefill_start.elapsed().as_millis() as u64,
             });
         }

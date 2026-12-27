@@ -545,4 +545,41 @@ mod tests {
             })
         );
     }
+
+    #[test]
+    fn prompt_progress_warm_cache_includes_cached_tokens() {
+        let hit_raw =
+            format_prompt_progress_chunk("chatcmpl-8", 1700000001, "muse", 25801, 25760, 25760, 0);
+        let hit: serde_json::Value = serde_json::from_str(&hit_raw).unwrap();
+        assert_eq!(
+            hit["prompt_progress"],
+            serde_json::json!({
+                "total": 25801,
+                "cache": 25760,
+                "processed": 25760,
+                "time_ms": 0
+            })
+        );
+        assert!(
+            hit["prompt_progress"]["processed"].as_u64().unwrap()
+                >= hit["prompt_progress"]["cache"].as_u64().unwrap()
+        );
+
+        let done_raw =
+            format_prompt_progress_chunk("chatcmpl-8", 1700000001, "muse", 25801, 25760, 25801, 95);
+        let done: serde_json::Value = serde_json::from_str(&done_raw).unwrap();
+        assert_eq!(
+            done["prompt_progress"],
+            serde_json::json!({
+                "total": 25801,
+                "cache": 25760,
+                "processed": 25801,
+                "time_ms": 95
+            })
+        );
+        assert!(
+            done["prompt_progress"]["processed"].as_u64().unwrap()
+                >= done["prompt_progress"]["cache"].as_u64().unwrap()
+        );
+    }
 }

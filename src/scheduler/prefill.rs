@@ -349,7 +349,7 @@ pub(super) fn step_prefill_chunk(
         let _ = seq.tx.send(super::state::StreamEvent::PromptProgress {
             total: seq.prompt_len,
             cache: seq.cached_len,
-            processed: seq.pos.saturating_sub(seq.cached_len),
+            processed: seq.pos,
             time_ms: seq.prefill_start.elapsed().as_millis() as u64,
         });
     }
