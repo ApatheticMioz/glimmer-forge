@@ -15,7 +15,9 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
   - Release packaging runs `scripts/verify_release_assets.py` to parse every staged PE import and fail before upload if a non-system dependency is missing.
   - Windows CUDA CI job runs `cargo test --release` with 109 passed and 5 skipped (ISTA GGUF fixture + 4 GPU-only parity tests), with Rust build caching; shared MSVC environment composite action. Release workflow probe completed in 4m59s vs 14m46s before.
 
-## Verification (v0.3.1, Windows 11, RTX 3090 24 GB, `262.5 W`)
+**Release assets:** slim `glimmer-forge-v0.3.1-win-x64-sm86.zip` (`10,939,402 B`, SHA-256 `7cd53604f03eba657187e20f1a9be3395f6294f304388ab8cd1f0fc8eea9c05e`), optional `cuda131-runtime-dlls-win-x64.zip` (`403,887,915 B`, SHA-256 `3dd338d8beca1ab87cbe659363442623f2e56b436f0cfdee7677a18478672d33`, byte-identical to the v0.3.0 and turbo v0.8.1 runtime pack), and `SHA256SUMS.txt` (`4b268669a51ba401db1eb0f742f12767684ced165a96ebbf574cf155c05acd2e`).
+
+## Verification (v0.3.1, GitHub Actions windows-2022, CUDA 13.1, no GPU required)
 
 - `python -I scripts/check_hygiene.py`: `hygiene: OK`.
 - Windows CUDA CI (`windows-2022`, CUDA 13.1 subpackages): `109 passed; 0 failed; 5 filtered out`.
