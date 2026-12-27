@@ -108,8 +108,12 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item target/release/glimmer-forge.exe $stage/
           Copy-Item LICENSE, NOTICE, README.md $stage/
-          # Bundle CUDA 13.1 runtime DLLs imported directly or transitively by glimmer-forge.exe
-          # (dumpbin /dependents shows cublas64_13.dll -> cublasLt64_13.dll; include cudart64_13.dll too).
+
+          # Package CUDA 13.1 runtime DLLs imported directly or transitively by glimmer-forge.exe
+          # into a separate optional zip so users with CUDA 13.1 (or a prior download) only fetch
+          # the ~11 MB slim Forge archive on each release.
+          $dllStage = "dist/cuda131-runtime-dlls-win-x64"
+          New-Item -ItemType Directory -Force -Path $dllStage | Out-Null
           $cudaBin = Join-Path $env:CUDA_PATH 'bin\x64'
           if (-not (Test-Path -LiteralPath $cudaBin)) { $cudaBin = Join-Path $env:CUDA_PATH 'bin' }
           foreach ($dll in @('cublas64_13.dll', 'cublasLt64_13.dll', 'cudart64_13.dll')) {
@@ -117,19 +121,36 @@ jobs:
             if (-not (Test-Path -LiteralPath $src)) {
               throw "Required CUDA 13.1 runtime DLL not found: $src"
             }
-            Copy-Item -LiteralPath $src -Destination $stage/
+            Copy-Item -LiteralPath $src -Destination $dllStage/
           }
+
           $deps = (& dumpbin /dependents "$stage/glimmer-forge.exe") -join "`n"
           Write-Host "PE dependents of glimmer-forge.exe:`n$deps"
+
           $staged = Get-ChildItem -LiteralPath $stage -File | Sort-Object Name
-          Write-Host "Staged $($staged.Count) files:"
+          Write-Host "Staged slim archive ($($staged.Count) files):"
           $staged | ForEach-Object { Write-Host ("  {0,-32} {1,12:N0} B" -f $_.Name, $_.Length) }
+
+          $dllStaged = Get-ChildItem -LiteralPath $dllStage -File | Sort-Object Name
+          Write-Host "Staged CUDA 13.1 runtime pack ($($dllStaged.Count) files):"
+          $dllStaged | ForEach-Object { Write-Host ("  {0,-32} {1,12:N0} B" -f $_.Name, $_.Length) }
+
           $zip = "dist/glimmer-forge-$tag-win-x64-sm86.zip"
           Compress-Archive -Path "$stage/*" -DestinationPath $zip -Force
           $zipSize = (Get-Item -LiteralPath $zip).Length
           $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
-          "$hash  $(Split-Path -Leaf $zip)" | Set-Content -Encoding ascii dist/SHA256SUMS.txt
-          Write-Host "Archive: $zip ($zipSize B) SHA-256: $hash"
+
+          $dllZip = "dist/cuda131-runtime-dlls-win-x64.zip"
+          Compress-Archive -Path "$dllStage/*" -DestinationPath $dllZip -Force
+          $dllZipSize = (Get-Item -LiteralPath $dllZip).Length
+          $dllHash = (Get-FileHash -Algorithm SHA256 $dllZip).Hash.ToLowerInvariant()
+
+          @(
+            "$hash  $(Split-Path -Leaf $zip)"
+            "$dllHash  $(Split-Path -Leaf $dllZip)"
+          ) | Set-Content -Encoding ascii dist/SHA256SUMS.txt
+          Write-Host "Slim archive: $zip ($zipSize B) SHA-256: $hash"
+          Write-Host "CUDA runtime: $dllZip ($dllZipSize B) SHA-256: $dllHash"
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v4

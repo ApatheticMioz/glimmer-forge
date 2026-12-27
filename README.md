@@ -165,15 +165,20 @@ Author-reported figures for other custom RTX 3090 engines, measured under each p
 
 ## Quickstart
 
-Prebuilt Windows releases (`glimmer-forge-v0.3.0-win-x64-sm86.zip` + `SHA256SUMS.txt`, bundling `cublas64_13.dll`, `cublasLt64_13.dll`, and `cudart64_13.dll` so no local CUDA SDK install is required) are built from source on GitHub Actions (`windows-2022`, CUDA 13.1, `sm_86`) and signed with GitHub build-provenance attestations via `actions/attest-build-provenance@v4`.
+Prebuilt Windows releases are built from source on GitHub Actions (`windows-2022`, CUDA 13.1, `sm_86`) and signed with GitHub build-provenance attestations via `actions/attest-build-provenance@v4`. Releases ship as two split archives plus `SHA256SUMS.txt`:
 
-1. Download `glimmer-forge-v0.3.0-win-x64-sm86.zip` and `SHA256SUMS.txt` from [releases](https://github.com/ApatheticMioz/glimmer-forge/releases/latest) and verify provenance:
+- `glimmer-forge-v0.3.0-win-x64-sm86.zip` (`~11 MB`): `glimmer-forge.exe` + `LICENSE`, `NOTICE`, `README.md` (sufficient on its own if CUDA Toolkit 13.1 is installed).
+- `cuda131-runtime-dlls-win-x64.zip` (`~404 MB`, optional): `cublas64_13.dll`, `cublasLt64_13.dll`, and `cudart64_13.dll` for machines without a local CUDA 13.1 SDK install (download once and reuse across Forge releases).
+
+1. Download `glimmer-forge-v0.3.0-win-x64-sm86.zip` (and `cuda131-runtime-dlls-win-x64.zip` if you do not have CUDA Toolkit 13.1 installed) plus `SHA256SUMS.txt` from [releases](https://github.com/ApatheticMioz/glimmer-forge/releases/latest) and verify provenance:
 
 ```bash
 gh attestation verify glimmer-forge-v0.3.0-win-x64-sm86.zip --repo ApatheticMioz/glimmer-forge
+# Optional, if you downloaded the CUDA 13.1 runtime pack:
+gh attestation verify cuda131-runtime-dlls-win-x64.zip --repo ApatheticMioz/glimmer-forge
 ```
 
-2. Extract `glimmer-forge.exe` and run one of the profile commands under Profiles.
+2. Extract `glimmer-forge.exe` (and, if needed, extract the three DLLs from `cuda131-runtime-dlls-win-x64.zip` into the same folder) and run one of the profile commands under Profiles.
 3. Check the server and send a request:
 
 ```bash
@@ -386,7 +391,7 @@ Release history:
 
 | Version | Commit / Binary | Summary |
 |---|---|---|
-| v0.3.0 | CI-attested release | Zero-spill `T4_B` contiguous 64-key global `Q4_1` KV + `fast12`/`48k` attention (`-21.9%`/`-26.1%` 480K/900K `step_ms`), 1-bit `bmma` draft screen head (`B=1..8`, `P1` Q4TC + `P2` `IQ4_XS`), 82-SM persistent fused `A+B` LoRA (`-67%` M=1/4 op, `+59%` P3 ZE), PR #5 turn checkpointing + unified packed-prefill + `384 MiB` `SnapCache` (`99.93%` multi-turn cache hit), Issue #6 `prompt_progress.processed` fix (all 5 sites), bundled CUDA 13.1 runtime DLLs, incremental `build.rs` + parallel `113/113` tests, `6/6` `production_gate` on P1/P2/P3 |
+| v0.3.0 | CI-attested release | Zero-spill `T4_B` contiguous 64-key global `Q4_1` KV + `fast12`/`48k` attention (`-21.9%`/`-26.1%` 480K/900K `step_ms`), 1-bit `bmma` draft screen head (`B=1..8`, `P1` Q4TC + `P2` `IQ4_XS`), 82-SM persistent fused `A+B` LoRA (`-67%` M=1/4 op, `+59%` P3 ZE), PR #5 turn checkpointing + unified packed-prefill + `384 MiB` `SnapCache` (`99.93%` multi-turn cache hit), Issue #6 `prompt_progress.processed` fix (all 5 sites), split slim release zip + optional CUDA 13.1 runtime DLL pack, incremental `build.rs` + parallel `113/113` tests, `6/6` `production_gate` on P1/P2/P3 |
 | v0.2.5 | `948aa35` (CI-attested release) | Unified `uint4` `xq4` + persistent `Q4TC_QE` decode (`M=17..96`), `warpsplit tn=5..8`, INT8 TC shared-KV + 0-spill `mbarrier` global `Q4_1` attention, `grow_together`, prefill piggybacking, var-SWA, `return_progress` / `prompt_progress` SSE, multibyte UTF-8 stream buffering, P3 LoRA exact parity, `96/96` tests, GitHub Actions attested release |
 | v0.2.4 | `C2D631C7` | Stacked FP16 TC + fused LoRA (7.4x lower overhead, +3.7% at M=1024), MixedIq/DFlash-2 speedups, fair dynamic speculation, `N=128` + `--swa-kv-type q4_1`, 52-layer roofline profiler, modular Rust/CUDA architecture |
 | v0.2.3 | `710E686A` | Exact int8 prescaling (Q2_K/IQ1_M), shape-aware MixedIq MMA, fused 8-way split-K Q8_0 K+V MMA for M>=2 |
