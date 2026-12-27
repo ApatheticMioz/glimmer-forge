@@ -57,6 +57,7 @@ extern "C" {
         sx: *mut f32,
         m: c_int,
         m_pad: c_int,
+        lora_x_out: *mut c_void,
         stream: CudaStream,
     );
     pub fn glimmer_q4tc_matmul_chunk_ws(

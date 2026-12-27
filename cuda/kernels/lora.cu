@@ -290,6 +290,228 @@ __global__ void lora_b_add_tiled_kernel(
     }
 }
 
+// ============================================================================
+// Fast Low-Launch-Count Stacked LoRA Group Kernels (M = 1..64, zero cuBLAS!)
+//   - A: grid = (total_rank, ceil(M / TM)), block = 128 (4 warps/rank).
+//        Loads A[r] ONCE per CTA across TM tokens with uint4 coalesced loads,
+//        accumulates in FP32, rounds H to F16 identically to TC/legacy regimes.
+//   - B: ONE launch per LoraGroup (up to 4 slices via by-value descriptor).
+//        4 lanes cooperate on 1 row of B (uint4 = 8 F16/lane -> 32-rank row
+//        in a single coalesced 64B transaction!). H[TM, rank] cached in SMEM.
+//        grid = (sum_s ceil(out_dim_s / 32), ceil(M / TM)), block = 128.
+// ============================================================================
+struct LoraSliceDesc {
+    const void* b;
+    int out_dim;
+    int rank;
+    int rank_offset;
+    int out_offset;
+    float eff_scale;
+};
+
+struct LoraGroupDesc {
+    int n_slices;
+    int total_n_tiles;
+    LoraSliceDesc slices[4];
+};
+
+// Fused single-launch persistent A+B kernel (grid = g_lora_sms, block = 256).
+// Phase 1 computes H_f16[M, total_rank] = X @ A_stacked^T (uint4 loads).
+// Lock-free GPU-scope release/acquire uint64_t barrier waits for all SM CTAs
+// (zero memset, zero reset, CUDA-graph safe, wrap-safe).
+// Phase 2 reads hot-in-L2 H_f16 and applies ALL slices' B adds (BN = 64 rows/CTA,
+// 4 lanes/row coalesced uint4 loads of B). Cuts LoRA launches from 312 -> 104!
+static unsigned long long* g_lora_bar = nullptr;
+static int g_lora_sms = 0;
+
+template <int TM>
+__global__ void __launch_bounds__(256, 1)
+lora_group_fused_ab_kernel(
+    const half* __restrict__ A,     // [total_rank, K]
+    const half* __restrict__ X,     // [M, K]
+    half* __restrict__ H_f16,       // [M, total_rank]
+    half* __restrict__ Y,           // [M, y_stride]
+    LoraGroupDesc desc,
+    int M, int total_rank, int K, int y_stride,
+    unsigned long long* __restrict__ bar
+) {
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int gy = (M + TM - 1) / TM;
+    const int n_a_work = total_rank * gy;
+
+    // Phase 1: H_f16[M, total_rank] = X @ A_stacked^T
+    __shared__ float s_sum[8][TM];
+    for (int work = blockIdx.x; work < n_a_work; work += gridDim.x) {
+        const int rr = work % total_rank;
+        const int t0 = (work / total_rank) * TM;
+        float acc[TM];
+        #pragma unroll
+        for (int tm = 0; tm < TM; ++tm) acc[tm] = 0.0f;
+
+        const half* a_row = A + (size_t)rr * K;
+        for (int k = tid * 8; k < K; k += 256 * 8) {
+            float av[8];
+            unpack_uint4(*reinterpret_cast<const uint4*>(a_row + k), av);
+            #pragma unroll
+            for (int tm = 0; tm < TM; ++tm) {
+                const int t = t0 + tm;
+                if (t < M) {
+                    float xv[8];
+                    unpack_uint4(*reinterpret_cast<const uint4*>(X + (size_t)t * K + k), xv);
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) acc[tm] = fmaf(av[j], xv[j], acc[tm]);
+                }
+            }
+        }
+        #pragma unroll
+        for (int tm = 0; tm < TM; ++tm) {
+            const float w = warp_reduce_sum(acc[tm]);
+            if (lane == 0) s_sum[warp][tm] = w;
+        }
+        __syncthreads();
+        if (tid < TM) {
+            const int t = t0 + tid;
+            if (t < M) {
+                float v = 0.0f;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) v += s_sum[w][tid];
+                H_f16[(size_t)t * total_rank + rr] = __float2half(v);
+            }
+        }
+        __syncthreads();
+    }
+
+    // Inter-CTA GPU-scope release/acquire barrier (every launch has gridDim.x == g_lora_sms).
+    if (tid == 0) {
+        unsigned long long old;
+        asm volatile("atom.global.release.gpu.add.u64 %0, [%1], 1;" : "=l"(old) : "l"(bar) : "memory");
+        const unsigned long long ncta = (unsigned long long)gridDim.x;
+        const unsigned long long target = (old / ncta + 1ull) * ncta;
+        unsigned long long cur;
+        do {
+            asm volatile("ld.global.acquire.gpu.u64 %0, [%1];" : "=l"(cur) : "l"(bar) : "memory");
+        } while (cur < target);
+    }
+    __syncthreads();
+
+    // Phase 2: Y += sum_s eff_scale_s * (H_s @ B_s^T), BN = 64 rows/CTA (8 warps x 8 rows)
+    extern __shared__ float s_h[];
+    const int n_b_work = desc.total_n_tiles * gy;
+    const int row_in_warp = lane >> 2;
+    const int sub = lane & 3;
+    int cached_si = -1;
+    int cached_t0 = -1;
+
+    for (int work = blockIdx.x; work < n_b_work; work += gridDim.x) {
+        const int gtile = work % desc.total_n_tiles;
+        const int t0 = (work / desc.total_n_tiles) * TM;
+        int si = 0;
+        int tile_off = gtile;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            if (i >= desc.n_slices) break;
+            const int nt = (desc.slices[i].out_dim + 63) >> 6;
+            if (tile_off < nt) { si = i; break; }
+            tile_off -= nt;
+        }
+        const LoraSliceDesc s = desc.slices[si];
+        if (si != cached_si || t0 != cached_t0) {
+            __syncthreads();
+            const int h_cnt = TM * s.rank;
+            for (int idx = tid; idx < h_cnt; idx += 256) {
+                const int tm = idx / s.rank;
+                const int r = idx - tm * s.rank;
+                const int t = t0 + tm;
+                s_h[idx] = (t < M) ? __half2float(H_f16[(size_t)t * total_rank + s.rank_offset + r]) : 0.0f;
+            }
+            __syncthreads();
+            cached_si = si;
+            cached_t0 = t0;
+        }
+
+        const int n = tile_off * 64 + warp * 8 + row_in_warp;
+        if (n < s.out_dim) {
+            float dot[TM];
+            #pragma unroll
+            for (int tm = 0; tm < TM; ++tm) dot[tm] = 0.0f;
+
+            const half* b_row = static_cast<const half*>(s.b) + (size_t)n * s.rank;
+            for (int r = sub * 8; r < s.rank; r += 32) {
+                float bf[8];
+                unpack_uint4(*reinterpret_cast<const uint4*>(b_row + r), bf);
+                #pragma unroll
+                for (int tm = 0; tm < TM; ++tm) {
+                    if (t0 + tm < M) {
+                        const float* hr = s_h + tm * s.rank + r;
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) dot[tm] = fmaf(bf[j], hr[j], dot[tm]);
+                    }
+                }
+            }
+            #pragma unroll
+            for (int tm = 0; tm < TM; ++tm) {
+                dot[tm] += __shfl_xor_sync(0xffffffffu, dot[tm], 2);
+                dot[tm] += __shfl_xor_sync(0xffffffffu, dot[tm], 1);
+            }
+            if (sub == 0) {
+                #pragma unroll
+                for (int tm = 0; tm < TM; ++tm) {
+                    const int t = t0 + tm;
+                    if (t < M) {
+                        half* yp = Y + (size_t)t * y_stride + s.out_offset + n;
+                        *yp = __float2half(__half2float(*yp) + s.eff_scale * dot[tm]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+extern "C" int glimmer_lora_apply_group_fast(
+    const void* a_stacked, const void* x_f16, void* h_f16, void* y_f16,
+    int m, int total_rank, int in_dim, int y_stride,
+    const LoraGroupDesc* desc, cudaStream_t stream
+) {
+    static int max_fast_m = -1;
+    if (max_fast_m < 0) {
+        const char* e = getenv("GLIMMER_LORA_FAST_MAX_M");
+        max_fast_m = (e && e[0]) ? atoi(e) : 16;
+    }
+    if (m <= 0 || m > max_fast_m || total_rank <= 0 || in_dim <= 0 || !desc) return 0;
+    if (desc->n_slices <= 0 || desc->n_slices > 4) return 0;
+    if ((in_dim & 7) != 0) return 0;
+    if (((reinterpret_cast<uintptr_t>(a_stacked) | reinterpret_cast<uintptr_t>(x_f16)) & 15u) != 0) return 0;
+    if (!g_lora_bar || g_lora_sms <= 0) return 0;
+
+    int max_rank = 0;
+    LoraGroupDesc d = *desc;
+    int tiles64 = 0;
+    for (int i = 0; i < d.n_slices; ++i) {
+        const LoraSliceDesc& s = d.slices[i];
+        if (s.rank <= 0 || s.rank > 128 || (s.rank & 7) != 0 || s.out_dim <= 0) return 0;
+        if ((reinterpret_cast<uintptr_t>(s.b) & 15u) != 0) return 0;
+        if (s.rank > max_rank) max_rank = s.rank;
+        tiles64 += (s.out_dim + 63) >> 6;
+    }
+    d.total_n_tiles = tiles64;
+    if (tiles64 <= 0) return 0;
+
+    auto launch = [&](auto tm_tag) {
+        constexpr int TM = decltype(tm_tag)::value;
+        const size_t smem = (size_t)TM * (size_t)max_rank * sizeof(float);
+        lora_group_fused_ab_kernel<TM><<<g_lora_sms, 256, smem, stream>>>(
+            (const half*)a_stacked, (const half*)x_f16, (half*)h_f16, (half*)y_f16,
+            d, m, total_rank, in_dim, y_stride, g_lora_bar);
+    };
+    if (m == 1)       launch(std::integral_constant<int, 1>{});
+    else if (m <= 4)  launch(std::integral_constant<int, 4>{});
+    else if (m <= 16) launch(std::integral_constant<int, 8>{});
+    else              launch(std::integral_constant<int, 16>{});
+    return 1;
+}
+
 static cublasHandle_t g_lora_cublas = nullptr;
 
 // Fail loud on cuBLAS errors (zero silent fallbacks): a discarded
@@ -303,12 +525,23 @@ static inline void lora_check_cublas(cublasStatus_t st, const char* what) {
     }
 }
 
-// Eager cuBLAS init. Call once during TargetLora::load; never inside a
+// Eager cuBLAS + barrier init. Call once during TargetLora::load; never inside a
 // CUDA Graph capture. Returns 0 on success, the cublasStatus_t otherwise.
 extern "C" int glimmer_lora_init() {
     if (!g_lora_cublas) {
         const cublasStatus_t st = cublasCreate(&g_lora_cublas);
         if (st != CUBLAS_STATUS_SUCCESS) return (int)st;
+    }
+    if (g_lora_sms == 0) {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return -1;
+        int sms = 0;
+        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) return -1;
+        g_lora_sms = (sms > 0) ? sms : 82;
+    }
+    if (!g_lora_bar) {
+        if (cudaMalloc(&g_lora_bar, sizeof(unsigned long long)) != cudaSuccess) return -2;
+        if (cudaMemset(g_lora_bar, 0, sizeof(unsigned long long)) != cudaSuccess) return -3;
     }
     return 0;
 }

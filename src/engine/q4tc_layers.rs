@@ -400,6 +400,12 @@ impl GlimmerEngine {
                     }
                     if split_gu {
                         // ffn_gu holds standard [M, 2*n_ff] gate|up after split-GLU GEMM (+ LoRA).
+                        // WRITE_LORA_X: when ffn_down has LoRA, write SwiGLU F16 to x_buf directly
+                        // and skip the standalone glimmer_swiglu_f16 launch below.
+                        let down_lora_x = match &self.lora {
+                            Some(l) if l.layers[il].ffn_down.is_some() => l.x_buf.ptr,
+                            _ => std::ptr::null_mut(),
+                        };
                         glimmer_swiglu_to_qe(
                             self.scratch.ffn_gu.ptr,
                             self.scratch.act_xq.ptr,
@@ -407,6 +413,7 @@ impl GlimmerEngine {
                             self.scratch.act_scales.as_mut_ptr(),
                             ctx.m as i32,
                             ctx.m_pad as i32,
+                            down_lora_x,
                             self.stream.raw,
                         );
                     } else if ctx.use_qe {
@@ -417,6 +424,7 @@ impl GlimmerEngine {
                             self.scratch.act_scales.as_mut_ptr(),
                             ctx.m as i32,
                             ctx.m_pad as i32,
+                            std::ptr::null_mut(),
                             self.stream.raw,
                         );
                     } else {
@@ -435,13 +443,15 @@ impl GlimmerEngine {
                     if let Some(ref lora) = self.lora {
                         let ll = &lora.layers[il];
                         if let Some(group) = &ll.ffn_down {
-                            glimmer_swiglu_f16(
-                                self.scratch.ffn_gu.ptr,
-                                lora.x_buf.ptr,
-                                ctx.m as i32,
-                                ctx.cfg.n_ff as i32,
-                                self.stream.raw,
-                            );
+                            if !ctx.use_qe {
+                                glimmer_swiglu_f16(
+                                    self.scratch.ffn_gu.ptr,
+                                    lora.x_buf.ptr,
+                                    ctx.m as i32,
+                                    ctx.cfg.n_ff as i32,
+                                    self.stream.raw,
+                                );
+                            }
                             self.apply_lora_group(lora, group, self.scratch.proj_out.ptr, ctx.cfg.n_embd, ctx.m);
                         }
                     }

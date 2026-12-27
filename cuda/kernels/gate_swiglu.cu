@@ -260,12 +260,17 @@ __global__ void attn_gate_mul_to_qe_kernel(
     }
 }
 
+// WRITE_LORA_X: when true, also write the SwiGLU F16 output [M, GL_N_FF]
+// directly from registers/SMEM so ffn_down LoRA skips the standalone
+// glimmer_swiglu_f16 launch (52 launches/step eliminated).
+template <bool WRITE_LORA_X>
 __global__ void swiglu_to_qe_kernel(
     const half* __restrict__ gu,
     uint2* __restrict__ xq,
     float* __restrict__ xs,
     float* __restrict__ sx,
-    int M, int m_pad
+    int M, int m_pad,
+    half* __restrict__ lora_x_out
 ) {
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
@@ -287,6 +292,7 @@ __global__ void swiglu_to_qe_kernel(
 
     const half* g_ptr = gu + (size_t)t * GL_GU_DIM;
     const half* u_ptr = g_ptr + GL_N_FF;
+    half* xo = WRITE_LORA_X ? (lora_x_out + (size_t)t * GL_N_FF) : nullptr;
 
     float am = 0.0f;
     for (int g = warp; g < GPS; g += 16) {
@@ -308,6 +314,10 @@ __global__ void swiglu_to_qe_kernel(
         float y7 = (g7 / (1.0f + __expf(-g7))) * u7;
         store_half4(s_swiglu + k0, y0, y1, y2, y3);
         store_half4(s_swiglu + k1, y4, y5, y6, y7);
+        if constexpr (WRITE_LORA_X) {
+            store_half4(xo + k0, y0, y1, y2, y3);
+            store_half4(xo + k1, y4, y5, y6, y7);
+        }
         am = fmaxf(am, fmaxf(fmaxf(fabsf(y0), fabsf(y1)), fmaxf(fabsf(y2), fabsf(y3))));
         am = fmaxf(am, fmaxf(fmaxf(fabsf(y4), fabsf(y5)), fmaxf(fabsf(y6), fabsf(y7))));
     }
@@ -336,12 +346,14 @@ __global__ void swiglu_to_qe_kernel(
     }
 }
 
+template <bool WRITE_LORA_X>
 __global__ void gated_to_qe_kernel(
     const half* __restrict__ gated,
     uint2* __restrict__ xq,
     float* __restrict__ xs,
     float* __restrict__ sx,
-    int M, int m_pad
+    int M, int m_pad,
+    half* __restrict__ lora_x_out
 ) {
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
@@ -362,6 +374,7 @@ __global__ void gated_to_qe_kernel(
     __shared__ float s_inv;
 
     const half* g_ptr = gated + (size_t)t * GL_N_FF;
+    half* xo = WRITE_LORA_X ? (lora_x_out + (size_t)t * GL_N_FF) : nullptr;
     float am = 0.0f;
     for (int g = warp; g < GPS; g += 16) {
         const int k0 = g * 256 + kc * 32 + c * 4;
@@ -371,6 +384,10 @@ __global__ void gated_to_qe_kernel(
         load_half4(g_ptr + k1, y4, y5, y6, y7);
         store_half4(s_gated + k0, y0, y1, y2, y3);
         store_half4(s_gated + k1, y4, y5, y6, y7);
+        if constexpr (WRITE_LORA_X) {
+            store_half4(xo + k0, y0, y1, y2, y3);
+            store_half4(xo + k1, y4, y5, y6, y7);
+        }
         am = fmaxf(am, fmaxf(fmaxf(fabsf(y0), fabsf(y1)), fmaxf(fabsf(y2), fabsf(y3))));
         am = fmaxf(am, fmaxf(fmaxf(fabsf(y4), fabsf(y5)), fmaxf(fabsf(y6), fabsf(y7))));
     }
@@ -442,22 +459,34 @@ extern "C" void glimmer_attn_gate_to_qe(
 
 extern "C" void glimmer_swiglu_to_qe(
     const void* gu, void* xq, void* xs, float* sx,
-    int M, int m_pad, cudaStream_t stream
+    int M, int m_pad, void* lora_x_out, cudaStream_t stream
 ) {
     const int gx = (M == 1) ? 1 : m_pad;
     const size_t smem = (size_t)GL_N_FF * sizeof(half);
-    swiglu_to_qe_kernel<<<gx, 512, smem, stream>>>(
-        (const half*)gu, (uint2*)xq, (float*)xs, sx, M, m_pad
-    );
+    if (lora_x_out != nullptr) {
+        swiglu_to_qe_kernel<true><<<gx, 512, smem, stream>>>(
+            (const half*)gu, (uint2*)xq, (float*)xs, sx, M, m_pad, (half*)lora_x_out
+        );
+    } else {
+        swiglu_to_qe_kernel<false><<<gx, 512, smem, stream>>>(
+            (const half*)gu, (uint2*)xq, (float*)xs, sx, M, m_pad, nullptr
+        );
+    }
 }
 
 extern "C" void glimmer_swiglu_gated_to_qe(
     const void* gated, void* xq, void* xs, float* sx,
-    int M, int m_pad, cudaStream_t stream
+    int M, int m_pad, void* lora_x_out, cudaStream_t stream
 ) {
     const int gx = (M == 1) ? 1 : m_pad;
     const size_t smem = (size_t)GL_N_FF * sizeof(half);
-    gated_to_qe_kernel<<<gx, 512, smem, stream>>>(
-        (const half*)gated, (uint2*)xq, (float*)xs, sx, M, m_pad
-    );
+    if (lora_x_out != nullptr) {
+        gated_to_qe_kernel<true><<<gx, 512, smem, stream>>>(
+            (const half*)gated, (uint2*)xq, (float*)xs, sx, M, m_pad, (half*)lora_x_out
+        );
+    } else {
+        gated_to_qe_kernel<false><<<gx, 512, smem, stream>>>(
+            (const half*)gated, (uint2*)xq, (float*)xs, sx, M, m_pad, nullptr
+        );
+    }
 }

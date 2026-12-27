@@ -215,4 +215,29 @@ extern "C" {
         c_per_warp: c_int,
         stream: CudaStream,
     );
+    pub fn glimmer_dflash_screen_pack_iq4xs(
+        w: *const c_void,
+        w_sign: *mut c_void,
+        row_scale: *mut f32,
+        col_abs: *mut f32,
+        n_vocab: c_int,
+        stream: CudaStream,
+    );
+    pub fn glimmer_dflash_screen_forward_iq4xs(
+        w_sign: *const c_void,
+        row_scale: *const f32,
+        col_abs: *const f32,
+        w_iq: *const c_void,
+        h_in: *const c_void,
+        h_bits: *mut c_void,
+        h_alpha: *mut f32,
+        cand_ids: *mut i32,
+        cand_vals: *mut f32,
+        topk_ids: *mut i32,
+        topk_vals: *mut f32,
+        out_rows: c_int,
+        n_vocab: c_int,
+        c_per_warp: c_int,
+        stream: CudaStream,
+    );
 }

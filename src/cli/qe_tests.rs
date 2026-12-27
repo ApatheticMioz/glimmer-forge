@@ -294,7 +294,7 @@ fn qe_cross_m_bitwise_parity_tmp() {
             let xd = DevBuf::from_slice(&tmp).unwrap();
             let y = DevBuf::alloc(m * rows * 2).unwrap();
             unsafe {
-                glimmer_swiglu_gated_to_qe(xd.ptr, xq.ptr, xs.ptr, sx.as_mut_ptr(), m as i32, m_pad as i32, stream.raw);
+                glimmer_swiglu_gated_to_qe(xd.ptr, xq.ptr, xs.ptr, sx.as_mut_ptr(), m as i32, m_pad as i32, std::ptr::null_mut(), stream.raw);
                 glimmer_q4tcqe_matmul(mat.w.ptr, mat.os.ptr, mat.grid.ptr, xq.ptr, xs.ptr, sx.as_ptr(), y.ptr, m as i32, rows as i32, cols as i32, m_pad as i32, stream.raw);
             }
             stream.sync().unwrap();

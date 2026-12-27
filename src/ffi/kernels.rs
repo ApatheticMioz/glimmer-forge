@@ -3,6 +3,25 @@
 use crate::cuda::CudaStream;
 use std::ffi::{c_int, c_void};
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LoraSliceDesc {
+    pub b: *const c_void,
+    pub out_dim: c_int,
+    pub rank: c_int,
+    pub rank_offset: c_int,
+    pub out_offset: c_int,
+    pub eff_scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LoraGroupDesc {
+    pub n_slices: c_int,
+    pub total_n_tiles: c_int,
+    pub slices: [LoraSliceDesc; 4],
+}
+
 extern "C" {
 
     pub fn glimmer_embd_lookup_rmsnorm(
@@ -192,6 +211,7 @@ extern "C" {
         sx: *mut f32,
         m: c_int,
         m_pad: c_int,
+        lora_x_out: *mut c_void,
         stream: CudaStream,
     );
     pub fn glimmer_logit_softcap_topk(
@@ -282,6 +302,18 @@ extern "C" {
         n_ff: c_int,
         stream: CudaStream,
     );
+    pub fn glimmer_lora_apply_group_fast(
+        a_stacked: *const c_void,
+        x_f16: *const c_void,
+        h_f16: *mut c_void,
+        y_f16: *mut c_void,
+        m: c_int,
+        total_rank: c_int,
+        in_dim: c_int,
+        y_stride: c_int,
+        desc: *const LoraGroupDesc,
+        stream: CudaStream,
+    ) -> c_int;
     // Eager cuBLAS init for stacked-group LoRA; returns 0 on success.
     // Call during TargetLora::load, never lazily inside CUDA Graph capture.
     pub fn glimmer_lora_init() -> c_int;

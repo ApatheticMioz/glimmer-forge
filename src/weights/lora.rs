@@ -152,13 +152,11 @@ impl LoraGroup {
     /// Tensor-core (cuBLAS FP16/FP32-accum) regime: `M >= 32` and a
     /// multiple of 16, with every dimension the GEMMs touch a multiple of
     /// 8. Anything else (including `M = 1..=24` and `M = 72`) takes the
-    /// vectorized tiled-kernel regime, whose grids guard `t < M` /
-    /// `rr < total_rank` and so are `M`-agnostic.
+    /// fused persistent (`M = 1..=16`) or vectorized tiled kernel path.
     ///
-    /// Keeping `M = 16` on the tiled path guarantees exact cross-M parity
-    /// with `M = 1` on P3 (`EXACT_MATCH=true` across all LoRA scales and
-    /// temperatures) and avoids cuBLAS graph-capture overhead at `M = 16`,
-    /// while `M = 32, 48, 64, 80, 128..2048` keep full cuBLAS TC speed.
+    /// Keeping `M = 16` off cuBLAS guarantees exact cross-M parity with
+    /// `M = 1` on P3 (`EXACT_MATCH=true` across all LoRA scales and
+    /// temperatures), while `M = 32, 48, 64, 80, 128..2048` keep full cuBLAS TC speed.
     pub fn use_tensor_core(&self, m: usize) -> bool {
         m >= 32
             && m.is_multiple_of(16)

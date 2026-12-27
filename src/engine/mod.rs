@@ -192,6 +192,51 @@ impl GlimmerEngine {
     /// per slice, each reading its `rank_offset` segment of `H`.
     #[inline]
     fn apply_lora_group(&self, lora: &TargetLora, group: &LoraGroup, y_ptr: *mut c_void, y_stride: usize, m: usize) {
+        if m <= 64 && group.slices.len() <= 4 {
+            let empty = LoraSliceDesc {
+                b: std::ptr::null(),
+                out_dim: 0,
+                rank: 0,
+                rank_offset: 0,
+                out_offset: 0,
+                eff_scale: 0.0,
+            };
+            let mut slices = [empty; 4];
+            let mut total_n_tiles = 0i32;
+            for (i, s) in group.slices.iter().enumerate() {
+                slices[i] = LoraSliceDesc {
+                    b: s.b.ptr,
+                    out_dim: s.out_dim as i32,
+                    rank: s.rank as i32,
+                    rank_offset: s.rank_offset as i32,
+                    out_offset: s.out_offset as i32,
+                    eff_scale: s.eff_scale,
+                };
+                total_n_tiles += s.out_dim.div_ceil(32) as i32;
+            }
+            let desc = LoraGroupDesc {
+                n_slices: group.slices.len() as i32,
+                total_n_tiles,
+                slices,
+            };
+            let ok = unsafe {
+                glimmer_lora_apply_group_fast(
+                    group.a_stacked.ptr,
+                    lora.x_buf.ptr,
+                    lora.h_f16_buf.as_mut_ptr(),
+                    y_ptr,
+                    m as i32,
+                    group.total_rank as i32,
+                    group.in_dim as i32,
+                    y_stride as i32,
+                    &desc,
+                    self.stream.raw,
+                )
+            };
+            if ok != 0 {
+                return;
+            }
+        }
         let use_tc = group.use_tensor_core(m) as i32;
         unsafe {
             glimmer_lora_a_stacked(

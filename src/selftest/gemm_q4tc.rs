@@ -443,6 +443,7 @@ pub(crate) fn run_q4tc_section(eng: &mut GlimmerEngine, next_u32: &mut dyn FnMut
                     eng.scratch.act_scales.as_mut_ptr(),
                     m as i32,
                     m_pad as i32,
+                    std::ptr::null_mut(),
                     stream.raw,
                 );
                 glimmer_q4tcqe_matmul(

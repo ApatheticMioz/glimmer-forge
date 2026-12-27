@@ -157,6 +157,7 @@ extern "C" void glimmer_q4tcqe_init(cudaStream_t stream) {
         qe_register_persistent<4, 2, 4, 4, 7>("cudaFuncSetAttribute(prefill_256x64)");
         qe_register_persistent<4, 2, 2, 4, 8>("cudaFuncSetAttribute(decode_128x64)");
         qe_register_persistent<4, 2, 4, 2, 8>("cudaFuncSetAttribute(decode_256x32)");
+        qe_register_persistent<4, 2, 4, 1, 8>("cudaFuncSetAttribute(decode_256x16)");
         g_qe_attr = true;
     }
     if (!g_qe_ticket) {
@@ -194,8 +195,18 @@ static void q4tcqe_matmul_impl(
         return;
     }
 
+    static int qe_ext_persist = -1;
+    if (qe_ext_persist < 0) {
+        const char* e = getenv("GLIMMER_QE_EXT_PERSIST");
+        qe_ext_persist = (e && e[0] == '0') ? 0 : 1;
+    }
+
     const int total_nt = m_pad / 8;
     const bool wide_gemm = (cols > 6656) || (rows > 8704);
+    if (qe_ext_persist && total_nt == 2 && (rows % 256) == 0 && rows > 8704) {
+        launch_gemm_q4tcqe_decode_persistent(W, OS, GRID, xq, xs, sx, Y, M, rows, cols, m_pad, total_nt, n_tiles, 16, glu, stream);
+        return;
+    }
     if (total_nt >= 3 && total_nt <= 4 && (rows % 256) == 0 && wide_gemm) {
         launch_gemm_q4tcqe_decode_persistent(W, OS, GRID, xq, xs, sx, Y, M, rows, cols, m_pad, total_nt, n_tiles, 32, glu, stream);
         return;
@@ -226,7 +237,11 @@ static void q4tcqe_matmul_impl(
     if (total_nt <= 12 && (rows % 128) == 0) {
         const bool use256 = ((rows % 256) == 0) && (qe_geom == 256 || wide_gemm);
         if (use256) {
-            launch_gemm_q4tcqe_prefill(W, OS, GRID, xq, xs, sx, Y, M, rows, cols, m_pad, total_nt, n_tiles, true, glu, stream);
+            if (qe_ext_persist && total_nt <= 8) {
+                launch_gemm_q4tcqe_decode_persistent(W, OS, GRID, xq, xs, sx, Y, M, rows, cols, m_pad, total_nt, n_tiles, 164, glu, stream);
+            } else {
+                launch_gemm_q4tcqe_prefill(W, OS, GRID, xq, xs, sx, Y, M, rows, cols, m_pad, total_nt, n_tiles, true, glu, stream);
+            }
         } else {
             launch_gemm_q4tcqe_decode_persistent(W, OS, GRID, xq, xs, sx, Y, M, rows, cols, m_pad, total_nt, n_tiles, 64, glu, stream);
         }

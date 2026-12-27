@@ -263,7 +263,9 @@ impl GlimmerEngine {
                 self.apply_lora_group(lora, group, self.scratch.ffn_gu.ptr, cfg.n_ff * 2, m);
             }
             if let Some(group) = &ll.ffn_down {
-                glimmer_swiglu_f16(self.scratch.ffn_gu.ptr, lora.x_buf.ptr, m as i32, cfg.n_ff as i32, self.stream.raw);
+                if !use_qe {
+                    glimmer_swiglu_f16(self.scratch.ffn_gu.ptr, lora.x_buf.ptr, m as i32, cfg.n_ff as i32, self.stream.raw);
+                }
                 self.apply_lora_group(lora, group, self.scratch.proj_out.ptr, cfg.n_embd, m);
             }
         }
@@ -411,14 +413,18 @@ impl GlimmerEngine {
                     }
                     if !w8a8 {
                         if use_qe && (gu_lora || down_lora) {
+                            let down_lora_x = match &self.lora {
+                                Some(l) if l.layers[il].ffn_down.is_some() => l.x_buf.ptr,
+                                _ => std::ptr::null_mut(),
+                            };
                             glimmer_swiglu_to_qe(
                                 self.scratch.ffn_gu.ptr, self.scratch.act_xq.ptr, self.scratch.act_ratios.ptr,
-                                self.scratch.act_scales.as_mut_ptr(), m as i32, m_pad as i32, self.stream.raw,
+                                self.scratch.act_scales.as_mut_ptr(), m as i32, m_pad as i32, down_lora_x, self.stream.raw,
                             );
                         } else if use_qe {
                             glimmer_swiglu_gated_to_qe(
                                 self.scratch.ffn_gu.ptr, self.scratch.act_xq.ptr, self.scratch.act_ratios.ptr,
-                                self.scratch.act_scales.as_mut_ptr(), m as i32, m_pad as i32, self.stream.raw,
+                                self.scratch.act_scales.as_mut_ptr(), m as i32, m_pad as i32, std::ptr::null_mut(), self.stream.raw,
                             );
                         } else {
                             glimmer_swiglu_to_q8(

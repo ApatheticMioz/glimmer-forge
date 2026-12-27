@@ -52,7 +52,7 @@ pub(super) fn step_batched_spec(
         }
     }
     let decoding_count = spec_idx.len() + plain_idx.len();
-    if decoding_count > 32 || spec_idx.is_empty() {
+    if decoding_count > 64 || spec_idx.is_empty() {
         let dec_all: Vec<usize> = active.iter().enumerate().filter(|(_, s)| s.prefill_done).map(|(i, _)| i).collect();
         if dec_all.is_empty() {
             return Ok(());
@@ -100,6 +100,23 @@ pub(super) fn step_batched_spec_wave(
 
     static USE_ZE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let use_ze = *USE_ZE.get_or_init(|| std::env::var("GLIMMER_TREE_MODE").ok().as_deref() == Some("ze"));
+    static MIN_EMA_SPEC: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    let min_ema_spec = *MIN_EMA_SPEC.get_or_init(|| {
+        std::env::var("GLIMMER_BATCH_MIN_EMA")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(1.35)
+    });
+    let avg_ema = spec_idx.iter().map(|&i| active[i].df_ema as f32).sum::<f32>() / n_spec as f32;
+    let low_ema_fallback = piggy_pf.is_none()
+        && n_spec >= 8
+        && spec_idx.iter().all(|&i| active[i].decode_steps >= 4 && active[i].suffix.is_none())
+        && avg_ema < min_ema_spec;
+    if low_ema_fallback {
+        let mut wave_idx = spec_idx.to_vec();
+        wave_idx.extend_from_slice(plain_idx);
+        return step_batched_decode_plain(eng, Some(df), rkv, active, &wave_idx, tok, eos, eot, eom, metrics, df.max_slots);
+    }
     let use_grow = piggy_pf.is_some() || (!use_ze && !eng.backend.is_mixed() && n_spec >= 2);
     let max_spec_pos = spec_idx.iter().map(|&i| active[i].pos).max().unwrap_or(0);
 

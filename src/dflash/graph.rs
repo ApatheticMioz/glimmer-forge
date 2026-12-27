@@ -43,21 +43,32 @@ pub(super) fn lmhead_screen_c_per_warp() -> i32 {
 
 impl DFlash2Drafter {
     /// Lazily pack the 1-bit `bmma` vocabulary screen matrix from the target's
-    /// `Q4TcQeMatrix` `output.weight` BEFORE CUDA graph capture.
+    /// `Q4TcQeMatrix` or `MixedIq` `IQ4_XS` `output.weight` BEFORE CUDA graph capture.
     pub(super) fn init_lm_screen_if_needed(&self, eng: &GlimmerEngine) -> Result<()> {
         if !lmhead_screen_enabled() {
             return Ok(());
         }
-        let ModelBackend::Q4Tc(w) = &eng.backend else {
-            return Ok(());
-        };
-        let WeightMat::Qe(q) = &w.output else {
-            return Ok(());
-        };
-        if w.cfg.n_embd != 6656 {
-            return Ok(());
+        enum ScreenSrc<'a> {
+            Qe(&'a crate::weights::Q4TcQeMatrix),
+            Iq4Xs(&'a crate::iq::MixedMatrix),
         }
-        let out_ptr = q.w.ptr as usize;
+        let src = match &eng.backend {
+            ModelBackend::Q4Tc(w) => {
+                let WeightMat::Qe(q) = &w.output else { return Ok(()); };
+                if w.cfg.n_embd != 6656 { return Ok(()); }
+                ScreenSrc::Qe(q)
+            }
+            ModelBackend::MixedIq(w) => {
+                if w.cfg.n_embd != 6656 || w.output.kind != crate::iq::BlockKind::Iq4Xs {
+                    return Ok(());
+                }
+                ScreenSrc::Iq4Xs(&w.output)
+            }
+        };
+        let out_ptr = match src {
+            ScreenSrc::Qe(q) => q.w.ptr as usize,
+            ScreenSrc::Iq4Xs(m) => m.data.ptr as usize,
+        };
         let mut guard = self.lm_screen.lock().unwrap();
         if let Some(sc) = guard.as_ref() {
             if sc.output_ptr == out_ptr && sc.n_vocab == eng.cfg().n_vocab {
@@ -90,15 +101,27 @@ impl DFlash2Drafter {
         unsafe {
             cuda_check(cudaMemsetAsync(row_scale.ptr, 0, n_vocab * 4, stream), "screen row_scale zero")?;
             cuda_check(cudaMemsetAsync(col_abs.ptr, 0, 6656 * 4, stream), "screen col_abs zero")?;
-            glimmer_dflash_screen_pack_q4tcqe(
-                q.w.ptr, q.os.ptr, q.grid.as_ptr(),
-                w_sign.ptr, row_scale.as_mut_ptr(), col_abs.as_mut_ptr(),
-                n_vocab as i32, stream,
-            );
+            match src {
+                ScreenSrc::Qe(q) => glimmer_dflash_screen_pack_q4tcqe(
+                    q.w.ptr, q.os.ptr, q.grid.as_ptr(),
+                    w_sign.ptr, row_scale.as_mut_ptr(), col_abs.as_mut_ptr(),
+                    n_vocab as i32, stream,
+                ),
+                ScreenSrc::Iq4Xs(m) => glimmer_dflash_screen_pack_iq4xs(
+                    m.data.ptr,
+                    w_sign.ptr, row_scale.as_mut_ptr(), col_abs.as_mut_ptr(),
+                    n_vocab as i32, stream,
+                ),
+            }
             cuda_check(cudaStreamSynchronize(stream), "screen pack sync")?;
         }
+        let kind_label = match src {
+            ScreenSrc::Qe(_) => "Q4TC_QE",
+            ScreenSrc::Iq4Xs(_) => "IQ4_XS",
+        };
         tracing::info!(
-            "Packed DFlash 1-bit bmma screen head ({:.1} MiB, V_cand={}) in {:.2} ms",
+            "Packed DFlash 1-bit bmma screen head [{}] ({:.1} MiB, V_cand={}) in {:.2} ms",
+            kind_label,
             (w_sign_bytes + n_vocab * 4 + 6656 * 4) as f64 / (1024.0 * 1024.0),
             1024 * lmhead_screen_c_per_warp(),
             t0.elapsed().as_secs_f64() * 1000.0,
@@ -264,7 +287,7 @@ impl DFlash2Drafter {
                 if layer.ffn_down.is_qe() {
                     glimmer_swiglu_to_qe(
                         self.ffn_gu.ptr, self.act_xq.ptr, self.act_ratios.ptr,
-                        self.act_scales.as_mut_ptr(), m as i32, m_pad as i32, stream,
+                        self.act_scales.as_mut_ptr(), m as i32, m_pad as i32, std::ptr::null_mut(), stream,
                     );
                 } else if layer.ffn_down.is_q4tc() {
                     glimmer_swiglu_to_q8(
@@ -305,13 +328,33 @@ impl DFlash2Drafter {
             );
             pmark!("H_selector_f16");
             let used_screen = if out_rows <= 16 && lmhead_screen_enabled() {
-                if let ModelBackend::Q4Tc(w) = &eng.backend {
-                    if let WeightMat::Qe(q) = &w.output {
+                match &eng.backend {
+                    ModelBackend::Q4Tc(w) => {
+                        if let WeightMat::Qe(q) = &w.output {
+                            let guard = self.lm_screen.lock().unwrap();
+                            if let Some(sc) = guard.as_ref().filter(|s| s.output_ptr == q.w.ptr as usize && s.n_vocab == eng.cfg().n_vocab) {
+                                glimmer_dflash_screen_forward_q4tcqe(
+                                    sc.w_sign.ptr, sc.row_scale.as_ptr(), sc.col_abs.as_ptr(),
+                                    q.w.ptr, q.os.ptr, q.grid.as_ptr(),
+                                    self.norm_buf.ptr, sc.h_bits.ptr, sc.h_alpha.as_mut_ptr(),
+                                    sc.cand_ids.as_mut_ptr(), sc.cand_vals.as_mut_ptr(),
+                                    eng.scratch.topk_ids.as_mut_ptr(), eng.scratch.topk_vals.as_mut_ptr(),
+                                    out_rows as i32, sc.n_vocab as i32, lmhead_screen_c_per_warp(), stream,
+                                );
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                    ModelBackend::MixedIq(w) if w.output.kind == crate::iq::BlockKind::Iq4Xs => {
                         let guard = self.lm_screen.lock().unwrap();
-                        if let Some(sc) = guard.as_ref().filter(|s| s.output_ptr == q.w.ptr as usize && s.n_vocab == eng.cfg().n_vocab) {
-                            glimmer_dflash_screen_forward_q4tcqe(
+                        if let Some(sc) = guard.as_ref().filter(|s| s.output_ptr == w.output.data.ptr as usize && s.n_vocab == eng.cfg().n_vocab) {
+                            glimmer_dflash_screen_forward_iq4xs(
                                 sc.w_sign.ptr, sc.row_scale.as_ptr(), sc.col_abs.as_ptr(),
-                                q.w.ptr, q.os.ptr, q.grid.as_ptr(),
+                                w.output.data.ptr,
                                 self.norm_buf.ptr, sc.h_bits.ptr, sc.h_alpha.as_mut_ptr(),
                                 sc.cand_ids.as_mut_ptr(), sc.cand_vals.as_mut_ptr(),
                                 eng.scratch.topk_ids.as_mut_ptr(), eng.scratch.topk_vals.as_mut_ptr(),
@@ -321,11 +364,8 @@ impl DFlash2Drafter {
                         } else {
                             false
                         }
-                    } else {
-                        false
                     }
-                } else {
-                    false
+                    _ => false,
                 }
             } else {
                 false

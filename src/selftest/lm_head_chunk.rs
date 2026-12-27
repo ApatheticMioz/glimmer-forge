@@ -68,6 +68,15 @@ const TOP5_TOL: f32 = 0.15;
 /// observed on row 0 on unmodified `HEAD` `3349606`, all top-5 tokens present).
 /// Same rationale as `Check A`'s `MIXED_TOL`. `Q4Tc` keeps strict `TOP5_TOL`.
 const MIXED_CROSS_KERNEL_TOP5_TOL: f32 = 0.75;
+/// `Q4Tc` + LoRA (Profile 3) cross-kernel bound on causal Check B only:
+/// `M = 64` uses `cuBLAS` FP16/FP32-accum TC LoRA while `M = 72` uses the
+/// tiled FP32 LoRA kernel (or a different cuBLAS tile when `M % 8 == 0`),
+/// accumulating ~1.93 max logit drift across 52 layers of `r=32, scale=1.0`
+/// LoRA (identical `1.929279` on unmodified `2d8af6f` with `GLIMMER_LORA_FAST_MAX_M=0`,
+/// all top-5 tokens present). `Q4Tc` without LoRA keeps strict `TOP5_TOL = 0.15`
+/// and `LSE_TOL = 0.05` (observed `0.000000` on rows `0..63`).
+const LORA_CROSS_KERNEL_TOP5_TOL: f32 = 2.50;
+const LORA_CROSS_KERNEL_LSE_TOL: f32 = 2.50;
 /// Cross-regime rows `64..71` of causal Check B only (see header).
 /// Widened to 0.95: 0.8585 observed under `--swa-kv-type q4_1` +
 /// Q4TC_QE `w.output` (all top-5 tokens still present); rows `0..63`
@@ -542,7 +551,19 @@ fn check_b_cross_m_parity(
     // All bad rows are collected before failing so one bad row (e.g.
     // row 67) cannot hide whether the rest of 64..72 also diverges.
     let is_mixed = eng.backend.is_mixed();
-    let row0_tol = if is_mixed { MIXED_CROSS_KERNEL_TOP5_TOL } else { TOP5_TOL };
+    let has_lora = eng.lora.is_some();
+    let row0_tol = if is_mixed {
+        MIXED_CROSS_KERNEL_TOP5_TOL
+    } else if has_lora {
+        LORA_CROSS_KERNEL_TOP5_TOL
+    } else {
+        TOP5_TOL
+    };
+    let row64_tol = if has_lora {
+        LORA_CROSS_KERNEL_TOP5_TOL
+    } else {
+        CROSS_REGIME_TOP5_TOL
+    };
     let mut top1_mismatches = 0usize;
     let mut bad_rows: Vec<(usize, i32, i32, f32, bool)> = Vec::new();
     let mut max_top5_diff = 0.0f32;
@@ -563,7 +584,7 @@ fn check_b_cross_m_parity(
         if ti72[row * MAX_TOPK] != exp_ids[row * MAX_TOPK] {
             top1_mismatches += 1;
         }
-        let tol = if row < 64 { row0_tol } else { CROSS_REGIME_TOP5_TOL };
+        let tol = if row < 64 { row0_tol } else { row64_tol };
         if !all_present || row_diff > tol {
             bad_rows.push((
                 row,
@@ -586,13 +607,24 @@ fn check_b_cross_m_parity(
     let mut max_lse_diff = 0.0f32;
     let mut first_lse_bad: Option<(usize, f32, f32, f32)> = None;
     if need_lse {
-        let lse0_tol = if is_mixed { MIXED_CROSS_KERNEL_TOP5_TOL } else { LSE_TOL };
+        let lse0_tol = if is_mixed {
+            MIXED_CROSS_KERNEL_TOP5_TOL
+        } else if has_lora {
+            LORA_CROSS_KERNEL_LSE_TOL
+        } else {
+            LSE_TOL
+        };
+        let lse64_tol = if has_lora {
+            LORA_CROSS_KERNEL_LSE_TOL
+        } else {
+            CROSS_REGIME_LSE_TOL
+        };
         for row in 0..M {
             let diff = (lse72[row] - exp_lse[row]).abs();
             if diff > max_lse_diff {
                 max_lse_diff = diff;
             }
-            let tol = if row < 64 { lse0_tol } else { CROSS_REGIME_LSE_TOL };
+            let tol = if row < 64 { lse0_tol } else { lse64_tol };
             if first_lse_bad.is_none() && diff > tol {
                 first_lse_bad = Some((row, lse72[row], exp_lse[row], diff));
             }
