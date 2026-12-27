@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 470" width="1200" height="470" role="img" aria-label="glimmer-forge v0.2.5 same-box RTX 3090 262.5W head-to-head and memory efficiency benchmarks">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 470" width="1200" height="470" role="img" aria-label="glimmer-forge v0.3.0 vs QEngine v2.7.1 same-box RTX 3090 262.5W head-to-head and memory efficiency benchmarks">
   <defs>
     <clipPath id="b3-light">
       <rect x="0" y="0" width="1200" height="470" rx="14"/>
@@ -15,7 +15,7 @@
     <!-- Header -->
     <text x="40" y="38" fill="#111827" font-size="18.5" font-weight="700">Real-World RTX 3090 Head-to-Head</text>
     <rect x="366" y="21" width="64" height="22" rx="11" fill="#FEF3C7" stroke="#D97706" stroke-opacity="0.7" stroke-width="1"/>
-    <text x="398" y="36" text-anchor="middle" fill="#B45309" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11.5" font-weight="700">v0.2.5</text>
+    <text x="398" y="36" text-anchor="middle" fill="#B45309" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11.5" font-weight="700">v0.3.0</text>
     <text x="1160" y="37" text-anchor="end" fill="#4B5563" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11.5">1× RTX 3090 24 GB · 32 GB RAM · Win11 · 262.5 W cap</text>
     <line x1="40" y1="54" x2="1160" y2="54" stroke="#E5E0D8" stroke-width="1"/>
 
@@ -26,136 +26,128 @@
     <text x="40" y="84" fill="#111827" font-size="14" font-weight="700">Real-World Workloads (Same-Box 262.5 W)</text>
     <g font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="10.5">
       <rect x="40" y="96" width="10" height="10" rx="2" fill="#D97706"/>
-      <text x="55" y="105" fill="#111827">glimmer-forge v0.2.5</text>
-      <rect x="206" y="96" width="10" height="10" rx="2" fill="#64748B"/>
-      <text x="221" y="105" fill="#374151">QEngine v2.7.0 / seppia</text>
-      <rect x="394" y="96" width="10" height="10" rx="2" fill="#94A3B8"/>
-      <text x="409" y="105" fill="#374151">llama.cpp b13717</text>
+      <text x="55" y="105" fill="#111827">glimmer-forge v0.3.0 (P1)</text>
+      <rect x="234" y="96" width="10" height="10" rx="2" fill="#64748B"/>
+      <text x="249" y="105" fill="#374151">QEngine v2.7.1 (6c62e6d)</text>
     </g>
 
     <g font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11">
-      <!-- 1. club-3090 Narrative (Meta INT4) -->
-      <text x="40" y="138" fill="#111827" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12.5" font-weight="600">club-3090 Narrative (Meta INT4)</text>
+      <!-- 1. club-3090 Narrative (Meta T=1.0), scale 200 -> 240px -->
+      <text x="40" y="138" fill="#111827" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12.5" font-weight="600">club-3090 Narrative (Meta T=1.0)</text>
       <text x="574" y="138" text-anchor="end" fill="#6B7280" font-size="10.5">tok/s · higher is better</text>
 
-      <text x="130" y="159" text-anchor="end" fill="#1F2937" font-size="10.5">forge v0.2.5</text>
-      <rect x="140" y="148" width="228" height="13" rx="3" fill="#D97706"/>
-      <text x="376" y="159" fill="#B45309" font-weight="700">200.8 tok/s (+32%)</text>
+      <text x="138" y="159" text-anchor="end" fill="#1F2937" font-size="10.5">forge v0.3.0</text>
+      <rect x="148" y="148" width="204" height="13" rx="3" fill="#D97706"/>
+      <text x="360" y="159" fill="#B45309" font-weight="700">169.6 tok/s (+20%, 3–0)</text>
 
-      <text x="130" y="177" text-anchor="end" fill="#4B5563" font-size="10.5">QEngine v2.7</text>
-      <rect x="140" y="167" width="172" height="11" rx="2" fill="#64748B"/>
-      <text x="320" y="177" fill="#4B5563">151.7 tok/s</text>
+      <text x="138" y="177" text-anchor="end" fill="#4B5563" font-size="10.5">QEngine 2.7.1</text>
+      <rect x="148" y="167" width="169" height="11" rx="2" fill="#64748B"/>
+      <text x="325" y="177" fill="#4B5563">141.1 tok/s</text>
 
-      <!-- 2. 480K Warm TTFT -->
-      <text x="40" y="213" fill="#111827" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12.5" font-weight="600">480K Warm Repeat TTFT</text>
-      <text x="574" y="213" text-anchor="end" fill="#6B7280" font-size="10.5">ms · lower is better</text>
+      <!-- 2. club-3090 Narrative (T=0.6), scale 200 -> 240px -->
+      <text x="40" y="213" fill="#111827" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12.5" font-weight="600">club-3090 Narrative (T=0.6)</text>
+      <text x="574" y="213" text-anchor="end" fill="#6B7280" font-size="10.5">tok/s · higher is better</text>
 
-      <text x="130" y="234" text-anchor="end" fill="#1F2937" font-size="10.5">forge v0.2.5</text>
-      <rect x="140" y="223" width="148" height="13" rx="3" fill="#D97706"/>
-      <text x="296" y="234" fill="#B45309" font-weight="700">53.3 ms (-31%)</text>
+      <text x="138" y="234" text-anchor="end" fill="#1F2937" font-size="10.5">forge v0.3.0</text>
+      <rect x="148" y="223" width="213" height="13" rx="3" fill="#D97706"/>
+      <text x="369" y="234" fill="#B45309" font-weight="700">177.1 tok/s (+15%)</text>
 
-      <text x="130" y="252" text-anchor="end" fill="#4B5563" font-size="10.5">QEngine v2.7</text>
-      <rect x="140" y="242" width="216" height="11" rx="2" fill="#64748B"/>
-      <text x="364" y="252" fill="#4B5563">77.6 ms</text>
+      <text x="138" y="252" text-anchor="end" fill="#4B5563" font-size="10.5">QEngine 2.7.1</text>
+      <rect x="148" y="242" width="184" height="11" rx="2" fill="#64748B"/>
+      <text x="340" y="252" fill="#4B5563">153.4 tok/s</text>
 
-      <!-- 3. 179.6K Repo Prefill Wall -->
-      <text x="40" y="288" fill="#111827" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12.5" font-weight="600">179.6K Repo Prefill Wall</text>
-      <text x="574" y="288" text-anchor="end" fill="#6B7280" font-size="10.5">wall s · lower is better</text>
+      <!-- 3. 480K Warm Repeat TTFT, scale 100 ms -> 240px -->
+      <text x="40" y="288" fill="#111827" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12.5" font-weight="600">480K Warm Repeat TTFT</text>
+      <text x="574" y="288" text-anchor="end" fill="#6B7280" font-size="10.5">ms · lower is better</text>
 
-      <text x="130" y="309" text-anchor="end" fill="#1F2937" font-size="10.5">forge v0.2.5</text>
-      <rect x="140" y="298" width="99" height="13" rx="3" fill="#D97706"/>
-      <text x="247" y="309" fill="#B45309" font-weight="700">88.9 s (2.4× faster)</text>
+      <text x="138" y="309" text-anchor="end" fill="#1F2937" font-size="10.5">forge v0.3.0</text>
+      <rect x="148" y="298" width="179" height="13" rx="3" fill="#D97706"/>
+      <text x="335" y="309" fill="#B45309" font-weight="700">74.4 ms (-19.4%)</text>
 
-      <text x="130" y="326" text-anchor="end" fill="#4B5563" font-size="10.5">seppia v0.8.5</text>
-      <rect x="140" y="316" width="235" height="10" rx="2" fill="#64748B"/>
-      <text x="383" y="325" fill="#4B5563">211.1 s</text>
+      <text x="138" y="327" text-anchor="end" fill="#4B5563" font-size="10.5">QEngine 2.7.1</text>
+      <rect x="148" y="317" width="222" height="11" rx="2" fill="#64748B"/>
+      <text x="378" y="327" fill="#4B5563">92.3 ms</text>
 
-      <text x="130" y="342" text-anchor="end" fill="#4B5563" font-size="10.5">llama.cpp</text>
-      <rect x="140" y="332" width="235" height="10" rx="2" fill="#94A3B8"/>
-      <text x="383" y="341" fill="#4B5563">211.3 s</text>
+      <!-- 4. 900K Warm Repeat TTFT, scale 400 ms -> 240px -->
+      <text x="40" y="366" fill="#111827" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12.5" font-weight="600">900K Warm Repeat TTFT</text>
+      <text x="574" y="366" text-anchor="end" fill="#6B7280" font-size="10.5">ms · lower is better</text>
 
-      <!-- 4. Asymmetric (1×130K + 7×4K) Short TPOT -->
-      <text x="40" y="375" fill="#111827" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12.5" font-weight="600">Asymmetric (1×130K + 7×4K) Short TPOT</text>
-      <text x="574" y="375" text-anchor="end" fill="#6B7280" font-size="10.5">ms · lower is better</text>
+      <text x="138" y="387" text-anchor="end" fill="#1F2937" font-size="10.5">forge v0.3.0</text>
+      <rect x="148" y="376" width="197" height="13" rx="3" fill="#D97706"/>
+      <text x="353" y="387" fill="#B45309" font-weight="700">328.7 ms (-6.8%)</text>
 
-      <text x="130" y="396" text-anchor="end" fill="#1F2937" font-size="10.5">forge v0.2.5</text>
-      <rect x="140" y="385" width="213" height="13" rx="3" fill="#D97706"/>
-      <text x="361" y="396" fill="#B45309" font-weight="700">10.2 ms (3.8× vs v0.2.4)</text>
-
-      <text x="130" y="414" text-anchor="end" fill="#4B5563" font-size="10.5">QEngine v2.7</text>
-      <rect x="140" y="404" width="208" height="11" rx="2" fill="#64748B"/>
-      <text x="356" y="414" fill="#4B5563">10.0 ms (tied)</text>
+      <text x="138" y="405" text-anchor="end" fill="#4B5563" font-size="10.5">QEngine 2.7.1</text>
+      <rect x="148" y="395" width="212" height="11" rx="2" fill="#64748B"/>
+      <text x="368" y="405" fill="#4B5563">352.5 ms</text>
     </g>
 
-    <!-- ================= RIGHT PANEL: MEMORY & SCALE EFFICIENCY ================= -->
-    <text x="628" y="84" fill="#111827" font-size="14" font-weight="700">Memory &amp; Scale Efficiency (24 GB VRAM / 32 GB RAM)</text>
+    <!-- ================= RIGHT PANEL: MEMORY & PRODUCTION EFFICIENCY ================= -->
+    <text x="628" y="84" fill="#111827" font-size="14" font-weight="700">Memory &amp; Production Efficiency (24 GB VRAM / 32 GB RAM)</text>
     <g font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="10.5">
       <rect x="628" y="96" width="10" height="10" rx="2" fill="#D97706"/>
-      <text x="643" y="105" fill="#111827">glimmer-forge v0.2.5</text>
-      <rect x="794" y="96" width="10" height="10" rx="2" fill="#64748B"/>
-      <text x="809" y="105" fill="#374151">QEngine v2.7.0</text>
-      <rect x="920" y="96" width="10" height="10" rx="2" fill="url(#range-hatch-l)"/>
-      <text x="935" y="105" fill="#4B5563">range max</text>
+      <text x="643" y="105" fill="#111827">glimmer-forge v0.3.0 (P1)</text>
+      <rect x="822" y="96" width="10" height="10" rx="2" fill="#64748B"/>
+      <text x="837" y="105" fill="#374151">QEngine v2.7.1</text>
+      <rect x="944" y="96" width="10" height="10" rx="2" fill="url(#range-hatch-l)"/>
+      <text x="959" y="105" fill="#4B5563">range max</text>
     </g>
 
     <g font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11">
-      <!-- 1. WDDM Shared GPU Spillover -->
+      <!-- 1. WDDM Shared GPU Spillover (480K / 900K / N=8), scale 8000 MiB -> 232px -->
       <text x="628" y="138" fill="#111827" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12.5" font-weight="600">WDDM Shared Spillover (480K / 900K / N=8)</text>
       <text x="1160" y="138" text-anchor="end" fill="#6B7280" font-size="10.5">MiB · lower is better</text>
 
-      <text x="718" y="159" text-anchor="end" fill="#1F2937" font-size="10.5">forge v0.2.5</text>
-      <rect x="728" y="148" width="6" height="13" rx="2" fill="#D97706"/>
-      <text x="742" y="159" fill="#B45309" font-weight="700">102 MiB flat (47–85× less)</text>
+      <text x="726" y="159" text-anchor="end" fill="#1F2937" font-size="10.5">forge v0.3.0</text>
+      <rect x="736" y="148" width="5" height="13" rx="2" fill="#D97706"/>
+      <text x="749" y="159" fill="#B45309" font-weight="700">98 MiB flat (69–79× less)</text>
 
-      <text x="718" y="177" text-anchor="end" fill="#4B5563" font-size="10.5">QEngine v2.7</text>
-      <rect x="728" y="167" width="127" height="11" rx="2" fill="#64748B"/>
-      <rect x="855" y="167" width="105" height="11" rx="2" fill="url(#range-hatch-l)"/>
-      <text x="968" y="177" fill="#4B5563">4,780–8,684 MiB</text>
+      <text x="726" y="177" text-anchor="end" fill="#4B5563" font-size="10.5">QEngine 2.7.1</text>
+      <rect x="736" y="167" width="195" height="11" rx="2" fill="#64748B"/>
+      <rect x="931" y="167" width="30" height="11" rx="2" fill="url(#range-hatch-l)"/>
+      <text x="969" y="177" fill="#4B5563">6,724–7,748 MiB</text>
 
-      <!-- 2. Host RAM RSS -->
-      <text x="628" y="213" fill="#111827" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12.5" font-weight="600">Host RAM RSS (480K / 900K)</text>
+      <!-- 2. Host RAM WorkingSet (post-N=8), scale 8.0 GiB -> 232px -->
+      <text x="628" y="213" fill="#111827" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12.5" font-weight="600">Host RAM WorkingSet (post-N=8)</text>
       <text x="1160" y="213" text-anchor="end" fill="#6B7280" font-size="10.5">GiB · lower is better</text>
 
-      <text x="718" y="234" text-anchor="end" fill="#1F2937" font-size="10.5">forge v0.2.5</text>
-      <rect x="728" y="223" width="14" height="13" rx="2" fill="#D97706"/>
-      <rect x="742" y="223" width="8" height="13" rx="2" fill="#B45309"/>
-      <text x="758" y="234" fill="#B45309" font-weight="700">0.6–0.9 GiB (10–15× less)</text>
+      <text x="726" y="234" text-anchor="end" fill="#1F2937" font-size="10.5">forge v0.3.0</text>
+      <rect x="736" y="223" width="29" height="13" rx="2" fill="#D97706"/>
+      <text x="773" y="234" fill="#B45309" font-weight="700">1.01 GiB (7.5× less)</text>
 
-      <text x="718" y="252" text-anchor="end" fill="#4B5563" font-size="10.5">QEngine v2.7</text>
-      <rect x="728" y="242" width="163" height="11" rx="2" fill="#64748B"/>
-      <rect x="891" y="242" width="63" height="11" rx="2" fill="url(#range-hatch-l)"/>
-      <text x="962" y="252" fill="#4B5563">6.8–9.4 GiB</text>
+      <text x="726" y="252" text-anchor="end" fill="#4B5563" font-size="10.5">QEngine 2.7.1</text>
+      <rect x="736" y="242" width="219" height="11" rx="2" fill="#64748B"/>
+      <text x="963" y="252" fill="#4B5563">7.56 GiB</text>
 
-      <!-- 3. Active Slots @ 900K Context -->
-      <text x="628" y="288" fill="#111827" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12.5" font-weight="600">Active Slots @ 900K Context</text>
-      <text x="1160" y="288" text-anchor="end" fill="#6B7280" font-size="10.5">slots · higher is better</text>
+      <!-- 3. Free VRAM @ 900K Context, scale 1600 MiB -> 232px -->
+      <text x="628" y="288" fill="#111827" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12.5" font-weight="600">Free VRAM @ 900K Context</text>
+      <text x="1160" y="288" text-anchor="end" fill="#6B7280" font-size="10.5">MiB · higher is better</text>
 
-      <text x="718" y="309" text-anchor="end" fill="#1F2937" font-size="10.5">forge v0.2.5</text>
-      <rect x="728" y="298" width="240" height="13" rx="3" fill="#D97706"/>
-      <text x="976" y="309" fill="#B45309" font-weight="700">64 slots (1.0 GiB free)</text>
+      <text x="726" y="309" text-anchor="end" fill="#1F2937" font-size="10.5">forge v0.3.0</text>
+      <rect x="736" y="298" width="219" height="13" rx="3" fill="#D97706"/>
+      <text x="963" y="309" fill="#B45309" font-weight="700">1,510 MiB (5.0×)</text>
 
-      <text x="718" y="327" text-anchor="end" fill="#4B5563" font-size="10.5">QEngine v2.7</text>
-      <rect x="728" y="317" width="60" height="11" rx="2" fill="#64748B"/>
-      <text x="796" y="327" fill="#4B5563">16 slots (auto-dropped from 32)</text>
+      <text x="726" y="327" text-anchor="end" fill="#4B5563" font-size="10.5">QEngine 2.7.1</text>
+      <rect x="736" y="317" width="44" height="11" rx="2" fill="#64748B"/>
+      <text x="788" y="327" fill="#4B5563">301 MiB</text>
 
-      <!-- 4. N=8 Multi-Project side-by-side status cards -->
-      <text x="628" y="358" fill="#111827" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12.5" font-weight="600">N=8 Multi-Project Stress Test (12K token budget)</text>
+      <!-- 4. Production Gate & Trade-Off Summary Cards -->
+      <text x="628" y="358" fill="#111827" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12.5" font-weight="600">Production Gate &amp; Multi-Turn Cache (262.5 W)</text>
 
       <rect x="628" y="368" width="256" height="48" rx="8" fill="#ECFDF5" stroke="#059669" stroke-opacity="0.5" stroke-width="1"/>
-      <text x="644" y="388" fill="#111827" font-size="11" font-weight="600">glimmer-forge v0.2.5</text>
-      <text x="868" y="389" text-anchor="end" fill="#047857" font-size="12" font-weight="700">8/8 PASS</text>
-      <text x="644" y="405" fill="#4B5563" font-size="10">102 MiB WDDM · 2.1 GiB RAM · 0 trunc</text>
+      <text x="642" y="388" fill="#111827" font-size="11" font-weight="600">forge v0.3.0</text>
+      <text x="870" y="389" text-anchor="end" fill="#047857" font-size="11.5" font-weight="700">P1/P2/P3 6/6</text>
+      <text x="642" y="405" fill="#4B5563" font-size="9.8">99.93% cache · 98 MiB WDDM · 0 leaks</text>
 
-      <rect x="900" y="368" width="260" height="48" rx="8" fill="#FEF2F2" stroke="#DC2626" stroke-opacity="0.45" stroke-width="1"/>
-      <text x="916" y="388" fill="#111827" font-size="11" font-weight="600">QEngine v2.7.0</text>
-      <text x="1144" y="389" text-anchor="end" fill="#B91C1C" font-size="12" font-weight="700">7/8 FAIL</text>
-      <text x="916" y="405" fill="#4B5563" font-size="10">4,780 MiB WDDM · 5.2 GiB RAM · 1 empty</text>
+      <rect x="900" y="368" width="260" height="48" rx="8" fill="#F1F5F9" stroke="#94A3B8" stroke-opacity="0.6" stroke-width="1"/>
+      <text x="914" y="388" fill="#111827" font-size="11" font-weight="600">QEngine v2.7.1</text>
+      <text x="1146" y="389" text-anchor="end" fill="#334155" font-size="11.5" font-weight="700">Code / N=8 Lead</text>
+      <text x="914" y="405" fill="#4B5563" font-size="9.8">219 code · 742 N=8 · 7.7 GiB WDDM</text>
     </g>
 
     <!-- Footer -->
     <line x1="40" y1="432" x2="1160" y2="432" stroke="#E5E0D8" stroke-width="1"/>
-    <text x="40" y="453" fill="#4B5563" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="10.8">Same RTX 3090 @ 262.5 W · Meta sampling (T=1.0, top_p=0.95, top_k=64) · Real Rust/CUDA repo corpus</text>
-    <text x="1160" y="453" text-anchor="end" fill="#4B5563" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="10.8">QEngine leads raw bulk/code decode; full table in README</text>
+    <text x="40" y="453" fill="#4B5563" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="10.5">Same RTX 3090 @ 262.5 W · Win11 32 GB RAM · glimmer-forge v0.3.0 (P1) vs QEngine v2.7.1 (6c62e6d)</text>
+    <text x="1160" y="453" text-anchor="end" fill="#4B5563" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="10.5">QEngine leads Code / 480K-900K / N=8 steady; full table in README</text>
   </g>
   <rect x="0.5" y="0.5" width="1199" height="469" rx="14" fill="none" stroke="#E5E0D8" stroke-width="1"/>
 </svg>

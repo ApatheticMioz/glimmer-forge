@@ -97,13 +97,13 @@ Measured on `v0.2.5` (`cd2ba62` / `93e73f6`) with unified `uint4` `xq4`, persist
 
 `v0.2.5` (`93e73f6`) further trims P1 `M=32`/`M=64` to `23.58` / `30.15 ms` and P3 `M=64` to `31.27 ms` (all-52-layer `glimmer-forge bench`). `M=4/8/16/512/2048` on P2 and `M=4/8/16/512` on P3 are unchanged from `v0.2.4`.
 
-`spec-bench` checks Zero-Entropy exactness and measures draft speedup on `v0.2.5` (`cd2ba62` / `93e73f6`):
+`spec-bench` checks Zero-Entropy exactness and measures draft speedup (`v0.2.5` baseline; `v0.3.0` 82-SM fused LoRA lifts P3 ZE to **`261.0 tok/s`**, `+59.1%`):
 
 | Profile | ZE tok/s | Code Edit tok/s | EXACT_MATCH |
 |---|---|---|---|
 | P1 UD-Q4_K_XL | **261.2–305.3** | **938.6–1,108.8** | true |
 | P2 2M ISTA IQ3_XXS | **199.2** | **487.3** | true |
-| P3 Unbound + Spellbreak F16 LoRA:1.0 | **175.7** | **845.3** | true |
+| P3 Unbound + Spellbreak F16 LoRA:1.0 | **261.0** (`v0.3.0`; `175.7` in `v0.2.5`) | **845.3** | true |
 
 ### Table 2: Same-Box Head-to-Head (`v0.3.0` vs `QEngine v2.7.1`, RTX 3090 @ 262.5 W, Windows 11)
 
@@ -124,7 +124,7 @@ Auditable same-box measurements (`262.5 W` cap, Win11, 32 GB RAM) comparing `gli
 | Host RAM WorkingSet (post-`N=8`) | **1.01 GiB** (`1,034.8 MiB`) | 7.56 GiB (`7,743.5 MiB`) | **Forge `7.48×` less WorkingSet** |
 | Weight Format & Extras | **GGUF, 2M IQ3_XXS, F16 LoRA, ViT-G/14** | HF INT4 safetensors | Single binary, OpenAI + Anthropic |
 
-Earlier `v0.2.5` `43.6K` / `179.6K` repo prefill (`17.2 s` / `88.9 s`, `2.1–2.4×` faster than `seppia v0.8.5` and `llama.cpp b13717`) remains archived in `results/`.
+Earlier `v0.2.5` `43.6K` / `179.6K` repo prefill (`17.2 s` / `88.9 s`, `2.3–2.4×` faster than `llama.cpp b13717`) remains archived in `results/`.
 
 ### Table 3: Production HTTP Serving and Quality (262.5 W, Meta sampling)
 
