@@ -93,10 +93,10 @@ impl DFlash2Drafter {
         let w_sign = DevBuf::alloc(w_sign_bytes)?;
         let row_scale = DevBuf::alloc(n_vocab * 4)?;
         let col_abs = DevBuf::alloc(6656 * 4)?;
-        let h_bits = DevBuf::alloc(3 * 2 * 26 * 32 * 8)?;
-        let h_alpha = DevBuf::alloc(3 * 16 * 4)?;
-        let cand_ids = DevBuf::alloc(16 * 4096 * 4)?;
-        let cand_vals = DevBuf::alloc(16 * 4096 * 4)?;
+        let h_bits = DevBuf::alloc(3 * 16 * 26 * 32 * 8)?;
+        let h_alpha = DevBuf::alloc(3 * 128 * 4)?;
+        let cand_ids = DevBuf::alloc(128 * 4096 * 4)?;
+        let cand_vals = DevBuf::alloc(128 * 4096 * 4)?;
         let stream = eng.stream.raw;
         unsafe {
             cuda_check(cudaMemsetAsync(row_scale.ptr, 0, n_vocab * 4, stream), "screen row_scale zero")?;
@@ -327,7 +327,8 @@ impl DFlash2Drafter {
                 out_rows as i32, DF_RANK as i32, 6656, stream,
             );
             pmark!("H_selector_f16");
-            let used_screen = if out_rows <= 16 && lmhead_screen_enabled() {
+            let used_screen = if out_rows <= 128 && lmhead_screen_enabled() {
+                let c_per_warp = if out_rows <= 16 { lmhead_screen_c_per_warp() } else { 1 };
                 match &eng.backend {
                     ModelBackend::Q4Tc(w) => {
                         if let WeightMat::Qe(q) = &w.output {
@@ -339,7 +340,7 @@ impl DFlash2Drafter {
                                     self.norm_buf.ptr, sc.h_bits.ptr, sc.h_alpha.as_mut_ptr(),
                                     sc.cand_ids.as_mut_ptr(), sc.cand_vals.as_mut_ptr(),
                                     eng.scratch.topk_ids.as_mut_ptr(), eng.scratch.topk_vals.as_mut_ptr(),
-                                    out_rows as i32, sc.n_vocab as i32, lmhead_screen_c_per_warp(), stream,
+                                    out_rows as i32, sc.n_vocab as i32, c_per_warp, stream,
                                 );
                                 true
                             } else {
@@ -358,7 +359,7 @@ impl DFlash2Drafter {
                                 self.norm_buf.ptr, sc.h_bits.ptr, sc.h_alpha.as_mut_ptr(),
                                 sc.cand_ids.as_mut_ptr(), sc.cand_vals.as_mut_ptr(),
                                 eng.scratch.topk_ids.as_mut_ptr(), eng.scratch.topk_vals.as_mut_ptr(),
-                                out_rows as i32, sc.n_vocab as i32, lmhead_screen_c_per_warp(), stream,
+                                out_rows as i32, sc.n_vocab as i32, c_per_warp, stream,
                             );
                             true
                         } else {

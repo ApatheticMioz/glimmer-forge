@@ -17,6 +17,7 @@ static constexpr int SC_K = 6656;
 static constexpr int SC_N_CTA = 128;
 static constexpr int SC_WARPS = 8;
 static constexpr int SC_N_WARPS_TOT = SC_N_CTA * SC_WARPS; // 1024
+static constexpr int SC_MAX_ROWS = 128; // Supports up to B=8, block_len=16 (120 rows)
 
 __device__ __forceinline__ uint32_t sc_float_to_ordered(float v) {
     if (v == 0.0f) v = 0.0f;
@@ -157,9 +158,9 @@ __global__ void __launch_bounds__(256)
 dflash_screen_quant_b1_kernel(
     const half* __restrict__ h_in,       // [out_rows, 6656]
     const float* __restrict__ col_abs,   // [6656]
-    uint2* __restrict__ h_bits,          // [3][2][26][32] uint2
-    float* __restrict__ h_alpha,         // [3][16]
-    int out_rows
+    uint2* __restrict__ h_bits,          // [3][n_bt][26][32] uint2
+    float* __restrict__ h_alpha,         // [3][SC_MAX_ROWS]
+    int out_rows, int n_bt
 ) {
     const int row = blockIdx.x;
     if (row >= out_rows) return;
@@ -167,7 +168,7 @@ dflash_screen_quant_b1_kernel(
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    const int bt = row >> 3;      // 0 or 1
+    const int bt = row >> 3;      // 0..n_bt-1
     const int r_in_bt = row & 7;  // 0..7
     const half* src = h_in + (size_t)row * SC_K;
 
@@ -195,7 +196,7 @@ dflash_screen_quant_b1_kernel(
             if (tid == 0) {
                 const float alpha = v * (1.0f / (float)SC_K);
                 s_sum[0] = alpha;
-                h_alpha[p * 16 + row] = alpha;
+                h_alpha[p * SC_MAX_ROWS + row] = alpha;
             }
         }
         __syncthreads();
@@ -212,7 +213,7 @@ dflash_screen_quant_b1_kernel(
             const uint32_t mask = __ballot_sync(0xffffffffu, sgn != 0u);
             if (bit_j == 0) {
                 uint32_t* slot = reinterpret_cast<uint32_t*>(
-                    &h_bits[(((size_t)p * 2 + bt) * SC_NG + g) * 32 + dst_lane]
+                    &h_bits[(((size_t)p * n_bt + bt) * SC_NG + g) * 32 + dst_lane]
                 );
                 slot[half_k] = mask;
             }
@@ -224,19 +225,23 @@ dflash_screen_quant_b1_kernel(
 
 // ----------------------------------------------------------------------------
 // 2. Stage 1: bmma.m16n8k256.b1 xor.popc stream over W_sign + fused per-warp top-C_w
-//    Grid: (SC_N_CTA = 256), Block: 128 (4 warps -> 1024 warps total)
-//    Stride-interleaved tiles eliminate BPE token-ID clustering!
+//    (unified for B=1..8, out_rows <= 128 via grid.y = ceil(out_rows / 16))
 // ----------------------------------------------------------------------------
 template <int C_W>
 __global__ void __launch_bounds__(256)
-dflash_screen_b1_bmma_kernel(
+dflash_screen_b1_bmma_rt_kernel(
     const uint4* __restrict__ w_sign,    // [n_vtiles][26][32] uint4
     const float* __restrict__ row_scale, // [n_vocab]
-    const uint2* __restrict__ h_bits,    // [3][2][26][32] uint2
-    const float* __restrict__ h_alpha,   // [3][16]
+    const uint2* __restrict__ h_bits,    // [3][n_bt][26][32] uint2
+    const float* __restrict__ h_alpha,   // [3][SC_MAX_ROWS]
     int32_t* __restrict__ cand_ids,      // [out_rows, SC_N_WARPS_TOT * C_W]
-    int n_vtiles, int n_vocab, int out_rows
+    int n_vtiles, int n_vocab, int out_rows, int n_bt
 ) {
+    const int rt = blockIdx.y;
+    const int r0 = rt * 16;
+    const int rows_in_rt = min(16, out_rows - r0);
+    if (rows_in_rt <= 0) return;
+
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -244,22 +249,34 @@ dflash_screen_b1_bmma_kernel(
     const int c = lane & 3;
     const int gwarp = blockIdx.x * SC_WARPS + warp;
     const int v_cand = SC_N_WARPS_TOT * C_W;
+    const int bt0 = rt * 2;
+    const int bt1 = bt0 + 1;
+    const bool has_bt1 = (bt1 < n_bt);
 
-    // 8 warps share one 39 KB s_hb tile -> 2x occupancy (16 warps/SM on sm_86)!
     __shared__ uint2 s_hb[3][2][SC_NG][32];
     __shared__ float s_ha[3][16];
     __shared__ float s_hc[16];
     __shared__ uint64_t s_best[SC_WARPS][16][C_W];
 
     for (int i = tid; i < 3 * 2 * SC_NG * 32; i += 256) {
-        reinterpret_cast<uint2*>(s_hb)[i] = h_bits[i];
+        const int plane_sz = 2 * SC_NG * 32;
+        const int p = i / plane_sz;
+        const int rem = i - p * plane_sz;
+        const int b_loc = rem / (SC_NG * 32);
+        const int off = rem - b_loc * (SC_NG * 32);
+        const int b_glb = bt0 + b_loc;
+        reinterpret_cast<uint2*>(s_hb)[i] = (b_glb < n_bt)
+            ? h_bits[((size_t)p * n_bt + b_glb) * SC_NG * 32 + off]
+            : make_uint2(0u, 0u);
     }
     if (tid < 48) {
-        reinterpret_cast<float*>(s_ha)[tid] = h_alpha[tid];
+        const int p = tid >> 4;
+        const int ri = tid & 15;
+        s_ha[p][ri] = (r0 + ri < out_rows) ? h_alpha[p * SC_MAX_ROWS + r0 + ri] : 0.0f;
     }
     if (tid < 16) {
-        s_hc[tid] = (tid < out_rows)
-            ? (h_alpha[tid] + h_alpha[16 + tid] + h_alpha[32 + tid]) * (float)SC_K
+        s_hc[tid] = (tid < rows_in_rt)
+            ? (h_alpha[r0 + tid] + h_alpha[SC_MAX_ROWS + r0 + tid] + h_alpha[2 * SC_MAX_ROWS + r0 + tid]) * (float)SC_K
             : 0.0f;
     }
     for (int i = tid; i < SC_WARPS * 16 * C_W; i += 256) {
@@ -267,23 +284,14 @@ dflash_screen_b1_bmma_kernel(
     }
     __syncthreads();
 
-    const float a0_lo = s_ha[0][2 * c];
-    const float a0_hi = s_ha[0][2 * c + 1];
-    const float a1_lo = s_ha[1][2 * c];
-    const float a1_hi = s_ha[1][2 * c + 1];
-    const float a2_lo = s_ha[2][2 * c];
-    const float a2_hi = s_ha[2][2 * c + 1];
-    const float c_lo = s_hc[2 * c];
-    const float c_hi = s_hc[2 * c + 1];
-
-    const float a0_lo2 = s_ha[0][8 + 2 * c];
-    const float a0_hi2 = s_ha[0][8 + 2 * c + 1];
-    const float a1_lo2 = s_ha[1][8 + 2 * c];
-    const float a1_hi2 = s_ha[1][8 + 2 * c + 1];
-    const float a2_lo2 = s_ha[2][8 + 2 * c];
-    const float a2_hi2 = s_ha[2][8 + 2 * c + 1];
-    const float c_lo2 = s_hc[8 + 2 * c];
-    const float c_hi2 = s_hc[8 + 2 * c + 1];
+    const float a0_lo  = s_ha[0][2 * c],     a0_hi  = s_ha[0][2 * c + 1];
+    const float a1_lo  = s_ha[1][2 * c],     a1_hi  = s_ha[1][2 * c + 1];
+    const float a2_lo  = s_ha[2][2 * c],     a2_hi  = s_ha[2][2 * c + 1];
+    const float c_lo   = s_hc[2 * c],        c_hi   = s_hc[2 * c + 1];
+    const float a0_lo2 = s_ha[0][8 + 2 * c], a0_hi2 = s_ha[0][8 + 2 * c + 1];
+    const float a1_lo2 = s_ha[1][8 + 2 * c], a1_hi2 = s_ha[1][8 + 2 * c + 1];
+    const float a2_lo2 = s_ha[2][8 + 2 * c], a2_hi2 = s_ha[2][8 + 2 * c + 1];
+    const float c_lo2  = s_hc[8 + 2 * c],    c_hi2  = s_hc[8 + 2 * c + 1];
 
     for (int tile = gwarp; tile < n_vtiles; tile += SC_N_WARPS_TOT) {
         const size_t tile_base = (size_t)tile * SC_NG * 32 + lane;
@@ -296,15 +304,17 @@ dflash_screen_b1_bmma_kernel(
         int d1[2][4] = {{0,0,0,0},{0,0,0,0}};
         int d2[2][4] = {{0,0,0,0},{0,0,0,0}};
 
-        uint4 next_aw = sc_ld_cs_u4(&w_sign[tile_base]);
+        uint4 next_aw = __ldg(&w_sign[tile_base]);
         #pragma unroll 1
         for (int g = 0; g < SC_NG; ++g) {
             const uint4 aw = next_aw;
             if (g + 1 < SC_NG) {
-                next_aw = sc_ld_cs_u4(&w_sign[tile_base + (size_t)(g + 1) * 32]);
+                next_aw = __ldg(&w_sign[tile_base + (size_t)(g + 1) * 32]);
             }
+            const int n_b = has_bt1 ? 2 : 1;
             #pragma unroll
             for (int bt = 0; bt < 2; ++bt) {
+                if (bt >= n_b) break;
                 const uint2 b0 = s_hb[0][bt][g][lane];
                 const uint2 b1 = s_hb[1][bt][g][lane];
                 const uint2 b2 = s_hb[2][bt][g][lane];
@@ -329,9 +339,6 @@ dflash_screen_b1_bmma_kernel(
             }
         }
 
-        // Convert popc mismatches -> approximate logit scores for 16 draft rows x 16 vocab rows.
-        float sc[16][2]; // [draft_row][lo/hi] — wait: only 2 draft cols per lane!
-        // Compute directly for the 2 bt x 2 col slots owned by this lane (8 floats total).
         const float s00_l = (v_lo < n_vocab) ? rs_lo * (c_lo  - 2.0f * (a0_lo  * d0[0][0] + a1_lo  * d1[0][0] + a2_lo  * d2[0][0])) : -1e30f;
         const float s00_h = (v_hi < n_vocab) ? rs_hi * (c_lo  - 2.0f * (a0_lo  * d0[0][2] + a1_lo  * d1[0][2] + a2_lo  * d2[0][2])) : -1e30f;
         const float s01_l = (v_lo < n_vocab) ? rs_lo * (c_hi  - 2.0f * (a0_hi  * d0[0][1] + a1_hi  * d1[0][1] + a2_hi  * d2[0][1])) : -1e30f;
@@ -340,12 +347,10 @@ dflash_screen_b1_bmma_kernel(
         const float s10_h = (v_hi < n_vocab) ? rs_hi * (c_lo2 - 2.0f * (a0_lo2 * d0[1][2] + a1_lo2 * d1[1][2] + a2_lo2 * d2[1][2])) : -1e30f;
         const float s11_l = (v_lo < n_vocab) ? rs_lo * (c_hi2 - 2.0f * (a0_hi2 * d0[1][1] + a1_hi2 * d1[1][1] + a2_hi2 * d2[1][1])) : -1e30f;
         const float s11_h = (v_hi < n_vocab) ? rs_hi * (c_hi2 - 2.0f * (a0_hi2 * d0[1][3] + a1_hi2 * d1[1][3] + a2_hi2 * d2[1][3])) : -1e30f;
-        (void)sc;
 
-        // Update warp's top-C_W list for each active draft row.
         #pragma unroll
         for (int dr = 0; dr < 16; ++dr) {
-            if (dr >= out_rows) break;
+            if (dr >= rows_in_rt) break;
             const int target_c = (dr & 7) >> 1;
             const int sel = ((dr >> 3) << 1) | (dr & 1);
             uint64_t kl = 0ull, kh = 0ull;
@@ -378,12 +383,11 @@ dflash_screen_b1_bmma_kernel(
         }
     }
 
-    // Emit top-C_W candidate token IDs per warp/row (lane 0..C_W-1).
-    for (int dr = 0; dr < out_rows; ++dr) {
+    for (int dr = 0; dr < rows_in_rt; ++dr) {
         if (lane < C_W) {
             const uint64_t k = s_best[warp][dr][lane];
             const int vid = (k > 0ull) ? (int)(~(uint32_t)(k & 0xffffffffull)) : 0;
-            cand_ids[(size_t)dr * v_cand + gwarp * C_W + lane] = vid;
+            cand_ids[(size_t)(r0 + dr) * v_cand + gwarp * C_W + lane] = vid;
         }
     }
 }
@@ -733,6 +737,30 @@ dflash_screen_rescore_iq4xs_kernel(
     }
 }
 
+static void sc_launch_bmma(
+    const void* w_sign, const float* row_scale, const void* h_bits, const float* h_alpha,
+    int32_t* cand_ids, int n_vtiles, int n_vocab, int out_rows, int n_bt, int c_per_warp, cudaStream_t stream
+) {
+    const int n_rt = (out_rows + 15) >> 4;
+    dim3 g(SC_N_CTA, n_rt);
+    if (c_per_warp <= 1) {
+        dflash_screen_b1_bmma_rt_kernel<1><<<g, 256, 0, stream>>>(
+            (const uint4*)w_sign, row_scale, (const uint2*)h_bits, h_alpha,
+            cand_ids, n_vtiles, n_vocab, out_rows, n_bt
+        );
+    } else if (c_per_warp <= 2) {
+        dflash_screen_b1_bmma_rt_kernel<2><<<g, 256, 0, stream>>>(
+            (const uint4*)w_sign, row_scale, (const uint2*)h_bits, h_alpha,
+            cand_ids, n_vtiles, n_vocab, out_rows, n_bt
+        );
+    } else {
+        dflash_screen_b1_bmma_rt_kernel<4><<<g, 256, 0, stream>>>(
+            (const uint4*)w_sign, row_scale, (const uint2*)h_bits, h_alpha,
+            cand_ids, n_vtiles, n_vocab, out_rows, n_bt
+        );
+    }
+}
+
 extern "C" void glimmer_dflash_screen_pack_q4tcqe(
     const void* w, const void* os, const float* grid,
     void* w_sign, float* row_scale, float* col_abs,
@@ -760,6 +788,7 @@ extern "C" void glimmer_dflash_screen_forward_q4tcqe(
         prof_sc = (env && env[0] && env[0] != '0') ? 1 : 0;
     }
     const int n_vtiles = (n_vocab + 15) / 16;
+    const int n_bt = (out_rows <= 16) ? 2 : ((out_rows + 7) >> 3);
     const int v_cand = SC_N_WARPS_TOT * c_per_warp;
     cudaEvent_t ev0, ev1, ev2, ev3, ev4;
     if (prof_sc) {
@@ -768,25 +797,10 @@ extern "C" void glimmer_dflash_screen_forward_q4tcqe(
         cudaEventRecord(ev0, stream);
     }
     dflash_screen_quant_b1_kernel<<<out_rows, 256, 0, stream>>>(
-        (const half*)h_in, col_abs, (uint2*)h_bits, h_alpha, out_rows
+        (const half*)h_in, col_abs, (uint2*)h_bits, h_alpha, out_rows, n_bt
     );
     if (prof_sc) cudaEventRecord(ev1, stream);
-    if (c_per_warp <= 1) {
-        dflash_screen_b1_bmma_kernel<1><<<SC_N_CTA, 256, 0, stream>>>(
-            (const uint4*)w_sign, row_scale, (const uint2*)h_bits, h_alpha,
-            cand_ids, n_vtiles, n_vocab, out_rows
-        );
-    } else if (c_per_warp <= 2) {
-        dflash_screen_b1_bmma_kernel<2><<<SC_N_CTA, 256, 0, stream>>>(
-            (const uint4*)w_sign, row_scale, (const uint2*)h_bits, h_alpha,
-            cand_ids, n_vtiles, n_vocab, out_rows
-        );
-    } else {
-        dflash_screen_b1_bmma_kernel<4><<<SC_N_CTA, 256, 0, stream>>>(
-            (const uint4*)w_sign, row_scale, (const uint2*)h_bits, h_alpha,
-            cand_ids, n_vtiles, n_vocab, out_rows
-        );
-    }
+    sc_launch_bmma(w_sign, row_scale, h_bits, h_alpha, cand_ids, n_vtiles, n_vocab, out_rows, n_bt, c_per_warp, stream);
     if (prof_sc) cudaEventRecord(ev2, stream);
     dim3 rgrid((v_cand + 31) / 32, out_rows);
     dflash_screen_rescore_q4tcqe_kernel<<<rgrid, 256, 0, stream>>>(
@@ -806,8 +820,8 @@ extern "C" void glimmer_dflash_screen_forward_q4tcqe(
         cudaEventElapsedTime(&t23, ev2, ev3);
         cudaEventElapsedTime(&t34, ev3, ev4);
         cudaEventElapsedTime(&tot, ev0, ev4);
-        fprintf(stderr, "PROF_SCR vc=%d quant=%.3f bmma=%.3f rescore=%.3f topk16=%.3f tot=%.3f\n",
-                v_cand, t01, t12, t23, t34, tot);
+        fprintf(stderr, "PROF_SCR rows=%d vc=%d quant=%.3f bmma=%.3f rescore=%.3f topk16=%.3f tot=%.3f\n",
+                out_rows, v_cand, t01, t12, t23, t34, tot);
         cudaEventDestroy(ev0); cudaEventDestroy(ev1); cudaEventDestroy(ev2);
         cudaEventDestroy(ev3); cudaEventDestroy(ev4);
     }
@@ -834,26 +848,12 @@ extern "C" void glimmer_dflash_screen_forward_iq4xs(
     int out_rows, int n_vocab, int c_per_warp, cudaStream_t stream
 ) {
     const int n_vtiles = (n_vocab + 15) / 16;
+    const int n_bt = (out_rows <= 16) ? 2 : ((out_rows + 7) >> 3);
     const int v_cand = SC_N_WARPS_TOT * c_per_warp;
     dflash_screen_quant_b1_kernel<<<out_rows, 256, 0, stream>>>(
-        (const half*)h_in, col_abs, (uint2*)h_bits, h_alpha, out_rows
+        (const half*)h_in, col_abs, (uint2*)h_bits, h_alpha, out_rows, n_bt
     );
-    if (c_per_warp <= 1) {
-        dflash_screen_b1_bmma_kernel<1><<<SC_N_CTA, 256, 0, stream>>>(
-            (const uint4*)w_sign, row_scale, (const uint2*)h_bits, h_alpha,
-            cand_ids, n_vtiles, n_vocab, out_rows
-        );
-    } else if (c_per_warp <= 2) {
-        dflash_screen_b1_bmma_kernel<2><<<SC_N_CTA, 256, 0, stream>>>(
-            (const uint4*)w_sign, row_scale, (const uint2*)h_bits, h_alpha,
-            cand_ids, n_vtiles, n_vocab, out_rows
-        );
-    } else {
-        dflash_screen_b1_bmma_kernel<4><<<SC_N_CTA, 256, 0, stream>>>(
-            (const uint4*)w_sign, row_scale, (const uint2*)h_bits, h_alpha,
-            cand_ids, n_vtiles, n_vocab, out_rows
-        );
-    }
+    sc_launch_bmma(w_sign, row_scale, h_bits, h_alpha, cand_ids, n_vtiles, n_vocab, out_rows, n_bt, c_per_warp, stream);
     dim3 rgrid((v_cand + 31) / 32, out_rows);
     dflash_screen_rescore_iq4xs_kernel<<<rgrid, 256, 0, stream>>>(
         (const uint8_t*)w_iq, (const half*)h_in, cand_ids, cand_vals, out_rows, v_cand
