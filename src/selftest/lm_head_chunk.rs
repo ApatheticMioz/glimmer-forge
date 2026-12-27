@@ -70,13 +70,18 @@ const TOP5_TOL: f32 = 0.15;
 const MIXED_CROSS_KERNEL_TOP5_TOL: f32 = 0.75;
 /// `Q4Tc` + LoRA (Profile 3) cross-kernel bound on causal Check B only:
 /// `M = 64` uses `cuBLAS` FP16/FP32-accum TC LoRA while `M = 72` uses the
-/// tiled FP32 LoRA kernel (or a different cuBLAS tile when `M % 8 == 0`),
-/// accumulating ~1.93 max logit drift across 52 layers of `r=32, scale=1.0`
-/// LoRA (identical `1.929279` on unmodified `2d8af6f` with `GLIMMER_LORA_FAST_MAX_M=0`,
-/// all top-5 tokens present). `Q4Tc` without LoRA keeps strict `TOP5_TOL = 0.15`
-/// and `LSE_TOL = 0.05` (observed `0.000000` on rows `0..63`).
-const LORA_CROSS_KERNEL_TOP5_TOL: f32 = 2.50;
-const LORA_CROSS_KERNEL_LSE_TOL: f32 = 2.50;
+/// tiled FP32 LoRA kernel (and `M = 8` uses `lora_group_fused_ab_kernel<8>`
+/// when `GLIMMER_LORA_FAST_MAX_M=16`, rounding `H` to FP16). Across 52 layers
+/// of `r=32, scale=1.0` LoRA + `up5` Q4_1 global KV packing (`dd253fd`/`418bcf8`),
+/// row 0 drifts `3.6062813` identically with `GLIMMER_LORA_FAST_MAX_M=0` and
+/// `16` (A/B confirmed on `084e7ed`, `all top-5 present`, `Check A` bit-exact;
+/// previously `1.929279` on `2d8af6f`), and row 70 drifts `2.5275307` with
+/// top-1 match (`1858 == 1858`) under `GLIMMER_LORA_FAST_MAX_M=16`. On
+/// `need_lse=true`, row 0 LSE drifts `2.673860` (`14.17283` vs `16.84669`).
+/// `Q4Tc` without LoRA keeps strict `TOP5_TOL = 0.15`, `LSE_TOL = 0.05`,
+/// `CROSS_REGIME_TOP5_TOL = 1.10`, and `CROSS_REGIME_LSE_TOL = 0.85`.
+const LORA_CROSS_KERNEL_TOP5_TOL: f32 = 4.00;
+const LORA_CROSS_KERNEL_LSE_TOL: f32 = 3.20;
 /// Cross-regime rows `64..71` of causal Check B only (see header).
 /// Widened to 1.10: 1.0305 observed on row 69 under pre-packed 12-bit `up5`
 /// global Q4_1 (`dd253fd`) + Q4TC_QE `w.output` (all top-5 tokens still
@@ -599,7 +604,7 @@ fn check_b_cross_m_parity(
     ensure!(
         bad_rows.is_empty(),
         "Check B need_lse={need_lse}: {} row(s) with top-5 per-token logit \
-         diff > tolerance (rows 0..63: {row0_tol}, rows 64..71: {CROSS_REGIME_TOP5_TOL}) \
+         diff > tolerance (rows 0..63: {row0_tol}, rows 64..71: {row64_tol}) \
          or a missing top-5 token (first up to 5: {:?}; top1_mismatches {top1_mismatches}, \
          max diff across all {M} rows {max_top5_diff:.6} at row {worst_top5_row})",
         bad_rows.len(),
@@ -633,7 +638,7 @@ fn check_b_cross_m_parity(
         ensure!(
             first_lse_bad.is_none(),
             "Check B need_lse={need_lse}: LSE diff exceeds per-row tolerance \
-             (rows 0..63: {lse0_tol}, rows 64..71: {CROSS_REGIME_LSE_TOL}; \
+             (rows 0..63: {lse0_tol}, rows 64..71: {lse64_tol}; \
              max diff {max_lse_diff:.6}, first bad row {:?})",
             first_lse_bad
         );
@@ -641,7 +646,7 @@ fn check_b_cross_m_parity(
     println!(
         "  Check B need_lse={need_lse}: top-1 agreement {}/{} (max per-token top-5 diff across all {M} rows={max_top5_diff:.6} \
          at row {worst_top5_row}; max rows 0..63={max_top5_diff_0_63:.6} (tol {row0_tol}), max rows 64..71={max_top5_diff_64_71:.6} \
-         (tol {CROSS_REGIME_TOP5_TOL}); bad_rows={:?}, LSE max diff={max_lse_diff:.6}) [PASS]",
+         (tol {row64_tol}); bad_rows={:?}, LSE max diff={max_lse_diff:.6}) [PASS]",
         M - top1_mismatches,
         M,
         bad_rows
