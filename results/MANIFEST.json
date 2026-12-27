@@ -1,20 +1,20 @@
 {
   "engine": "Glimmer Forge (glimmer-forge)",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "repository": "https://github.com/ApatheticMioz/glimmer-forge",
   "hardware": "NVIDIA GeForce RTX 3090 24 GB (sm_86, 262.5 W / 350 W), Windows 11, CUDA 13.1, MSVC 19.44",
-  "release_source_commit": "d06ed3e",
-  "release_archive_note": "v0.3.0 Windows release ships split CI-attested archives built by GitHub Actions (.github/workflows/release.yml, actions/attest-build-provenance@v4): slim glimmer-forge-v0.3.0-win-x64-sm86.zip (~11 MB, glimmer-forge.exe + docs), optional cuda131-runtime-dlls-win-x64.zip (cublas64_13.dll, cublasLt64_13.dll, cudart64_13.dll), and SHA256SUMS.txt.",
+  "release_source_commit": "e81ef94",
+  "release_archive_note": "v0.3.1 Windows release ships split CI-attested archives built by GitHub Actions (.github/workflows/release.yml, actions/attest-build-provenance@v4): slim glimmer-forge-v0.3.1-win-x64-sm86.zip (~11 MB, glimmer-forge.exe + docs), optional cuda131-runtime-dlls-win-x64.zip (cublas64_13.dll, cublasLt64_13.dll, cudart64_13.dll), and SHA256SUMS.txt.",
   "locked_binary": {
     "filename": "glimmer-forge.exe",
     "sha256": "8AD142E270AF1B628F4EB69465D758725D3E67EA53D6D13E93D8656B99277B3F",
     "size_bytes": 25369600,
-    "archive": "glimmer-forge-v0.3.0-win-x64-sm86.zip",
+    "archive": "glimmer-forge-v0.3.1-win-x64-sm86.zip",
     "cuda_runtime_archive": "cuda131-runtime-dlls-win-x64.zip",
     "archive_note": "Split slim binary zip + optional CUDA 13.1 runtime DLL pack, built and provenance-attested on GitHub Actions",
     "compiler_warnings": 0,
-    "unit_tests": "113/113 passed (parallel, 1.23 s)",
-    "selftest": "P1, P2, P3 PASS; 16/16 exact graph parity (max_logit_diff=0.00000)",
+    "unit_tests": "109 passed, 5 skipped on Windows CUDA CI (ISTA fixture + 4 GPU-only parity tests)",
+    "selftest": "not rerun for v0.3.1: host scheduler/vision-cache fixes only, CUDA kernels unchanged from v0.3.0",
     "cuda_spill_audit": "0 spill stores / 0 spill loads / 0 stack frames across T4_B fast12, decode_global_i8_48k, screen_head, lora_group_fused_ab, gate_swiglu, conv, gemm_f16, and q4tc_qe_decode_persistent"
   },
   "v030_benchmarks_262w": {
@@ -22,7 +22,7 @@
     "production_gate": "P1 6/6, P2 6/6, P3 6/6 (soak RSS delta +144 MiB via 384 MiB SnapCache, 0 errors, 0 leaks)",
     "qengine_v271_h2h": "Narrative 3-0 sweep (164.3/177.1/169.6 vs 161.8/153.4/141.1), 480K/900K warm TTFT 74.4/328.7 vs 92.3/352.5 ms, N=8 peak 2s 767.9 vs 764.7 tok/s, multi-turn cache hit 99.22%/99.93%, WDDM process_shared 98.0 MiB flat (P1) vs 6724-7748 MiB (68.6-79.1x less), post-N=8 WorkingSet 1034.8 vs 7743.5 MiB (7.48x less), free VRAM @900K 1486-1510 vs 301 MiB (5.0x); QEngine v2.7.1 leads Code 208.3-218.7 vs 150.7-169.5, 480K decode 82.7/85.2 vs 74.5/74.6, 900K decode 64.5/74.2 vs 54.5/53.8, N=8 steady 742.1 vs 473.0 tok/s"
   },
-  "build_lineage_note": "v0.1.0 RC1 (1EE2ED85) -> RC2 (0844328F) -> RC3 (191B0409) -> RC4 (9906E753) -> v0.1.0 (8F783026) -> v0.1.1 (8CC25386) -> v0.2.0 (A16BE733) -> v0.2.1 (CEB07D2B) -> v0.2.2 (FA18842A) -> v0.2.3 (710E686A) -> v0.2.4 (C2D631C7) -> v0.2.5 (948aa35, CI-attested) -> v0.3.0 (d06ed3e, CI-attested).",
+  "build_lineage_note": "v0.1.0 RC1 (1EE2ED85) -> RC2 (0844328F) -> RC3 (191B0409) -> RC4 (9906E753) -> v0.1.0 (8F783026) -> v0.1.1 (8CC25386) -> v0.2.0 (A16BE733) -> v0.2.1 (CEB07D2B) -> v0.2.2 (FA18842A) -> v0.2.3 (710E686A) -> v0.2.4 (C2D631C7) -> v0.2.5 (948aa35, CI-attested) -> v0.3.0 (d06ed3e, CI-attested) -> v0.3.1 (e81ef94, CI-attested bug-fix patch).",
   "evidence_files": [
     {
       "file": "suite1_core_9906.json",
