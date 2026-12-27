@@ -32,7 +32,7 @@ use crate::dflash::DFlash2Drafter;
 use crate::engine::{GlimmerEngine, KV_GLOBAL_PAGE};
 use crate::radix::RadixKvManager;
 use crate::tokenizer::Tokenizer;
-use crate::vision::VisionEncoder;
+use crate::vision::{ParkedVision, VisionEncoder};
 use std::collections::VecDeque;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
@@ -79,6 +79,7 @@ pub fn spawn_scheduler(
     mut eng: GlimmerEngine,
     mut drafter: Option<DFlash2Drafter>,
     vision: Option<VisionEncoder>,
+    mut parked_vision: Option<ParkedVision>,
     mmproj_swap_path: Option<std::path::PathBuf>,
     draft_swap_cfg: Option<(std::path::PathBuf, usize)>,
     tok: Arc<Tokenizer>,
@@ -132,6 +133,10 @@ pub fn spawn_scheduler(
                 .expect("tokenizer missing required <|image_end|> special token");
 
 
+            if let Some(pv) = parked_vision.as_ref() {
+                // Room for the weights plus the encoder's work buffers.
+                eng.graph_min_free = pv.weight_bytes() + 448 * 1024 * 1024;
+            }
             if let Some(df) = drafter.as_ref() {
                 warmup_draft_graphs(&mut eng, df, &mut rkv);
             }
@@ -154,6 +159,7 @@ pub fn spawn_scheduler(
                     &mut req_rx,
                     &tok,
                     vision.as_ref(),
+                    &mut parked_vision,
                     mmproj_swap_path.as_deref(),
                     draft_swap_ref,
                     img_start_id,

@@ -11,7 +11,7 @@ use crate::planner::HybridDraftPlanner;
 use crate::radix::{hash_span, InFlightPrefix, RadixKvManager, SNAP_MIN_TOKENS};
 use crate::spec::{AsyncSuffixDrafter, SpecGovernor};
 use crate::tokenizer::Tokenizer;
-use crate::vision::{EncodedImage, VisionEncoder};
+use crate::vision::{EncodedImage, ParkedVision, VisionEncoder};
 use anyhow::Result;
 use rustc_hash::FxHashMap;
 use std::collections::VecDeque;
@@ -56,6 +56,7 @@ pub(super) fn prepare_request(
     req: &GenRequest,
     tok: &Tokenizer,
     vision: Option<&VisionEncoder>,
+    parked_vision: &mut Option<ParkedVision>,
     mmproj_swap_path: Option<&std::path::Path>,
     draft_swap_cfg: Option<(&std::path::Path, usize)>,
     drafter: &mut Option<DFlash2Drafter>,
@@ -92,6 +93,10 @@ pub(super) fn prepare_request(
                     cached
                 } else if let Some(vis) = vision {
                     let e = Arc::new(vis.encode_image_bytes(bytes, 896 * 896)?);
+                    vis_cache.insert(h, e.clone());
+                    e
+                } else if let Some(pv) = parked_vision.as_mut() {
+                    let e = Arc::new(pv.on_gpu()?.encode_image_bytes(bytes, 896 * 896)?);
                     vis_cache.insert(h, e.clone());
                     e
                 } else if let Some(mp) = mmproj_swap_path {
@@ -366,6 +371,7 @@ pub(super) fn admit_waiting(
     req_rx: &mut mpsc::UnboundedReceiver<GenRequest>,
     tok: &Arc<Tokenizer>,
     vision: Option<&VisionEncoder>,
+    parked_vision: &mut Option<ParkedVision>,
     mmproj_swap_path: Option<&std::path::Path>,
     draft_swap_ref: Option<(&std::path::Path, usize)>,
     img_start_id: u32,
@@ -377,7 +383,7 @@ pub(super) fn admit_waiting(
         match req_rx.blocking_recv() {
             Some(req) => {
                 let t_sub = Instant::now();
-                match prepare_request(&req, tok, vision, mmproj_swap_path, draft_swap_ref, drafter, active, free_df, rkv, vis_cache, img_start_id, img_end_id) {
+                match prepare_request(&req, tok, vision, parked_vision, mmproj_swap_path, draft_swap_ref, drafter, active, free_df, rkv, vis_cache, img_start_id, img_end_id) {
                     Ok((ptoks, vimgs)) => waiting.push_back((req, ptoks, vimgs, t_sub)),
                     Err(e) => { let _ = req.tx.send(StreamEvent::Error(format!("{}", e))); }
                 }
@@ -387,10 +393,14 @@ pub(super) fn admit_waiting(
     }
     while let Ok(req) = req_rx.try_recv() {
         let t_sub = Instant::now();
-        match prepare_request(&req, tok, vision, mmproj_swap_path, draft_swap_ref, drafter, active, free_df, rkv, vis_cache, img_start_id, img_end_id) {
+        match prepare_request(&req, tok, vision, parked_vision, mmproj_swap_path, draft_swap_ref, drafter, active, free_df, rkv, vis_cache, img_start_id, img_end_id) {
             Ok((ptoks, vimgs)) => waiting.push_back((req, ptoks, vimgs, t_sub)),
             Err(e) => { let _ = req.tx.send(StreamEvent::Error(format!("{}", e))); }
         }
+    }
+    // All waiting images are encoded: give the VRAM back before the next model step.
+    if let Some(pv) = parked_vision.as_mut() {
+        pv.release();
     }
 
     // 2. Admit waiting requests into free SWA slots (with 16-tok CoW Radix restore + in-flight dedup!)

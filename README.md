@@ -333,7 +333,7 @@ Pass `--model`, `--draft`, and `--mmproj`, or set `GLIMMER_MODEL`, `GLIMMER_DRAF
 | serve --alias | muse-glimmer-1.5-30b-int4 | Model ID returned by /v1/models |
 | serve --draft-slots | 8 | Concurrent DFlash-2 ring slots |
 | serve --mixed-batch | 512 | Prefill token budget while other slots decode |
-| serve --mmproj-vram-swap | off | Stage vision weights in host RAM and swap during encoding |
+| serve --mmproj-vram-swap | off | Keep vision weights in pinned host RAM and copy them to the GPU only while images are encoded (automatic when less than 2.93 GiB is free) |
 | serve --no-draft / --no-vision | off | Disable drafter or vision |
 
 ### Environment variables

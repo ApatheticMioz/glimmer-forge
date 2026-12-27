@@ -49,7 +49,22 @@ let vision = if !no_vision && !mmproj_vram_swap {
     None
 };
 
-let mmproj_swap_path = if vision.is_none() && !no_vision {
+let parked_vision = if vision.is_none() && !no_vision {
+    match vision::ParkedVision::load(&mmproj_path) {
+        Ok(pv) => {
+            tracing::info!("vision weights wait in host RAM ({} MiB), copied to the GPU per image", pv.weight_bytes() >> 20);
+            Some(pv)
+        }
+        Err(e) => {
+            tracing::warn!("cannot keep vision weights in host RAM ({}), loading them from disk per image", e);
+            None
+        }
+    }
+} else {
+    None
+};
+
+let mmproj_swap_path = if vision.is_none() && parked_vision.is_none() && !no_vision {
     tracing::info!("1M/Tight-VRAM Vision Swap ENABLED (on-demand load/drop from {})", mmproj_path.display());
     Some(mmproj_path.clone())
 } else {
@@ -65,6 +80,7 @@ let sched = scheduler::spawn_scheduler(
     eng,
     drafter,
     vision,
+    parked_vision,
     mmproj_swap_path,
     draft_swap_cfg,
     std::sync::Arc::new(tok),
