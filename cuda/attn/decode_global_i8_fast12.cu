@@ -39,22 +39,20 @@ __device__ __forceinline__ void mma_s8(uint32_t (&c)[4], const uint4& a, uint32_
         : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
         : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b0), "r"(b1));
 }
-__device__ __forceinline__ void mma_s8_0(uint32_t (&c)[4], const uint4& a, uint32_t b0, uint32_t b1, const uint4& m) {
-    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13};"
+__device__ __forceinline__ void mma_s8_0(uint32_t (&c)[4], const uint4& a, uint32_t b0, uint32_t b1, uint32_t m) {
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%10,%10,%10};"
         : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
-        : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b0), "r"(b1),
-          "r"(m.x), "r"(m.y), "r"(m.z), "r"(m.w));
+        : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b0), "r"(b1), "r"(m));
 }
 __device__ __forceinline__ void mma_u8(uint32_t (&c)[4], const uint32_t (&p)[4], uint32_t b0, uint32_t b1) {
     asm("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
         : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
         : "r"(p[0]), "r"(p[1]), "r"(p[2]), "r"(p[3]), "r"(b0), "r"(b1));
 }
-__device__ __forceinline__ void mma_u8_0(uint32_t (&c)[4], const uint32_t (&p)[4], uint32_t b0, uint32_t b1, const uint4& m) {
-    asm("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13};"
+__device__ __forceinline__ void mma_u8_0(uint32_t (&c)[4], const uint32_t (&p)[4], uint32_t b0, uint32_t b1, uint32_t m) {
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%10,%10,%10};"
         : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
-        : "r"(p[0]), "r"(p[1]), "r"(p[2]), "r"(p[3]), "r"(b0), "r"(b1),
-          "r"(m.x), "r"(m.y), "r"(m.z), "r"(m.w));
+        : "r"(p[0]), "r"(p[1]), "r"(p[2]), "r"(p[3]), "r"(b0), "r"(b1), "r"(m));
 }
 
 // Ultra-lean exact K/V loader for FULL-VISIBLE tiles using pre-packed uint32_t r:
@@ -111,44 +109,62 @@ __device__ __forceinline__ void load_and_widen_full_tile(
     int page_off, int layer_idx, int n_layers, int hkv,
     int tile_idx, float k_mul, int u, int it
 ) {
-    const int lp   = tile_idx >> 1;
-    const int off0 = (tile_idx & 1) << 6;
-    const int pp   = page_tbl[page_off + lp];
+    const int lp  = tile_idx >> 1;
+    const int t64 = tile_idx & 1;
+    const int pp  = page_tbl[page_off + lp];
     const size_t hb = ((size_t)pp * n_layers + layer_idx) * KV_GLOBAL_LAYER_BYTES
-                    + (size_t)hkv * KV_GLOBAL_HEAD_BYTES;
+                    + (size_t)hkv * KV_GLOBAL_HEAD_BYTES
+                    + (size_t)t64 * KV_GLOBAL_TILE_BYTES;
     const uint8_t* const base = kv_pool + hb;
-    const uint4* const kqs_u4 = reinterpret_cast<const uint4*>(base + (size_t)off0 * 64);
-    const uint4* const kdm_u4 = reinterpret_cast<const uint4*>(base + 16384 + (size_t)off0 * 16);
-    const uint4* const vdm_u4 = reinterpret_cast<const uint4*>(base + 18432 + (size_t)off0 * 16);
-    const uint32_t* const vqs = reinterpret_cast<const uint32_t*>(base + 8192 + (size_t)off0 * 64);
-    const uint32_t* const vr  = reinterpret_cast<const uint32_t*>(base + 18432 + (size_t)off0 * 16);
+    const uint4* const kqs_u4 = reinterpret_cast<const uint4*>(base + KV_GLOBAL_T_KQS_OFF);
+    const uint4* const vqs_u4 = reinterpret_cast<const uint4*>(base + KV_GLOBAL_T_VQS_OFF);
+    const uint4* const kdm_u4 = reinterpret_cast<const uint4*>(base + KV_GLOBAL_T_KDM_OFF);
+    const uint4* const vdm_u4 = reinterpret_cast<const uint4*>(base + KV_GLOBAL_T_VDM_OFF);
 
+    // 100% coalesced 16-byte vector loads over the contiguous 10,240 B T4_B tile:
+    //   K_qs: 4096 B (2 x uint4/thr), V_qs: 4096 B (2 x uint4/thr),
+    //   K_dm: 1024 B (2 x uint4/4 thr), V_dm: 1024 B (2 x uint4/4 thr).
     const int u2 = u + 128;
-    const RawT4 k0r = { gi8::gi8_ld_cs_u4(kqs_u4 + u),  gi8::gi8_ld_cs_u4(kdm_u4 + (u >> 2)),  gi8::gi8_ld_cs_u4(vdm_u4 + (u >> 2)) };
-    const RawT4 k1r = { gi8::gi8_ld_cs_u4(kqs_u4 + u2), gi8::gi8_ld_cs_u4(kdm_u4 + (u2 >> 2)), gi8::gi8_ld_cs_u4(vdm_u4 + (u2 >> 2)) };
+    const uint4 k0_a = gi8::gi8_ld_cs_u4(kqs_u4 + u);
+    const uint4 k1_a = gi8::gi8_ld_cs_u4(kqs_u4 + u2);
+    const uint4 k0_b = gi8::gi8_ld_cs_u4(kdm_u4 + (u >> 2));
+    const uint4 k1_b = gi8::gi8_ld_cs_u4(kdm_u4 + (u2 >> 2));
+    const uint4 k0_c = gi8::gi8_ld_cs_u4(vdm_u4 + (u >> 2));
+    const uint4 k1_c = gi8::gi8_ld_cs_u4(vdm_u4 + (u2 >> 2));
+    const uint4 vq_0 = gi8::gi8_ld_cs_u4(vqs_u4 + u);
+    const uint4 vq_1 = gi8::gi8_ld_cs_u4(vqs_u4 + u2);
 
+    if (it >= A_S) gi8::bar_wait_asleep(s_empty, (uint32_t)(((it / A_S) - 1) & 1));
+
+    // Stage raw V_qs (4 KB) + V_dm (1 KB) into idle s_t8[8192..13312] so the transpose
+    // reads from SMEM instead of issuing 1 KB-strided HBM transactions.
+    uint4* const s_vqs_u4 = reinterpret_cast<uint4*>(s_t8 + 8192);
+    uint4* const s_vdm_u4 = reinterpret_cast<uint4*>(s_t8 + 12288);
+    s_vqs_u4[u]  = vq_0;
+    s_vqs_u4[u2] = vq_1;
+    if ((u & 3) == 0) {
+        s_vdm_u4[u >> 2]        = k0_c;
+        s_vdm_u4[(u >> 2) + 32] = k1_c;
+    }
+    asm volatile("bar.sync 3, 128;\n" ::: "memory");
+
+    const uint32_t* const vqs_s = reinterpret_cast<const uint32_t*>(s_vqs_u4);
+    const uint32_t* const vr_s  = reinterpret_cast<const uint32_t*>(s_vdm_u4);
     const int q  = u & 3;
     const int tk = (u >> 5) & 3;
     const int tv = ((u >> 2) & 1) | (((u >> 7) & 1) << 1);
     const int G  = (u >> 3) & 3;
     const int k0 = q * 16 + tk * 2;
-    const uint32_t* w0 = vqs + k0 * 16 + G * 4 + tv;
-    const uint32_t* w1 = vqs + k0 * 16 + G * 4 + (tv | 2);
-    const uint32_t* r0 = vr  + k0 * 4 + G;
-    const uint4 v_r = make_uint4(
-        gi8::gi8_ld_cs_u32(r0), gi8::gi8_ld_cs_u32(r0 + 4),
-        gi8::gi8_ld_cs_u32(r0 + 32), gi8::gi8_ld_cs_u32(r0 + 36)
-    );
-    const RawT4 v0r = {
-        make_uint4(gi8::gi8_ld_cs_u32(w0), gi8::gi8_ld_cs_u32(w0 + 16), gi8::gi8_ld_cs_u32(w0 + 128), gi8::gi8_ld_cs_u32(w0 + 144)),
-        v_r, make_uint4(0u, 0u, 0u, 0u)
-    };
-    const RawT4 v1r = {
-        make_uint4(gi8::gi8_ld_cs_u32(w1), gi8::gi8_ld_cs_u32(w1 + 16), gi8::gi8_ld_cs_u32(w1 + 128), gi8::gi8_ld_cs_u32(w1 + 144)),
-        v_r, make_uint4(0u, 0u, 0u, 0u)
-    };
+    const uint32_t* w0 = vqs_s + k0 * 16 + G * 4 + tv;
+    const uint32_t* w1 = vqs_s + k0 * 16 + G * 4 + (tv | 2);
+    const uint32_t* r0 = vr_s  + k0 * 4 + G;
+    const uint4 v_r = make_uint4(r0[0], r0[4], r0[32], r0[36]);
+    const RawT4 v0r = { make_uint4(w0[0], w0[16], w0[128], w0[144]), v_r, make_uint4(0u, 0u, 0u, 0u) };
+    const RawT4 v1r = { make_uint4(w1[0], w1[16], w1[128], w1[144]), v_r, make_uint4(0u, 0u, 0u, 0u) };
+    asm volatile("bar.sync 3, 128;\n" ::: "memory");
 
-    if (it >= A_S) gi8::bar_wait_asleep(s_empty, (uint32_t)(((it / A_S) - 1) & 1));
+    const RawT4 k0r = { k0_a, k0_b, k0_c };
+    const RawT4 k1r = { k1_a, k1_b, k1_c };
     t4_store_k_u(k0r, s_t8, u, k_mul);
     t4_store_k_u(k1r, s_t8, u2, k_mul);
     t4_store_v_u(v0r, s_t8 + 8192, u);
@@ -277,42 +293,37 @@ gqa16_global_i8_fast12_kernel(
     #pragma unroll
     for (int n = 0; n < 16; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.0f;
 
-    // Pack (fi, n_loop) or compute remaining tiles in 1 register to avoid spilling at rul=6!
+    // Zero-spill high-ILP QK + PV: scalar FA8_IMAGIC (saves 4 regs + SMEM load),
+    // jj+=2 / n+=2 keeps 2 MMAs in flight per warp with 0 B local stack frame.
     const uint32_t n_tiles_u = (uint32_t)s_hdr[3];
     #pragma unroll 1
     for (uint32_t fi_u = 0; fi_u < n_tiles_u; ++fi_u) {
-        const int fi = (int)fi_u;
-        const int sl = fi & (gi8f::A_S - 1);
+        const uint32_t sl = fi_u & (gi8f::A_S - 1);
         const char* sl_p = sm + gi8f::OFF_T8 + sl * gi8f::T8_BYTES;
-        gi8::bar_wait(&s_full[sl], (uint32_t)((fi / gi8f::A_S) & 1));
+        gi8::bar_wait(&s_full[sl], (fi_u / gi8f::A_S) & 1u);
         if (warp >= M) {
             gi8::bar_arrive_flat(&s_empty[sl]);
             continue;
         }
         __half2 sc[8][2];
-        #pragma unroll
-        for (int jj = 0; jj < 8; jj += 2) {
-            uint32_t c_acc[2][4];
-            const uint4 mq = *reinterpret_cast<const uint4*>(sm + gi8f::OFF_MQ);
+        {
+            const uint4* kp0 = reinterpret_cast<const uint4*>(sl_p + g * 128 + ((g & 1) * 64)) + t;
+            const uint4* kp1 = reinterpret_cast<const uint4*>(sl_p + g * 128 + (((g ^ 1) & 1) * 64)) + t;
+            const uint4 qu0 = qp[0], qv0 = qp[32], qu1 = qp[64], qv1 = qp[96];
             #pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                const uint4* kp = reinterpret_cast<const uint4*>(sl_p + g * 128 + ((g ^ h) & 1) * 64) + t;
-                const uint4 u = qp[h * 64], v = qp[h * 64 + 32];
-                #pragma unroll
-                for (int j = 0; j < 2; ++j) {
-                    const uint4 b = kp[(jj + j) * 64];
-                    if (h == 0) gi8f::mma_s8_0(c_acc[j], u, b.x, b.y, mq);
-                    else        gi8f::mma_s8(c_acc[j], u, b.x, b.y);
-                    gi8f::mma_s8(c_acc[j], v, b.z, b.w);
-                }
-            }
-            #pragma unroll
-            for (int j = 0; j < 2; ++j) {
-                const float4 k = reinterpret_cast<const float4*>(sl_p + gi8f::T8_K_OFF)[(jj + j) * 4 + t];
-                sc[jj + j][0] = __floats2half2_rn(fmaf(__uint_as_float(c_acc[j][0]), k.x, k.y),
-                                                  fmaf(__uint_as_float(c_acc[j][1]), k.z, k.w));
-                sc[jj + j][1] = __floats2half2_rn(fmaf(__uint_as_float(c_acc[j][2]), k.x, k.y),
-                                                  fmaf(__uint_as_float(c_acc[j][3]), k.z, k.w));
+            for (int j = 0; j < 8; ++j) {
+                uint32_t c_acc[4];
+                const uint4 b0 = kp0[j * 64];
+                gi8f::mma_s8_0(c_acc, qu0, b0.x, b0.y, FA8_IMAGIC);
+                gi8f::mma_s8(c_acc, qv0, b0.z, b0.w);
+                const uint4 b1 = kp1[j * 64];
+                gi8f::mma_s8(c_acc, qu1, b1.x, b1.y);
+                gi8f::mma_s8(c_acc, qv1, b1.z, b1.w);
+                const float4 k = reinterpret_cast<const float4*>(sl_p + gi8f::T8_K_OFF)[j * 4 + t];
+                sc[j][0] = __floats2half2_rn(fmaf(__uint_as_float(c_acc[0]), k.x, k.y),
+                                             fmaf(__uint_as_float(c_acc[1]), k.z, k.w));
+                sc[j][1] = __floats2half2_rn(fmaf(__uint_as_float(c_acc[2]), k.x, k.y),
+                                             fmaf(__uint_as_float(c_acc[3]), k.z, k.w));
             }
         }
         const uint4* vs = reinterpret_cast<const uint4*>(sl_p + gi8f::T8_V_OFF) + t * 2;
@@ -373,29 +384,22 @@ gqa16_global_i8_fast12_kernel(
             al[r] = gi8::ex2(M_acc[r] - m); L[r] = fmaf(L[r], al[r], lt[r] * be); M_acc[r] = m;
             f_s[r] = be * sv * (1.0f / 65024.0f);
         }
-        if (__any_sync(0xffffffffu, move) || ((fi & 3) == 0)) {
+        if (__any_sync(0xffffffffu, move)) {
             #pragma unroll
             for (int n = 0; n < 16; ++n)
                 #pragma unroll
                 for (int e = 0; e < 4; ++e) o[n][e] = (o[n][e] - off[e >> 1]) * al[e >> 1];
             off[0] = off[1] = 0.0f;
         }
-        const uint4 mq = *reinterpret_cast<const uint4*>(sm + gi8f::OFF_MQ);
         #pragma unroll
-        for (int n = 0; n < 16; n += 2) {
-            uint4 v[2]; uint32_t c[2][4];
+        for (int n = 0; n < 16; ++n) {
+            const uint4 v = *reinterpret_cast<const uint4*>(sl_p + 8192 + gi8::v_base(n, lane) + n * 512);
+            if (n == 15) gi8::bar_arrive_flat(&s_empty[sl]);
+            uint32_t c[4];
+            gi8f::mma_u8_0(c, P[0], v.x, v.y, FA8_IMAGIC);
+            gi8f::mma_u8(c, P[1], v.z, v.w);
             #pragma unroll
-            for (int i = 0; i < 2; ++i)
-                v[i] = *reinterpret_cast<const uint4*>(sl_p + 8192 + gi8::v_base(n, lane) + (n + i) * 512);
-            if (n + 2 == 16) gi8::bar_arrive_flat(&s_empty[sl]);
-            #pragma unroll
-            for (int i = 0; i < 2; ++i) gi8f::mma_u8_0(c[i], P[0], v[i].x, v[i].y, mq);
-            #pragma unroll
-            for (int i = 0; i < 2; ++i) gi8f::mma_u8(c[i], P[1], v[i].z, v[i].w);
-            #pragma unroll
-            for (int i = 0; i < 2; ++i)
-                #pragma unroll
-                for (int e = 0; e < 4; ++e) o[n + i][e] = fmaf(__uint_as_float(c[i][e]), f_s[e >> 1], o[n + i][e]);
+            for (int e = 0; e < 4; ++e) o[n][e] = fmaf(__uint_as_float(c[e]), f_s[e >> 1], o[n][e]);
         }
         off[0] = fmaf(FA8_MAGIC, f_s[0], off[0]);
         off[1] = fmaf(FA8_MAGIC, f_s[1], off[1]);

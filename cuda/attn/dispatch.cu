@@ -343,7 +343,7 @@ static int launch_paged_attn_core(
         launch_gqa16_global_i8_48k(
             (const half*)Q, (const uint8_t*)kv_pool, page_tbl, (const TokenMeta*)meta,
             part_O, part_L, (half*)out, g_attn_sms,
-            M, layer_idx, n_layers, kq_scale, stream
+            M, kv_group_size, layer_idx, n_layers, kq_scale, stream
         );
         return 1;
     }
@@ -403,12 +403,17 @@ static int launch_paged_attn_core(
         if (eff_kv >= 64) {
             const int eff_grp = (kv_group_size == 12) ? 4 : ((is_swa && kv_group_size == 16) ? 8 : kv_group_size);
             const int n_qgrps = (M + eff_grp - 1) / eff_grp;
-            const int occ = (eff_grp == 16) ? 2 : ((eff_grp == 8) ? 4 : ((eff_grp == 4) ? 6 : 8));
-            const int target_ctas = 82 * occ;
+            // Exact sm_86 register occupancy for gqa16_splitkv_shared_kernel at 128 regs/thread:
+            //   Q=16 (512 thr) -> 1 CTA/SM, Q=8 (256 thr) -> 2, Q=4 (128 thr) -> 4, Q=2 (64 thr) -> 8.
+            const int occ = (eff_grp == 16) ? 1 : ((eff_grp == 8) ? 2 : ((eff_grp == 4) ? 4 : 8));
+            const int target_ctas = g_attn_sms * occ;
             int n_splits = 1;
             const int min_k_split = is_swa ? 24 : 64;
-            if (eff_kv >= (is_swa ? 48 : 128) && n_qgrps * GL_N_HEAD_KV < target_ctas) {
-                int want = (target_ctas + (n_qgrps * GL_N_HEAD_KV) - 1) / (n_qgrps * GL_N_HEAD_KV);
+            const int base_ctas = n_qgrps * GL_N_HEAD_KV;
+            if (eff_kv >= (is_swa ? 48 : 128) && base_ctas < target_ctas) {
+                // Fit exactly within one full hardware wave (floor) to avoid spilling a tiny
+                // tail into a second wave and doubling latency (e.g. M=64 grp=8: 10 splits = 160/164 CTAs).
+                int want = target_ctas / base_ctas;
                 int max_useful = (eff_kv + min_k_split - 1) / min_k_split;
                 n_splits = want < max_useful ? want : max_useful;
                 if (n_splits > max_splits) n_splits = max_splits;

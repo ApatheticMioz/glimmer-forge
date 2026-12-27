@@ -202,15 +202,16 @@ __device__ __forceinline__ void load_and_widen_tile(
     int tile_idx, int k_hi, float k_mul, int ld_tid, int it
 ) {
     const int lp   = tile_idx >> 1;
-    const int off0 = (tile_idx & 1) << 6;
+    const int t64  = tile_idx & 1;
     const int pp   = page_tbl[page_off + lp];
     const size_t hb = ((size_t)pp * n_layers + layer_idx) * KV_GLOBAL_LAYER_BYTES
-                    + (size_t)hkv * KV_GLOBAL_HEAD_BYTES;
+                    + (size_t)hkv * KV_GLOBAL_HEAD_BYTES
+                    + (size_t)t64 * KV_GLOBAL_TILE_BYTES;
     const uint8_t* const base = kv_pool + hb;
-    const uint4* const kqs_u4 = reinterpret_cast<const uint4*>(base + (size_t)off0 * 64);
-    const uint32_t* const vqs = reinterpret_cast<const uint32_t*>(base + 8192 + (size_t)off0 * 64);
-    const uint4* const kdm_u4 = reinterpret_cast<const uint4*>(base + 16384 + (size_t)off0 * 16);
-    const uint4* const vdm_u4 = reinterpret_cast<const uint4*>(base + 18432 + (size_t)off0 * 16);
+    const uint4* const kqs_u4 = reinterpret_cast<const uint4*>(base + KV_GLOBAL_T_KQS_OFF);
+    const uint32_t* const vqs = reinterpret_cast<const uint32_t*>(base + KV_GLOBAL_T_VQS_OFF);
+    const uint4* const kdm_u4 = reinterpret_cast<const uint4*>(base + KV_GLOBAL_T_KDM_OFF);
+    const uint4* const vdm_u4 = reinterpret_cast<const uint4*>(base + KV_GLOBAL_T_VDM_OFF);
     const uint32_t* const vdm_u32 = reinterpret_cast<const uint32_t*>(vdm_u4);
     const int tk0 = tile_idx * TILE;
 

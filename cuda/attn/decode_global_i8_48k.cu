@@ -545,9 +545,10 @@ void global_i8_48k_configure_attrs(int* out_smem_bytes, int* out_active_blocks) 
 void launch_gqa16_global_i8_48k(
     const half* Q, const uint8_t* kv_pool, const int32_t* page_tbl, const TokenMeta* meta,
     float* part_O, float* part_L, half* out,
-    int grid_sms, int M, int layer_idx, int n_layers, float kq_scale, cudaStream_t stream
+    int grid_sms, int M, int kv_group_size, int layer_idx, int n_layers, float kq_scale, cudaStream_t stream
 ) {
     const float k_mul = kq_scale * FA8_LOG2E;
+    const bool use_c8 = (M > 4 && M <= 8) || (kv_group_size == 8 && M <= 64);
     if (M <= 4) {
         using C = gi48::Cfg<8, 4, 2, 4, 4, 2>;
         const int grid = grid_sms * 2, ps = (((int)sizeof(gi48::Plan<4>) + 127) / 128) * 128;
@@ -555,7 +556,7 @@ void launch_gqa16_global_i8_48k(
             Q, kv_pool, page_tbl, meta, part_O, part_L, out, M, layer_idx, n_layers, k_mul);
         gqa16_global_i8_48k_combine_kernel<4, 4><<<(M * GL_N_HEAD_KV < grid ? M * GL_N_HEAD_KV : grid), 320, ps, stream>>>(
             meta, part_O, part_L, out, M, grid);
-    } else if (M <= 8) {
+    } else if (use_c8) {
         using C = gi48::Cfg<8, 8, 2, 2, 8, 2>;
         const int grid = grid_sms * 2, ps = (((int)sizeof(gi48::Plan<8>) + 127) / 128) * 128;
         gqa16_global_i8_48k_kernel<8, 8, 2, 2, 8, false, 2><<<grid, C::THREADS, C::SMEM_BYTES, stream>>>(

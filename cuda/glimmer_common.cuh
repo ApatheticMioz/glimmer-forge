@@ -42,8 +42,24 @@ static constexpr int GL_SWA_WINDOW  = 2048;
 //       For 2048 window (+64 headroom = 33 pages) per slot: 33 * 39 * 34,816 = 44.8 MiB/slot!
 static constexpr int KV_GLOBAL_PAGE = 128;
 static constexpr int KV_SWA_PAGE    = 64;
-static constexpr int KV_GLOBAL_HEAD_BYTES = 20480; // 8192 + 8192 + 2048 + 2048
+static constexpr int KV_GLOBAL_HEAD_BYTES = 20480; // 2 * 10,240 B contiguous 64-key tiles
 static constexpr int KV_GLOBAL_LAYER_BYTES = 2 * KV_GLOBAL_HEAD_BYTES; // 40,960
+// Contiguous 64-key tile layout (T4_B) within each 128-key global KV head page:
+//   Tile t (0 or 1) at base + t * 10240:
+//     K_qs: +0     (64 * 64 B = 4096 B)
+//     V_qs: +4096  (64 * 64 B = 4096 B)
+//     K_dm: +8192  (64 * 16 B = 1024 B)
+//     V_dm: +9216  (64 * 16 B = 1024 B)
+// Identical 20,480 B/head/page (zero extra VRAM), 1 contiguous DRAM burst per 64-key tile.
+static constexpr int KV_GLOBAL_TILE_KEYS  = 64;
+static constexpr int KV_GLOBAL_TILE_BYTES = 10240;
+static constexpr int KV_GLOBAL_T_KQS_OFF  = 0;
+static constexpr int KV_GLOBAL_T_VQS_OFF  = 4096;
+static constexpr int KV_GLOBAL_T_KDM_OFF  = 8192;
+static constexpr int KV_GLOBAL_T_VDM_OFF  = 9216;
+__host__ __device__ __forceinline__ size_t global_kv_tile_off(int off_in_page) {
+    return (size_t)(off_in_page >> 6) * KV_GLOBAL_TILE_BYTES;
+}
 
 // Global Q4_1 scale/min word packing (stored in K_dm/V_dm uint32_t[4] per key/head):
 //   bits [12:0]  = m   (uint13: round(d * 256 / S))

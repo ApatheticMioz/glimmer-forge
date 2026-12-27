@@ -213,9 +213,10 @@ hidraft_score_pages_q4_kernel(
         if (abs_pos < valid_tokens && pp >= 0) {
             const int off_in_page = sub_off + tok;
             const size_t hb = ((size_t)pp * n_global_layers + score_layer_idx) * KV_GLOBAL_LAYER_BYTES
-                            + (size_t)hkv * KV_GLOBAL_HEAD_BYTES;
-            const uint8_t* k_qs = global_pool + hb + (size_t)off_in_page * 64 + g * 16;
-            const uint4    r4   = reinterpret_cast<const uint4*>(global_pool + hb + 16384)[off_in_page];
+                            + (size_t)hkv * KV_GLOBAL_HEAD_BYTES
+                            + global_kv_tile_off(off_in_page);
+            const uint8_t* k_qs = global_pool + hb + KV_GLOBAL_T_KQS_OFF + (size_t)tok * 64 + g * 16;
+            const uint4    r4   = reinterpret_cast<const uint4*>(global_pool + hb + KV_GLOBAL_T_KDM_OFF)[tok];
             const uint32_t rg   = (g == 0) ? r4.x : (g == 1) ? r4.y : (g == 2) ? r4.z : r4.w;
             const float2   dmf  = global_kv_decode_dm(rg, global_kv_rec_scale_u4(r4) * (1.0f / 256.0f));
             #pragma unroll

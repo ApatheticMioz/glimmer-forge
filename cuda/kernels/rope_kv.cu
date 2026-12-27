@@ -245,11 +245,13 @@ __global__ void qk_norm_rope_kv_store_kernel(
             if (phys_page < 0) return;
 
             const size_t head_base = ((size_t)phys_page * n_layers_in_pool + layer_idx_in_pool) * KV_GLOBAL_LAYER_BYTES
-                                   + (size_t)hkv * KV_GLOBAL_HEAD_BYTES;
-            uint8_t* k_qs = kv_pool + head_base;
-            uint8_t* v_qs = kv_pool + head_base + 8192;
-            uint32_t* k_dm = (uint32_t*)(kv_pool + head_base + 16384);
-            uint32_t* v_dm = (uint32_t*)(kv_pool + head_base + 16384 + 2048);
+                                   + (size_t)hkv * KV_GLOBAL_HEAD_BYTES
+                                   + global_kv_tile_off(off_in_page);
+            const int tk = off_in_page & 63;
+            uint8_t* k_qs = kv_pool + head_base + KV_GLOBAL_T_KQS_OFF;
+            uint8_t* v_qs = kv_pool + head_base + KV_GLOBAL_T_VQS_OFF;
+            uint32_t* k_dm = (uint32_t*)(kv_pool + head_base + KV_GLOBAL_T_KDM_OFF);
+            uint32_t* v_dm = (uint32_t*)(kv_pool + head_base + KV_GLOBAL_T_VDM_OFF);
 
             const int w = tid >> 5;
             const int l = tid & 31;
@@ -270,7 +272,7 @@ __global__ void qk_norm_rope_kv_store_kernel(
                 q = q < 0 ? 0 : (q > 15 ? 15 : q);
                 int q_hi = __shfl_down_sync(0xffffffffu, q, 16);
                 if (l < 16) {
-                    dst_qs[off_in_page * 64 + g * 16 + l] = (uint8_t)(q | (q_hi << 4));
+                    dst_qs[tk * 64 + g * 16 + l] = (uint8_t)(q | (q_hi << 4));
                 }
                 d_arr[g] = d;
                 vmin_arr[g] = vmin;
@@ -288,7 +290,7 @@ __global__ void qk_norm_rope_kv_store_kernel(
                     const uint32_t m = (uint32_t)min(8191, max(0, __float2int_rn(d_arr[g] * z)));
                     const uint32_t c_u = (uint32_t)min(65408, max(384, __float2int_rn(vmin_arr[g] * z) + 32896));
                     const uint32_t sb = (s12 >> (3 * g)) & 7u;
-                    dst_dm[off_in_page * 4 + g] = m | (sb << 13) | (c_u << 16);
+                    dst_dm[tk * 4 + g] = m | (sb << 13) | (c_u << 16);
                 }
             }
         }

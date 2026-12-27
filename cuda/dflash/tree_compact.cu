@@ -67,13 +67,14 @@ __global__ void compact_tree_kv_global_kernel(
         const int src_k = base_kv + src_rel;
         const int dp = page_tbl[page_off + dst_k / KV_GLOBAL_PAGE], doff = dst_k % KV_GLOBAL_PAGE;
         const int sp = page_tbl[page_off + src_k / KV_GLOBAL_PAGE], soff = src_k % KV_GLOBAL_PAGE;
-        const size_t dbase = ((size_t)dp * n_global_layers + lidx) * KV_GLOBAL_LAYER_BYTES + (size_t)hkv * KV_GLOBAL_HEAD_BYTES;
-        const size_t sbase = ((size_t)sp * n_global_layers + lidx) * KV_GLOBAL_LAYER_BYTES + (size_t)hkv * KV_GLOBAL_HEAD_BYTES;
-        global_pool[dbase + doff * 64 + tid]        = global_pool[sbase + soff * 64 + tid];
-        global_pool[dbase + 8192 + doff * 64 + tid] = global_pool[sbase + 8192 + soff * 64 + tid];
+        const size_t dbase = ((size_t)dp * n_global_layers + lidx) * KV_GLOBAL_LAYER_BYTES + (size_t)hkv * KV_GLOBAL_HEAD_BYTES + global_kv_tile_off(doff);
+        const size_t sbase = ((size_t)sp * n_global_layers + lidx) * KV_GLOBAL_LAYER_BYTES + (size_t)hkv * KV_GLOBAL_HEAD_BYTES + global_kv_tile_off(soff);
+        const int dtk = doff & 63, stk = soff & 63;
+        global_pool[dbase + KV_GLOBAL_T_KQS_OFF + dtk * 64 + tid] = global_pool[sbase + KV_GLOBAL_T_KQS_OFF + stk * 64 + tid];
+        global_pool[dbase + KV_GLOBAL_T_VQS_OFF + dtk * 64 + tid] = global_pool[sbase + KV_GLOBAL_T_VQS_OFF + stk * 64 + tid];
         if (tid < 4) {
-            ((half2*)(global_pool + dbase + 16384))[doff * 4 + tid]        = ((half2*)(global_pool + sbase + 16384))[soff * 4 + tid];
-            ((half2*)(global_pool + dbase + 16384 + 2048))[doff * 4 + tid] = ((half2*)(global_pool + sbase + 16384 + 2048))[soff * 4 + tid];
+            ((uint32_t*)(global_pool + dbase + KV_GLOBAL_T_KDM_OFF))[dtk * 4 + tid] = ((uint32_t*)(global_pool + sbase + KV_GLOBAL_T_KDM_OFF))[stk * 4 + tid];
+            ((uint32_t*)(global_pool + dbase + KV_GLOBAL_T_VDM_OFF))[dtk * 4 + tid] = ((uint32_t*)(global_pool + sbase + KV_GLOBAL_T_VDM_OFF))[stk * 4 + tid];
         }
         __syncthreads();
     }
