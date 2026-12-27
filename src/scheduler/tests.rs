@@ -415,3 +415,17 @@ fn final_stop_tap_flush_gate_cases() {
     seq.stopped_by_emit = false;
     assert!(!needs_final_stop_tap_flush(&seq, true, SNAP_MIN_TOKENS + 64));
 }
+
+#[test]
+fn vis_cache_drops_only_the_least_recently_used_image() {
+    use super::admission::VisCache;
+    let img = || Arc::new(EncodedImage { n_tokens: 1, grid_w: 2, grid_h: 2, content_hash: 0, token_ids: vec![], embds_f16: vec![] });
+    let mut cache = VisCache::default();
+    for h in 0..VisCache::MAX as u64 {
+        cache.insert(h, img());
+    }
+    assert!(cache.get(0).is_some()); // used again: image 1 is now the oldest
+    cache.insert(1000, img());
+    assert!(cache.get(1).is_none());
+    assert!(cache.get(0).is_some() && cache.get(2).is_some() && cache.get(1000).is_some());
+}
