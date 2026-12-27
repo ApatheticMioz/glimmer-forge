@@ -418,7 +418,7 @@ pub(super) fn admit_waiting(
             .collect();
         let reserve_pages = decode_reserve_pages(&active_pairs, req.max_tokens, !active.is_empty());
         let avail_plus_evict = eng.kv.free_pages.len()
-            + rkv.blocks.values().filter(|b| b.pin_children == 0 && rkv.active_refs[b.phys_page as usize] == 0).count();
+            + (0..rkv.active_refs.len()).filter(|&p| rkv.active_refs[p] == 0 && rkv.block_refs[p] > 0).count();
         if !active.is_empty() && extra_needed + reserve_pages > avail_plus_evict {
             rkv.release_pages(&mut eng.kv, &page_tbl);
             free_swa.push(swa_slot);
