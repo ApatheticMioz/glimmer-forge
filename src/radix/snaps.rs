@@ -2,10 +2,11 @@
 //!
 //! One snapshot is ~94 MiB of host RAM, so a count-only cap let 24 snaps
 //! pin ~2.3 GiB. `SnapCache` instead evicts by `last_tick` (LRU) once the
-//! summed snapshot bytes pass `SNAP_BUDGET_BYTES` (1.5 GiB, matching the
-//! observed ~1.3-1.5 GiB RSS ceiling). Turn checkpoints are evicted only
-//! after every non-turn snapshot, so a live turn checkpoint is never
-//! displaced by redundant full-prompt snapshots.
+//! summed snapshot bytes pass `SNAP_BUDGET_BYTES` (384 MiB, holding 4 full
+//! SWA+DFlash turn checkpoints while keeping RSS growth inside the 512 MiB
+//! production soak budget). Turn checkpoints are evicted only after every
+//! non-turn snapshot, so a live turn checkpoint is never displaced by
+//! redundant full-prompt snapshots.
 
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
@@ -16,7 +17,7 @@ use std::sync::Arc;
 pub const SNAP_MIN_TOKENS: usize = 512;
 
 /// Host-RAM budget for all SWA/DFlash tail snapshots combined.
-pub const SNAP_BUDGET_BYTES: usize = 3 * 1024 * 1024 * 1024 / 2; // 1.5 GiB
+pub const SNAP_BUDGET_BYTES: usize = 384 * 1024 * 1024; // 384 MiB
 
 /// Cap on cached HiDraft host snapshots (separate from the SWA budget;
 /// HiDraft pages are stripped LRU-first when this is exceeded).
@@ -211,9 +212,8 @@ mod tests {
     }
 
     #[test]
-    fn snap_cache_default_budget_is_1_5_gib() {
-        assert_eq!(SNAP_BUDGET_BYTES, 3 * 1024 * 1024 * 1024 / 2);
-        assert_eq!(SNAP_BUDGET_BYTES, 1_536 * 1024 * 1024);
+    fn snap_cache_default_budget_is_384_mib() {
+        assert_eq!(SNAP_BUDGET_BYTES, 384 * 1024 * 1024);
         assert_eq!(SNAP_MIN_TOKENS, 512);
     }
 
