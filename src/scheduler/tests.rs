@@ -89,6 +89,21 @@ fn prefill_boundary_cap_respects_eot_turn_ckpt_and_vision() {
     assert!(pb_tc.save_turn_ckpt_now);
     assert_eq!(pb_tc.cap, 16);
 
+    // Generation header after the last message: (1190 - 1) / 16 * 16 = 1184 without it, 1168 here.
+    let mut toks_hdr = vec![10u32; 1190];
+    toks_hdr[1184] = eot;
+    let (seq_h, _rx4) = test_seq(toks_hdr.clone(), 1130);
+    let pb_h = prefill_boundary_cap(&seq_h, 64, eot);
+    assert_eq!(pb_h.cap, 1168 - 1130);
+    assert!(pb_h.is_boundary && pb_h.is_turn_ckpt);
+
+    // Short last message: the shared `<|eot|>` boundary (1167 + 1) is the turn checkpoint too.
+    toks_hdr[1167] = eot;
+    let (seq_s, _rx5) = test_seq(toks_hdr, 1130);
+    let pb_s = prefill_boundary_cap(&seq_s, 64, eot);
+    assert_eq!(pb_s.cap, 1168 - 1130);
+    assert!(pb_s.is_boundary && pb_s.is_turn_ckpt);
+
     // Vision end boundary aligns down to 16 tokens.
     let (mut seq_v, _rx3) = test_seq(toks, 100);
     seq_v.vis_images.push((

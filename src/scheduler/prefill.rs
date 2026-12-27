@@ -47,14 +47,26 @@ pub(super) fn sample_with_guard(
     })
 }
 
-/// 16-aligned turn-checkpoint position leaving `1..=16` uncached tokens:
-/// `(prompt_len - 1) / 16 * 16`. Matches `RadixKvManager::find_best_match`,
-/// which caps a warm match at `tokens.len() - 1` (needs >= 1 uncached token
-/// for logits), so warm repeats re-prefill at most 16 tokens instead of
-/// 16..=31. `prompt_len % 16 == 0` gives `prompt_len - 16`; `% 16 == 1`
-/// gives `prompt_len - 1` (exactly 1 uncached token).
-pub(super) fn turn_ckpt_pos(prompt_len: usize) -> usize {
-    (prompt_len.saturating_sub(1) / 16) * 16
+/// Longest tail searched for the `<|eot|>` that precedes the generation header
+/// (`<|eot|><|start|>assistant to=self<|message|>`, 6 tokens). Below 16, so the turn
+/// checkpoint never falls before the shared `<|eot|>` boundary in `prefill_boundary_cap`.
+const GEN_HEADER_MAX: usize = 15;
+
+/// 16-aligned turn-checkpoint position, placed before the end of the last message.
+///
+/// The closing `<|eot|>` and the generation header are not part of the next prompt when a
+/// client extends its last message (whole chat in one user message), and the message's last
+/// token may merge with the appended text. A checkpoint covering any of those tokens can
+/// never match again, so stop at least one token before the `<|eot|>`. Without a trailing
+/// `<|eot|>` only the final token is left out. `RadixKvManager::find_best_match` caps a warm
+/// match at `tokens.len() - 1`, so the result is always reachable by an identical prompt.
+pub(super) fn turn_ckpt_pos(prompt: &[u32], eot: u32) -> usize {
+    let tail_start = prompt.len().saturating_sub(GEN_HEADER_MAX);
+    let end = prompt[tail_start..]
+        .iter()
+        .rposition(|&t| t == eot)
+        .map_or(prompt.len(), |i| tail_start + i);
+    (end.saturating_sub(1) / 16) * 16
 }
 
 /// Pure boundary plan for the next prefill chunk of `seq` up to `max_len`.
@@ -67,7 +79,7 @@ pub(super) struct PrefillBoundary {
 }
 
 /// Compute the safe chunk cap stopping at 16-aligned vision-end, shared `<|eot|>`,
-/// or pre-assistant-header turn-checkpoint boundaries for Radix reuse.
+/// or pre-`<|eot|>` turn-checkpoint boundaries for Radix reuse.
 pub(super) fn prefill_boundary_cap(seq: &ActiveSeq, max_len: usize, eot: u32) -> PrefillBoundary {
     let mut eff_chunk = (seq.prompt_len.saturating_sub(seq.pos)).min(max_len);
     let mut is_boundary = false;
@@ -94,10 +106,17 @@ pub(super) fn prefill_boundary_cap(seq: &ActiveSeq, max_len: usize, eot: u32) ->
         }
     }
     if !seq.turn_ckpt_saved && seq.prompt_len >= 512 && (seq.prompt_len - seq.cached_len) >= 512 {
-        let turn_ckpt = turn_ckpt_pos(seq.prompt_len);
+        let turn_ckpt = turn_ckpt_pos(&seq.prompt_tokens, eot);
         if turn_ckpt >= 512 && turn_ckpt == seq.pos {
             save_turn_ckpt_now = true;
-        } else if !is_boundary && turn_ckpt >= 512 && turn_ckpt > seq.pos && turn_ckpt <= seq.pos + eff_chunk && turn_ckpt < seq.prompt_len {
+        } else if (!is_boundary || turn_ckpt == seq.pos + eff_chunk)
+            && turn_ckpt >= 512
+            && turn_ckpt > seq.pos
+            && turn_ckpt <= seq.pos + eff_chunk
+            && turn_ckpt < seq.prompt_len
+        {
+            // After a short last message this can be the shared `<|eot|>` boundary itself: save it
+            // once, as the turn checkpoint, so it keeps the HiDraft tail.
             eff_chunk = turn_ckpt - seq.pos;
             is_boundary = true;
             is_turn_ckpt = true;
@@ -311,19 +330,33 @@ pub(super) fn ensure_seq_pages(eng: &mut GlimmerEngine, rkv: &mut RadixKvManager
 mod tests {
     use super::turn_ckpt_pos;
 
+    const EOT: u32 = 999;
+
     #[test]
-    fn turn_ckpt_pos_leaves_1_to_16_uncached_tokens() {
+    fn turn_ckpt_pos_without_header_leaves_1_to_16_uncached_tokens() {
         for prompt_len in 512..=545usize {
-            let ckpt = turn_ckpt_pos(prompt_len);
+            let ckpt = turn_ckpt_pos(&vec![10; prompt_len], EOT);
             assert_eq!(ckpt % 16, 0, "prompt_len={prompt_len}");
-            assert!(ckpt < prompt_len, "prompt_len={prompt_len}");
-            assert!(
-                (1..=16).contains(&(prompt_len - ckpt)),
-                "prompt_len={prompt_len} ckpt={ckpt}"
-            );
+            assert!((1..=16).contains(&(prompt_len - ckpt)), "prompt_len={prompt_len} ckpt={ckpt}");
         }
         // Edge cases: % 16 == 0 -> prompt_len - 16; % 16 == 1 -> prompt_len - 1.
-        assert_eq!(turn_ckpt_pos(512), 496);
-        assert_eq!(turn_ckpt_pos(513), 512);
+        assert_eq!(turn_ckpt_pos(&[10; 512], EOT), 496);
+        assert_eq!(turn_ckpt_pos(&[10; 513], EOT), 512);
+    }
+
+    /// The whole chat is one growing user message: the next prompt keeps everything up to the
+    /// last content token, which may merge with the appended text.
+    #[test]
+    fn turn_ckpt_pos_survives_an_extended_last_message() {
+        for content_len in 1024..=1055usize {
+            let content: Vec<u32> = (0..content_len as u32).map(|i| 10 + i % 50).collect();
+            let header = [EOT, 1, 2, 3, 4, 5];
+            let first = [&content[..], &header[..]].concat();
+            let next = [&content[..content_len - 1], &[70, 71, 72][..], &header[..]].concat();
+            let ckpt = turn_ckpt_pos(&first, EOT);
+            assert_eq!(ckpt % 16, 0, "content_len={content_len}");
+            assert!((1..=16).contains(&(content_len - ckpt)), "content_len={content_len} ckpt={ckpt}");
+            assert_eq!(first[..ckpt], next[..ckpt], "content_len={content_len}");
+        }
     }
 }
