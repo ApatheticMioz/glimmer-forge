@@ -23,6 +23,35 @@ use tokio::sync::mpsc;
 /// Tokenized prompt text and image placements ready for admission.
 pub(super) type PreparedRequest = (Vec<u32>, Vec<(usize, Arc<EncodedImage>)>);
 
+/// Encoded images (host RAM, ~13 MB each) by content hash. When full, only the least recently
+/// used entry goes, so a long agent conversation does not re-encode its whole image history.
+#[derive(Default)]
+pub(super) struct VisCache {
+    map: FxHashMap<u64, (u64, Arc<EncodedImage>)>,
+    tick: u64,
+}
+
+impl VisCache {
+    pub(super) const MAX: usize = 128;
+
+    pub(super) fn get(&mut self, hash: u64) -> Option<Arc<EncodedImage>> {
+        self.tick += 1;
+        let entry = self.map.get_mut(&hash)?;
+        entry.0 = self.tick;
+        Some(entry.1.clone())
+    }
+
+    pub(super) fn insert(&mut self, hash: u64, image: Arc<EncodedImage>) {
+        if self.map.len() >= Self::MAX && !self.map.contains_key(&hash) {
+            if let Some(oldest) = self.map.iter().min_by_key(|(_, (used, _))| *used).map(|(h, _)| *h) {
+                self.map.remove(&oldest);
+            }
+        }
+        self.tick += 1;
+        self.map.insert(hash, (self.tick, image));
+    }
+}
+
 pub(super) fn prepare_request(
     req: &GenRequest,
     tok: &Tokenizer,
@@ -33,7 +62,7 @@ pub(super) fn prepare_request(
     active: &mut [ActiveSeq],
     free_df: &mut Vec<usize>,
     rkv: &mut RadixKvManager,
-    vis_cache: &mut FxHashMap<u64, Arc<EncodedImage>>,
+    vis_cache: &mut VisCache,
     img_start_id: u32,
     img_end_id: u32,
 ) -> Result<PreparedRequest> {
@@ -59,11 +88,10 @@ pub(super) fn prepare_request(
                     h ^= b as u64;
                     h = h.wrapping_mul(0x0000_0100_0000_01b3);
                 }
-                let enc = if let Some(cached) = vis_cache.get(&h) {
-                    cached.clone()
+                let enc = if let Some(cached) = vis_cache.get(h) {
+                    cached
                 } else if let Some(vis) = vision {
                     let e = Arc::new(vis.encode_image_bytes(bytes, 896 * 896)?);
-                    if vis_cache.len() >= 16 { vis_cache.clear(); }
                     vis_cache.insert(h, e.clone());
                     e
                 } else if let Some(mp) = mmproj_swap_path {
@@ -103,7 +131,6 @@ pub(super) fn prepare_request(
                         tracing::info!("VisionSwap: reloaded DFlash drafter ({} slots) after vision encode", dslots);
                     }
                     let e = encoded?;
-                    if vis_cache.len() >= 16 { vis_cache.clear(); }
                     vis_cache.insert(h, e.clone());
                     e
                 } else {
@@ -327,7 +354,7 @@ pub(super) fn admit_waiting(
     active: &mut Vec<ActiveSeq>,
     free_swa: &mut Vec<usize>,
     free_df: &mut Vec<usize>,
-    vis_cache: &mut FxHashMap<u64, Arc<EncodedImage>>,
+    vis_cache: &mut VisCache,
     req_rx: &mut mpsc::UnboundedReceiver<GenRequest>,
     tok: &Arc<Tokenizer>,
     vision: Option<&VisionEncoder>,
