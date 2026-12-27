@@ -71,4 +71,11 @@ jobs:
           $dir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
       - name: Run unit tests with CUDA
-        run: cargo test --release --locked -- --skip ista_gguf_header_731_tensors_and_real_block_parity_all_13_kinds
+        # GPU-only parity tests and the ISTA GGUF fixture test cannot run on the CPU runner.
+        run: >-
+          cargo test --release --locked --
+          --skip ista_gguf_header_731_tensors_and_real_block_parity_all_13_kinds
+          --skip qe_glu_split_lora_parity
+          --skip qe_cross_m_bitwise_parity_tmp
+          --skip attn_cross_m_parity_tmp
+          --skip fpost_rope_cross_m_parity_tmp
