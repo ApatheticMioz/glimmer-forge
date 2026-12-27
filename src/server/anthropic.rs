@@ -57,14 +57,7 @@ pub(crate) async fn anthropic_messages_handler(
     let anth_strength = if thinking_disabled {
         0
     } else {
-        match req.reasoning_effort.as_deref() {
-            Some("none") | Some("off") | Some("minimal") | Some("disabled") | Some("0") => 0,
-            Some("low") => 8,
-            Some("medium") => 32,
-            Some("high") => 256,
-            Some("xhigh") | None => 512,
-            _ => 512,
-        }
+        super::reasoning_strength(req.reasoning_effort.as_deref())
     };
     let anth_thinking = anth_strength > 0;
     let tools_owned = req.tools;

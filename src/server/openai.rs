@@ -79,15 +79,8 @@ pub(crate) async fn chat_completions_handler(
             .and_then(|v| v.get("reasoning_effort"))
             .and_then(|v| v.as_str())
     });
-    // Exact Meta Muse Glimmer 1.5 chat-template map & default (`xhigh` = 512)
-    let strength = match effort_str {
-        Some("none") | Some("off") | Some("minimal") | Some("disabled") | Some("0") => 0,
-        Some("low") => 8,
-        Some("medium") => 32,
-        Some("high") => 256,
-        Some("xhigh") | None => 512,
-        _ => 512,
-    };
+    // Exact Meta Muse Glimmer 1.5 chat-template map; default from GLIMMER_DEFAULT_REASONING_EFFORT
+    let strength = super::reasoning_strength(effort_str);
     let eff_thinking = enable_thinking && strength > 0;
 
     let json_mode = req

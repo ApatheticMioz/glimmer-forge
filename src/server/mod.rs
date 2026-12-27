@@ -41,6 +41,28 @@ pub struct AppState {
     pub control_ids: MuseControlIds,
 }
 
+/// Chat-template strength of an effort name (unknown names count as `xhigh`).
+fn effort_strength(effort: &str) -> u32 {
+    match effort {
+        "none" | "off" | "minimal" | "disabled" | "0" => 0,
+        "low" => 8,
+        "medium" => 32,
+        "high" => 256,
+        _ => 512,
+    }
+}
+
+/// Strength for a request. Without an effort, `GLIMMER_DEFAULT_REASONING_EFFORT` decides (unset: `xhigh`).
+pub(crate) fn reasoning_strength(effort: Option<&str>) -> u32 {
+    static DEFAULT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    match effort {
+        Some(e) => effort_strength(e),
+        None => *DEFAULT.get_or_init(|| {
+            std::env::var("GLIMMER_DEFAULT_REASONING_EFFORT").map_or(512, |e| effort_strength(e.trim()))
+        }),
+    }
+}
+
 pub(crate) fn joined_token_text(tokens: &[(u32, String)]) -> String {
     tokens.iter().map(|(_, text)| text.as_str()).collect()
 }
@@ -139,6 +161,13 @@ mod tests {
     use crate::chat::{ChatMessage, ParsedAssistantOutput, ParsedToolCall, RawTurnCache};
     use serde_json::{json, Value};
     use std::sync::RwLock;
+
+    #[test]
+    fn effort_names_map_to_template_strengths() {
+        let got: Vec<u32> = ["none", "off", "low", "medium", "high", "xhigh", "typo"].map(super::effort_strength).to_vec();
+        assert_eq!(got, [0, 0, 8, 32, 256, 512, 512]);
+        assert_eq!(super::reasoning_strength(Some("medium")), 32);
+    }
 
     #[test]
     fn openai_logprobs_validation_matrix() {

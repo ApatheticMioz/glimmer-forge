@@ -229,7 +229,7 @@ Passing `"return_progress": true` on a streaming `POST /v1/chat/completions` req
 
 ### Reasoning Control and Logprobs
 
-Reasoning control defaults to `xhigh` (512). Both endpoints accept these effort values:
+Reasoning control defaults to `xhigh` (512); set `GLIMMER_DEFAULT_REASONING_EFFORT` to change the default for requests that send no effort. Both endpoints accept these effort values:
 
 | Value | Budget |
 |---|---|
@@ -352,6 +352,7 @@ Pass `--model`, `--draft`, and `--mmproj`, or set `GLIMMER_MODEL`, `GLIMMER_DRAF
 | GLIMMER_DRAFT_MIN_JOINT_P | 0.0 | Same as --draft-min-joint-p |
 | GLIMMER_ALLOW_LOCAL_FILES | 0 | Set 1 to allow file:// or local paths in image_url |
 | GLIMMER_MAX_GRAPHS | 48 | Max cached CUDA decode graphs; the least recently used ones are dropped |
+| GLIMMER_DEFAULT_REASONING_EFFORT | xhigh | Effort for requests that send none (none, low, medium, high, xhigh) |
 
 ---
 
