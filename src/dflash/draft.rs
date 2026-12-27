@@ -431,14 +431,27 @@ impl DFlash2Drafter {
         } else {
             let mut graphs = self.draft_graphs.lock().unwrap();
             let key = (batch_size, block_len);
-            if let std::collections::hash_map::Entry::Vacant(e) = graphs.entry(key) {
-                let g = GraphExec::capture(stream, || {
-                    self.enqueue_draft_block_batch(eng, batch_size, block_len, stream)
-                })?;
-                e.insert(g);
-                newly_captured = true;
+            if let Some(g) = graphs.get(&key) {
+                g.launch(stream)?;
+            } else {
+                if graphs.len() >= 32 {
+                    eng.stream.sync()?;
+                    graphs.clear();
+                }
+                match GraphExec::capture(stream, || self.enqueue_draft_block_batch(eng, batch_size, block_len, stream)) {
+                    Ok(g) => {
+                        g.launch(stream)?;
+                        graphs.insert(key, g);
+                        newly_captured = true;
+                    }
+                    Err(e) => {
+                        tracing::warn!("draft graph capture failed ({}), running this step without one", e);
+                        eng.stream.sync()?;
+                        graphs.clear();
+                        self.enqueue_draft_block_batch(eng, batch_size, block_len, stream)?;
+                    }
+                }
             }
-            graphs.get(&key).unwrap().launch(stream)?;
         }
         if prof && !prof_ops {
             let e1 = Event::new(true)?;
