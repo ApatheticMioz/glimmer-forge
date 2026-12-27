@@ -15,7 +15,19 @@ impl GlimmerEngine {
     /// Fast-ROI isolated microbenchmark of decode (M=1, 16, 32, 64) and prefill (M=256, 512, 1024)!
     pub fn run_fast_roi_bench(&mut self) -> Result<()> {
         let prof_bench = std::env::var_os("GLIMMER_PROFILE_BENCH").is_some();
-        let pages = self.kv.alloc_pages(if prof_bench { 724 } else { 64 })?; // up to 92672 tokens of KV in prof mode
+        // Prof mode: allocate enough page-table entries for the largest
+        // long-KV probe (900_000 tokens = 7032 x 128-token pages), capped by
+        // the configured global pool and by `page_tbl_dev` capacity so a
+        // small `--max-ctx` never requests pages that do not exist. The
+        // per-probe guard in section 4 SKIPs any kv past `pages.len() * 128`
+        // instead of indexing past the pool / page table. Non-prof mode only
+        // needs the kv=256 decode bucket (2 pages; 64 keeps headroom).
+        let prof_pages = 900_000usize
+            .div_ceil(128)
+            .min(self.kv.max_global_pages)
+            .min(self.scratch.page_tbl_dev.bytes / 4);
+        let want_pages = if prof_bench { prof_pages } else { 64 };
+        let pages = self.kv.alloc_pages(want_pages.min(self.kv.max_global_pages))?;
         let page_tbl = pages.clone();
         self.scratch
             .page_tbl_dev
@@ -105,11 +117,30 @@ impl GlimmerEngine {
             let ev_a = Event::new(true)?;
             let ev_b = Event::new(true)?;
 
-            // 4. Long-context attention tests at M=1 and M=16.
-            println!("\n--- PROF LONG-KV ATTN (single-layer ms, scaled x39 SWA / x13 GLB) ---");
-            for &m in &[1usize, 12usize, 16usize] {
-                for &kv in &[256usize, 30914usize, 92160usize] {
-                    if kv > 724 * 128 { continue; }
+            // 4. Long-context (global Q4_1) attention probe: M in
+            // {1, 8, 12, 16, 32} x kv in {256, 30914, 92160, 480000, 900000}.
+            // `pages.len() * 128` is the real bound: it is capped by the
+            // configured `--max-ctx` pool and `page_tbl_dev` capacity (see
+            // the allocation above), so on a small `--max-ctx` the oversize
+            // kv values print a SKIP and the run continues instead of
+            // indexing past the global pool; on 1M / 2M pools every kv fits.
+            println!(
+                "\n--- PROF LONG-KV ATTN (single-layer ms, scaled x39 SWA / x13 GLB; pool={} pages = {} tokens, page_tbl={} entries) ---",
+                self.kv.max_global_pages,
+                self.kv.max_global_pages * 128,
+                self.scratch.page_tbl_dev.bytes / 4
+            );
+            for &m in &[1usize, 8usize, 12usize, 16usize, 32usize] {
+                if m > self.scratch.max_batch { continue; } // meta_dev holds max_batch rows
+                for &kv in &[256usize, 30914usize, 92160usize, 480_000usize, 900_000usize] {
+                    if kv > pages.len() * 128 {
+                        println!(
+                            "  ATTN M={m:2} kv={kv:6}: SKIP (kv exceeds allocated page table: {} pages = {} tokens; raise --max-ctx for larger kv)",
+                            pages.len(),
+                            pages.len() * 128
+                        );
+                        continue;
+                    }
                     let base = kv.saturating_sub(m);
                     let meta: Vec<TokenMeta> = (0..m).map(|i| TokenMeta {
                         pos: (base + i) as i32, kv_pos: (base + i) as i32, kv_len: kv as i32,

@@ -10,6 +10,9 @@
 //!
 //! Roofline floors use loaded `DevBuf.bytes` (GEMM weight matrices, `lm_head`,
 //! active LoRA weights) plus KV bytes at `kv_len` (SWA capped at
+//! `print_mixed_iq_weight_inventory` prints that exact loaded inventory per
+//! quant kind before any timing, so a mixed-quant model is never reported
+//! as if it were all-IQ3_XXS.
 //! `cfg.swa_window`; every query reads the full window, an upper bound) and
 //! exact GEMM FLOPs `2 * M * sum(rows * cols)` (LoRA A/B included; attention
 //! QK/AV and norms excluded). RTX 3090: practical HBM 843.6 GB/s, nominal
@@ -21,6 +24,9 @@ use crate::iq::{BlockKind, MixedMatrix};
 use crate::weights::WeightMat;
 use anyhow::{bail, Result};
 use std::collections::HashMap;
+
+type KindInventoryEntry = (BlockKind, usize, usize, Vec<(usize, usize)>);
+type KindInventoryMap = HashMap<BlockKind, (usize, usize, Vec<(usize, usize)>)>;
 
 use super::{GlimmerEngine, IQ_W8A8_MIN_M, ModelBackend, SwaKvType};
 
@@ -145,6 +151,92 @@ impl GlimmerEngine {
         (flops, bytes)
     }
 
+    /// Exact loaded-weight inventory for MixedIq (P2), grouped by quant
+    /// kind: `(kind, matrix count, sum of loaded `MixedMatrix::data.bytes`,
+    /// distinct `(rows, cols)` shapes)`, sorted by loaded bytes descending
+    /// (name tie-break) so the heaviest kinds print first. This reads
+    /// `DevBuf.bytes` from the buffers actually uploaded, not a
+    /// `block_size_and_bytes` estimate for a single assumed kind (e.g.
+    /// all-IQ3_XXS), so mixed-quant rooflines use the true byte total.
+    /// Returns `None` for Q4Tc, which has no `BlockKind` matrices.
+    fn mixed_iq_weight_inventory(
+        &self,
+    ) -> Option<Vec<KindInventoryEntry>> {
+        let ModelBackend::MixedIq(w) = &self.backend else {
+            return None;
+        };
+        let mut by_kind: KindInventoryMap = HashMap::new();
+        let push = |by_kind: &mut KindInventoryMap,
+                        mat: &MixedMatrix| {
+            let entry = by_kind.entry(mat.kind).or_default();
+            entry.0 += 1;
+            entry.1 += mat.data.bytes;
+            let shape = (mat.rows, mat.cols);
+            if !entry.2.contains(&shape) {
+                entry.2.push(shape);
+            }
+        };
+        for layer in &w.layers {
+            for mat in [
+                &layer.attn_q,
+                &layer.attn_k,
+                &layer.attn_v,
+                &layer.attn_gate,
+                &layer.wo,
+                &layer.ffn_gate,
+                &layer.ffn_up,
+                &layer.ffn_down,
+            ] {
+                push(&mut by_kind, mat);
+            }
+        }
+        push(&mut by_kind, &w.output);
+        let mut inventory: Vec<KindInventoryEntry> =
+            by_kind.into_iter().map(|(kind, (count, bytes, shapes))| (kind, count, bytes, shapes)).collect();
+        inventory.sort_by(|a, b| {
+            b.2.cmp(&a.2).then_with(|| a.0.name().cmp(b.0.name()))
+        });
+        Some(inventory)
+    }
+
+    /// Print the exact loaded `DevBuf.bytes` inventory per quant kind
+    /// (MixedIq only), with a cross-check against the byte total that
+    /// `weight_and_flops` feeds into every roofline floor. Called before
+    /// timing in `run_per_op_roofline` so the inventory is visible even
+    /// if a later bucket bails; a mismatch prints a warning instead of
+    /// silently using a stale or estimated total.
+    fn print_mixed_iq_weight_inventory(&self) {
+        let Some(inventory) = self.mixed_iq_weight_inventory() else {
+            return;
+        };
+        let total: usize = inventory.iter().map(|(_, _, bytes, _)| *bytes).sum();
+        let (_, roofline_bytes) = self.weight_and_flops(0);
+        println!(
+            "\n--- WEIGHT INVENTORY (exact loaded DevBuf.bytes per quant kind, MixedIq) ---"
+        );
+        for (kind, count, bytes, shapes) in &inventory {
+            let shapes = shapes
+                .iter()
+                .map(|(r, c)| format!("{r}x{c}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!(
+                "  WEIGHT {:9} x{:3} {:6.2} GB ({:5.1}% of loaded) shapes: {shapes}",
+                kind.name(),
+                count,
+                *bytes as f64 / 1e9,
+                100.0 * *bytes as f64 / total.max(1) as f64,
+            );
+        }
+        println!(
+            "  WEIGHT TOTAL: {:.3} GB ({} matrices; weight_and_flops cross-check: {:.3} GB{})",
+            total as f64 / 1e9,
+            inventory.iter().map(|(_, count, _, _)| *count).sum::<usize>(),
+            roofline_bytes as f64 / 1e9,
+            if total == roofline_bytes { "" } else { " -- MISMATCH vs inventory total" }
+        );
+    }
+
     fn lora_and_flops(&self, m: usize) -> (u64, usize) {
         let Some(lora) = &self.lora else { return (0, 0) };
         let mut flops: u64 = 0;
@@ -227,10 +319,27 @@ impl GlimmerEngine {
     // ---- top-level per-op profiler ----
 
     pub fn run_per_op_roofline(&self) -> Result<()> {
+        // Exact loaded-byte inventory first (MixedIq only): every roofline
+        // floor below is only as good as the weight bytes fed to it, so
+        // print them before timing instead of assuming a single quant kind.
+        self.print_mixed_iq_weight_inventory();
         println!(
             "\n--- PER-OP GPU BREAKDOWN (TRUE all-{}-layer sum, 0..n_layer-1 + lm_head; kv=256 decode / kv=M prefill) ---",
             self.cfg().n_layer
         );
+        println!(
+            "  buckets: qkvg/wo/gu/dn = per-layer GEMMs, attn = paged attention, \
+             norm_quant, lora (0.00 when no LoRA), lm_head + topk once per rep; \
+             SUM = sum of buckets. GLIMMER_PROFILE_DRAFT_OPS is separate: \
+             draft-block `PROF_DOP` lines go to stderr from `dflash/graph.rs` \
+             and are not part of this stdout breakdown or its SUM."
+        );
+        if std::env::var_os("GLIMMER_PROFILE_DRAFT_OPS").is_some() {
+            println!(
+                "  (GLIMMER_PROFILE_DRAFT_OPS is set: expect PROF_DOP draft-block \
+                 timings on stderr while this target-model breakdown runs on stdout.)"
+            );
+        }
         let ev0 = Event::new(true)?;
         let ev1 = Event::new(true)?;
         let mut ms_list: Vec<usize> = vec![1, 4, 8, 16, 32, 64, 128, 256, 512, 1024];
@@ -341,6 +450,9 @@ impl GlimmerEngine {
         push(&mut kinds, &w.output, w.output.rows);
         let mut rows: Vec<(BlockKind, usize, usize, [f64; 5])> = Vec::new();
         for (kind, entries) in &kinds {
+            // Exact loaded bytes: sum of the uploaded `DevBuf.bytes` for
+            // this kind, identical to `print_mixed_iq_weight_inventory`
+            // above (not a per-kind `block_size_and_bytes` estimate).
             let bytes: usize = entries
                 .iter()
                 .map(|(p, _)| unsafe { (*(*p)).data.bytes })
@@ -392,7 +504,7 @@ impl GlimmerEngine {
         }
         rows.sort_by(|a, b| b.3[0].partial_cmp(&a.3[0]).unwrap_or(std::cmp::Ordering::Equal));
         println!(
-            "\n--- PER-QUANT-KIND (MixedIq, all {} layers + lm_head; M=1/16/32/64 launch_iq, M=1024 W8A8 dequant layer matrices only) ---",
+            "\n--- PER-QUANT-KIND (MixedIq, all {} layers + lm_head; GB = exact loaded DevBuf.bytes per kind; M=1/16/32/64 launch_iq, M=1024 W8A8 dequant layer matrices only) ---",
             w.layers.len()
         );
         for (kind, cnt, bytes, ms) in &rows {

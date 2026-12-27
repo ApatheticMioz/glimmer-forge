@@ -108,6 +108,19 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item target/release/glimmer-forge.exe $stage/
           Copy-Item LICENSE, NOTICE, README.md $stage/
+          # Bundle CUDA 13.1 runtime DLLs imported directly or transitively by glimmer-forge.exe
+          # (dumpbin /dependents shows cublas64_13.dll -> cublasLt64_13.dll; include cudart64_13.dll too).
+          $cudaBin = Join-Path $env:CUDA_PATH 'bin\x64'
+          if (-not (Test-Path -LiteralPath $cudaBin)) { $cudaBin = Join-Path $env:CUDA_PATH 'bin' }
+          foreach ($dll in @('cublas64_13.dll', 'cublasLt64_13.dll', 'cudart64_13.dll')) {
+            $src = Join-Path $cudaBin $dll
+            if (-not (Test-Path -LiteralPath $src)) {
+              throw "Required CUDA 13.1 runtime DLL not found: $src"
+            }
+            Copy-Item -LiteralPath $src -Destination $stage/
+          }
+          $deps = (& dumpbin /dependents "$stage/glimmer-forge.exe") -join "`n"
+          Write-Host "PE dependents of glimmer-forge.exe:`n$deps"
           $staged = Get-ChildItem -LiteralPath $stage -File | Sort-Object Name
           Write-Host "Staged $($staged.Count) files:"
           $staged | ForEach-Object { Write-Host ("  {0,-32} {1,12:N0} B" -f $_.Name, $_.Length) }
