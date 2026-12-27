@@ -379,3 +379,39 @@ fn utf8_tail_flushed_before_eom_eot_survives_stream_parser() {
     }
     assert_eq!(content, "\u{FFFD}");
 }
+
+#[test]
+fn final_stop_tap_flush_gate_cases() {
+    use super::admission::needs_final_stop_tap_flush;
+    use crate::radix::SNAP_MIN_TOKENS;
+
+    let (mut seq, _rx) = test_seq(vec![1; SNAP_MIN_TOKENS], 1);
+    seq.history = vec![1; SNAP_MIN_TOKENS];
+    seq.prefill_done = true;
+    seq.stopped_by_emit = true;
+    seq.dflash_slot = Some(0);
+    seq.df_taps_seeded = SNAP_MIN_TOKENS;
+    seq.pos = SNAP_MIN_TOKENS;
+    seq.hidraft_staged_len = 0;
+    seq.turn_ckpt_saved = false;
+    seq.errored = false;
+
+    assert!(needs_final_stop_tap_flush(&seq, true, SNAP_MIN_TOKENS + 64));
+    assert!(!needs_final_stop_tap_flush(&seq, false, SNAP_MIN_TOKENS + 64));
+    assert!(!needs_final_stop_tap_flush(&seq, true, SNAP_MIN_TOKENS + 1));
+
+    seq.history.push(2); // already forwarded (e.g. accepted-loop stop)
+    assert!(!needs_final_stop_tap_flush(&seq, true, SNAP_MIN_TOKENS + 64));
+    seq.history.pop();
+
+    seq.turn_ckpt_saved = true;
+    assert!(!needs_final_stop_tap_flush(&seq, true, SNAP_MIN_TOKENS + 64));
+    seq.turn_ckpt_saved = false;
+
+    seq.hidraft_staged_len = 64;
+    assert!(!needs_final_stop_tap_flush(&seq, true, SNAP_MIN_TOKENS + 64));
+    seq.hidraft_staged_len = 0;
+
+    seq.stopped_by_emit = false;
+    assert!(!needs_final_stop_tap_flush(&seq, true, SNAP_MIN_TOKENS + 64));
+}

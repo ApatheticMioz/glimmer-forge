@@ -5,6 +5,8 @@ use super::state::{flush_hidraft_pending, ActiveSeq, GenRequest, PendingRequest,
 use crate::chat::{FastJsonGuard, PromptPart};
 use crate::dflash::{DFlash2Drafter, DF_RING_CAP, HD_TOK_Q8_BYTES};
 use crate::engine::{GlimmerEngine, KV_GLOBAL_PAGE};
+use crate::ffi::TokenMeta;
+use super::prefill::ensure_seq_pages;
 use crate::planner::HybridDraftPlanner;
 use crate::radix::{hash_span, InFlightPrefix, RadixKvManager, SNAP_MIN_TOKENS};
 use crate::spec::{AsyncSuffixDrafter, SpecGovernor};
@@ -185,6 +187,27 @@ pub(super) fn isolate_batched_decode_error(
     }
 }
 
+/// True when a finished sequence's final stop token (`seq.anchor`, e.g. EOS /
+/// `<|eot|>`) has not yet been forwarded through the target to refresh the
+/// drafter ring before `RadixKvManager::insert_prefix` snapshots it.
+pub(super) fn needs_final_stop_tap_flush(
+    seq: &ActiveSeq,
+    has_drafter: bool,
+    max_ctx: usize,
+) -> bool {
+    has_drafter
+        && seq.prefill_done
+        && !seq.errored
+        && seq.stopped_by_emit
+        && seq.dflash_slot.is_some()
+        && seq.df_taps_seeded > 0
+        && seq.hidraft_staged_len == 0
+        && !seq.turn_ckpt_saved
+        && seq.history.len() == seq.pos
+        && seq.pos + 1 < max_ctx
+        && seq.history.len() + 1 >= SNAP_MIN_TOKENS
+}
+
 pub(super) fn finish_seq(
     eng: &mut GlimmerEngine,
     drafter: Option<&DFlash2Drafter>,
@@ -203,6 +226,37 @@ pub(super) fn finish_seq(
         }
     }
     rkv.in_flight.retain(|inf| inf.req_id != seq.req_id);
+
+    // End-of-reply drafter tap freshness: when the final stop token (`anchor`)
+    // was emitted without a target forward (e.g. bonus token hitting EOS/EOT),
+    // run one context-only M=1 target pass and inject its tap before caching
+    // so multi-turn follow-ups never draft from stale ring rows.
+    if needs_final_stop_tap_flush(&seq, drafter.is_some(), metrics.max_ctx) {
+        if let (Some(df), Some(dslot)) = (drafter, seq.dflash_slot) {
+            if ensure_seq_pages(eng, rkv, &mut seq, 2, metrics.max_ctx).is_ok() {
+                let meta = [TokenMeta {
+                    pos: seq.pos as i32,
+                    kv_pos: seq.pos as i32,
+                    kv_len: (seq.pos + 1) as i32,
+                    page_off: 0,
+                    swa_slot: seq.swa_slot as i32,
+                    tree_base_kv: -1,
+                    tree_mask: 0,
+                }];
+                if eng
+                    .forward_step_ex(&[seq.anchor as i32], &meta, &seq.page_tbl, seq.pos + 1, 0, true, true)
+                    .is_ok()
+                    && df
+                        .inject_taps(eng.scratch.taps_buf.ptr, &[seq.pos as i32], &[dslot as i32], eng.stream.raw)
+                        .is_ok()
+                {
+                    seq.history.push(seq.anchor);
+                    seq.pos += 1;
+                    seq.df_taps_seeded += 1;
+                }
+            }
+        }
+    }
 
     // Cache multi-turn prefixes >= SNAP_MIN_TOKENS into the 16-tok CoW
     // Radix cache, but not when a turn checkpoint was already saved: the

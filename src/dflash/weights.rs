@@ -5,7 +5,7 @@ use crate::config::DraftConfig;
 use crate::cuda::{vram_info, DevBuf, PinnedBuf};
 use crate::gguf::{ggml_type_name, GgufFile};
 use crate::iq::{BlockKind, MixedMatrix};
-use crate::weights::{f32_to_f16_devbuf, pack_q4k_stacked_to_mat, qe_enabled, WeightMat};
+use crate::weights::{f32_to_f16_devbuf, pack_q4k_stacked_to_mat, pack_q4k_stacked_to_qe, qe_enabled, Q4TcQeMatrix, WeightMat};
 use anyhow::{anyhow, bail, Result};
 use half::f16;
 use std::collections::HashMap;
@@ -55,17 +55,22 @@ pub struct DraftStdQ4kScratch {
     pub iq_xsum16: DevBuf,// [max_m_pad * (max_k / 32)] short4
 }
 
+pub enum ConvProjWeights {
+    F16(DevBuf),
+    Qe(Q4TcQeMatrix),
+}
+
 pub struct DraftLayerWeights {
     pub attn_norm: DevBuf,      // [6656] f32
     pub attn_conv_base: DevBuf, // [6656, 2, 2] f32
-    pub attn_conv_proj: DevBuf, // [1664, 6656] fp16 (pre-converted from bf16 for 71 TFLOPS TC!)
+    pub attn_conv_proj: ConvProjWeights, // [1664, 6656] fp16 or Q4TC_QE
     pub qkv: DraftWeightMat,    // [6144, 6656] = Q(4096) | K(1024) | V(1024)
     pub q_norm: DevBuf,         // [128] f32
     pub k_norm: DevBuf,         // [128] f32
     pub wo: DraftWeightMat,     // [6656, 4096]
     pub ffn_norm: DevBuf,       // [6656] f32
     pub ffn_conv_base: DevBuf,  // [6656, 2, 2] f32
-    pub ffn_conv_proj: DevBuf,  // [1664, 6656] fp16
+    pub ffn_conv_proj: ConvProjWeights, // [1664, 6656] fp16 or Q4TC_QE
     pub ffn_gu: DraftWeightMat, // [39936, 6656]
     pub ffn_down: DraftWeightMat, // [6656, 19968]
 }
@@ -86,6 +91,58 @@ fn bf16_bytes_to_f16_devbuf(bytes: &[u8]) -> Result<DevBuf> {
     let src: &[u16] = bytemuck::cast_slice(bytes);
     let dst: Vec<u16> = src.iter().map(|&b| f16::from_f32(bf16_to_f32(b)).to_bits()).collect();
     DevBuf::from_slice(&dst)
+}
+
+fn conv_q4_enabled() -> bool {
+    std::env::var("GLIMMER_DRAFT_CONV_Q4")
+        .map(|v| v.trim() != "0" && !v.trim().eq_ignore_ascii_case("false"))
+        .unwrap_or(true)
+}
+
+/// Quantize a BF16 `[rows, cols]` matrix into uniform Q4_K blocks (256 weights)
+/// and repack straight into `Q4TcQeMatrix` (3.56x smaller than FP16).
+fn pack_bf16_conv_proj(bytes: &[u8], rows: usize, cols: usize, use_qe: bool) -> Result<ConvProjWeights> {
+    if !use_qe || !conv_q4_enabled() {
+        return Ok(ConvProjWeights::F16(bf16_bytes_to_f16_devbuf(bytes)?));
+    }
+    let src: &[u16] = bytemuck::cast_slice(bytes);
+    let ng = cols / 256;
+    let mut q4k = vec![0u8; rows * ng * 144];
+    for r in 0..rows {
+        for g in 0..ng {
+            let s_off = r * cols + g * 256;
+            let mut wmin = f32::INFINITY;
+            let mut wmax = f32::NEG_INFINITY;
+            for i in 0..256 {
+                let v = bf16_to_f32(src[s_off + i]);
+                if v < wmin { wmin = v; }
+                if v > wmax { wmax = v; }
+            }
+            let s = if wmax > wmin { (wmax - wmin) / 15.0 } else { 0.0 };
+            let m = -wmin;
+            let d_h = f16::from_f32(s);
+            let dm_h = f16::from_f32(m);
+            let s_q = d_h.to_f32();
+            let inv_s = if s_q > 0.0 { 1.0 / s_q } else { 0.0 };
+            let dst = &mut q4k[(r * ng + g) * 144..(r * ng + g + 1) * 144];
+            dst[0..2].copy_from_slice(&d_h.to_le_bytes());
+            dst[2..4].copy_from_slice(&dm_h.to_le_bytes());
+            // Uniform sub-block scale=1, min=1 across all 8 sub-blocks.
+            dst[4..8].fill(0x01);
+            dst[8..12].fill(0x01);
+            dst[12..16].fill(0x11);
+            for ch in 0..4 {
+                for i in 0..32 {
+                    let v_lo = bf16_to_f32(src[s_off + ch * 64 + i]);
+                    let v_hi = bf16_to_f32(src[s_off + ch * 64 + 32 + i]);
+                    let q_lo = if s_q > 0.0 { ((v_lo - wmin) * inv_s).round().clamp(0.0, 15.0) as u8 } else { 0 };
+                    let q_hi = if s_q > 0.0 { ((v_hi - wmin) * inv_s).round().clamp(0.0, 15.0) as u8 } else { 0 };
+                    dst[16 + ch * 32 + i] = q_lo | (q_hi << 4);
+                }
+            }
+        }
+    }
+    Ok(ConvProjWeights::Qe(pack_q4k_stacked_to_qe(&[(q4k.as_slice(), rows)], cols)?))
 }
 
 /// Read one `Q4_K` tensor and exhaustively check every block of its own
@@ -254,14 +311,14 @@ impl DFlash2Drafter {
             layers.push(DraftLayerWeights {
                 attn_norm: DevBuf::from_slice(&g.tensor_f32(&format!("{}.attn_norm.weight", p))?)?,
                 attn_conv_base: load_conv_base(&g, &format!("{}.attn_conv_base", p))?,
-                attn_conv_proj: bf16_bytes_to_f16_devbuf(&acp)?,
+                attn_conv_proj: pack_bf16_conv_proj(&acp, 1664, 6656, use_qe && qkv.is_qe())?,
                 qkv,
                 q_norm: DevBuf::from_slice(&g.tensor_f32(&format!("{}.attn_q_norm.weight", p))?)?,
                 k_norm: DevBuf::from_slice(&kn_vec)?,
                 wo,
                 ffn_norm: DevBuf::from_slice(&g.tensor_f32(&format!("{}.ffn_norm.weight", p))?)?,
                 ffn_conv_base: load_conv_base(&g, &format!("{}.ffn_conv_base", p))?,
-                ffn_conv_proj: bf16_bytes_to_f16_devbuf(&fcp)?,
+                ffn_conv_proj: pack_bf16_conv_proj(&fcp, 1664, 6656, use_qe && ffn_gu.is_qe())?,
                 ffn_gu,
                 ffn_down,
             });
@@ -356,6 +413,7 @@ impl DFlash2Drafter {
             act_ratios: DevBuf::alloc(130 * max_m_pad * 4)?,
             act_scales: DevBuf::alloc(5 * max_m_pad * 4)?,
             act_sums: DevBuf::alloc(5 * max_nt * 64 * 8)?,
+            lm_screen: Mutex::new(None),
             draft_graphs: Mutex::new(HashMap::new()),
         };
 

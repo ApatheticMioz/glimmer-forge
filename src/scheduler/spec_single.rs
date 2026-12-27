@@ -35,7 +35,9 @@ pub(super) fn warmup_draft_graphs(eng: &mut GlimmerEngine, drafter: &DFlash2Draf
                 let _ = eng.forward_step_ex(&wtoks, &wmeta, &wp, 16384, 16, true, true);
             }
         }
-        let _ = drafter.draft_block(eng, 1, 16, 0, 16, 16);
+        for &dk in &[4usize, 8, 12, 16] {
+            let _ = drafter.draft_block(eng, 1, 16, 0, 16, dk);
+        }
         let _ = eng.kv.reset_hidraft_q_slot(0, eng.stream.raw);
         rkv.release_pages(&mut eng.kv, &wp);
     }
@@ -65,6 +67,46 @@ pub(super) fn single_spec_base_max_n(is_mixed: bool, pos: usize) -> usize {
         24
     } else {
         12
+    }
+}
+
+/// Adaptive draft block length `K ∈ {4, 8, 12, 16}` keyed on EMA accepted
+/// tokens, context length, backend, and remaining token/context budget.
+/// Low-acceptance prose and long-context (480K/900K) avoid paying full 16-row
+/// draft/lm_head/lattice cost, while code/ZE stay at K=16.
+pub(super) fn adaptive_draft_k(
+    ema_committed: f64,
+    pos: usize,
+    is_mixed: bool,
+    rem_tokens: usize,
+    rem_ctx: usize,
+) -> usize {
+    let base_cap = if is_mixed {
+        if pos >= 32_768 { 12 } else { 16 }
+    } else if pos >= 131_072 {
+        12
+    } else {
+        16
+    };
+    let ema_k = if ema_committed < 2.2 {
+        4
+    } else if ema_committed < 3.5 {
+        8
+    } else if ema_committed < 4.5 {
+        12
+    } else {
+        16
+    };
+    let rem_cap = rem_tokens.min(rem_ctx);
+    let raw = ema_k.min(base_cap).min(rem_cap);
+    if raw >= 16 {
+        16
+    } else if raw >= 12 {
+        12
+    } else if raw >= 8 {
+        8
+    } else {
+        4
     }
 }
 
@@ -131,8 +173,12 @@ pub(super) fn step_single_spec(
     let tree_opt = if tree_opt.is_some() {
         tree_opt
     } else if !seq.json_guard.enabled && seq.df_taps_seeded >= 1 && seq.gov.should_speculate() && rem_ctx > 32 {
+        let rem_tokens = seq.max_tokens.saturating_sub(seq.gen_tokens.len());
+        let draft_k = adaptive_draft_k(
+            seq.gov.ema_committed, seq.pos, eng.backend.is_mixed(), rem_tokens, rem_ctx,
+        );
         let (df_pos0, df_ctx_len, df_ctx_beg) = if seq.hidraft_enabled && seq.pos >= HD_LOCAL_TOKENS + HD_PAGE {
-            if seq.hidraft_staged_len == 0 || seq.hidraft_staged_len + 16 > 2048 {
+            if seq.hidraft_staged_len == 0 || seq.hidraft_staged_len + draft_k > 2048 {
                 flush_hidraft_pending(eng, df, seq, true)?;
                 let hd_base: &[u8] = seq.hidraft_base.as_deref().map(|v| v.as_slice()).unwrap_or(&[]);
                 let st = df.hidraft_score_and_stage(
@@ -152,20 +198,19 @@ pub(super) fn step_single_spec(
             (seq.pos, seq.pos, seq.df_ring_start)
         };
         let t_d = std::time::Instant::now();
-        let lat = df.draft_block_with_beg(eng, seq.anchor, df_pos0, dslot, df_ctx_len, df_ctx_beg, 16)?;
+        let lat = df.draft_block_with_beg(eng, seq.anchor, df_pos0, dslot, df_ctx_len, df_ctx_beg, draft_k)?;
         if prof { prof_draft_ms = t_d.elapsed().as_secs_f64() * 1000.0; }
         // `draft_block_batch_with_beg` already synced `eng.stream` -> flush any prior deferred HiDraft capture with 0 syncs!
         flush_hidraft_pending(eng, df, seq, false)?;
         let t_p = std::time::Instant::now();
         let tree_cand = if use_ze {
-            build_ze_tree(seq.anchor, &lat, seq.pos + 1, &seq.params, 16, seq.pos)
+            build_ze_tree(seq.anchor, &lat, seq.pos + 1, &seq.params, draft_k, seq.pos)
         } else {
             // Dynamic 8/16/24/32 hybrid tree with the conservative
             // `planner_tree_floors` ([0.01, 0.5, 0.8] for both backends).
             // `single_spec_base_max_n` caps Q4TC at 16 at pos >= 32768 so
             // long-context verify stays on the `M=16` shared-KV path.
             let base_max_n = single_spec_base_max_n(eng.backend.is_mixed(), seq.pos);
-            let rem_tokens = seq.max_tokens.saturating_sub(seq.gen_tokens.len());
             let max_n = base_max_n
                 .min(rem_tokens.max(1))
                 .min(rem_ctx.max(1));
@@ -364,7 +409,22 @@ pub(super) fn step_single_spec(
 
 #[cfg(test)]
 mod tests {
-    use super::{planner_tree_floors, single_spec_base_max_n};
+    use super::{adaptive_draft_k, planner_tree_floors, single_spec_base_max_n};
+
+    #[test]
+    fn adaptive_draft_k_scales_with_ema_and_context() {
+        assert_eq!(adaptive_draft_k(1.8, 100, false, 128, 1024), 4);
+        assert_eq!(adaptive_draft_k(2.8, 100, false, 128, 1024), 8);
+        assert_eq!(adaptive_draft_k(4.0, 100, false, 128, 1024), 12);
+        assert_eq!(adaptive_draft_k(5.5, 100, false, 128, 1024), 16);
+        // Long context caps Q4TC at 12 (pos >= 131072) and MixedIq at 12 (pos >= 32768).
+        assert_eq!(adaptive_draft_k(7.0, 480_000, false, 128, 1024), 12);
+        assert_eq!(adaptive_draft_k(7.0, 32_768, true, 128, 1024), 12);
+        // Remaining budget clamps down to nearest {4, 8, 12, 16}.
+        assert_eq!(adaptive_draft_k(7.0, 100, false, 10, 1024), 8);
+        assert_eq!(adaptive_draft_k(7.0, 100, false, 5, 1024), 4);
+        assert_eq!(adaptive_draft_k(7.0, 100, false, 2, 1024), 4);
+    }
 
     #[test]
     fn planner_tree_floors_tuned_per_backend() {

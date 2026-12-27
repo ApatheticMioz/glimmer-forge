@@ -113,11 +113,12 @@ impl DFlash2Drafter {
     /// matrices take the single fused IQ8 path
     /// (`glimmer_dflash_conv_side0_to_iq8`: conv + f16 rounding + IQ8 quant in
     /// one launch, no intermediate f16 buffer and no memset).
-    pub(super) fn conv_side0_to_activations(
+    pub(super) fn conv_side0_to_activations_ex(
         &self,
         mat: &DraftWeightMat,
         h_in: *const c_void,
         conv_base: &DevBuf,
+        dyn_is_f16: bool,
         m: usize,
         m_pad: usize,
         block_len: usize,
@@ -126,13 +127,22 @@ impl DFlash2Drafter {
         unsafe {
             match mat {
                 DraftWeightMat::Uniform(WeightMat::Qe(_)) => {
-                    glimmer_dflash_conv_side0_to_qe(
-                        h_in, self.dyn_buf.ptr as *const f32, conv_base.ptr as *const f32,
-                        self.act_xq.ptr, self.act_ratios.ptr, self.act_scales.as_mut_ptr(),
-                        m as i32, m_pad as i32, block_len as i32, stream,
-                    );
+                    if dyn_is_f16 {
+                        glimmer_dflash_conv_side0_to_qe_h(
+                            h_in, self.dyn_buf.ptr, conv_base.ptr as *const f32,
+                            self.act_xq.ptr, self.act_ratios.ptr, self.act_scales.as_mut_ptr(),
+                            m as i32, m_pad as i32, block_len as i32, stream,
+                        );
+                    } else {
+                        glimmer_dflash_conv_side0_to_qe(
+                            h_in, self.dyn_buf.ptr as *const f32, conv_base.ptr as *const f32,
+                            self.act_xq.ptr, self.act_ratios.ptr, self.act_scales.as_mut_ptr(),
+                            m as i32, m_pad as i32, block_len as i32, stream,
+                        );
+                    }
                 }
                 DraftWeightMat::Uniform(WeightMat::Legacy(_)) => {
+                    debug_assert!(!dyn_is_f16, "legacy conv_side0_to_q8 requires f32 dyn buffer");
                     glimmer_dflash_conv_side0_to_q8(
                         h_in, self.dyn_buf.ptr as *const f32, conv_base.ptr as *const f32,
                         self.act_xq.ptr, self.act_ratios.as_mut_ptr(), self.act_scales.as_mut_ptr(), self.act_sums.ptr,
@@ -140,6 +150,7 @@ impl DFlash2Drafter {
                     );
                 }
                 DraftWeightMat::StdQ4K(_) => {
+                    debug_assert!(!dyn_is_f16, "StdQ4K conv_side0_to_iq8 requires f32 dyn buffer");
                     let s = self.std_scratch();
                     glimmer_dflash_conv_side0_to_iq8(
                         h_in, self.dyn_buf.ptr as *const f32, conv_base.ptr as *const f32,
@@ -404,6 +415,7 @@ impl DFlash2Drafter {
         self.slot_dev.copy_from_host_async(bytemuck::cast_slice(&slot_vec), stream)?;
         self.ctx_len_dev.copy_from_host_async(bytemuck::cast_slice(&ctx_vec), stream)?;
         self.ctx_beg_dev.copy_from_host_async(bytemuck::cast_slice(&beg_vec), stream)?;
+        self.init_lm_screen_if_needed(eng)?;
         let t_prep = std::time::Instant::now();
 
         let mut newly_captured = false;

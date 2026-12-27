@@ -71,6 +71,18 @@ extern "C" {
         block_len: c_int,
         stream: CudaStream,
     );
+    pub fn glimmer_dflash_conv_side0_to_qe_h(
+        h_in: *const c_void,
+        dyn_h: *const c_void,
+        base: *const f32,
+        xq: *mut c_void,
+        xs: *mut c_void,
+        sx: *mut f32,
+        m: c_int,
+        m_pad: c_int,
+        block_len: c_int,
+        stream: CudaStream,
+    );
     pub fn glimmer_dflash_conv_side0_to_iq8(
         h_in: *const c_void,
         dyn_buf: *const f32,
@@ -86,6 +98,15 @@ extern "C" {
     pub fn glimmer_dflash_conv_side1_add(
         delta: *const c_void,
         dyn_buf: *const f32,
+        base: *const f32,
+        residual: *mut c_void,
+        m: c_int,
+        block_len: c_int,
+        stream: CudaStream,
+    );
+    pub fn glimmer_dflash_conv_side1_add_h(
+        delta: *const c_void,
+        dyn_h: *const c_void,
         base: *const f32,
         residual: *mut c_void,
         m: c_int,
@@ -163,6 +184,35 @@ extern "C" {
         out_q8: *mut c_void,
         m: c_int,
         rms_eps: f32,
+        stream: CudaStream,
+    );
+    pub fn glimmer_dflash_screen_pack_q4tcqe(
+        w: *const c_void,
+        os: *const c_void,
+        grid: *const f32,
+        w_sign: *mut c_void,
+        row_scale: *mut f32,
+        col_abs: *mut f32,
+        n_vocab: c_int,
+        stream: CudaStream,
+    );
+    pub fn glimmer_dflash_screen_forward_q4tcqe(
+        w_sign: *const c_void,
+        row_scale: *const f32,
+        col_abs: *const f32,
+        w_qe: *const c_void,
+        os_qe: *const c_void,
+        grid_qe: *const f32,
+        h_in: *const c_void,
+        h_bits: *mut c_void,
+        h_alpha: *mut f32,
+        cand_ids: *mut i32,
+        cand_vals: *mut f32,
+        topk_ids: *mut i32,
+        topk_vals: *mut f32,
+        out_rows: c_int,
+        n_vocab: c_int,
+        c_per_warp: c_int,
         stream: CudaStream,
     );
 }

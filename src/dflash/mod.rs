@@ -6,7 +6,7 @@ mod graph;
 mod hidraft;
 mod weights;
 
-pub use weights::{DraftLayerWeights, DraftLattice, DraftStdQ4kScratch, DraftWeightMat};
+pub use weights::{ConvProjWeights, DraftLayerWeights, DraftLattice, DraftStdQ4kScratch, DraftWeightMat};
 
 use crate::config::DraftConfig;
 use crate::cuda::{DevBuf, GraphExec, PinnedBuf};
@@ -27,6 +27,20 @@ pub const HD_STAGE_CHUNK_TOKS: usize = 2048; // All 23 far pages (1472) + 512 lo
 pub const HD_MAX_SCORE_PAGES: usize = 32768; // Supports up to 2,097,152 tokens (2M)!
 
 pub(crate) const DFLASH_N_EMBD: usize = 6656;
+
+/// GPU-resident 1-bit bmma (`xor.popc`) draft vocabulary screen head, lazily
+/// packed from the target's `output` weight matrix (zero extra model files).
+pub struct LmHeadScreen {
+    pub output_ptr: usize,
+    pub n_vocab: usize,
+    pub w_sign: DevBuf,    // [n_vtiles][26][32][16 B]
+    pub row_scale: DevBuf, // [n_vocab] f32
+    pub col_abs: DevBuf,   // [6656] f32
+    pub h_bits: DevBuf,    // [3][2][26][32] uint2
+    pub h_alpha: DevBuf,   // [3][16] f32
+    pub cand_ids: DevBuf,  // [16][4096] i32
+    pub cand_vals: DevBuf, // [16][4096] f32
+}
 
 pub struct DFlash2Drafter {
     pub cfg: DraftConfig,
@@ -80,5 +94,6 @@ pub struct DFlash2Drafter {
     pub act_ratios: DevBuf,
     pub act_scales: DevBuf,
     pub act_sums: DevBuf,
+    pub lm_screen: Mutex<Option<LmHeadScreen>>,
     pub draft_graphs: Mutex<HashMap<(usize, usize), GraphExec>>, // (batch_size, block_len)
 }
