@@ -74,6 +74,12 @@ extern "C" void glimmer_attn_init(cudaStream_t stream) {
             std::fprintf(stderr, "FATAL: gqa16_global_i8_persistent_kernel occ=%d smem=%d\n", occ, smem_b);
             std::abort();
         }
+        int smem_48 = 0, occ_48 = 0;
+        global_i8_48k_configure_attrs(&smem_48, &occ_48);
+        if (occ_48 < 2) {
+            std::fprintf(stderr, "FATAL: gqa16_global_i8_48k_kernel occ=%d smem=%d (need >= 2)\n", occ_48, smem_48);
+            std::abort();
+        }
         gi8_attr = true;
     }
     static bool prefill_attr = false;
@@ -178,7 +184,6 @@ static int launch_paged_attn_core(
     if (swa_q4 != 0 && swa_q4 != 1) attn_check_cuda(cudaErrorInvalidValue, "swa_q4 must be 0 or 1");
     static int ref_mode = -1;
     static int fa8_max_kv = -1;
-    static int fa8_v2_en = -1;
     static int fa8_swa_en = -1;
     static int global_i8_en = -1;
     if (ref_mode < 0) {
@@ -186,8 +191,6 @@ static int launch_paged_attn_core(
         ref_mode = (e && e[0] == '1') ? 1 : 0;
         const char* f = getenv("GLIMMER_FA8_MAX_KV");
         fa8_max_kv = (f && f[0]) ? atoi(f) : 2097152;
-        const char* v2 = getenv("GLIMMER_FA8_V2");
-        fa8_v2_en = (v2 && v2[0] == '0') ? 0 : 1;
         const char* sw = getenv("GLIMMER_FA8_SWA");
         fa8_swa_en = (sw && sw[0] == '0') ? 0 : 1;
         const char* gi = getenv("GLIMMER_GLOBAL_I8");
@@ -209,7 +212,7 @@ static int launch_paged_attn_core(
         return 1;
     }
 
-    // 1. 285-TOPS INT8 Tensor-Core Paged Global Q4_1 Prefill (fa8_v2 / fa8_int8, 32K-key chunked -> 16.5 MiB!)
+    // 1. 285-TOPS INT8 Tensor-Core Paged Global Q4_1 Prefill (fa8_v2, 32K-key chunked -> 16.5 MiB!)
     const bool use_fa8 = (M >= 128 && max_kv_len >= 512) || (M >= 16 && max_kv_len >= 16384);
     if (is_causal_prefill && !is_swa && fa8_scratch && use_fa8 && max_kv_len <= fa8_max_kv) {
         uint8_t* base = (uint8_t*)fa8_scratch;
@@ -218,59 +221,38 @@ static int launch_paged_attn_core(
         float* SK = (float*)(base + 16 * 1024 * 1024);           // 256 KiB
         float* SV = (float*)(base + 16 * 1024 * 1024 + 262144);  // 256 KiB
         const float k_mul = kq_scale * FA8_LOG2E;
-        if (fa8_v2_en) {
-            ensure_attn_init(stream);
-            const int n_qblk = (M + 7) / 8;
-            const int n_units = n_qblk * GL_N_HEAD_KV;
-            const int chunk0_tiles = ((max_kv_len < FA8_CHUNK ? max_kv_len : FA8_CHUNK) + FA8_TILE - 1) / FA8_TILE;
-            int split_start_unit, k_q, tail_cnt, total_work;
-            attn_pick_ksplit(n_units, g_attn_sms, 8, 512, chunk0_tiles,
-                             split_start_unit, k_q, tail_cnt, total_work);
-            (void)tail_cnt;
-            const int agrid = (total_work < g_attn_sms) ? total_work : g_attn_sms;
-            for (int cb = 0; cb < max_kv_len; cb += FA8_CHUNK) {
-                const int clen = (max_kv_len - cb < FA8_CHUNK) ? (max_kv_len - cb) : FA8_CHUNK;
-                const int n_tiles = (clen + FA8_TILE - 1) / FA8_TILE;
-                const int is_first = (cb == 0) ? 1 : 0;
-                const int is_last  = (cb + FA8_CHUNK >= max_kv_len) ? 1 : 0;
-                dim3 pgrid(n_tiles, GL_N_HEAD_KV);
-                fa8_prepare_v2_kernel<<<pgrid, 256, 0, stream>>>(
-                    (const uint8_t*)kv_pool, page_tbl, page_off_prefill,
-                    cb, clen, n_tiles, layer_idx, n_layers, k_mul,
-                    K8, V8, SK, SV
-                );
-                fa8_v2_chunk_kernel<false><<<agrid, 256, FA8_RING * (8192 + 8192 + 256 + 256) + FA8_RING * 16, stream>>>(
-                    (const half*)Q, (const TokenMeta*)meta,
-                    K8, V8, SK, SV, part_O, part_L, (half*)out,
-                    M, cb, clen, n_tiles, is_first, is_last,
-                    g_fa8_ticket, g_fa8_flags, split_start_unit, k_q, total_work
-                );
-            }
-        } else {
-            for (int cb = 0; cb < max_kv_len; cb += FA8_CHUNK) {
-                const int clen = (max_kv_len - cb < FA8_CHUNK) ? (max_kv_len - cb) : FA8_CHUNK;
-                const int n_tiles = (clen + FA8_TILE - 1) / FA8_TILE;
-                const int is_first = (cb == 0) ? 1 : 0;
-                const int is_last  = (cb + FA8_CHUNK >= max_kv_len) ? 1 : 0;
-                dim3 pgrid(n_tiles * 2, GL_N_HEAD_KV);
-                fa8_prepare_paged_kv_kernel<<<pgrid, 256, 0, stream>>>(
-                    (const uint8_t*)kv_pool, page_tbl, page_off_prefill,
-                    cb, clen, n_tiles, layer_idx, n_layers, k_mul,
-                    K8, V8, SK, SV
-                );
-                dim3 agrid((M + 7) / 8, GL_N_HEAD_KV);
-                fa8_attention_chunk_kernel<<<agrid, 256, 0, stream>>>(
-                    (const half*)Q, (const TokenMeta*)meta,
-                    K8, V8, SK, SV, part_O, part_L, (half*)out,
-                    M, cb, clen, n_tiles, is_first, is_last
-                );
-            }
+        ensure_attn_init(stream);
+        const int n_qblk = (M + 7) / 8;
+        const int n_units = n_qblk * GL_N_HEAD_KV;
+        const int chunk0_tiles = ((max_kv_len < FA8_CHUNK ? max_kv_len : FA8_CHUNK) + FA8_TILE - 1) / FA8_TILE;
+        int split_start_unit, k_q, tail_cnt, total_work;
+        attn_pick_ksplit(n_units, g_attn_sms, 8, 512, chunk0_tiles,
+                         split_start_unit, k_q, tail_cnt, total_work);
+        (void)tail_cnt;
+        const int agrid = (total_work < g_attn_sms) ? total_work : g_attn_sms;
+        for (int cb = 0; cb < max_kv_len; cb += FA8_CHUNK) {
+            const int clen = (max_kv_len - cb < FA8_CHUNK) ? (max_kv_len - cb) : FA8_CHUNK;
+            const int n_tiles = (clen + FA8_TILE - 1) / FA8_TILE;
+            const int is_first = (cb == 0) ? 1 : 0;
+            const int is_last  = (cb + FA8_CHUNK >= max_kv_len) ? 1 : 0;
+            dim3 pgrid(n_tiles, GL_N_HEAD_KV);
+            fa8_prepare_v2_kernel<<<pgrid, 256, 0, stream>>>(
+                (const uint8_t*)kv_pool, page_tbl, page_off_prefill,
+                cb, clen, n_tiles, layer_idx, n_layers, k_mul,
+                K8, V8, SK, SV
+            );
+            fa8_v2_chunk_kernel<false><<<agrid, 256, FA8_RING * (8192 + 8192 + 256 + 256) + FA8_RING * 16, stream>>>(
+                (const half*)Q, (const TokenMeta*)meta,
+                K8, V8, SK, SV, part_O, part_L, (half*)out,
+                M, cb, clen, n_tiles, is_first, is_last,
+                g_fa8_ticket, g_fa8_flags, split_start_unit, k_q, total_work
+            );
         }
         return 1;
     }
 
     // 1b. 285-TOPS INT8 SWA Q8_0 Causal Prefill (fa8_v2 SWA + staged/ring Q8->INT8 prepare)
-    if (is_causal_prefill && is_swa && fa8_scratch && fa8_v2_en && fa8_swa_en && M >= 128) {
+    if (is_causal_prefill && is_swa && fa8_scratch && fa8_swa_en && M >= 128) {
         const uint8_t* swa_stage = (const uint8_t*)fa8_scratch;
         const int stage_pos0 = page_off_prefill;
         int base_key = stage_pos0 - (GL_SWA_WINDOW - 1);
@@ -336,9 +318,18 @@ static int launch_paged_attn_core(
         return 1;
     }
 
-    // 2B. INT8 TC Global Q4_1 Shared-KV Persistent Attention (M=2..256, max_kv_len > 256).
-    // Guard MAX_GRPS=24: skip plain distinct-row decode batches (kv_group_size==1 && M>24).
-    if (!is_swa && global_i8_en && M >= 2 && M <= 256 && max_kv_len > 256 && (kv_group_size != 1 || M <= 24)) {
+    // 2B. INT8 TC Global Q4_1 Attention: 48 KB 2-CTA/SM kernel for ALL M=1..64,
+    //     persistent 101 KB kernel for M=65..256 (shared-KV or <=24 distinct).
+    if (!is_swa && global_i8_en && M >= 1 && M <= 64 && max_kv_len > 256) {
+        ensure_attn_init(stream);
+        launch_gqa16_global_i8_48k(
+            (const half*)Q, (const uint8_t*)kv_pool, page_tbl, (const TokenMeta*)meta,
+            part_O, part_L, (half*)out, g_attn_sms,
+            M, layer_idx, n_layers, kq_scale, stream
+        );
+        return 1;
+    }
+    if (!is_swa && global_i8_en && M >= 65 && M <= 256 && max_kv_len > 256 && kv_group_size != 1) {
         ensure_attn_init(stream);
         launch_gqa16_global_i8_persistent(
             (const half*)Q, (const uint8_t*)kv_pool, page_tbl, (const TokenMeta*)meta,

@@ -377,38 +377,6 @@ gqa16_combine_gate_to_qe_kernel(
 );
 
 __global__ void
-fa8_prepare_paged_kv_kernel(
-    const uint8_t* __restrict__ kv_pool,
-    const int32_t* __restrict__ page_tbl,
-    int page_off,
-    int chunk_beg,
-    int chunk_len,
-    int n_tiles,
-    int layer_idx,
-    int n_layers,
-    float k_mul,          // kq_scale * FA8_LOG2E
-    uint2* __restrict__ K8,
-    uint2* __restrict__ V8,
-    float* __restrict__ SK,
-    float* __restrict__ SV
-);
-
-__global__ void
-fa8_attention_chunk_kernel(
-    const half* __restrict__ Q,          // [M, 32, 128]
-    const TokenMeta* __restrict__ meta,  // [M]
-    const uint2* __restrict__ K8,
-    const uint2* __restrict__ V8,
-    const float* __restrict__ SK,
-    const float* __restrict__ SV,
-    float* __restrict__ state_O,         // [M, 32, 128] f32 (unused when single chunk!)
-    float* __restrict__ state_ML,        // [M, 32, 2] f32 (m_log2, l)
-    half* __restrict__ out,              // [M, 32, 128] half
-    int M, int chunk_beg, int chunk_len, int n_tiles,
-    int is_first_chunk, int is_last_chunk
-);
-
-__global__ void
 fa8_prepare_v2_kernel(
     const uint8_t* __restrict__ kv_pool,
     const int32_t* __restrict__ page_tbl,
@@ -473,6 +441,20 @@ __global__ void gqa16_ref_fp32_kernel(
 
 void global_i8_configure_attrs(int* out_smem_bytes, int* out_active_blocks);
 void launch_gqa16_global_i8_persistent(
+    const half* Q,
+    const uint8_t* kv_pool,
+    const int32_t* page_tbl,
+    const TokenMeta* meta,
+    float* part_O,
+    float* part_L,
+    half* out,
+    int grid_sms,
+    int M, int layer_idx, int n_layers, float kq_scale,
+    cudaStream_t stream
+);
+
+void global_i8_48k_configure_attrs(int* out_smem_bytes, int* out_active_blocks);
+void launch_gqa16_global_i8_48k(
     const half* Q,
     const uint8_t* kv_pool,
     const int32_t* page_tbl,

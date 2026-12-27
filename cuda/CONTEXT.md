@@ -29,9 +29,10 @@ Present-state contract for `cuda/` only. See `AGENTS.md` for global rules and
   FA8 constants, `extern` state, kernel declarations; state defined once in
   `attn/dispatch.cu`): `decode_gqa16.cu` (split-KV decode + FP16-accum
   prefill fallback), `decode_shared_kv.cu` (shared-KV `M=2/4/8/16`),
+  `decode_shared_kv_i8.cu` (101 KB persistent INT8 TC global `M=65..256`),
+  `decode_global_i8_48k.cuh` + `decode_global_i8_48k.cu` (INT8 TC global `M=1..64`: `M=1..4` HEAD_MODE 47,104 B 2-CTA/SM, `M=5..8` 8-row 47,488 B 2-CTA/SM `lmem==0`, `M=9..64` 16-row 95,616 B 1-CTA/SM `lmem==0`),
   `prefill_fa8.cu` (`fa8_v2` chunk), `prefill_fa8_stage.cu` (K8/V8 prepare),
-  `prefill_fa8_chunk.cu` (legacy `fa8` chunk), `combine_ref.cu` (combine,
-  gate-to-Q8/QE, FP32 reference), and `dispatch.cu` (`extern "C"` entry
+  `combine_ref.cu` (combine, gate-to-Q8/QE, FP32 reference), and `dispatch.cu` (`extern "C"` entry
   points). `glimmer_swa_commit_stage` lives in `cuda/kernels/rope_kv.cu`.
 - `cuda/gemm/` holds the Q4TC/Q4TC-QE GEMM units, each including
   `gemm/common.cuh` (`static __device__ __forceinline__` helpers, QE
