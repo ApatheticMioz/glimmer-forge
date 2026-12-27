@@ -20,7 +20,7 @@ from pathlib import Path
 # Windows system DLLs and the Visual C++ runtime that users already have (or
 # receive with the OS / CUDA driver). Everything else must ship in a release zip.
 SYSTEM_DLLS = {
-    "advapi32.dll", "bcrypt.dll", "crypt32.dll", "dbghelp.dll", "gdi32.dll",
+    "advapi32.dll", "bcrypt.dll", "bcryptprimitives.dll", "crypt32.dll", "dbghelp.dll", "gdi32.dll",
     "iphlpapi.dll", "kernel32.dll", "kernelbase.dll", "ntdll.dll", "ole32.dll",
     "oleaut32.dll", "psapi.dll", "shell32.dll", "ucrtbase.dll", "user32.dll",
     "version.dll", "vcomp140.dll", "winhttp.dll", "winmm.dll", "ws2_32.dll",

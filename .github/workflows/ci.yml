@@ -62,5 +62,13 @@ jobs:
           where.exe cl lib nvcc
           nvcc --version
 
+      - name: Add CUDA runtime DLLs to PATH
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:CUDA_PATH 'bin\x64'
+          if (-not (Test-Path -LiteralPath $dir)) { $dir = Join-Path $env:CUDA_PATH 'bin' }
+          $dir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
       - name: Run unit tests with CUDA
         run: cargo test --release --locked -- --skip ista_gguf_header_731_tensors_and_real_block_parity_all_13_kinds
