@@ -1,3 +1,38 @@
+# Glimmer Forge v0.3.0 Release Notes
+
+Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
+
+## Highlights
+
+- **Contributor Fixes (thanks `@Johnniedarkoo`!):**
+  - Integrated turn checkpointing before closing `<|eot|>` and the 6-token generation header (from PR #5), plus fixed four deeper cache-miss bugs: unified packed-prefill (`512..=4096`) turn checkpointing, aligned `SNAP_MIN_TOKENS = 512`, replaced count-only `MAX_SWA_SNAPS` with a `384 MiB` byte-budgeted `SnapCache` (`src/radix/{mod,blocks,snaps,restore}.rs`), and enabled warm-turn checkpointing & `df_taps_seeded == 0` snap upgrades. Multi-turn prose cache hit verified at **`99.22%`** (`1.3K→4.8K`) and **`99.93%`** (`18.6K→30K`).
+  - Fixed `prompt_progress.processed` to include cached tokens matching `llama.cpp` across all 5 emission sites (`admission.rs`, `prefill.rs`, `prefill_pack.rs` ×2, `spec_batch.rs`) with regression coverage (fixes #6).
+- **Zero-Spill `T4_B` Contiguous 64-Key Global `Q4_1` KV & `fast12`/`48k` Attention (`50c4a51`, `dd253fd`, `418bcf8`):**
+  - Packed global `Q4_1` pages into contiguous `10,240 B` 64-key `T4_B` tiles with pre-packed integer-widen `(m, sb, c_u)` words across all 10 CUDA readers/writers (zero extra VRAM).
+  - Added zero-spill `decode_global_i8_48k` (`2 CTAs/SM` for `M=1..8`, `ALD=4` `16 rows/CTA` for `M=9..64`) and `decode_global_i8_fast12` (`TILE=64`, 4-slot `mbarrier`, `JG=2`), deleted dead `prefill_fa8_chunk.cu`, fixed SWA `N=8` wave-tail occupancy (`39× SWA` @ `kv=9600`: `6.13 → 3.64 ms`), and routed `M=64, grp=8` to `C8`.
+  - Cut live 480K `step_ms` **-21.9%** (`48.15 → 37.60 ms` cold; `37.27 ms` warm), 900K `step_ms` **-26.1%** (`65.78 → 48.62 ms` cold; `43.29 ms` warm), and 480K/900K warm TTFT to **`74.36 ms` / `328.67 ms`** (`-19.4%` / `-6.8%` vs `QEngine v2.7.1`).
+- **1-Bit `bmma` (`xor.popc`) Draft Vocabulary Screen Head & Drafter Upgrades (`2d8af6f`, `9027c8e`, `7d4a520`):**
+  - Added GPU-built 1-bit `bmma` vocabulary screen head (`screen_head.cu`, `0` spills) for both P1 `Q4TC_QE` (`B=1..8`, `out_rows <= 128`, `56` rows in `1.161 ms`) and P2 `IQ4_XS` (`PRMT.B32` register LUT, `4.6×` faster head `2.92 → 0.63 ms`).
+  - Split `conv_norm.cu` into `<500`-line modules with double-buffered `cp.async` `gemm_f16.cu`, Q4TC_QE `conv_proj` repack (`221.5 → 62.2 MB`), adaptive `K ∈ {4,8,12,16}`, and end-of-reply tap freshness before `RadixKvManager::insert_prefix`.
+- **82-SM Persistent Fused `A+B` LoRA & `WRITE_LORA_X` (`9027c8e`):**
+  - Added zero-spill `lora_group_fused_ab_kernel<TM>` (`TM ∈ {1,4,8,16}`) and `WRITE_LORA_X` SwiGLU fusion, cutting LoRA op time **-67%** at `M=1/4` (`2.97 → 0.98 ms`), dropping P3 `M=1` overhead to `+4.2%`, and lifting P3 Spec ZE **`+59.1%`** (`164.0 → 261.0 tok/s`, `EXACT_MATCH=true`).
+- **Build, Test & Packaging Speedups (`1639878`, `084e7ed`):**
+  - Added transitive `#include` incremental CUDA stamps + dynamic work-stealing `nvcc` pool in `build.rs`, `[profile.dev-release]`, and parallel `cargo test --release` (`113/113` in `1.23 s`).
+  - Updated `.github/workflows/release.yml` to bundle `cublas64_13.dll`, `cublasLt64_13.dll`, and `cudart64_13.dll` directly in the CI-attested Windows release archive (prevents Issue #2 on machines without CUDA 13.1 SDK installed).
+- **Auditable Same-Box H2H vs `QEngine v2.7.1` (`6c62e6d`, `262.5 W` RTX 3090, Win11, 32 GB RAM):**
+  - **Forge P1 wins:** Narrative 3–0 sweep (`164.3 / 177.1 / 169.6` vs `161.8 / 153.4 / 141.1 tok/s`), 480K/900K warm TTFT (`74.4 / 328.7` vs `92.3 / 352.5 ms`), `N=8` peak 2s decode (`767.9` vs `764.7 tok/s`), WDDM `process_shared` **`98.0 MiB`** flat vs `6,724–7,748 MiB` (**68.6–79.1× less**), post-`N=8` WorkingSet **`1,034.8 MiB`** vs `7,743.5 MiB` (**7.48× less**), free VRAM @ 900K **`1,486–1,510 MiB`** vs `301 MiB` (**5.0×**).
+  - **QEngine `v2.7.1` leads:** Code (`208.3–218.7` vs `150.7–169.5 tok/s`), 480K/900K decode (`82.7–85.2` / `64.5–74.2` vs `74.5–74.6` / `53.8–54.5 tok/s`), `N=8` steady aggregate (`742.1` vs `473.0 tok/s`).
+  - **`production_gate.py` (`262.5 W`):** **`6/6` PASS** on **P1, P2, and P3** (soak RSS growth `+144 MiB`, `0` errors, `0` leaks).
+
+## Verification (v0.3.0, Windows 11, RTX 3090 24 GB, `262.5 W`)
+
+- `python -I scripts/check_hygiene.py`: `hygiene: OK`.
+- `GLIMMER_CHECK_ONLY=1 cargo clippy --release --all-targets -- -D warnings`: 0 warnings.
+- `cargo test --release`: `113/113 passed` (`1.23 s`, parallel).
+- `selftest` P1, P2, and P3: all `PASS`, `16/16` graph parity `max_logit_diff=0.00000`.
+
+---
+
 # Glimmer Forge v0.2.5 Release Notes
 
 Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).

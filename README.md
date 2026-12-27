@@ -2,16 +2,16 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg">
-    <img alt="Glimmer Forge v0.2.5" src="docs/assets/banner-dark.svg" width="100%">
+    <img alt="Glimmer Forge v0.3.0" src="docs/assets/banner-dark.svg" width="100%">
   </picture>
 </p>
 
 <p align="center">
-  <a href="https://github.com/ApatheticMioz/glimmer-forge/releases/latest"><img src="https://img.shields.io/badge/release-v0.2.5-blue.svg" alt="Release v0.2.5"></a>
+  <a href="https://github.com/ApatheticMioz/glimmer-forge/releases/latest"><img src="https://img.shields.io/badge/release-v0.3.0-blue.svg" alt="Release v0.3.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License: MIT"></a>
   <a href="#build-from-source"><img src="https://img.shields.io/badge/CUDA-12%2F13%20sm__86-76B900.svg" alt="CUDA 12/13 sm_86"></a>
   <a href="#profiles"><img src="https://img.shields.io/badge/KV-1M%20%2F%202M-orange.svg" alt="1M / 2M KV"></a>
-  <a href="#verification"><img src="https://img.shields.io/badge/tests-96%2F96-success.svg" alt="96/96 tests"></a>
+  <a href="#verification"><img src="https://img.shields.io/badge/tests-113%2F113-success.svg" alt="113/113 tests"></a>
   <a href="#quickstart"><img src="https://img.shields.io/badge/release-CI--attested-0969DA.svg" alt="CI-attested"></a>
 </p>
 
@@ -26,7 +26,7 @@
   <a href="#verification">Verification</a>
 </p>
 
-Glimmer Forge is the #1 best all-around and most resource-efficient engine for Meta Muse Glimmer 1.5 30B on a single RTX 3090. One native Rust + `sm_86` CUDA binary loads standard GGUF weights, runs 1M and 2M unified KV pools with native LoRA and ViT-G/14 vision, keeps WDDM shared GPU spillover flat at `102 MiB`, and serves OpenAI and Anthropic HTTP/SSE APIs.
+Glimmer Forge is a native Rust + `sm_86` CUDA inference engine for Meta Muse Glimmer 1.5 30B on a single 24 GB RTX 3090. One binary loads standard GGUF weights, runs 1M and 2M unified KV pools with native fused LoRA and ViT-G/14 vision, keeps Profile 1 WDDM shared GPU usage flat at `98 MiB` (`68–79×` lower than `QEngine v2.7.1`), and serves OpenAI and Anthropic HTTP/SSE APIs.
 
 ---
 
@@ -81,7 +81,7 @@ All numbers in this section use Windows 11, one RTX 3090 24 GB (sm_86), 32 GB sy
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/benchmarks-light.svg">
-    <img alt="glimmer-forge v0.2.5 RTX 3090 head-to-head and memory efficiency benchmarks" src="docs/assets/benchmarks-dark.svg" width="100%">
+    <img alt="glimmer-forge RTX 3090 head-to-head and memory efficiency benchmarks" src="docs/assets/benchmarks-dark.svg" width="100%">
   </picture>
 </p>
 
@@ -105,37 +105,38 @@ Measured on `v0.2.5` (`cd2ba62` / `93e73f6`) with unified `uint4` `xq4`, persist
 | P2 2M ISTA IQ3_XXS | **199.2** | **487.3** | true |
 | P3 Unbound + Spellbreak F16 LoRA:1.0 | **175.7** | **845.3** | true |
 
-### Table 2: Same-Box Head-to-Head (`v0.2.5`, RTX 3090 @ 262.5 W, Windows 11)
+### Table 2: Same-Box Head-to-Head (`v0.3.0` vs `QEngine v2.7.1`, RTX 3090 @ 262.5 W, Windows 11)
 
-Direct measurements on the same machine, power cap, and real Rust/CUDA corpus. Both Forge wins and QEngine raw throughput leads are shown in full.
+Auditable same-box measurements (`262.5 W` cap, Win11, 32 GB RAM) comparing `glimmer-forge v0.3.0` (`UD-Q4_K_XL` P1 + Meta DFlash-2) against **`QEngine v2.7.1`** (`6c62e6d`, Meta INT4 safetensors + assistant drafter). Both Forge wins and QEngine leads are shown in full.
 
-| Workload | `glimmer-forge v0.2.5` | `QEngine v2.7.0` | `seppia v0.8.5` | `llama.cpp b13717` | Notes |
-|---|---:|---:|---:|---:|---|
-| `club-3090` Narrative (sampled, Meta INT4) | **200.8 tok/s** | 151.7 tok/s | - | 90.3 tok/s* | Forge `+32%` vs QEngine; `UD` `180.8` / `192.3` greedy |
-| `club-3090` Code (greedy / sampled) | 181.8 (UD) / 170.5 (Meta) | **214.3 / 227.0 tok/s** | - | 94.1 / 98.7 tok/s* | QEngine leads single-stream code burst |
-| `43.6K` Repo Prefill Wall | **17.2 s** | - | 36.9 s (`2.1×`) | 40.1 s (`2.3×`) | Forge on `UD-Q4_K_XL` |
-| `179.6K` Repo Prefill Wall | **88.9 s** | - | 211.1 s (`2.4×`) | 211.3 s (`2.4×`) | Forge on `UD-Q4_K_XL` |
-| `480K` Warm Repeat TTFT | **53.3 ms** | 77.6 ms | - | - | Forge `-31%` TTFT |
-| `480K` Cold / Warm Decode | 81.0 / 89.8 tok/s | **113.1 / 100.3 tok/s** | - | - | QEngine leads raw long-context decode |
-| `900K` Cold / Warm Decode | 57.7 / 53.3 tok/s | **85.4 / 89.5 tok/s** | - | - | QEngine leads raw 900K decode |
-| `Asymmetric` (`1×130K + 7×4K`) Short TPOT | **10.16 ms** | **9.95 ms** | - | - | Tied (`3.8×` faster than Forge `v0.2.4`) |
-| `N=8` Multi-Project (`12K` budget) | **8/8 PASS** | 7/8 FAIL (1 empty) | - | - | Forge `514.5` vs QEngine **`837.7 tok/s`** steady |
-| Active Slots @ `900K` | **64 slots** (`0.6–1.0 GiB` free) | 16 slots (from 32) | - | - | QEngine auto-drops 32 → 16 slots |
-| WDDM Shared Spillover (`480K / 900K / N=8`) | **102 MiB flat** | 4,780–8,684 MiB | - | - | Forge `47–85×` less spillover |
-| Host RAM RSS (`480K / 900K`) | **0.6–0.9 GiB** (`3.8` post-`N=8`) | 6.8–9.4 GiB | - | - | Forge `10–15×` less host RAM |
-| Weight Format & Extras | **GGUF, 2M IQ3_XXS, F16 LoRA, ViT-G/14** | HF INT4 safetensors | GGUF (LoRA failed: 0/416) | GGUF | Single binary, OpenAI + Anthropic |
+| Workload | `glimmer-forge v0.3.0` (P1) | `QEngine v2.7.1` (`6c62e6d`) | Notes |
+|---|---:|---:|---|
+| `club-3090` Narrative (`greedy / T=0.6 / Meta T=1.0`) | **164.3 / 177.1 / 169.6 tok/s** | 161.8 / 153.4 / 141.1 tok/s | **Forge sweeps 3–0** (`1.02×`–`1.20×`) |
+| `club-3090` Code (`greedy / T=0.6 / Meta T=1.0`) | 169.5 / 155.0 / 150.7 tok/s | **218.6 / 208.3 / 218.7 tok/s** | QEngine leads single-stream code acceptance (`UD` vs Meta INT4) |
+| Multi-turn Prose Cache Hit (`1.3K→4.8K` / `18.6K→30K`) | **99.22% / 99.93%** | 100.05% / 100.00% | Warm TTFT `439 / 1,343 ms` vs `350 / 1,210 ms` (PR #5 + `SnapCache`) |
+| `480K` Warm Repeat TTFT | **74.36 ms** | 92.25 ms | **Forge `-19.4%` TTFT** |
+| `900K` Warm Repeat TTFT | **328.67 ms** | 352.47 ms | **Forge `-6.8%` TTFT** |
+| `480K` Cold / Warm Decode (`step_ms`) | 74.5 / 74.6 tok/s (`37.6 / 37.3 ms`) | **82.7 / 85.2 tok/s** (`32.6 / 32.6 ms`) | `T4_B` + `fast12` cut Forge `step_ms` `-21.9%` (`~4.7 ms` gap) |
+| `900K` Cold / Warm Decode (`step_ms`) | 54.5 / 53.8 tok/s (`48.6 / 43.3 ms`) | **64.5 / 74.2 tok/s** (`38.5 / 38.8 ms`) | `T4_B` + `fast12` cut Forge `step_ms` `-26.1%` (`~4.5 ms` warm gap) |
+| `N=8` Multi-Project Peak 2s Decode | **767.90 tok/s** | 764.73 tok/s | **Forge leads peak**; steady `473.0` vs QEngine **`742.1 tok/s`** |
+| Free VRAM @ `900K` | **1,486–1,510 MiB** | 301 MiB | **Forge `5.0×` more free VRAM** |
+| WDDM `process_shared` (`480K / 900K / N=8`) | **98.0 MiB flat** (P1) | 6,724–7,748 MiB | **Forge `68.6–79.1×` less** (P2 maps `2,570 MiB` host `token_embd`, excess `93.8 MiB`) |
+| Host RAM WorkingSet (post-`N=8`) | **1.01 GiB** (`1,034.8 MiB`) | 7.56 GiB (`7,743.5 MiB`) | **Forge `7.48×` less WorkingSet** |
+| Weight Format & Extras | **GGUF, 2M IQ3_XXS, F16 LoRA, ViT-G/14** | HF INT4 safetensors | Single binary, OpenAI + Anthropic |
 
-\* `llama.cpp b13717` `club-3090` figures measured on `UD-Q4_K_XL` (same box, 262.5 W).
+Earlier `v0.2.5` `43.6K` / `179.6K` repo prefill (`17.2 s` / `88.9 s`, `2.1–2.4×` faster than `seppia v0.8.5` and `llama.cpp b13717`) remains archived in `results/`.
 
 ### Table 3: Production HTTP Serving and Quality (262.5 W, Meta sampling)
 
-Production HTTP serving from `production_gate.py` at 262.5 W with Meta sampling.
+Production HTTP serving from `production_gate.py` (`v0.3.0`, 262.5 W, Meta sampling): **all three profiles pass `6/6`** with `0` errors and `<= 144.3 MiB` soak RSS growth (`SNAP_BUDGET_BYTES = 384 MiB`).
 
-| Profile | production_gate.py | Asymmetric (prefill / decode, ms) | N=8 aggregate | Other results |
+| Profile | production_gate.py | Asymmetric (TTFT / TPOT p50) | Sat `c=8` aggregate | Soak VRAM Δ / RSS Δ / WDDM Shared |
 |---|---|---|---|---|
-| P1 UD-Q4_K_XL | 6/6 | 246.9 / 30.0 ms (`v0.2.4`) → **315.2 / 10.16 ms (`v0.2.5`)** | **514.5 tok/s** (`v0.2.5`) | Vision 2.8 s; soak -12 MiB / 0 errs |
-| P2 2M ISTA IQ3_XXS | 6/6 | 940.1 / 102.0 ms | 241.9 tok/s | 8-stream 2M pool 955.8K KV, 0 MiB spill |
-| P3 Unbound + Spellbreak F16 LoRA:1.0 | 5/6 | 685.2 / 34.9 ms | 415.2 tok/s | Abliteration cap 5/5, benign 12/12, harmful 16/16, 0 refusals |
+| P1 UD-Q4_K_XL (1M/8) | **6/6** | 320.9 / 11.5 ms | 464.2 tok/s | `+6.0 MiB` / `+144.3 MiB` / **`98.0 MiB`** |
+| P2 2M ISTA IQ3_XXS (2M/8) | **6/6** | 634.8 / 37.5 ms | 246.1 tok/s | `0.0 MiB` / `+144.0 MiB` / `2,664.0 MiB`* |
+| P3 Unbound + Spellbreak F16 LoRA:1.0 (1M/8) | **6/6** | 330.1 / 12.5 ms | 356.2 tok/s | `-3.0 MiB` / `+144.1 MiB` / **`100.0 MiB`** |
+
+\* P2 intentionally maps `2,570.24 MiB` host BF16 `token_embd` (`93.8 MiB` excess). Earlier `v0.2.5` P1 vision (`2.8 s`), P2 8-stream 2M endurance (`955.8K` KV, `0` leaks), and P3 abliteration (`5/5` cap, `12/12` benign, `16/16` harmful, `0` refusals) gates remain verified.
 
 Concurrency at N=128 ran with 0 errors and 0 leaks. DFlash-2 stayed active, and free VRAM was 2.41 GiB with `--swa-kv-type q4_1`.
 
@@ -164,12 +165,12 @@ Author-reported figures for other custom RTX 3090 engines, measured under each p
 
 ## Quickstart
 
-Prebuilt Windows releases (`glimmer-forge-v0.2.5-win-x64-sm86.zip` + `SHA256SUMS.txt`) are built from source on GitHub Actions (`windows-2022`, CUDA 13.1, `sm_86`) and signed with GitHub build-provenance attestations via `actions/attest-build-provenance@v4`.
+Prebuilt Windows releases (`glimmer-forge-v0.3.0-win-x64-sm86.zip` + `SHA256SUMS.txt`, bundling `cublas64_13.dll`, `cublasLt64_13.dll`, and `cudart64_13.dll` so no local CUDA SDK install is required) are built from source on GitHub Actions (`windows-2022`, CUDA 13.1, `sm_86`) and signed with GitHub build-provenance attestations via `actions/attest-build-provenance@v4`.
 
-1. Download `glimmer-forge-v0.2.5-win-x64-sm86.zip` and `SHA256SUMS.txt` from [releases](https://github.com/ApatheticMioz/glimmer-forge/releases/latest) and verify provenance:
+1. Download `glimmer-forge-v0.3.0-win-x64-sm86.zip` and `SHA256SUMS.txt` from [releases](https://github.com/ApatheticMioz/glimmer-forge/releases/latest) and verify provenance:
 
 ```bash
-gh attestation verify glimmer-forge-v0.2.5-win-x64-sm86.zip --repo ApatheticMioz/glimmer-forge
+gh attestation verify glimmer-forge-v0.3.0-win-x64-sm86.zip --repo ApatheticMioz/glimmer-forge
 ```
 
 2. Extract `glimmer-forge.exe` and run one of the profile commands under Profiles.
@@ -258,7 +259,7 @@ curl http://127.0.0.1:18020/v1/chat/completions \
 flowchart LR
     Client["OpenAI /v1/chat/completions<br/>Anthropic /v1/messages"] --> Server["Axum HTTP/SSE (src/server/)<br/>ATEM parser (src/chat/)"]
     Server --> Sched["Continuous batch scheduler<br/>src/scheduler/ (SRPF + mixed batch)"]
-    Sched --> Radix["16-token CoW Radix KV cache<br/>src/radix.rs"]
+    Sched --> Radix["16-token CoW Radix KV cache<br/>src/radix/ (384 MiB SnapCache)"]
     Sched --> Spec["Speculation<br/>DFlash-2 + HybridDraftPlanner + SuffixV5"]
     Sched --> Vis["ViT-G/14 vision<br/>src/vision.rs + cuda/vision/ (on-demand VRAM swap)"]
     Radix --> CUDA["sm_86 CUDA/PTX kernels<br/>cuda/ (Q4TC, MixedIq, W8A8, fa8_v2)"]
@@ -378,13 +379,14 @@ cargo test --release
 |---|---|
 | `python -I scripts/check_hygiene.py` | OK |
 | `GLIMMER_CHECK_ONLY=1 cargo clippy --all-targets -- -D warnings` | 0 warnings |
-| `cargo test --release` | 96/96 passed |
-| `selftest` P1 (`93e73f6`) | `PASS`; `72/72` batched decode `max_diff=0.007049` (tol `0.15`); `16/16` graph parity `max_logit_diff=0.00000` |
+| `cargo test --release` | 113/113 passed (`1.23 s`, parallel) |
+| `selftest` P1 / P2 / P3 (`v0.3.0`) | `PASS` on all 3 profiles; `16/16` graph parity `max_logit_diff=0.00000` |
 
 Release history:
 
 | Version | Commit / Binary | Summary |
 |---|---|---|
+| v0.3.0 | CI-attested release | Zero-spill `T4_B` contiguous 64-key global `Q4_1` KV + `fast12`/`48k` attention (`-21.9%`/`-26.1%` 480K/900K `step_ms`), 1-bit `bmma` draft screen head (`B=1..8`, `P1` Q4TC + `P2` `IQ4_XS`), 82-SM persistent fused `A+B` LoRA (`-67%` M=1/4 op, `+59%` P3 ZE), PR #5 turn checkpointing + unified packed-prefill + `384 MiB` `SnapCache` (`99.93%` multi-turn cache hit), Issue #6 `prompt_progress.processed` fix (all 5 sites), bundled CUDA 13.1 runtime DLLs, incremental `build.rs` + parallel `113/113` tests, `6/6` `production_gate` on P1/P2/P3 |
 | v0.2.5 | `948aa35` (CI-attested release) | Unified `uint4` `xq4` + persistent `Q4TC_QE` decode (`M=17..96`), `warpsplit tn=5..8`, INT8 TC shared-KV + 0-spill `mbarrier` global `Q4_1` attention, `grow_together`, prefill piggybacking, var-SWA, `return_progress` / `prompt_progress` SSE, multibyte UTF-8 stream buffering, P3 LoRA exact parity, `96/96` tests, GitHub Actions attested release |
 | v0.2.4 | `C2D631C7` | Stacked FP16 TC + fused LoRA (7.4x lower overhead, +3.7% at M=1024), MixedIq/DFlash-2 speedups, fair dynamic speculation, `N=128` + `--swa-kv-type q4_1`, 52-layer roofline profiler, modular Rust/CUDA architecture |
 | v0.2.3 | `710E686A` | Exact int8 prescaling (Q2_K/IQ1_M), shape-aware MixedIq MMA, fused 8-way split-K Q8_0 K+V MMA for M>=2 |

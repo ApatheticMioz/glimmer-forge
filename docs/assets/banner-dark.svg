@@ -97,7 +97,7 @@
 
       <!-- Version pill -->
       <rect x="404" y="76" width="82" height="28" rx="14" fill="#1C212A" stroke="#F59E0B" stroke-opacity="0.7" stroke-width="1.2"/>
-      <text x="445" y="95" text-anchor="middle" fill="#FBBF24" font-family="ui-monospace, SFMono-Regular, 'Cascadia Code', Consolas, monospace" font-size="13.5" font-weight="700">v0.2.5</text>
+      <text x="445" y="95" text-anchor="middle" fill="#FBBF24" font-family="ui-monospace, SFMono-Regular, 'Cascadia Code', Consolas, monospace" font-size="13.5" font-weight="700">v0.3.0</text>
 
       <text x="2" y="152" fill="#E5E7EB" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="19" font-weight="500">#1 all-around &amp; most resource-efficient engine for Muse Glimmer 1.5 30B on 1× RTX 3090.</text>
 
