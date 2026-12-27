@@ -2,7 +2,7 @@
 //! the public `draft_block*` entry points. Graph enqueue lives in `graph`.
 
 use super::{
-    DFLASH_N_EMBD, DF_TOP_K, DF_MAX_BLOCK, HD_TOK_Q8_BYTES, DraftLattice, DraftStdQ4kScratch,
+    DFLASH_N_EMBD, DF_TOP_K, DF_MAX_BLOCK, HD_CAP_ROWS, HD_TOK_Q8_BYTES, DraftLattice, DraftStdQ4kScratch,
     DraftWeightMat, DFlash2Drafter,
 };
 use crate::cuda::{
@@ -212,11 +212,11 @@ impl DFlash2Drafter {
         if total == 0 {
             return Ok(0);
         }
-        if defer_capture && total > self.max_m {
-            bail!("deferred hidraft capture length {} exceeds max_m {}", total, self.max_m);
+        if defer_capture && total > HD_CAP_ROWS {
+            bail!("deferred hidraft capture length {} exceeds {} rows", total, HD_CAP_ROWS);
         }
         let mut off = 0usize;
-        let mut deferred_bytes = 0usize;
+        let mut host_bytes = 0usize; // captured rows waiting in `hd_cap_host`
         while off < total {
             let chunk = (total - off).min(self.max_m);
             let m_pad = chunk.div_ceil(8) * 8;
@@ -307,7 +307,7 @@ impl DFlash2Drafter {
                     let cap_p = self.hd_cap_host.lock().unwrap();
                     cuda_check(
                         cudaMemcpyAsync(
-                            cap_p.ptr as *mut c_void,
+                            cap_p.ptr.add(host_bytes) as *mut c_void,
                             self.hd_cap_dev.ptr,
                             nbytes,
                             CUDA_MEMCPY_DEVICE_TO_HOST,
@@ -315,17 +315,22 @@ impl DFlash2Drafter {
                         ),
                         "hidraft capture D2H",
                     )?;
-                    if defer_capture {
-                        deferred_bytes = nbytes;
-                    } else if let Some(ref mut out_vec) = capture_out {
-                        cuda_check(cudaStreamSynchronize(stream), "hidraft capture sync")?;
-                        out_vec.extend_from_slice(&cap_p.as_slice()[..nbytes]);
+                    host_bytes += nbytes;
+                    if let Some(ref mut out_vec) = capture_out {
+                        if off + chunk == total || host_bytes + self.max_m * HD_TOK_Q8_BYTES > cap_p.bytes {
+                            cuda_check(cudaStreamSynchronize(stream), "hidraft capture sync")?;
+                            out_vec.extend_from_slice(&cap_p.as_slice()[..host_bytes]);
+                            host_bytes = 0;
+                        }
                     }
                 }
             }
             off += chunk;
         }
-        Ok(deferred_bytes)
+        if defer_capture {
+            self.hd_cap_ready.record(stream)?;
+        }
+        Ok(host_bytes)
     }
 
     pub fn inject_taps_ex(
@@ -341,9 +346,9 @@ impl DFlash2Drafter {
         Ok(())
     }
 
-    /// Zero-sync HiDraft capture: enqueues D2H copy into `hd_cap_host` on `stream` and returns `pending_bytes`.
-    /// Caller MUST call `read_hd_cap_host_slice(pending_off, pending_bytes, &mut out_vec)` after `stream` is next synced
-    /// (e.g. by `draft_block_batch_with_beg` or `forward_step_ex`) and before reusing `hd_cap_host`.
+    /// Zero-sync HiDraft capture of up to `HD_CAP_ROWS` rows: enqueues the D2H copies into `hd_cap_host` on `stream`
+    /// and returns `pending_bytes`. Caller MUST call `read_hd_cap_host_slice(pending_off, pending_bytes, &mut out_vec)`
+    /// once `hd_cap_ready` has completed (or `stream` was synced) and before reusing `hd_cap_host`.
     pub fn inject_taps_deferred(
         &self,
         taps_ptr: *const c_void,

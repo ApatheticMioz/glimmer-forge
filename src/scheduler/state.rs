@@ -3,7 +3,6 @@
 use super::logprobs::TokenLogprob;
 use crate::chat::{FastJsonGuard, PromptPart};
 use crate::dflash::DFlash2Drafter;
-use crate::engine::GlimmerEngine;
 use crate::planner::HybridDraftPlanner;
 use crate::spec::{AsyncSuffixDrafter, SampleParams, SpecGovernor};
 use crate::vision::EncodedImage;
@@ -127,14 +126,13 @@ pub(super) struct ActiveSeq {
     pub(super) first_emitted: bool,
 }
 pub(super) fn flush_hidraft_pending(
-    eng: &GlimmerEngine,
     df: &DFlash2Drafter,
     seq: &mut ActiveSeq,
-    sync_stream: bool,
+    wait: bool,
 ) -> Result<()> {
     if seq.hidraft_pending_bytes > 0 {
-        if sync_stream {
-            eng.stream.sync()?;
+        if wait {
+            df.hd_cap_ready.synchronize()?;
         }
         df.read_hd_cap_host_slice(seq.hidraft_pending_off, seq.hidraft_pending_bytes, &mut seq.hidraft_tail);
         seq.hidraft_pending_off = 0;

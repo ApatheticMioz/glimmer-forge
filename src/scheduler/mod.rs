@@ -23,8 +23,8 @@ use draft_pool::{age_draft_fairness, rebalance_draft_slots};
 use decode_plain::{prepare_plain_decode, step_batched_decode_plain};
 use prefill::step_prefill_chunk;
 use prefill_pack::step_packed_prefill;
-use spec_batch::{step_batched_spec, step_batched_spec_wave};
-use spec_mixed::{decode_after_prefill_mixed, flush_all_hidraft_pending};
+use spec_batch::step_batched_spec;
+use spec_mixed::{decode_with_prefill_rows, flush_all_hidraft_pending};
 use spec_single::{step_single_spec, warmup_draft_graphs};
 use state::{ActiveSeq, PendingRequest};
 pub use crate::chat::MuseControlIds;
@@ -46,14 +46,13 @@ pub fn resolve_muse_control_ids(tok: &Tokenizer) -> MuseControlIds {
 
 /// Plan a single-sequence prefill chunk interleaved with live decoders:
 /// returns `(chunk_budget, n_dec_burst)` decode steps to run after the
-/// chunk. While short decoders are streaming, a heavy prefill
-/// (`prefill_rem > 4096`) is capped at 128 tokens (keeps M=128 inside the
-/// Q4TC_QE persistent prefill + fa8_v2 attention, ~55 ms/chunk) when
-/// `prefill_rem > 16384`, else 256, and the burst runs 4 decode steps
-/// (2 with a single decoder) instead of 1 so short-worker TPOT stays
-/// near the no-prefill baseline. Small prefills keep the mixed budget
-/// and one decode step; with no decoders the full batch is prefetched
-/// and no burst runs.
+/// chunk. Those steps carry further prompt rows (`decode_with_prefill_rows`)
+/// and take longer for it, so a long prompt (`prefill_rem > 16384`) gets a
+/// chunk of 128 tokens only every 6 steps (4 with a single decoder): running
+/// streams keep the speed they had with bare steps and a chunk every 4 (2),
+/// and the prompt still advances faster. Shorter prompts get a chunk after
+/// every decode step, up to 256 tokens above 4096 and the mixed budget
+/// below; with no decoders the full batch is prefilled and no burst runs.
 fn asymmetric_interleave_plan(
     any_decoding: bool,
     prefill_rem: usize,
@@ -65,7 +64,7 @@ fn asymmetric_interleave_plan(
         return (max_batch, 0);
     }
     if prefill_rem > 16384 {
-        let burst = if n_decoding >= 2 { 4 } else { 2 };
+        let burst = if n_decoding >= 2 { 6 } else { 4 };
         (mixed_batch_budget.min(128).min(max_batch), burst)
     } else if prefill_rem > 4096 {
         (mixed_batch_budget.min(256).min(max_batch), 1)
@@ -230,7 +229,7 @@ pub fn spawn_scheduler(
                             }
                         }
                         if any_decoding {
-                            decode_after_prefill_mixed(
+                            decode_with_prefill_rows(
                                 &mut eng,
                                 drafter.as_ref(),
                                 &mut rkv,
@@ -251,92 +250,53 @@ pub fn spawn_scheduler(
                             .iter()
                             .min_by_key(|&&i| active[i].prompt_len.saturating_sub(active[i].pos))
                             .unwrap();
-                        let pf_pos = active[pidx].pos;
-                        let pf_pure_text_next32 = active[pidx]
-                            .vis_images
-                            .iter()
-                            .all(|(vs, enc)| *vs >= pf_pos + 32 || *vs + enc.n_tokens <= pf_pos);
-                        let mut dec_spec: Vec<usize> = Vec::new();
-                        let mut dec_plain: Vec<usize> = Vec::new();
-                        if any_decoding && drafter.is_some() && pf_pure_text_next32 && !active[pidx].hidraft_enabled {
-                            for (i, s) in active.iter().enumerate() {
-                                if !s.prefill_done {
-                                    continue;
-                                }
-                                if s.dflash_slot.is_some()
-                                    && s.df_taps_seeded >= 1
-                                    && !s.json_guard.enabled
-                                    && s.pos + 17 < m_bg.max_ctx
-                                {
-                                    dec_spec.push(i);
-                                } else {
-                                    dec_plain.push(i);
-                                }
-                            }
-                        }
                         let prefill_rem = active[pidx].prompt_len.saturating_sub(active[pidx].pos);
-                        if let Some(dr) = drafter.as_ref().filter(|_| {
-                            prefill_indices.len() == 1
-                                && prefill_rem > 16384
-                                && !dec_spec.is_empty()
-                                && dec_spec.len() + dec_plain.len() <= 16
-                        }) {
-                            if let Err(e) = step_batched_spec_wave(
-                                &mut eng, dr, &mut rkv, &mut active, &dec_spec, &dec_plain,
-                                Some(pidx), &tok, eos, eot, eom, &m_bg,
-                            ) {
-                                tracing::error!("piggyback prefill wave error: {}", e);
-                                let _ = active[pidx].tx.send(StreamEvent::Error(format!("prefill wave error: {}", e)));
-                                finish_seq(&mut eng, drafter.as_ref(), &mut rkv, &mut active, pidx, &mut free_swa, &mut free_df, "error", &m_bg);
+                        let n_decoding = active.iter().filter(|s| s.prefill_done).count();
+                        let (chunk_budget, n_dec_burst) = asymmetric_interleave_plan(
+                            any_decoding,
+                            prefill_rem,
+                            n_decoding,
+                            mixed_batch_budget,
+                            eng.scratch.max_batch,
+                        );
+                        // `step_prefill_chunk` saves this prompt's own pending capture itself.
+                        let others = active.iter_mut().enumerate().filter(|(i, _)| *i != pidx).map(|(_, s)| s);
+                        if let Err(e) = flush_all_hidraft_pending(drafter.as_ref(), others) {
+                            tracing::error!("flush hidraft pending error: {}", e);
+                        }
+                        if let Err(e) = step_prefill_chunk(
+                            &mut eng,
+                            drafter.as_ref(),
+                            &mut rkv,
+                            &mut active[pidx],
+                            chunk_budget,
+                            &tok,
+                            eos,
+                            eot,
+                            eom,
+                        ) {
+                            let _ = active[pidx].tx.send(StreamEvent::Error(format!("prefill error: {}", e)));
+                            finish_seq(&mut eng, drafter.as_ref(), &mut rkv, &mut active, pidx, &mut free_swa, &mut free_df, "error", &m_bg);
+                        }
+                        for _ in 0..n_dec_burst {
+                            if !active.iter().any(|s| s.prefill_done) {
+                                break;
                             }
-                        } else {
-                            let n_decoding = active.iter().filter(|s| s.prefill_done).count();
-                            let (chunk_budget, n_dec_burst) = asymmetric_interleave_plan(
-                                any_decoding,
-                                prefill_rem,
-                                n_decoding,
-                                mixed_batch_budget,
-                                eng.scratch.max_batch,
-                            );
-                            if active[pidx].hidraft_enabled {
-                                if let Err(e) = flush_all_hidraft_pending(&eng, drafter.as_ref(), &mut active, true) {
-                                    tracing::error!("flush hidraft pending error: {}", e);
-                                }
-                            }
-                            if let Err(e) = step_prefill_chunk(
+                            decode_with_prefill_rows(
                                 &mut eng,
                                 drafter.as_ref(),
                                 &mut rkv,
-                                &mut active[pidx],
-                                chunk_budget,
+                                &mut active,
+                                &mut free_swa,
+                                &mut free_df,
                                 &tok,
                                 eos,
                                 eot,
                                 eom,
-                            ) {
-                                let _ = active[pidx].tx.send(StreamEvent::Error(format!("prefill error: {}", e)));
-                                finish_seq(&mut eng, drafter.as_ref(), &mut rkv, &mut active, pidx, &mut free_swa, &mut free_df, "error", &m_bg);
-                            }
-                            for _ in 0..n_dec_burst {
-                                if !active.iter().any(|s| s.prefill_done) {
-                                    break;
-                                }
-                                decode_after_prefill_mixed(
-                                    &mut eng,
-                                    drafter.as_ref(),
-                                    &mut rkv,
-                                    &mut active,
-                                    &mut free_swa,
-                                    &mut free_df,
-                                    &tok,
-                                    eos,
-                                    eot,
-                                    eom,
-                                    &m_bg,
-                                    max_df_slots,
-                                );
-                                reap_finished(&mut eng, drafter.as_ref(), &mut rkv, &mut active, &mut free_swa, &mut free_df, &m_bg);
-                            }
+                                &m_bg,
+                                max_df_slots,
+                            );
+                            reap_finished(&mut eng, drafter.as_ref(), &mut rkv, &mut active, &mut free_swa, &mut free_df, &m_bg);
                         }
                     }
                 } else if let Some(dr) = drafter

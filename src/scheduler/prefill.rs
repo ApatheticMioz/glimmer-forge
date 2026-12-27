@@ -1,9 +1,9 @@
 //! Chunked prefill and short-prompt batched prefill, plus shared sampling and page allocation.
 
 use super::logprobs::emit_seq_token_isolated;
-use super::state::ActiveSeq;
+use super::state::{flush_hidraft_pending, ActiveSeq};
 use crate::chat::FastJsonGuard;
-use crate::dflash::{DFlash2Drafter, DF_RING_CAP, HD_TOK_Q8_BYTES};
+use crate::dflash::{DFlash2Drafter, DF_RING_CAP, HD_CAP_ROWS, HD_TOK_Q8_BYTES};
 use crate::engine::{GlimmerEngine, KV_GLOBAL_PAGE};
 use crate::ffi::TokenMeta;
 use crate::radix::{RadixKvManager, SNAP_MIN_TOKENS};
@@ -162,6 +162,9 @@ pub(super) fn save_prefill_checkpoint(
     seq: &mut ActiveSeq,
     is_turn_ckpt: bool,
 ) {
+    if let Some(Err(e)) = drafter.map(|df| flush_hidraft_pending(df, seq, true)) {
+        tracing::error!("flush hidraft pending error: {}", e);
+    }
     let aligned = (seq.pos / 16) * 16;
     // Zero-copy Arc wrap ONLY at final turn checkpoint (never consume hidraft_tail early at a system <|eot|>!)
     let hd_snap = if is_turn_ckpt
@@ -325,14 +328,18 @@ pub(super) fn step_prefill_chunk(
             let slots = vec![dslot as i32; chunk];
             let write_ring = in_tail_ring;
             if seq.hidraft_enabled {
-                df.inject_taps_ex(
-                    eng.scratch.taps_buf.ptr,
-                    &positions,
-                    &slots,
-                    Some(&mut seq.hidraft_tail),
-                    write_ring,
-                    eng.stream.raw,
-                )?;
+                // The previous chunk's capture is copied out while the GPU already runs this one.
+                flush_hidraft_pending(df, seq, true)?;
+                if chunk <= HD_CAP_ROWS {
+                    seq.hidraft_pending_off = 0;
+                    seq.hidraft_pending_bytes = df.inject_taps_deferred(
+                        eng.scratch.taps_buf.ptr, &positions, &slots, write_ring, eng.stream.raw,
+                    )?;
+                } else {
+                    df.inject_taps_ex(
+                        eng.scratch.taps_buf.ptr, &positions, &slots, Some(&mut seq.hidraft_tail), write_ring, eng.stream.raw,
+                    )?;
+                }
             } else {
                 let keep = chunk.min(eng.scratch.taps_rows);
                 let tap_start = chunk - keep;

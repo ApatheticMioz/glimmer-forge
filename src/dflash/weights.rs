@@ -1,8 +1,8 @@
 //! GGUF loading, tensor validation, and weight packing for the DFlash drafter.
 
-use super::{DFLASH_N_EMBD, DF_RING_CAP, DF_TOP_K, HD_MAX_SCORE_PAGES, HD_STAGE_CHUNK_TOKS, HD_TOK_Q8_BYTES, DFlash2Drafter};
+use super::{DFLASH_N_EMBD, DF_RING_CAP, DF_TOP_K, HD_CAP_ROWS, HD_MAX_SCORE_PAGES, HD_STAGE_CHUNK_TOKS, HD_TOK_Q8_BYTES, DFlash2Drafter};
 use crate::config::DraftConfig;
-use crate::cuda::{vram_info, DevBuf, PinnedBuf};
+use crate::cuda::{vram_info, DevBuf, Event, PinnedBuf};
 use crate::gguf::{ggml_type_name, GgufFile};
 use crate::iq::{BlockKind, MixedMatrix};
 use crate::weights::{f32_to_f16_devbuf, pack_q4k_stacked_to_mat, pack_q4k_stacked_to_qe, qe_enabled, Q4TcQeMatrix, WeightMat};
@@ -395,7 +395,8 @@ impl DFlash2Drafter {
             ids_host: Mutex::new(PinnedBuf::alloc(max_m * DF_TOP_K * 4)?),
             scores_host: Mutex::new(PinnedBuf::alloc(max_m * 256 * 4)?),
             hd_cap_dev: DevBuf::alloc(max_m * HD_TOK_Q8_BYTES)?,
-            hd_cap_host: Mutex::new(PinnedBuf::alloc(max_m * HD_TOK_Q8_BYTES)?),
+            hd_cap_host: Mutex::new(PinnedBuf::alloc(HD_CAP_ROWS * HD_TOK_Q8_BYTES)?),
+            hd_cap_ready: Event::new(false)?,
             hd_stage_dev: DevBuf::alloc(HD_STAGE_CHUNK_TOKS * HD_TOK_Q8_BYTES)?,
             hd_stage_host: Mutex::new(PinnedBuf::alloc(HD_STAGE_CHUNK_TOKS * HD_TOK_Q8_BYTES)?),
             hd_parts_m: DevBuf::alloc(HD_MAX_SCORE_PAGES * 256 * 4)?,

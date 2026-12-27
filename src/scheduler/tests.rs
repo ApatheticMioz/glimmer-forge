@@ -177,12 +177,12 @@ fn asymmetric_interleave_caps_heavy_prefill_and_bursts_decoders() {
     assert_eq!(asymmetric_interleave_plan(true, 4096, 3, 512, 1024), (512, 1));
     assert_eq!(asymmetric_interleave_plan(true, 4097, 3, 512, 1024), (256, 1));
     assert_eq!(asymmetric_interleave_plan(true, 16384, 3, 512, 1024), (256, 1));
-    assert_eq!(asymmetric_interleave_plan(true, 16385, 2, 512, 1024), (128, 4));
-    assert_eq!(asymmetric_interleave_plan(true, 200_000, 8, 512, 1024), (128, 4));
-    assert_eq!(asymmetric_interleave_plan(true, 200_000, 1, 512, 1024), (128, 2));
-    assert_eq!(asymmetric_interleave_plan(true, 200_000, 2, 512, 64), (64, 4));
+    assert_eq!(asymmetric_interleave_plan(true, 16385, 2, 512, 1024), (128, 6));
+    assert_eq!(asymmetric_interleave_plan(true, 200_000, 8, 512, 1024), (128, 6));
+    assert_eq!(asymmetric_interleave_plan(true, 200_000, 1, 512, 1024), (128, 4));
+    assert_eq!(asymmetric_interleave_plan(true, 200_000, 2, 512, 64), (64, 6));
     assert_eq!(asymmetric_interleave_plan(true, 5000, 2, 512, 64), (64, 1));
-    assert_eq!(asymmetric_interleave_plan(true, 200_000, 2, 96, 1024), (96, 4));
+    assert_eq!(asymmetric_interleave_plan(true, 200_000, 2, 96, 1024), (96, 6));
 }
 
 #[test]

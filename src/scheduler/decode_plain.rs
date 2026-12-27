@@ -120,7 +120,7 @@ pub(super) fn step_batched_decode_plain(
             need_lse,
         )?
     };
-    flush_all_hidraft_pending(eng, drafter, active, false)?;
+    flush_all_hidraft_pending(drafter, active.iter_mut())?;
     if need_taps {
         if let Some(df) = drafter {
             let mut tpos = Vec::new();

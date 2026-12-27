@@ -9,7 +9,7 @@ mod weights;
 pub use weights::{ConvProjWeights, DraftLayerWeights, DraftLattice, DraftStdQ4kScratch, DraftWeightMat};
 
 use crate::config::DraftConfig;
-use crate::cuda::{DevBuf, GraphExec, PinnedBuf};
+use crate::cuda::{DevBuf, Event, GraphExec, PinnedBuf};
 use std::collections::HashMap;
 use std::sync::Mutex;
 pub const DF_RING_CAP: usize = 2592;
@@ -22,6 +22,8 @@ pub const HD_PAGE: usize = 64;
 pub const HD_TOP_PAGES: usize = 23;
 pub const HD_LOCAL_TOKENS: usize = 512;
 pub const HD_TOK_Q8_BYTES: usize = 5 * 2 * 8 * 136; // 10,880 B/tok (Q8_G32 pre-RoPE K+V all 5 layers)
+/// Rows `hd_cap_host` holds: one full prefill chunk, so that capturing it needs no stream sync (11 MB pinned).
+pub const HD_CAP_ROWS: usize = 1024;
 pub const HD_PAGE_Q8_BYTES: usize = HD_PAGE * HD_TOK_Q8_BYTES; // 696,320 B = 680 KiB / 64-tok page
 pub const HD_STAGE_CHUNK_TOKS: usize = 2048; // All 23 far pages (1472) + 512 local = 1984 tokens in 1 transfer!
 pub const HD_MAX_SCORE_PAGES: usize = 32768; // Supports up to 2,097,152 tokens (2M)!
@@ -84,7 +86,8 @@ pub struct DFlash2Drafter {
     pub scores_host: Mutex<PinnedBuf>,
     // Native Glimmer Forge HiDraft tiny staging + GPU page scorer scratch (<= 3.3 MiB pinned -> 0 WDDM bloat!)
     pub hd_cap_dev: DevBuf,
-    pub hd_cap_host: Mutex<PinnedBuf>,
+    pub hd_cap_host: Mutex<PinnedBuf>, // [HD_CAP_ROWS, HD_TOK_Q8_BYTES]
+    pub hd_cap_ready: Event,           // recorded after the last copy into `hd_cap_host`
     pub hd_stage_dev: DevBuf,
     pub hd_stage_host: Mutex<PinnedBuf>,
     pub hd_parts_m: DevBuf,

@@ -249,7 +249,7 @@ pub(super) fn finish_seq(
     let mut seq = active.swap_remove(idx);
     if seq.hidraft_pending_bytes > 0 {
         if let Some(df) = drafter {
-            let _ = flush_hidraft_pending(eng, df, &mut seq, true);
+            let _ = flush_hidraft_pending(df, &mut seq, true);
         }
     }
     rkv.in_flight.retain(|inf| inf.req_id != seq.req_id);

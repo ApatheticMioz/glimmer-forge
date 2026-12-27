@@ -179,7 +179,7 @@ pub(super) fn step_single_spec(
         );
         let (df_pos0, df_ctx_len, df_ctx_beg) = if seq.hidraft_enabled && seq.pos >= HD_LOCAL_TOKENS + HD_PAGE {
             if seq.hidraft_staged_len == 0 || seq.hidraft_staged_len + draft_k > 2048 {
-                flush_hidraft_pending(eng, df, seq, true)?;
+                flush_hidraft_pending(df, seq, true)?;
                 let hd_base: &[u8] = seq.hidraft_base.as_deref().map(|v| v.as_slice()).unwrap_or(&[]);
                 let st = df.hidraft_score_and_stage(
                     eng, seq.swa_slot, dslot, &seq.page_tbl, seq.pos,
@@ -201,7 +201,7 @@ pub(super) fn step_single_spec(
         let lat = df.draft_block_with_beg(eng, seq.anchor, df_pos0, dslot, df_ctx_len, df_ctx_beg, draft_k)?;
         if prof { prof_draft_ms = t_d.elapsed().as_secs_f64() * 1000.0; }
         // `draft_block_batch_with_beg` already synced `eng.stream` -> flush any prior deferred HiDraft capture with 0 syncs!
-        flush_hidraft_pending(eng, df, seq, false)?;
+        flush_hidraft_pending(df, seq, false)?;
         let t_p = std::time::Instant::now();
         let tree_cand = if use_ze {
             build_ze_tree(seq.anchor, &lat, seq.pos + 1, &seq.params, draft_k, seq.pos)
@@ -249,7 +249,7 @@ pub(super) fn step_single_spec(
         )?;
         let prof_verify_ms = t_v.elapsed().as_secs_f64() * 1000.0;
         // `forward_step_ex` already synced `eng.stream` -> flush any deferred HiDraft capture (e.g. suffix burst path) with 0 syncs!
-        flush_hidraft_pending(eng, df, seq, false)?;
+        flush_hidraft_pending(df, seq, false)?;
         let (path, accepted, bonus) = if use_ze {
             verify_ze_tree(&tree, &ti, &tv, MAX_TOPK, seq.pos + 1, &seq.params)
         } else {
@@ -370,7 +370,7 @@ pub(super) fn step_single_spec(
         let need_lse = seq.logprobs_top_n.is_some();
         let (ti, tv) = eng.forward_step_ex_with_lse(&[seq.anchor as i32], &meta, &seq.page_tbl, seq.pos + 1, 1, true, true, need_lse)?;
         // `forward_step_ex` already synced `eng.stream` -> flush any prior deferred HiDraft capture with 0 syncs!
-        flush_hidraft_pending(eng, df, seq, false)?;
+        flush_hidraft_pending(df, seq, false)?;
         if seq.hidraft_enabled && seq.hidraft_staged_len > 0 {
             seq.hidraft_pending_off = 0;
             seq.hidraft_pending_bytes = df.inject_taps_deferred(

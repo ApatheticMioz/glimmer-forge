@@ -40,8 +40,9 @@ __global__ void hidraft_tap_q_kernel(
         }
         return;
     }
-    // During long prefill chunks (same swa_slot), only the last 8 rows survive in the 8-entry ring!
-    if (M > HD_Q_RING && t < M - HD_Q_RING && tm.swa_slot == meta[M - 1].swa_slot) return;
+    // Only a prompt's last 8 rows survive in the 8-entry ring. They are not always the last rows of the batch:
+    // decode passes carry prompt rows between tree rows and padding.
+    if (t + HD_Q_RING < M && tm.swa_slot == meta[t + HD_Q_RING].swa_slot) return;
 
     const int rslot = tm.pos & (HD_Q_RING - 1);
     half2* dst = reinterpret_cast<half2*>(q_ring + (((size_t)tm.swa_slot * HD_Q_RING + rslot) * GL_N_HEAD + h) * GL_HEAD_DIM);

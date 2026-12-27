@@ -2,7 +2,7 @@
 
 use super::admission::finish_seq;
 use super::decode_plain::step_batched_decode_plain;
-use super::spec_batch::step_batched_spec;
+use super::spec_batch::{step_batched_spec, step_batched_spec_wave};
 use super::spec_single::step_single_spec;
 use super::state::{flush_hidraft_pending, ActiveSeq, ServerMetrics, StreamEvent};
 use crate::cuda::{cudaMemcpyAsync, cuda_check, CUDA_MEMCPY_DEVICE_TO_DEVICE};
@@ -79,7 +79,7 @@ pub(super) fn prepare_hidraft_ctx(
     if seq.hidraft_enabled && seq.pos >= HD_LOCAL_TOKENS + HD_PAGE {
         if seq.hidraft_staged_len == 0 || seq.hidraft_staged_len + need_room > 2048 {
             if seq.hidraft_pending_bytes > 0 {
-                flush_hidraft_pending(eng, df, seq, true)?;
+                flush_hidraft_pending(df, seq, true)?;
             }
             let hd_base: &[u8] = seq.hidraft_base.as_deref().map(|v| v.as_slice()).unwrap_or(&[]);
             let st = df.hidraft_score_and_stage(
@@ -97,33 +97,60 @@ pub(super) fn prepare_hidraft_ctx(
     Ok((seq.pos, seq.pos, seq.df_ring_start))
 }
 
-/// Flush every sequence's deferred HiDraft capture slice into its
-/// `hidraft_tail`. The caller must guarantee the capture D2H is complete
-/// (sync_stream, or a prior stream sync such as draft_block/forward_step).
-pub(super) fn flush_all_hidraft_pending(
-    eng: &GlimmerEngine,
+/// Move every sequence's deferred HiDraft capture into its `hidraft_tail`, waiting for the copy to finish if
+/// necessary. Due before anything else captures: all sequences share one host buffer.
+pub(super) fn flush_all_hidraft_pending<'a>(
     drafter: Option<&DFlash2Drafter>,
-    active: &mut [ActiveSeq],
-    sync_stream: bool,
+    active: impl IntoIterator<Item = &'a mut ActiveSeq>,
 ) -> Result<()> {
     let Some(df) = drafter else {
         return Ok(());
     };
-    let any_pending = active.iter().any(|s| s.hidraft_pending_bytes > 0);
-    if !any_pending {
-        return Ok(());
+    active.into_iter().try_for_each(|seq| flush_hidraft_pending(df, seq, true))
+}
+
+/// One decode step that also prefills. Up to 64 rows a pass takes little longer than reading the weights once, so
+/// the rows that the draft trees leave free go to the waiting prompt with the fewest tokens left.
+pub(super) fn decode_with_prefill_rows(
+    eng: &mut GlimmerEngine,
+    drafter: Option<&DFlash2Drafter>,
+    rkv: &mut RadixKvManager,
+    active: &mut Vec<ActiveSeq>,
+    free_swa: &mut Vec<usize>,
+    free_df: &mut Vec<usize>,
+    tok: &Tokenizer,
+    eos: u32,
+    eot: u32,
+    eom: u32,
+    metrics: &ServerMetrics,
+    max_df_slots: usize,
+) {
+    let prompt = (0..active.len())
+        .filter(|&i| !active[i].prefill_done)
+        .min_by_key(|&i| active[i].prompt_len - active[i].pos)
+        // Prompt rows of a decode pass are plain text.
+        .filter(|&i| {
+            let next = active[i].pos..active[i].pos + 64;
+            active[i].vis_images.iter().all(|(start, enc)| *start >= next.end || start + enc.n_tokens <= next.start)
+        });
+    let (spec, plain): (Vec<usize>, Vec<usize>) = (0..active.len())
+        .filter(|&i| active[i].prefill_done)
+        .partition(|&i| can_speculate(&active[i], metrics));
+    let (Some(df), Some(pidx)) = (drafter, prompt.filter(|_| !spec.is_empty() && spec.len() + plain.len() <= 16)) else {
+        return decode_after_prefill_mixed(
+            eng, drafter, rkv, active, free_swa, free_df, tok, eos, eot, eom, metrics, max_df_slots,
+        );
+    };
+    if let Err(e) = step_batched_spec_wave(eng, df, rkv, active, &spec, &plain, Some(pidx), tok, eos, eot, eom, metrics) {
+        tracing::error!("decode step with prefill rows failed: {}", e);
+        let _ = active[pidx].tx.send(StreamEvent::Error(format!("prefill error: {}", e)));
+        finish_seq(eng, drafter, rkv, active, pidx, free_swa, free_df, "error", metrics);
     }
-    if sync_stream {
-        eng.stream.sync()?;
-    }
-    for s in active.iter_mut() {
-        if s.hidraft_pending_bytes > 0 {
-            df.read_hd_cap_host_slice(s.hidraft_pending_off, s.hidraft_pending_bytes, &mut s.hidraft_tail);
-            s.hidraft_pending_off = 0;
-            s.hidraft_pending_bytes = 0;
-        }
-    }
-    Ok(())
+}
+
+/// Whether the next batched step may draft for this decoding sequence.
+pub(super) fn can_speculate(seq: &ActiveSeq, metrics: &ServerMetrics) -> bool {
+    seq.dflash_slot.is_some() && seq.df_taps_seeded >= 1 && !seq.json_guard.enabled && seq.pos + 17 < metrics.max_ctx
 }
 
 pub(super) fn decode_after_prefill_mixed(
@@ -140,6 +167,9 @@ pub(super) fn decode_after_prefill_mixed(
     metrics: &ServerMetrics,
     max_df_slots: usize,
 ) {
+    if let Err(e) = flush_all_hidraft_pending(drafter, active.iter_mut()) {
+        tracing::error!("flush hidraft pending error: {}", e);
+    }
     let dec_indices: Vec<usize> = active
         .iter()
         .enumerate()
