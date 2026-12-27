@@ -359,13 +359,14 @@ dflash_selector_lattice_kernel(
     #pragma unroll
     for (int c = 0; c < 16; ++c) {
         const int cid = cur_ids[c];
-        s_succ[c][tid] = df_bf16_to_f32(sel_next[(size_t)cid * 256 + tid]);
+        // The screen head returns id -1 for a row without finite logits: never index with it.
+        s_succ[c][tid] = (cid >= 0) ? df_bf16_to_f32(sel_next[(size_t)cid * 256 + tid]) : 0.0f;
     }
 
     const int n_pred = (e == 0) ? 1 : 16;
     for (int p = 0; p < n_pred; ++p) {
         const int pid = (e == 0) ? tokens[b * block_len] : topk_ids[(size_t)(row - 1) * 16 + p];
-        s_cond[p][tid] = df_bf16_to_f32(sel_prev[(size_t)pid * 256 + tid]) * g_val;
+        s_cond[p][tid] = (pid >= 0) ? df_bf16_to_f32(sel_prev[(size_t)pid * 256 + tid]) * g_val : 0.0f;
     }
     __syncthreads();
 
