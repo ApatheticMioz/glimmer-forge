@@ -373,3 +373,13 @@ impl Drop for GraphExec {
         }
     }
 }
+
+/// Process-wide serializer for GPU-touching unit tests so `cargo test --release`
+/// runs cleanly in parallel without requiring `--test-threads=1`.
+#[cfg(test)]
+pub(crate) fn gpu_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}

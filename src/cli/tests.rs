@@ -19,6 +19,7 @@ fn parse_lora_scaled_handles_windows_and_unix_paths() {
 
 #[test]
 fn fpost_rope_cross_m_parity_tmp() {
+    let _gpu = crate::cuda::gpu_test_lock();
     use crate::cuda::{DevBuf, Stream};
     use crate::ffi::*;
     use std::ffi::c_void;
@@ -237,6 +238,7 @@ fn fpost_rope_cross_m_parity_tmp() {
 
 #[test]
 fn attn_cross_m_parity_tmp() {
+    let _gpu = crate::cuda::gpu_test_lock();
     use crate::cuda::{DevBuf, Stream};
     use crate::ffi::*;
     use std::ffi::c_void;

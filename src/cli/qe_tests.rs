@@ -2,6 +2,7 @@
 
 #[test]
 fn qe_glu_split_lora_parity() {
+    let _gpu = crate::cuda::gpu_test_lock();
     use crate::cuda::{DevBuf, Stream};
     use crate::ffi::*;
     use crate::weights::{pack_q4k_glu_to_qe, pack_q4k_stacked_to_qe};
@@ -113,6 +114,7 @@ fn qe_glu_split_lora_parity() {
 
 #[test]
 fn qe_cross_m_bitwise_parity_tmp() {
+    let _gpu = crate::cuda::gpu_test_lock();
     use crate::cuda::{DevBuf, Stream};
     use crate::ffi::*;
     use crate::weights::{pack_q4k_glu_to_qe, pack_q4k_stacked_to_qe};

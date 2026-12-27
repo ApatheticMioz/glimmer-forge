@@ -1,8 +1,10 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::UNIX_EPOCH;
 
 fn parse_cuda_version_dir(name: &str) -> Option<(u32, u32)> {
     let rest = name.strip_prefix('v')?;
@@ -139,6 +141,147 @@ fn is_gemm_or_attn(cu: &Path) -> bool {
     path.contains("gemm") || path.contains("attn")
 }
 
+fn fnv1a_update(hash: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *hash ^= b as u64;
+        *hash = hash.wrapping_mul(0x1000_0000_01b3);
+    }
+}
+
+fn file_sig(path: &Path) -> (u64, u128) {
+    let Ok(meta) = fs::metadata(path) else {
+        return (0, 0);
+    };
+    let len = meta.len();
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    (len, mtime)
+}
+
+fn parse_local_includes(path: &Path) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        let Some(rest) = trimmed.strip_prefix("#include") else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(after_quote) = rest.strip_prefix('"') else {
+            continue;
+        };
+        if let Some(end) = after_quote.find('"') {
+            out.push(after_quote[..end].to_string());
+        }
+    }
+    out
+}
+
+fn collect_transitive_includes(
+    root: &Path,
+    include_dirs: &[PathBuf],
+    inc_cache: &mut HashMap<PathBuf, Vec<String>>,
+) -> Vec<PathBuf> {
+    let mut visited = HashSet::new();
+    let mut stack = vec![root.to_path_buf()];
+    visited.insert(root.to_path_buf());
+    while let Some(cur) = stack.pop() {
+        let incs = inc_cache
+            .entry(cur.clone())
+            .or_insert_with(|| parse_local_includes(&cur))
+            .clone();
+        let parent = cur.parent().map(Path::to_path_buf);
+        for inc in incs {
+            let mut found = None;
+            if let Some(ref p) = parent {
+                let cand = p.join(&inc);
+                if cand.is_file() {
+                    found = Some(cand);
+                }
+            }
+            if found.is_none() {
+                for dir in include_dirs {
+                    let cand = dir.join(&inc);
+                    if cand.is_file() {
+                        found = Some(cand);
+                        break;
+                    }
+                }
+            }
+            if let Some(path) = found {
+                let norm = fs::canonicalize(&path).unwrap_or(path);
+                if visited.insert(norm.clone()) {
+                    stack.push(norm);
+                }
+            }
+        }
+    }
+    let mut deps: Vec<PathBuf> = visited.into_iter().collect();
+    deps.sort();
+    deps
+}
+
+fn cu_flags_tag(cu: &Path, cuda_arch: &str, is_windows: bool, nvcc: &Path) -> String {
+    let gemm_attn = is_gemm_or_attn(cu);
+    let rul = if gemm_attn {
+        if cu.to_string_lossy().to_ascii_lowercase().contains("fast12") {
+            "5"
+        } else {
+            "6"
+        }
+    } else {
+        "none"
+    };
+    format!(
+        "v1|arch={cuda_arch}|win={is_windows}|ga={gemm_attn}|rul={rul}|nvcc={}",
+        nvcc.display()
+    )
+}
+
+fn compute_cu_stamp(
+    cu: &Path,
+    deps: &[PathBuf],
+    cuda_arch: &str,
+    is_windows: bool,
+    nvcc: &Path,
+    build_rs_sig: (u64, u128),
+) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let tag = cu_flags_tag(cu, cuda_arch, is_windows, nvcc);
+    fnv1a_update(&mut h, tag.as_bytes());
+    fnv1a_update(&mut h, &build_rs_sig.0.to_le_bytes());
+    fnv1a_update(&mut h, &build_rs_sig.1.to_le_bytes());
+    for d in deps {
+        fnv1a_update(&mut h, d.to_string_lossy().as_bytes());
+        fnv1a_update(&mut h, b"\0");
+        let (len, mtime) = file_sig(d);
+        fnv1a_update(&mut h, &len.to_le_bytes());
+        fnv1a_update(&mut h, &mtime.to_le_bytes());
+    }
+    format!("{h:016x}")
+}
+
+fn nvcc_job_count(n_tasks: usize) -> usize {
+    if n_tasks == 0 {
+        return 0;
+    }
+    let from_env = env::var("GLIMMER_NVCC_JOBS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1);
+    let default_jobs = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(4, 12);
+    from_env.unwrap_or(default_jobs).min(n_tasks)
+}
+
 /// Compile one `.cu` translation unit with `nvcc`. Inherits stdout/stderr
 /// so `-Xptxas -v` diagnostics stay visible. Returns a descriptive error
 /// instead of panicking so the caller can report all failed units.
@@ -259,32 +402,74 @@ fn main() {
         objs.push(out_dir.join(name));
     }
 
-    // Compile translation units in parallel batches of 4 nvcc invocations;
-    // collect results in discovery (sorted) order so failures are reported
-    // deterministically. Bounding concurrency keeps concurrent nvcc/cl/ptxas
-    // processes within host process quotas as the .cu count grows.
-    let mut results: Vec<Result<(), String>> = Vec::with_capacity(cu_files.len());
-    for chunk in cu_files.chunks(4).zip(objs.chunks(4)) {
-        let batch: Vec<Result<(), String>> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(chunk.0.len());
-            for (cu, obj) in chunk.0.iter().zip(chunk.1.iter()) {
-                let nvcc = nvcc.clone();
-                let cu = cu.clone();
-                let obj = obj.clone();
-                let cuda_arch = cuda_arch.clone();
-                let include_dirs = include_dirs.clone();
+    let build_rs_sig = file_sig(Path::new("build.rs"));
+    let mut inc_cache: HashMap<PathBuf, Vec<String>> = HashMap::new();
+    let mut stale: Vec<(usize, PathBuf, PathBuf, PathBuf, String)> = Vec::new();
+    for (idx, (cu, obj)) in cu_files.iter().zip(objs.iter()).enumerate() {
+        let cu_norm = fs::canonicalize(cu).unwrap_or_else(|_| cu.clone());
+        let deps = collect_transitive_includes(&cu_norm, &include_dirs, &mut inc_cache);
+        let stamp = compute_cu_stamp(cu, &deps, &cuda_arch, is_windows, &nvcc, build_rs_sig);
+        let stamp_path = PathBuf::from(format!("{}.stamp", obj.display()));
+        let up_to_date = obj.is_file()
+            && fs::read_to_string(&stamp_path)
+                .map(|s| s.trim() == stamp)
+                .unwrap_or(false);
+        if !up_to_date {
+            stale.push((idx, cu.clone(), obj.clone(), stamp_path, stamp));
+        }
+    }
+    let skipped = cu_files.len() - stale.len();
+    if skipped > 0 {
+        println!(
+            "cargo:warning=CUDA incremental build: {} up-to-date, {} compiling",
+            skipped,
+            stale.len()
+        );
+    }
+
+    // Dynamic work-stealing pool over stale translation units (default 4..=12
+    // workers from available_parallelism, override via GLIMMER_NVCC_JOBS).
+    // Results are stored by original index so failure reporting is deterministic.
+    let mut results: Vec<Result<(), String>> = (0..stale.len()).map(|_| Ok(())).collect();
+    if !stale.is_empty() {
+        let jobs = nvcc_job_count(stale.len());
+        let next = AtomicUsize::new(0);
+        let stale_ref = &stale;
+        let out_slots: Vec<std::sync::Mutex<Option<Result<(), String>>>> =
+            (0..stale.len()).map(|_| std::sync::Mutex::new(None)).collect();
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(jobs);
+            for _ in 0..jobs {
+                let nvcc = &nvcc;
+                let cuda_arch = &cuda_arch;
+                let include_dirs = &include_dirs;
+                let next = &next;
+                let out_slots = &out_slots;
                 handles.push(scope.spawn(move || {
-                    compile_one(&nvcc, &cu, &obj, &cuda_arch, is_windows, &include_dirs)
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= stale_ref.len() {
+                            break;
+                        }
+                        let (_, ref cu, ref obj, ref stamp_path, ref stamp) = stale_ref[i];
+                        let res = compile_one(nvcc, cu, obj, cuda_arch, is_windows, include_dirs);
+                        if res.is_ok() {
+                            let _ = fs::write(stamp_path, stamp);
+                        }
+                        *out_slots[i].lock().unwrap() = Some(res);
+                    }
                 }));
             }
-            handles
-                .into_iter()
-                .map(|handle| handle.join().unwrap_or_else(|_| {
-                    Err("nvcc worker thread panicked".to_string())
-                }))
-                .collect()
+            for h in handles {
+                let _ = h.join();
+            }
         });
-        results.extend(batch);
+        for (i, slot) in out_slots.into_iter().enumerate() {
+            results[i] = slot
+                .into_inner()
+                .unwrap_or(None)
+                .unwrap_or_else(|| Err("nvcc worker thread exited without result".to_string()));
+        }
     }
     let failures: Vec<String> = results
         .into_iter()
