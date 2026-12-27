@@ -86,9 +86,10 @@ __device__ __forceinline__ void load_shared_kv_tile(
                 const size_t hb = ((size_t)pp * n_layers + layer_idx) * KV_GLOBAL_LAYER_BYTES
                                 + (size_t)hkv * KV_GLOBAL_HEAD_BYTES;
                 const uint32_t* qptr = reinterpret_cast<const uint32_t*>(kv_pool + hb + (is_v ? 8192 : 0) + off * 64);
-                const half2*   dmptr = reinterpret_cast<const half2*>(kv_pool + hb + 16384 + (is_v ? 2048 : 0)) + off * 4;
-                const uint32_t word = qptr[w_idx];
-                const float2   dmf  = __half22float2(dmptr[g_u]);
+                const uint4    r4    = reinterpret_cast<const uint4*>(kv_pool + hb + 16384 + (is_v ? 2048 : 0))[off];
+                const uint32_t rg    = (g_u == 0) ? r4.x : (g_u == 1) ? r4.y : (g_u == 2) ? r4.z : r4.w;
+                const uint32_t word  = qptr[w_idx];
+                const float2   dmf   = global_kv_decode_dm(rg, global_kv_rec_scale_u4(r4) * (1.0f / 256.0f));
                 const int sub_u = (w_idx & 3) * 4;
                 half2* dst_lo = reinterpret_cast<half2*>(dst + g_u * 32 + sub_u);
                 half2* dst_hi = reinterpret_cast<half2*>(dst + g_u * 32 + 16 + sub_u);

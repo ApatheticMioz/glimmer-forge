@@ -41,15 +41,19 @@ fa8_prepare_v2_kernel(
                             + (size_t)hkv * KV_GLOBAL_HEAD_BYTES;
             const uint8_t* kqs = kv_pool + hb + off * 64;
             const uint8_t* vqs = kv_pool + hb + 8192 + off * 64;
-            const half2*   kdm = (const half2*)(kv_pool + hb + 16384) + off * 4;
-            const half2*   vdm = (const half2*)(kv_pool + hb + 16384 + 2048) + off * 4;
+            const uint4    kr4 = reinterpret_cast<const uint4*>(kv_pool + hb + 16384)[off];
+            const uint4    vr4 = reinterpret_cast<const uint4*>(kv_pool + hb + 16384 + 2048)[off];
+            const float    ks_256 = global_kv_rec_scale_u4(kr4) * (1.0f / 256.0f);
+            const float    vs_256 = global_kv_rec_scale_u4(vr4) * (1.0f / 256.0f);
+            const uint32_t kr[4] = { kr4.x, kr4.y, kr4.z, kr4.w };
+            const uint32_t vr[4] = { vr4.x, vr4.y, vr4.z, vr4.w };
 
             float kf[4], vf[4];
             float kam = 0.0f, vam = 0.0f;
             #pragma unroll
             for (int g = 0; g < 4; ++g) {
-                const float2 kdf = __half22float2(kdm[g]);
-                const float2 vdf = __half22float2(vdm[g]);
+                const float2 kdf = global_kv_decode_dm(kr[g], ks_256);
+                const float2 vdf = global_kv_decode_dm(vr[g], vs_256);
                 const uint8_t bk = kqs[g * 16 + (lane & 15)];
                 const uint8_t bv = vqs[g * 16 + (lane & 15)];
                 const int qk = (lane < 16) ? (bk & 0x0F) : (bk >> 4);

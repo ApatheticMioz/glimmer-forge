@@ -44,6 +44,24 @@ static constexpr int KV_GLOBAL_PAGE = 128;
 static constexpr int KV_SWA_PAGE    = 64;
 static constexpr int KV_GLOBAL_HEAD_BYTES = 20480; // 8192 + 8192 + 2048 + 2048
 static constexpr int KV_GLOBAL_LAYER_BYTES = 2 * KV_GLOBAL_HEAD_BYTES; // 40,960
+
+// Global Q4_1 scale/min word packing (stored in K_dm/V_dm uint32_t[4] per key/head):
+//   bits [12:0]  = m   (uint13: round(d * 256 / S))
+//   bits [15:13] = sb  (3 bits of exact 12-bit up5 IEEE float S across g=0..3)
+//   bits [31:16] = c_u (uint16: round(vmin * 256 / S) + 32896 in [384, 65408], zero carry/borrow!)
+// Enables 4-MAD integer widening directly into INT8 TC SMEM with ZERO FP32 dm->mc conversion.
+__device__ __forceinline__ float global_kv_rec_scale_u4(uint4 r) {
+    const uint32_t s = ((r.x >> 13) & 7u) | (((r.y >> 13) & 7u) << 3)
+                     | (((r.z >> 13) & 7u) << 6) | (((r.w >> 13) & 7u) << 9);
+    return __uint_as_float(s << 19);
+}
+
+__device__ __forceinline__ float2 global_kv_decode_dm(uint32_t r, float S_over_256) {
+    return make_float2(
+        (float)(r & 0x1fffu) * S_over_256,
+        ((float)(r >> 16) - 32896.0f) * S_over_256
+    );
+}
 static constexpr int KV_SWA_HEAD_BYTES    = 17408; // 8192 + 8192 + 512 + 512
 static constexpr int KV_SWA_LAYER_BYTES   = 2 * KV_SWA_HEAD_BYTES; // 34,816
 // Q4_1 SWA (64-token page, global-pool packing): per K or V plane, the

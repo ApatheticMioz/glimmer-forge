@@ -94,12 +94,14 @@ static __device__ __forceinline__ float load_kv_elem_global(
     const size_t head_base = ((size_t)pp * n_layers + layer_idx) * KV_GLOBAL_LAYER_BYTES
                            + (size_t)hkv * KV_GLOBAL_HEAD_BYTES;
     const uint8_t* qs = kv_pool + head_base + (is_v ? 8192 : 0);
-    const half2*   dm = (const half2*)(kv_pool + head_base + 16384 + (is_v ? 2048 : 0));
+    const uint4    r4 = reinterpret_cast<const uint4*>(kv_pool + head_base + 16384 + (is_v ? 2048 : 0))[off];
+    const float    S_over_256 = global_kv_rec_scale_u4(r4) * (1.0f / 256.0f);
     const int g = d >> 5;
     const int sub = d & 31;
     const uint8_t byte = qs[off * 64 + g * 16 + (sub & 15)];
     const int q = (sub < 16) ? (byte & 0x0F) : (byte >> 4);
-    const float2 dmf = __half22float2(dm[off * 4 + g]);
+    const uint32_t rg = (g == 0) ? r4.x : (g == 1) ? r4.y : (g == 2) ? r4.z : r4.w;
+    const float2 dmf = global_kv_decode_dm(rg, S_over_256);
     return fmaf(dmf.x, (float)q, dmf.y);
 }
 
@@ -205,8 +207,9 @@ static __device__ __forceinline__ uint4 load_kv8_to_u4(
         const size_t hb = ((size_t)pp * n_layers + layer_idx) * KV_GLOBAL_LAYER_BYTES
                         + (size_t)hkv * KV_GLOBAL_HEAD_BYTES;
         const uint8_t* qs = kv_pool + hb + (is_v ? 8192 : 0) + off * 64 + g * 16 + ((sub & 1) * 8);
-        const half2*   dm = (const half2*)(kv_pool + hb + 16384 + (is_v ? 2048 : 0)) + off * 4;
-        const float2 df = __half22float2(dm[g]);
+        const uint4    r4 = reinterpret_cast<const uint4*>(kv_pool + hb + 16384 + (is_v ? 2048 : 0))[off];
+        const uint32_t rg = (g == 0) ? r4.x : (g == 1) ? r4.y : (g == 2) ? r4.z : r4.w;
+        const float2 df = global_kv_decode_dm(rg, global_kv_rec_scale_u4(r4) * (1.0f / 256.0f));
         const uint2 bpk = *reinterpret_cast<const uint2*>(qs);
         const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&bpk);
         const int shift = (sub >> 1) * 4;
@@ -455,6 +458,20 @@ void launch_gqa16_global_i8_persistent(
 
 void global_i8_48k_configure_attrs(int* out_smem_bytes, int* out_active_blocks);
 void launch_gqa16_global_i8_48k(
+    const half* Q,
+    const uint8_t* kv_pool,
+    const int32_t* page_tbl,
+    const TokenMeta* meta,
+    float* part_O,
+    float* part_L,
+    half* out,
+    int grid_sms,
+    int M, int layer_idx, int n_layers, float kq_scale,
+    cudaStream_t stream
+);
+
+void global_i8_fast12_configure_attrs(int* out_smem_bytes, int* out_active_blocks);
+void launch_gqa16_global_i8_fast12(
     const half* Q,
     const uint8_t* kv_pool,
     const int32_t* page_tbl,

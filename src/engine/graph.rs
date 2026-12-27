@@ -58,7 +58,7 @@ impl GlimmerEngine {
     /// (enables 2x-16x Register-Q Shared-KV FlashDecoding on BOTH all 39 SWA layers AND all 13 Global layers!).
     pub(crate) fn detect_kv_group_size(meta: &[TokenMeta]) -> i32 {
         let m = meta.len();
-        for g in [16usize, 8, 4, 2] {
+        for g in [16usize, 12, 8, 4, 2] {
             if m >= g && m.is_multiple_of(g) && meta.chunks(g).all(|ch| {
                 let p0 = ch[0].page_off;
                 let s0 = ch[0].swa_slot;

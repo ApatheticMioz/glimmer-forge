@@ -80,6 +80,12 @@ extern "C" void glimmer_attn_init(cudaStream_t stream) {
             std::fprintf(stderr, "FATAL: gqa16_global_i8_48k_kernel occ=%d smem=%d (need >= 2)\n", occ_48, smem_48);
             std::abort();
         }
+        int smem_f12 = 0, occ_f12 = 0;
+        global_i8_fast12_configure_attrs(&smem_f12, &occ_f12);
+        if (occ_f12 < 1) {
+            std::fprintf(stderr, "FATAL: gqa16_global_i8_fast12_kernel occ=%d smem=%d\n", occ_f12, smem_f12);
+            std::abort();
+        }
         gi8_attr = true;
     }
     static bool prefill_attr = false;
@@ -318,8 +324,20 @@ static int launch_paged_attn_core(
         return 1;
     }
 
-    // 2B. INT8 TC Global Q4_1 Attention: 48 KB 2-CTA/SM kernel for ALL M=1..64,
-    //     persistent 101 KB kernel for M=65..256 (shared-KV or <=24 distinct).
+    // 2B. INT8 TC Global Q4_1 Attention:
+    //     - fast12 TILE=64 4-slot mbarrier (0 spills, no fence!) for single-seq shared-KV M=1..12
+    //       (including 480K/900K decode at M=12 — 2x faster than 48k TILE=32!).
+    //     - 48 KB 2-CTA/SM kernel for M=13..64 (or multi-seq M=2..12).
+    //     - persistent 101 KB kernel for M=65..256 (shared-KV or <=24 distinct).
+    if (!is_swa && global_i8_en && M >= 1 && M <= 12 && max_kv_len > 256 && (M == 1 || kv_group_size == M)) {
+        ensure_attn_init(stream);
+        launch_gqa16_global_i8_fast12(
+            (const half*)Q, (const uint8_t*)kv_pool, page_tbl, (const TokenMeta*)meta,
+            part_O, part_L, (half*)out, g_attn_sms,
+            M, layer_idx, n_layers, kq_scale, stream
+        );
+        return 1;
+    }
     if (!is_swa && global_i8_en && M >= 1 && M <= 64 && max_kv_len > 256) {
         ensure_attn_init(stream);
         launch_gqa16_global_i8_48k(
@@ -340,7 +358,7 @@ static int launch_paged_attn_core(
     }
 
     // Keep bit-exact tc kernel for M < 16 (except M=12 shared-KV SWA long-ctx) or short <= 256 parity path.
-    if ((M < 16 && !(is_swa && M == 12 && max_kv_len > 256 && (kv_group_size == 4 || kv_group_size == -1)))
+    if ((M < 16 && !(is_swa && M == 12 && max_kv_len > 256 && (kv_group_size == 12 || kv_group_size == 4 || kv_group_size == -1)))
         || (M == 16 && max_kv_len <= 256)) {
         int n_splits = (max_kv_len + 31) / 32;
         if (n_splits > 128) n_splits = 128;
@@ -380,10 +398,10 @@ static int launch_paged_attn_core(
 
     // 3A. Unified Register-Q Shared-KV FlashDecoding (BOTH all 39 SWA Q8_0 layers AND all 13 Global Q4_1 layers!)
     //     B1: occupancy-aware target_ctas + SWA min_k_split=24; B2: Q_PER_CTA=2 paired-row verify (64 threads)
-    if ((kv_group_size == 16 || kv_group_size == 8 || kv_group_size == 4 || kv_group_size == 2) && M >= kv_group_size) {
+    if ((kv_group_size == 16 || kv_group_size == 12 || kv_group_size == 8 || kv_group_size == 4 || kv_group_size == 2) && M >= kv_group_size) {
         const int eff_kv = is_swa ? (max_kv_len < GL_SWA_WINDOW ? max_kv_len : GL_SWA_WINDOW) : max_kv_len;
         if (eff_kv >= 64) {
-            const int eff_grp = (is_swa && kv_group_size == 16) ? 8 : kv_group_size;
+            const int eff_grp = (kv_group_size == 12) ? 4 : ((is_swa && kv_group_size == 16) ? 8 : kv_group_size);
             const int n_qgrps = (M + eff_grp - 1) / eff_grp;
             const int occ = (eff_grp == 16) ? 2 : ((eff_grp == 8) ? 4 : ((eff_grp == 4) ? 6 : 8));
             const int target_ctas = 82 * occ;

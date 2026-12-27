@@ -248,21 +248,23 @@ __global__ void qk_norm_rope_kv_store_kernel(
                                    + (size_t)hkv * KV_GLOBAL_HEAD_BYTES;
             uint8_t* k_qs = kv_pool + head_base;
             uint8_t* v_qs = kv_pool + head_base + 8192;
-            half2*   k_dm = (half2*)(kv_pool + head_base + 16384);
-            half2*   v_dm = (half2*)(kv_pool + head_base + 16384 + 2048);
+            uint32_t* k_dm = (uint32_t*)(kv_pool + head_base + 16384);
+            uint32_t* v_dm = (uint32_t*)(kv_pool + head_base + 16384 + 2048);
 
             const int w = tid >> 5;
             const int l = tid & 31;
             const float* src_arr = (w == 0) ? sk : sv;
             uint8_t* dst_qs = (w == 0) ? k_qs : v_qs;
-            half2*   dst_dm = (w == 0) ? k_dm : v_dm;
+            uint32_t* dst_dm = (w == 0) ? k_dm : v_dm;
 
+            float d_arr[4], vmin_arr[4], big = 0.0f;
             #pragma unroll
             for (int g = 0; g < 4; ++g) {
                 float val = src_arr[g * 32 + l];
                 float vmax = warp_reduce_max(val);
                 float vmin = -warp_reduce_max(-val);
-                float d = (vmax - vmin) * (1.0f / 15.0f);
+                float span = vmax - vmin;
+                float d = fmaxf(span * (1.0f / 15.0f), 0.0f);
                 float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
                 int q = __float2int_rn((val - vmin) * inv_d);
                 q = q < 0 ? 0 : (q > 15 ? 15 : q);
@@ -270,8 +272,23 @@ __global__ void qk_norm_rope_kv_store_kernel(
                 if (l < 16) {
                     dst_qs[off_in_page * 64 + g * 16 + l] = (uint8_t)(q | (q_hi << 4));
                 }
-                if (l == 0) {
-                    dst_dm[off_in_page * 4 + g] = __floats2half2_rn(d, vmin);
+                d_arr[g] = d;
+                vmin_arr[g] = vmin;
+                big = fmaxf(big, fmaxf(fabsf(vmin), fabsf(fmaf(15.0f, d, vmin))));
+            }
+            if (l == 0) {
+                const float S_min = (w == 1) ? 0x1p-14f : 1e-30f;
+                const float S = __uint_as_float(
+                    (__float_as_uint(fmaxf(big * (1.0f / 127.0f), S_min)) + 0x0007ffffu) & 0xfff80000u
+                );
+                const float z = 256.0f / S;
+                const uint32_t s12 = __float_as_uint(S) >> 19;
+                #pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    const uint32_t m = (uint32_t)min(8191, max(0, __float2int_rn(d_arr[g] * z)));
+                    const uint32_t c_u = (uint32_t)min(65408, max(384, __float2int_rn(vmin_arr[g] * z) + 32896));
+                    const uint32_t sb = (s12 >> (3 * g)) & 7u;
+                    dst_dm[off_in_page * 4 + g] = m | (sb << 13) | (c_u << 16);
                 }
             }
         }

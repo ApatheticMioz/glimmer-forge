@@ -168,7 +168,9 @@ fn compile_one(
         cmd.arg("-I").arg(dir.display().to_string());
     }
     if is_gemm_or_attn(cu) {
-        cmd.args(["-Xptxas", "--register-usage-level=6"]);
+        // decode_global_i8_fast12 hits 0 spills at --register-usage-level=5 (16 B spill at 6).
+        let is_fast12 = cu.to_string_lossy().to_ascii_lowercase().contains("fast12");
+        cmd.args(["-Xptxas", if is_fast12 { "--register-usage-level=5" } else { "--register-usage-level=6" }]);
     }
     // gemm/*.cu and attn/*.cu instantiate templated __global__ kernels
     // explicitly (the defining unit only, dispatch.cu sees declarations in

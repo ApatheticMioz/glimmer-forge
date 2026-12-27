@@ -117,7 +117,6 @@ __device__ __forceinline__ void bar_init(uint64_t* b, int count) {
     asm volatile("mbarrier.init.shared.b64 [%0], %1;\n" :: "r"(attn_smem_addr(b)), "r"(count) : "memory");
 }
 __device__ __forceinline__ void bar_arrive_a(uint32_t a) {
-    asm volatile("fence.acq_rel.cta;\n" ::: "memory");
     [[maybe_unused]] uint64_t tok;
     asm volatile("mbarrier.arrive.shared.b64 %0, [%1];\n" : "=l"(tok) : "r"(a) : "memory");
 }
@@ -128,7 +127,15 @@ __device__ __forceinline__ void bar_wait_a(uint32_t a, uint32_t parity) {
             : "=r"(ok) : "r"(a), "r"(parity) : "memory");
         if (ok) break;
     }
-    asm volatile("fence.acq_rel.cta;\n" ::: "memory");
+}
+__device__ __forceinline__ void bar_wait_asleep_a(uint32_t a, uint32_t parity) {
+    uint32_t ok;
+    for (;;) {
+        asm volatile("{ .reg .pred p; mbarrier.test_wait.parity.shared.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }"
+            : "=r"(ok) : "r"(a), "r"(parity) : "memory");
+        if (ok) break;
+        asm volatile("nanosleep.u32 200;\n" ::: "memory");
+    }
 }
 
 __device__ __forceinline__ void widen_u(uint32_t w, uint32_t m, uint32_t c_u, uint32_t (&o)[4]) {
@@ -173,21 +180,57 @@ __device__ __forceinline__ void load_and_widen_tile32(
                                         + (size_t)hkv * KV_GLOBAL_HEAD_BYTES;
     const uint4* const kqs_u4 = reinterpret_cast<const uint4*>(base + (size_t)off0 * 64);
     const uint32_t* const vqs = reinterpret_cast<const uint32_t*>(base + 8192 + (size_t)off0 * 64);
-    const half2* const kdm    = reinterpret_cast<const half2*>(base + 16384 + (size_t)off0 * 16);
-    const half2* const vdm    = reinterpret_cast<const half2*>(base + 18432 + (size_t)off0 * 16);
+    const uint4* const kdm_u4 = reinterpret_cast<const uint4*>(base + 16384 + (size_t)off0 * 16);
+    const uint4* const vdm_u4 = reinterpret_cast<const uint4*>(base + 18432 + (size_t)off0 * 16);
+    const uint32_t* const vdm_u32 = reinterpret_cast<const uint32_t*>(vdm_u4);
+    (void)s_vmc;
     const int tk0 = tile_idx * TILE;
     const int kl_lo = ld_warp * (TILE / ALD) + (ld_lane >> 2), g = ld_lane & 3;
-    uint4 kq[K_ITERS]; half2 kd[K_ITERS], vd[K_ITERS];
+    uint4 kq[K_ITERS], kr[K_ITERS], vr[K_ITERS];
     #pragma unroll
     for (int i = 0; i < K_ITERS; ++i) {
         const int kl = kl_lo + i * 8;
         if (tk0 + kl < k_hi) {
-            kq[i] = __ldg(&kqs_u4[kl * 4 + g]); kd[i] = __ldg(&kdm[kl * 4 + g]); vd[i] = __ldg(&vdm[kl * 4 + g]);
+            kq[i] = __ldg(&kqs_u4[kl * 4 + g]);
+            kr[i] = (g == 0) ? __ldg(&kdm_u4[kl]) : make_uint4(0u, 0u, 0u, 0u);
+            vr[i] = (g == 0) ? __ldg(&vdm_u4[kl]) : make_uint4(0u, 0u, 0u, 0u);
         } else {
-            kq[i] = make_uint4(0u, 0u, 0u, 0u); kd[i] = __float2half2_rn(0.0f); vd[i] = __float2half2_rn(0.0f);
+            kq[i] = make_uint4(0u, 0u, 0u, 0u);
+            kr[i] = make_uint4(32896u << 16, 32896u << 16, 32896u << 16, 32896u << 16);
+            vr[i] = make_uint4(32896u << 16, 32896u << 16, 32896u << 16, 32896u << 16);
         }
     }
-    if (it >= STG) bar_wait_a(attn_smem_addr(s_empty), (uint32_t)(((it / STG) - 1) & 1));
+    #pragma unroll
+    for (int i = 0; i < K_ITERS; ++i) {
+        const int src_l = ld_lane & ~3;
+        kr[i].x = __shfl_sync(0xffffffffu, kr[i].x, src_l);
+        kr[i].y = __shfl_sync(0xffffffffu, kr[i].y, src_l);
+        kr[i].z = __shfl_sync(0xffffffffu, kr[i].z, src_l);
+        kr[i].w = __shfl_sync(0xffffffffu, kr[i].w, src_l);
+        vr[i].x = __shfl_sync(0xffffffffu, vr[i].x, src_l);
+        vr[i].y = __shfl_sync(0xffffffffu, vr[i].y, src_l);
+        vr[i].z = __shfl_sync(0xffffffffu, vr[i].z, src_l);
+        vr[i].w = __shfl_sync(0xffffffffu, vr[i].w, src_l);
+    }
+    const int t_w = ld_lane & 15, G = t_w >> 2, t_sub = t_w & 3, p = ld_lane >> 4;
+    const uint32_t sel2 = p ? 0x0073u : 0x0051u;
+    const int ld_half = (ALD == 4) ? (ld_warp >> 1) : ld_warp;
+    const int q_base  = (ALD == 4) ? ((ld_warp & 1) * 2) : 0;
+    constexpr int Q_ITERS = (ALD == 4) ? 2 : 4;
+    // Prefetch ALL V_qs + V_dm r words BEFORE stalling on s_empty (zero intra-loader barriers!).
+    uint32_t wA_p[Q_ITERS], wB_p[Q_ITERS], mcA_p[Q_ITERS], mcB_p[Q_ITERS];
+    #pragma unroll
+    for (int qi = 0; qi < Q_ITERS; ++qi) {
+        const int q = q_base + qi;
+        const int kA = ld_half * 16 + q * 2 + p, kB = kA + 8;
+        const bool okA = (tk0 + kA < k_hi), okB = (tk0 + kB < k_hi);
+        wA_p[qi]  = okA ? __ldg(&vqs[kA * 16 + t_w]) : 0u;
+        wB_p[qi]  = okB ? __ldg(&vqs[kB * 16 + t_w]) : 0u;
+        mcA_p[qi] = okA ? __ldg(&vdm_u32[kA * 4 + G]) : (32896u << 16);
+        mcB_p[qi] = okB ? __ldg(&vdm_u32[kB * 4 + G]) : (32896u << 16);
+    }
+
+    if (it >= STG) bar_wait_asleep_a(attn_smem_addr(s_empty), (uint32_t)(((it / STG) - 1) & 1));
 
     float2* const sk = reinterpret_cast<float2*>(s_t8 + T8_K_OFF);
     __half* const sv = reinterpret_cast<__half*>(s_t8 + T8_V_OFF);
@@ -195,10 +238,8 @@ __device__ __forceinline__ void load_and_widen_tile32(
     for (int i = 0; i < K_ITERS; ++i) {
         const int kl = kl_lo + i * 8;
         const bool valid = (tk0 + kl < k_hi);
-        uint32_t mk, ck, mv, cv; float Sk, Sv;
-        dm_to_mc_g4(kd[i], valid, false, mk, ck, Sk);
-        dm_to_mc_g4(vd[i], valid, true,  mv, cv, Sv);
-        s_vmc[kl * 4 + g] = valid ? (mv | (cv << 16)) : (32896u << 16);
+        const uint32_t rg = (g == 0) ? kr[i].x : (g == 1) ? kr[i].y : (g == 2) ? kr[i].z : kr[i].w;
+        const uint32_t mk = rg & 0x1fffu, ck = rg >> 16;
         const int kbase = kl * 128 + (((g >> 1) ^ (kl & 1)) * 64) + (g & 1) * 8;
         const uint32_t ws[4] = { kq[i].x, kq[i].y, kq[i].z, kq[i].w };
         #pragma unroll
@@ -206,34 +247,22 @@ __device__ __forceinline__ void load_and_widen_tile32(
             *reinterpret_cast<uint2*>(s_t8 + kbase + t * 16) = valid ? pack_k_pair(ws[t], mk, ck) : make_uint2(0u, 0u);
         }
         if (g == 0) {
+            const float Sk = valid ? global_kv_rec_scale_u4(kr[i]) : 0.0f;
+            const float Sv = valid ? global_kv_rec_scale_u4(vr[i]) : 0.0f;
             const float s_sc = Sk * k_mul;
             sk[kl] = valid ? make_float2(s_sc, 0.0f) : make_float2(0.0f, 0.0f);
             sv[rec32(kl)] = valid ? __float2half_rn(Sv * 256.0f) : __float2half_rn(0.0f);
         }
     }
-    if constexpr (ALD == 4) {
-        // Warps 0,2 read s_vmc entries written by warps 1,3 for kB = kA + 8.
-        asm volatile("bar.sync 3, 128;\n" ::: "memory");
-    } else {
-        __syncwarp();
-    }
 
-    const int t_w = ld_lane & 15, G = t_w >> 2, t_sub = t_w & 3, p = ld_lane >> 4;
-    const uint32_t sel2 = p ? 0x0073u : 0x0051u;
     uint32_t* const v8_u32 = reinterpret_cast<uint32_t*>(s_t8 + T8_V_OFF_B);
-    const int ld_half = (ALD == 4) ? (ld_warp >> 1) : ld_warp;
-    const int q_base  = (ALD == 4) ? ((ld_warp & 1) * 2) : 0;
-    constexpr int Q_ITERS = (ALD == 4) ? 2 : 4;
     #pragma unroll
     for (int qi = 0; qi < Q_ITERS; ++qi) {
         const int q = q_base + qi;
-        const int kA = ld_half * 16 + q * 2 + p, kB = kA + 8;
-        const uint32_t mcA = s_vmc[kA * 4 + G], mcB = s_vmc[kB * 4 + G];
-        const uint32_t wA = (tk0 + kA < k_hi) ? __ldg(&vqs[kA * 16 + t_w]) : 0u;
-        const uint32_t wB = (tk0 + kB < k_hi) ? __ldg(&vqs[kB * 16 + t_w]) : 0u;
+        const uint32_t mcA = mcA_p[qi], mcB = mcB_p[qi];
         uint32_t oA[4], oB[4];
-        widen_u(wA, mcA & 0xffffu, mcA >> 16, oA);
-        widen_u(wB, mcB & 0xffffu, mcB >> 16, oB);
+        widen_u(wA_p[qi], mcA & 0x1fffu, mcA >> 16, oA);
+        widen_u(wB_p[qi], mcB & 0x1fffu, mcB >> 16, oB);
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const uint32_t pA = __shfl_xor_sync(0xffffffffu, oA[i], 16);
@@ -243,10 +272,6 @@ __device__ __forceinline__ void load_and_widen_tile32(
             const int d = 32 * G + 16 * (i >> 1) + 4 * t_sub + (i & 1) + 2 * p;
             v8_u32[(d * 4 + (q ^ (d & 3))) * 2 + ld_half] = __byte_perm(lo, hi, 0x5410u) ^ 0x80808080u;
         }
-    }
-    if constexpr (ALD == 4) {
-        // Protect shared s_vmc before the next iteration's K widening overwrites it.
-        asm volatile("bar.sync 3, 128;\n" ::: "memory");
     }
     bar_arrive_a(attn_smem_addr(s_full));
 }

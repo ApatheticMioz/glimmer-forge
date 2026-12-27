@@ -31,6 +31,7 @@ static constexpr int OFF_QI   = OFF_TM   + A_W * (int)sizeof(TokenMeta); // 9926
 static constexpr int OFF_SQ   = OFF_QI   + A_W * 8;                   // 99360 (12 * 64 = 768)
 static constexpr int OFF_CTX  = OFF_SQ   + A_W * 64;                  // 100128 (64 B)
 static constexpr int OFF_PLAN = OFF_CTX  + 64;                        // 100192 (1052 B)
+static constexpr int OFF_MQ   = 101248;                               // 16 B constant MAGIC_BITS vec4
 
 struct Plan {
     int32_t n_grps;
@@ -46,7 +47,7 @@ struct Plan {
     int16_t row_idx[MAX_M];
 };
 
-static constexpr int SMEM_BYTES = ((OFF_PLAN + (int)sizeof(Plan) + 127) / 128) * 128;
+static constexpr int SMEM_BYTES = 101376;
 static_assert(sizeof(TokenMeta) == 32, "TokenMeta size changed; update OFF_TM budget");
 static_assert(SMEM_BYTES <= 101376, "gqa16_global_i8 SMEM exceeds 99 KiB on sm_86");
 
@@ -81,6 +82,36 @@ __device__ __forceinline__ void bar_arrive(uint64_t* b) {
     asm volatile("mbarrier.arrive.shared.b64 %0, [%1];\n" : "=l"(tok) : "r"(attn_smem_addr(b)) : "memory");
 }
 
+__device__ __forceinline__ uint4 gi8_ld_cs_u4(const void* p) {
+    uint4 v;
+    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ uint32_t gi8_ld_cs_u32(const void* p) {
+    uint32_t v;
+    asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ void bar_arrive_flat(uint64_t* b) {
+    [[maybe_unused]] uint64_t tok;
+    asm volatile("{ .reg .pred p; setp.eq.u32 p, %2, 0; @p mbarrier.arrive.shared.b64 %0, [%1]; }"
+        : "=l"(tok) : "r"(attn_smem_addr(b)), "r"(threadIdx.x & 31) : "memory");
+}
+
+__device__ __forceinline__ void bar_wait(uint64_t* b, uint32_t parity) {
+    const uint32_t a = attn_smem_addr(b);
+    uint32_t ok;
+    do {
+        asm volatile(
+            "{ .reg .pred p; mbarrier.test_wait.parity.shared.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }"
+            : "=r"(ok) : "r"(a), "r"(parity) : "memory"
+        );
+    } while (!ok);
+}
+
 __device__ __forceinline__ void bar_wait_asleep(uint64_t* b, uint32_t parity) {
     const uint32_t a = attn_smem_addr(b);
     uint32_t ok;
@@ -92,7 +123,7 @@ __device__ __forceinline__ void bar_wait_asleep(uint64_t* b, uint32_t parity) {
             : "=r"(ok) : "r"(a), "r"(parity) : "memory"
         );
         if (ok) break;
-        asm volatile("nanosleep.u32 32;\n" ::: "memory");
+        asm volatile("nanosleep.u32 200;\n" ::: "memory");
     }
 }
 
@@ -159,9 +190,10 @@ __device__ __forceinline__ uint32_t vdm_u4_to_mc(uint4 raw4, int G, bool valid) 
     return m_u | (c_u << 16);
 }
 
-// Loader-only (128 threads, 4 warps): load Q4_1 directly from HBM into registers, wait on empty[slot]
-// (when round > 0), widen K & V directly into s_T8[slot], and arrive on full[slot].
-// Zero s_raw buffer, zero intra-loader barriers!
+// Loader-only (128 threads, 4 warps): prefetch ALL K + V + DM from HBM into
+// registers BEFORE stalling on empty[slot], widen K & V directly into
+// s_T8[slot], and arrive on full[slot]. Exact 4-plane Q4_1 layout, zero
+// intra-loader barriers, 1x vdm_u4_to_mc per key (shared across both t).
 __device__ __forceinline__ void load_and_widen_tile(
     char* s_t8, uint64_t* s_empty, uint64_t* s_full,
     const uint8_t* __restrict__ kv_pool,
@@ -177,44 +209,71 @@ __device__ __forceinline__ void load_and_widen_tile(
     const uint8_t* const base = kv_pool + hb;
     const uint4* const kqs_u4 = reinterpret_cast<const uint4*>(base + (size_t)off0 * 64);
     const uint32_t* const vqs = reinterpret_cast<const uint32_t*>(base + 8192 + (size_t)off0 * 64);
-    const half2* const kdm    = reinterpret_cast<const half2*>(base + 16384 + (size_t)off0 * 16);
-    const half2* const vdm    = reinterpret_cast<const half2*>(base + 18432 + (size_t)off0 * 16);
-    const uint4* const vdm_u4 = reinterpret_cast<const uint4*>(vdm);
+    const uint4* const kdm_u4 = reinterpret_cast<const uint4*>(base + 16384 + (size_t)off0 * 16);
+    const uint4* const vdm_u4 = reinterpret_cast<const uint4*>(base + 18432 + (size_t)off0 * 16);
+    const uint32_t* const vdm_u32 = reinterpret_cast<const uint32_t*>(vdm_u4);
     const int tk0 = tile_idx * TILE;
 
-    // Prefetch K + V_dm globals into registers BEFORE stalling on empty[slot].
-    const int kl_lo = ld_tid >> 2; // 0..31 (4 consecutive lanes share one key across g=0..3)
+    // 1. Prefetch K_qs, K_dm, V_dm (pre-packed uint32_t r) BEFORE waiting on empty[slot].
+    //    Use #pragma unroll 1 on the K widening after wait so kr/vr don't bloat live regs.
+    const int kl_lo = ld_tid >> 2;
     const int g     = ld_tid & 3;
-    uint4 kq[2];
-    half2 kd[2], vd[2];
+    uint4 kq[2], kr[2];
+    float sv_pre[2];
     #pragma unroll
     for (int i = 0; i < 2; ++i) {
         const int kl = kl_lo + i * 32;
-        if (tk0 + kl < k_hi) {
-            kq[i] = __ldg(&kqs_u4[kl * 4 + g]);
-            kd[i] = __ldg(&kdm[kl * 4 + g]);
-            vd[i] = __ldg(&vdm[kl * 4 + g]);
-        } else {
-            kq[i] = make_uint4(0u, 0u, 0u, 0u);
-            kd[i] = __float2half2_rn(0.0f);
-            vd[i] = __float2half2_rn(0.0f);
-        }
+        const bool ok = (tk0 + kl < k_hi);
+        kq[i] = ok ? gi8_ld_cs_u4(&kqs_u4[kl * 4 + g]) : make_uint4(0u, 0u, 0u, 0u);
+        const uint4 kt = (ok && g == 0) ? gi8_ld_cs_u4(&kdm_u4[kl]) : make_uint4(32896u << 16, 32896u << 16, 32896u << 16, 32896u << 16);
+        const uint4 vt = (ok && g == 0) ? gi8_ld_cs_u4(&vdm_u4[kl]) : make_uint4(0u, 0u, 0u, 0u);
+        sv_pre[i] = (ok && g == 0) ? (global_kv_rec_scale_u4(vt) * 256.0f) : 0.0f;
+        const int src_l = ld_tid & ~3;
+        kr[i].x = __shfl_sync(0xffffffffu, kt.x, src_l);
+        kr[i].y = __shfl_sync(0xffffffffu, kt.y, src_l);
+        kr[i].z = __shfl_sync(0xffffffffu, kt.z, src_l);
+        kr[i].w = __shfl_sync(0xffffffffu, kt.w, src_l);
     }
 
+    // 2. Prefetch ALL V_dm (1 uint32 per key/group G!) + ALL V_qs (8 words) BEFORE stalling on empty[slot].
+    const int q  = ld_tid & 3;
+    const int t0 = (ld_tid >> 2) & 1;
+    const int G  = (ld_tid >> 3) & 3;
+    const int tk = (ld_tid >> 5) & 3;
+    const int k0 = q * 16 + tk * 2;
+    const int ks0 = k0, ks1 = k0 + 1, ks2 = k0 + 8, ks3 = k0 + 9;
+    const bool v_ok0 = (tk0 + ks0 < k_hi);
+    const bool v_ok1 = (tk0 + ks1 < k_hi);
+    const bool v_ok2 = (tk0 + ks2 < k_hi);
+    const bool v_ok3 = (tk0 + ks3 < k_hi);
+    const uint32_t vq0a = v_ok0 ? gi8_ld_cs_u32(&vqs[ks0 * 16 + G * 4 + t0])     : 0u;
+    const uint32_t vq1a = v_ok1 ? gi8_ld_cs_u32(&vqs[ks1 * 16 + G * 4 + t0])     : 0u;
+    const uint32_t vq2a = v_ok2 ? gi8_ld_cs_u32(&vqs[ks2 * 16 + G * 4 + t0])     : 0u;
+    const uint32_t vq3a = v_ok3 ? gi8_ld_cs_u32(&vqs[ks3 * 16 + G * 4 + t0])     : 0u;
+    const uint32_t vq0b = v_ok0 ? gi8_ld_cs_u32(&vqs[ks0 * 16 + G * 4 + t0 + 2]) : 0u;
+    const uint32_t vq1b = v_ok1 ? gi8_ld_cs_u32(&vqs[ks1 * 16 + G * 4 + t0 + 2]) : 0u;
+    const uint32_t vq2b = v_ok2 ? gi8_ld_cs_u32(&vqs[ks2 * 16 + G * 4 + t0 + 2]) : 0u;
+    const uint32_t vq3b = v_ok3 ? gi8_ld_cs_u32(&vqs[ks3 * 16 + G * 4 + t0 + 2]) : 0u;
+    const uint32_t mc0 = v_ok0 ? gi8_ld_cs_u32(&vdm_u32[ks0 * 4 + G]) : (32896u << 16);
+    const uint32_t mc1 = v_ok1 ? gi8_ld_cs_u32(&vdm_u32[ks1 * 4 + G]) : (32896u << 16);
+    const uint32_t mc2 = v_ok2 ? gi8_ld_cs_u32(&vdm_u32[ks2 * 4 + G]) : (32896u << 16);
+    const uint32_t mc3 = v_ok3 ? gi8_ld_cs_u32(&vdm_u32[ks3 * 4 + G]) : (32896u << 16);
+
+    // 3. Wait for consumer slot release (nanosleep 200 to spare warp scheduler).
     if (it >= A_S) {
         bar_wait_asleep(s_empty, (uint32_t)(((it / A_S) - 1) & 1));
     }
 
+    // 4. Widen K + write scales directly into s_T8[slot] (4 MADs per 8 nibbles, zero dm->mc!).
     float2* const sk = reinterpret_cast<float2*>(s_t8 + T8_K_OFF);
     __half* const sv = reinterpret_cast<__half*>(s_t8 + T8_V_OFF);
     #pragma unroll
     for (int i = 0; i < 2; ++i) {
         const int kl = kl_lo + i * 32;
         const bool valid = (tk0 + kl < k_hi);
-        uint32_t mk, ck, mv, cv;
-        float Sk, Sv;
-        dm_to_mc_g4(kd[i], valid, false, mk, ck, Sk);
-        dm_to_mc_g4(vd[i], valid, true,  mv, cv, Sv);
+        const uint32_t rg = (g == 0) ? kr[i].x : (g == 1) ? kr[i].y : (g == 2) ? kr[i].z : kr[i].w;
+        const uint32_t mk = rg & 0x1fffu;
+        const uint32_t ck = rg >> 16;
         const int kbase = kl * 128 + (((g >> 1) ^ (kl & 1)) * 64) + (g & 1) * 8;
         const uint32_t ws[4] = { kq[i].x, kq[i].y, kq[i].z, kq[i].w };
         #pragma unroll
@@ -223,40 +282,23 @@ __device__ __forceinline__ void load_and_widen_tile(
             *reinterpret_cast<uint2*>(s_t8 + kbase + t * 16) = pk;
         }
         if (g == 0) {
+            const float Sk = valid ? global_kv_rec_scale_u4(kr[i]) : 0.0f;
             const float s_sc = Sk * k_mul;
             sk[kl] = valid ? make_float2(s_sc, -FA8_MAGIC * s_sc) : make_float2(0.0f, 0.0f);
-            sv[rec_at(kl)] = valid ? __float2half_rn(Sv * 256.0f) : __float2half_rn(0.0f);
+            sv[rec_at(kl)] = valid ? __float2half_rn(sv_pre[i]) : __float2half_rn(0.0f);
         }
     }
 
-    // Widen V: 128 threads each handle (u = ld_tid) and (u = ld_tid + 128), sharing ks[4] and v_mc[4]!
-    const int q  = ld_tid & 3;
-    const int t0 = (ld_tid >> 2) & 1;
-    const int G  = (ld_tid >> 3) & 3;
-    const int tk = (ld_tid >> 5) & 3;
-    const int k0 = q * 16 + tk * 2;
-    const int ks[4] = { k0, k0 + 1, k0 + 8, k0 + 9 };
+    // 5. Widen V using pre-packed mc0..mc3 (mask out sb bits 15:13!).
     char* const vm = s_t8 + 8192 + q * 4;
     #pragma unroll 1
     for (int it_t = 0; it_t < 2; ++it_t) {
         const int t = t0 + it_t * 2;
         uint32_t p0[4], p1[4], p2[4], p3[4];
-        {
-            const uint32_t mc0 = (tk0 + ks[0] < k_hi) ? vdm_u4_to_mc(__ldg(&vdm_u4[ks[0]]), G, true) : (32896u << 16);
-            widen_u((tk0 + ks[0] < k_hi) ? __ldg(&vqs[ks[0] * 16 + G * 4 + t]) : 0u, mc0 & 0xffffu, mc0 >> 16, p0);
-        }
-        {
-            const uint32_t mc1 = (tk0 + ks[1] < k_hi) ? vdm_u4_to_mc(__ldg(&vdm_u4[ks[1]]), G, true) : (32896u << 16);
-            widen_u((tk0 + ks[1] < k_hi) ? __ldg(&vqs[ks[1] * 16 + G * 4 + t]) : 0u, mc1 & 0xffffu, mc1 >> 16, p1);
-        }
-        {
-            const uint32_t mc2 = (tk0 + ks[2] < k_hi) ? vdm_u4_to_mc(__ldg(&vdm_u4[ks[2]]), G, true) : (32896u << 16);
-            widen_u((tk0 + ks[2] < k_hi) ? __ldg(&vqs[ks[2] * 16 + G * 4 + t]) : 0u, mc2 & 0xffffu, mc2 >> 16, p2);
-        }
-        {
-            const uint32_t mc3 = (tk0 + ks[3] < k_hi) ? vdm_u4_to_mc(__ldg(&vdm_u4[ks[3]]), G, true) : (32896u << 16);
-            widen_u((tk0 + ks[3] < k_hi) ? __ldg(&vqs[ks[3] * 16 + G * 4 + t]) : 0u, mc3 & 0xffffu, mc3 >> 16, p3);
-        }
+        widen_u(it_t ? vq0b : vq0a, mc0 & 0x1fffu, mc0 >> 16, p0);
+        widen_u(it_t ? vq1b : vq1a, mc1 & 0x1fffu, mc1 >> 16, p1);
+        widen_u(it_t ? vq2b : vq2a, mc2 & 0x1fffu, mc2 >> 16, p2);
+        widen_u(it_t ? vq3b : vq3a, mc3 & 0x1fffu, mc3 >> 16, p3);
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const uint32_t lo = __byte_perm(p0[i], p1[i], 0x7351u);
