@@ -88,28 +88,58 @@ fn next_u01(state: &mut u64) -> f64 {
     ((z >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
 }
 
-#[inline]
-fn judge(x: &[f32; INPUTS]) -> [f32; HEADS] {
-    let bias_off = HIDDEN * INPUTS;
-    let head_off = bias_off + HIDDEN;
-    let mut y = [0.0f32; HEADS];
-    for k in 0..HEADS {
-        y[k] = DRAFT_ODDS_TABLE[head_off + k * (HIDDEN + 1) + HIDDEN];
+/// Inputs that are the same for all children of a tree node; the other seven describe one child.
+const SHARED: usize = 8;
+
+/// `DRAFT_ODDS_TABLE` with every input's (and every hidden unit's) weights side by side, so that the
+/// inner loops vectorize. Sums run in the table's order: same result as the plain matrix form.
+struct OddsNet {
+    input: [[f32; HIDDEN]; INPUTS],
+    bias: [f32; HIDDEN],
+    head: [[f32; HEADS]; HIDDEN],
+    head_bias: [f32; HEADS],
+}
+
+static ODDS_NET: std::sync::LazyLock<OddsNet> = std::sync::LazyLock::new(|| {
+    let head_off = HIDDEN * (INPUTS + 1);
+    let head = |k: usize, j: usize| DRAFT_ODDS_TABLE[head_off + k * (HIDDEN + 1) + j];
+    OddsNet {
+        input: std::array::from_fn(|i| std::array::from_fn(|j| DRAFT_ODDS_TABLE[j * INPUTS + i])),
+        bias: std::array::from_fn(|j| DRAFT_ODDS_TABLE[HIDDEN * INPUTS + j]),
+        head: std::array::from_fn(|j| std::array::from_fn(|k| head(k, j))),
+        head_bias: std::array::from_fn(|k| head(k, HIDDEN)),
     }
-    for j in 0..HIDDEN {
-        let w_off = j * INPUTS;
-        let mut sum = DRAFT_ODDS_TABLE[bias_off + j];
-        for i in 0..INPUTS {
-            sum += DRAFT_ODDS_TABLE[w_off + i] * x[i];
-        }
-        if sum < 0.0 {
-            sum *= 0.1;
-        }
-        for k in 0..HEADS {
-            y[k] += DRAFT_ODDS_TABLE[head_off + k * (HIDDEN + 1) + j] * sum;
+});
+
+impl OddsNet {
+    fn add_inputs(&self, first: usize, x: &[f32], sum: &mut [f32; HIDDEN]) {
+        for (w, &v) in self.input[first..].iter().zip(x) {
+            if v != 0.0 {
+                for (s, w) in sum.iter_mut().zip(w) {
+                    *s += w * v;
+                }
+            }
         }
     }
-    y
+
+    fn shared(&self, x: &[f32; SHARED]) -> [f32; HIDDEN] {
+        let mut sum = self.bias;
+        self.add_inputs(0, x, &mut sum);
+        sum
+    }
+
+    fn judge(&self, shared: &[f32; HIDDEN], x: &[f32; INPUTS - SHARED]) -> [f32; HEADS] {
+        let mut sum = *shared;
+        self.add_inputs(SHARED, x, &mut sum);
+        let mut y = self.head_bias;
+        for (s, w) in sum.iter().zip(&self.head) {
+            let v = if *s < 0.0 { *s * 0.1 } else { *s };
+            for (y, w) in y.iter_mut().zip(w) {
+                *y += w * v;
+            }
+        }
+        y
+    }
 }
 
 #[derive(Default)]
@@ -307,7 +337,8 @@ impl HybridDraftPlanner {
                 .unwrap_or(WIDE as i32)
         };
 
-        let mut x = [
+        let net = &*ODDS_NET;
+        let shared = net.shared(&[
             depth as f32 / 15.0,
             if depth == 0 { 1.0 } else { 0.0 },
             if before >= 0 { 1.0 } else { 0.0 },
@@ -316,8 +347,7 @@ impl HybridDraftPlanner {
             (1.0 + vote.count).ln() / 4.0,
             (spread as f32) / 2.0,
             self.doubt / 2.0,
-            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-        ];
+        ]);
 
         let count = if said == WIDE as i32 { WIDE + 1 } else { WIDE };
         let mut hopes = 0.0f64;
@@ -330,15 +360,15 @@ impl HybridDraftPlanner {
             let rest = k == count;
             let extra = !rest && k == WIDE;
             let log_v = if rest { -2.0 } else if extra { -6.0 } else { logs[k].max(-12.0) };
-            x[8] = if rest { 0.0 } else { (log_v / 4.0) as f32 };
-            x[9] = if rest { 0.0 } else { ((log_v - top_log) / 4.0) as f32 };
-            x[10] = if rest || extra { 0.0 } else { log_v.exp() as f32 };
-            x[11] = if !rest && k as i32 == said { 1.0 } else { 0.0 };
-            x[12] = if rest || extra { 0.0 } else { (k as f32) / 16.0 };
-            x[13] = if extra { 1.0 } else { 0.0 };
-            x[14] = if rest { 1.0 } else { 0.0 };
-
-            let y = judge(&x);
+            let y = net.judge(&shared, &[
+                if rest { 0.0 } else { (log_v / 4.0) as f32 },
+                if rest { 0.0 } else { ((log_v - top_log) / 4.0) as f32 },
+                if rest || extra { 0.0 } else { log_v.exp() as f32 },
+                if !rest && k as i32 == said { 1.0 } else { 0.0 },
+                if rest || extra { 0.0 } else { (k as f32) / 16.0 },
+                if extra { 1.0 } else { 0.0 },
+                if rest { 1.0 } else { 0.0 },
+            ]);
             let cid = if extra {
                 vote.word
             } else if rest {
@@ -681,6 +711,28 @@ impl HybridDraftPlanner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The odds decide which draft tokens are verified: the reordered loops must not change a single bit.
+    #[test]
+    fn odds_net_matches_the_plain_matrix_form() {
+        let mut rng = 7u64;
+        for round in 0..2_000 {
+            let x: [f32; INPUTS] = std::array::from_fn(|i| if (round + i) % 3 == 0 { 0.0 } else { (next_u01(&mut rng) * 4.0 - 2.0) as f32 });
+            let head_off = HIDDEN * (INPUTS + 1);
+            let mut want: [f32; HEADS] = std::array::from_fn(|k| DRAFT_ODDS_TABLE[head_off + k * (HIDDEN + 1) + HIDDEN]);
+            for j in 0..HIDDEN {
+                let row = &DRAFT_ODDS_TABLE[j * INPUTS..][..INPUTS];
+                let sum = row.iter().zip(&x).fold(DRAFT_ODDS_TABLE[HIDDEN * INPUTS + j], |s, (w, v)| s + w * v);
+                let v = if sum < 0.0 { sum * 0.1 } else { sum };
+                for (k, y) in want.iter_mut().enumerate() {
+                    *y += DRAFT_ODDS_TABLE[head_off + k * (HIDDEN + 1) + j] * v;
+                }
+            }
+            let (shared, child) = x.split_at(SHARED);
+            let got = ODDS_NET.judge(&ODDS_NET.shared(shared.try_into().unwrap()), child.try_into().unwrap());
+            assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits));
+        }
+    }
 
     #[test]
     fn hybrid_tree_distribution_exact_monte_carlo() {
