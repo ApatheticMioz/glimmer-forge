@@ -32,8 +32,7 @@ use crate::dflash::DFlash2Drafter;
 use crate::engine::{GlimmerEngine, KV_GLOBAL_PAGE};
 use crate::radix::RadixKvManager;
 use crate::tokenizer::Tokenizer;
-use crate::vision::{EncodedImage, VisionEncoder};
-use rustc_hash::FxHashMap;
+use crate::vision::VisionEncoder;
 use std::collections::VecDeque;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
@@ -114,7 +113,7 @@ pub fn spawn_scheduler(
                 .min(eng.scratch.max_batch)
                 .min(eng.scratch.taps_rows);
             let mut free_df: Vec<usize> = (0..max_df_slots).rev().collect();
-            let mut vis_cache: FxHashMap<u64, Arc<EncodedImage>> = FxHashMap::default();
+            let mut vis_cache = admission::VisCache::default();
 
             let eos = eng.cfg().eos_token_id;
             let eot = eng.cfg().eot_token_id;
