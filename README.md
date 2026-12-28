@@ -23,7 +23,8 @@
   <a href="#architecture">Architecture</a> |
   <a href="#cli-and-environment">CLI &amp; Env</a> |
   <a href="#build-from-source">Build</a> |
-  <a href="#verification">Verification</a>
+  <a href="#verification">Verification</a> |
+  <a href="#contributors">Contributors</a>
 </p>
 
 Glimmer Forge is a native Rust + `sm_86` CUDA inference engine for Meta Muse Glimmer 1.5 30B on a single 24 GB RTX 3090 (also field-tested on 20 GB RTX A4500 and RTX 3090 Ti). One binary loads standard GGUF weights, runs 1M and 2M unified KV pools with native fused LoRA and ViT-G/14 vision, keeps Profile 1 WDDM shared GPU usage flat at `98-100 MiB` (`67x to 79x` lower than `QEngine v2.7.1`), and serves OpenAI and Anthropic HTTP/SSE APIs.
@@ -124,7 +125,7 @@ Auditable same-box measurements (`262.5 W` cap, Win11, 32 GB RAM, `--release --l
 | Host RAM WorkingSet (post-`N=8`) | **1.01 GiB** (`1,034.8 MiB`) | 7.56 GiB (`7,743.5 MiB`) | **Forge `7.48x` less WorkingSet** (`v0.3.0` receipt) |
 | Weight Format & Extras | **GGUF, 2M IQ3_XXS, F16 LoRA, ViT-G/14, MP4** | HF INT4 safetensors | Single binary, OpenAI + Anthropic, Prometheus `/metrics` |
 
-Earlier `v0.3.0` H2H and `v0.2.5` `43.6K` / `179.6K` repo prefill (`17.2 s` / `88.9 s`, `2.3x to 2.4x` faster than `llama.cpp b13717`) receipts remain archived in `RELEASE_NOTES.md` and `results/`.
+Earlier `v0.3.0` H2H and `v0.2.5` `43.6K` / `179.6K` repo prefill (`17.2 s` / `88.9 s`, `2.3x to 2.4x` faster than `llama.cpp b13717`) receipts remain archived in [RELEASE_NOTES.md](RELEASE_NOTES.md) and [results/](results/).
 
 ### Community Field Reports
 
@@ -290,24 +291,24 @@ flowchart LR
 
 | Path | Responsibility |
 |---|---|
-| src/chat/ | Compiled Muse ATEM chat template renderer, incremental chunking, streaming tool-call parser, JSON guard |
-| src/server/ | Axum HTTP/SSE router (openai.rs, anthropic.rs, stream.rs, health.rs, types.rs) |
-| src/engine/ | Forward passes, KV pool, graph capture, LM head, roofline / bench layers (bench_roofline.rs, lm_head.rs, kv_pool.rs) |
-| src/ffi/ | CUDA FFI bindings (attn.rs, gemm.rs, iq.rs, dflash.rs, kernels.rs, vision.rs) |
-| src/scheduler/ | Single-GPU-thread continuous batching, SRPF admission, mixed prefill / decode, piggybacking, speculation state, logprobs.rs |
-| src/dflash/ | DFlash-2 draft / graph / HiDraft weights and draft execution |
-| src/weights/ | GGUF tensor validation, Q4TC_QE repacking, multi-LoRA split loader |
-| src/iq/ | MixedIq packing, dequant reference, CPU reference parity |
-| src/cli/ | serve, selftest, bench, spec-bench, long-ctx-bench, vision-test, generate subcommands |
-| src/selftest/ | CPU-vs-GPU parity, graph parity, LM-head chunk, SWA Q4, LoRA, DFlash conv, global INT8 attention checks |
-| cuda/attn/ | fa8_v2 paged attention, 0-spill `mbarrier` global `Q4_1` / SWA `q8_0` (and `q4_1`) KV paths, INT8 TC shared-KV verification |
-| cuda/gemm/ | Q4TC Tensor Core GEMM (mma.sync.aligned.m16n8k16), unified `uint4` `xq4` persistent `Q4TC_QE` decode/prefill, fused RMSNorm / SwiGLU -> Q8 |
-| cuda/iq/ | All 13 ISTA IQ3_XXS block kinds, coalesced full-k32 M=1 GEMV (iq_decode_full.cuh), fused Q8_0 KV-pair split-K, single-pass half2 register-resident WHT-256 dequant |
-| cuda/kernels/ | Paged KV store, RoPE, RMSNorm, gated attention output, samplers, LSE / logprobs, HiDraft, LoRA |
-| cuda/dflash/ | 5-layer DFlash-2 drafter, fused context KV injection, dynamic slot recycling |
-| cuda/w8a8/ | WHT-256 INT8 Tensor Core prefill, stacked qkvg cublasGemmEx, vectorized int4 / uint2 scale epilogue (w8a8_gemm.cu) |
-| cuda/vision/ | 50-layer ViT-G/14 encoder (vit_g14.cu; loads on demand or swaps from host RAM with --mmproj-vram-swap) |
-| AGENTS.md, scripts/check_hygiene.py | Engineering routing rules; stdlib-only file-size / stray-log hygiene gate (python -I scripts/check_hygiene.py) |
+| [`src/chat/`](src/chat/) | Compiled Muse ATEM chat template renderer, incremental chunking, streaming tool-call parser, JSON guard |
+| [`src/server/`](src/server/) | Axum HTTP/SSE router (`openai.rs`, `anthropic.rs`, `stream.rs`, `health.rs`, `types.rs`) |
+| [`src/engine/`](src/engine/) | Forward passes, KV pool, graph capture, LM head, roofline / bench layers (`bench_roofline.rs`, `lm_head.rs`, `kv_pool.rs`) |
+| [`src/ffi/`](src/ffi/) | CUDA FFI bindings (`attn.rs`, `gemm.rs`, `iq.rs`, `dflash.rs`, `kernels.rs`, `vision.rs`) |
+| [`src/scheduler/`](src/scheduler/) | Single-GPU-thread continuous batching, SRPF admission, mixed prefill / decode, piggybacking, speculation state, `logprobs.rs` |
+| [`src/dflash/`](src/dflash/) | DFlash-2 draft / graph / HiDraft weights and draft execution |
+| [`src/weights/`](src/weights/) | GGUF tensor validation, Q4TC_QE repacking, multi-LoRA split loader |
+| [`src/iq/`](src/iq/) | MixedIq packing, dequant reference, CPU reference parity |
+| [`src/cli/`](src/cli/) | serve, selftest, bench, spec-bench, long-ctx-bench, vision-test, generate subcommands |
+| [`src/selftest/`](src/selftest/) | CPU-vs-GPU parity, graph parity, LM-head chunk, SWA Q4, LoRA, DFlash conv, global INT8 attention checks |
+| [`cuda/attn/`](cuda/attn/) | fa8_v2 paged attention, 0-spill `mbarrier` global `Q4_1` / SWA `q8_0` (and `q4_1`) KV paths, INT8 TC shared-KV verification |
+| [`cuda/gemm/`](cuda/gemm/) | Q4TC Tensor Core GEMM (`mma.sync.aligned.m16n8k16`), unified `uint4` `xq4` persistent `Q4TC_QE` decode/prefill, fused RMSNorm / SwiGLU -> Q8 |
+| [`cuda/iq/`](cuda/iq/) | All 13 ISTA IQ3_XXS block kinds, coalesced full-k32 M=1 GEMV (`iq_decode_full.cuh`), fused Q8_0 KV-pair split-K, single-pass half2 register-resident WHT-256 dequant |
+| [`cuda/kernels/`](cuda/kernels/) | Paged KV store, RoPE, RMSNorm, gated attention output, samplers, LSE / logprobs, HiDraft, LoRA |
+| [`cuda/dflash/`](cuda/dflash/) | 5-layer DFlash-2 drafter, fused context KV injection, dynamic slot recycling |
+| [`cuda/w8a8/`](cuda/w8a8/) | WHT-256 INT8 Tensor Core prefill, stacked qkvg `cublasGemmEx`, vectorized int4 / uint2 scale epilogue (`w8a8_gemm.cu`) |
+| [`cuda/vision/`](cuda/vision/) | 50-layer ViT-G/14 encoder (`vit_g14.cu`; loads on demand or swaps from host RAM with `--mmproj-vram-swap`) |
+| [`AGENTS.md`](AGENTS.md), [`scripts/check_hygiene.py`](scripts/check_hygiene.py) | Engineering routing rules; stdlib-only file-size / anti-drift hygiene gate (`python -I scripts/check_hygiene.py`) |
 
 ---
 
@@ -357,7 +358,7 @@ Pass `--model`, `--draft`, and `--mmproj`, or set `GLIMMER_MODEL`, `GLIMMER_DRAF
 
 | Variable | Default | Effect |
 |---|---|---|
-| CUDA_PATH / CUDA_HOME | auto-detect | CUDA Toolkit root for build.rs |
+| CUDA_PATH / CUDA_HOME | auto-detect | CUDA Toolkit root for [`build.rs`](build.rs) |
 | GLIMMER_CUDA_ARCH | sm_86 | Target SM architecture at compile time |
 | GLIMMER_CHECK_ONLY | unset | Set 1 to skip nvcc compilation during check-only builds |
 | GLIMMER_QE | 1 | Enable (1) or disable (0) Q4TC_QE repacked kernels on Profile 1 |
@@ -403,7 +404,7 @@ cargo test --release
 
 | Check | Result |
 |---|---|
-| `python -I scripts/check_hygiene.py` | OK |
+| `python -I` [`scripts/check_hygiene.py`](scripts/check_hygiene.py) | OK |
 | `GLIMMER_CHECK_ONLY=1 cargo clippy --all-targets -- -D warnings` | 0 warnings |
 | `cargo test --release --locked` (`v0.3.3`) | 146/146 passed |
 | `cargo test --profile dev-release --locked` Windows CUDA CI (`v0.3.3`) | 141 passed, 5 skipped (ISTA fixture + 4 GPU-only parity tests) |
@@ -413,10 +414,10 @@ Release history:
 
 | Version | Commit / Binary | Summary |
 |---|---|---|
-| v0.3.3 | `5bf8724` / `DDABFCE1` (CI-attested release) | Speculative decoding in JSON mode (`json_rows.rs`, PR `#16` without silent prompt-tail schema injection; 0.5% delta vs plain DFlash-2, strict `json_guard.rs` intact), short-message system-prompt boundary snapshot (`keep`) + strictly validated `GLIMMER_SNAPSHOT_CACHE_MIB` (PR `#15`, 98.8% hit on short follow-ups), strictly validated `GLIMMER_DEFAULT_REASONING_EFFORT` + pageable host-RAM `ParkedVision` saving 1.80 GiB VRAM at flat 100.0 MiB WDDM shared memory (PR `#11`). Release run `52397228892`; hashes pinned in `RELEASE_NOTES.md` and `results/MANIFEST.json` |
-| v0.3.2 | `d16e70e` / `A5B1D430` (CI-attested release) | Decoupled `SnapCache` + `GLIMMER_HIDRAFT_SNAP_MIB` (1024 MiB LRU-strip), `finish_seq` reply caching (`99.96%` 59K hit), CoW/PR#8/`VisionSwap`/`VisCache`/PR#13/PR#9 fixes; Prometheus `/metrics`, `/props`, `/slots`, `/tokenize`, `/detokenize`, `/v1/messages/count_tokens`, optional auth, portable CLI, external `ffmpeg` MP4, strict `json_guard`; PR#14 core wins, zero-spill `fast12`/`fast8`/`fast4x2` + `13.4×` TC HiDraft (`lc480k` `28.26/28.87 ms/step`, `lc900k` `34.28/37.25 ms/step`), `M=64→128`, `bidir_attn` wave-fill, native `TOK=48` `Q4TC_QE` (`club_t06` `233.5 tok/s`, `multiproj N=8` `113.1 s` / `989.2` e2e / `100 MiB` WDDM shared), `6/6` `production_gate`, `16/16` exact `selftest`. Release run `52392566466`; hashes pinned in `RELEASE_NOTES.md` and `results/MANIFEST.json` |
+| v0.3.3 | `5bf8724` / `DDABFCE1` (CI-attested release) | Speculative decoding in JSON mode (`json_rows.rs`, PR `#16` without silent prompt-tail schema injection; 0.5% delta vs plain DFlash-2, strict `json_guard.rs` intact), short-message system-prompt boundary snapshot (`keep`) + strictly validated `GLIMMER_SNAPSHOT_CACHE_MIB` (PR `#15`, 98.8% hit on short follow-ups), strictly validated `GLIMMER_DEFAULT_REASONING_EFFORT` + pageable host-RAM `ParkedVision` saving 1.80 GiB VRAM at flat 100.0 MiB WDDM shared memory (PR `#11`). Release run `52397228892`; hashes pinned in [RELEASE_NOTES.md](RELEASE_NOTES.md) and [results/MANIFEST.json](results/MANIFEST.json) |
+| v0.3.2 | `d16e70e` / `A5B1D430` (CI-attested release) | Decoupled `SnapCache` + `GLIMMER_HIDRAFT_SNAP_MIB` (1024 MiB LRU-strip), `finish_seq` reply caching (`99.96%` 59K hit), CoW/PR#8/`VisionSwap`/`VisCache`/PR#13/PR#9 fixes; Prometheus `/metrics`, `/props`, `/slots`, `/tokenize`, `/detokenize`, `/v1/messages/count_tokens`, optional auth, portable CLI, external `ffmpeg` MP4, strict `json_guard`; PR#14 core wins, zero-spill `fast12`/`fast8`/`fast4x2` + `13.4×` TC HiDraft (`lc480k` `28.26/28.87 ms/step`, `lc900k` `34.28/37.25 ms/step`), `M=64→128`, `bidir_attn` wave-fill, native `TOK=48` `Q4TC_QE` (`club_t06` `233.5 tok/s`, `multiproj N=8` `113.1 s` / `989.2` e2e / `100 MiB` WDDM shared), `6/6` `production_gate`, `16/16` exact `selftest`. Release run `52392566466`; hashes pinned in [RELEASE_NOTES.md](RELEASE_NOTES.md) and [results/MANIFEST.json](results/MANIFEST.json) |
 | v0.3.1 | CI-attested patch release | Fixes issue #7 full-KV-pool admission (counts every cached page as evictable; 141 → 351 tok/s full-pool, 23.5 s → 0.3 s slowest first token), LRU vision cache eviction instead of clear-all at 16 images (#10), minimal CUDA 13.1 subpackages + Rust-cached CI, Windows CUDA test job, strict release PE import gate |
-| v0.3.0 | CI-attested release | Zero-spill `T4_B` contiguous 64-key global `Q4_1` KV + `fast12`/`48k` attention (`-21.9%`/`-26.1%` 480K/900K `step_ms`), 1-bit `bmma` draft screen head (`B=1..8`, `P1` Q4TC + `P2` `IQ4_XS`), 82-SM persistent fused `A+B` LoRA (`-67%` M=1/4 op, `+59%` P3 ZE), PR #5 turn checkpointing + unified packed-prefill + `384 MiB` `SnapCache` (`99.93%` multi-turn cache hit), Issue #6 `prompt_progress.processed` fix (all 5 sites), split slim release zip + optional CUDA 13.1 runtime DLL pack, incremental `build.rs` + parallel `113/113` tests, `6/6` `production_gate` on P1/P2/P3 |
+| v0.3.0 | CI-attested release | Zero-spill `T4_B` contiguous 64-key global `Q4_1` KV + `fast12`/`48k` attention (`-21.9%`/`-26.1%` 480K/900K `step_ms`), 1-bit `bmma` draft screen head (`B=1..8`, `P1` Q4TC + `P2` `IQ4_XS`), 82-SM persistent fused `A+B` LoRA (`-67%` M=1/4 op, `+59%` P3 ZE), PR #5 turn checkpointing + unified packed-prefill + `384 MiB` `SnapCache` (`99.93%` multi-turn cache hit), Issue #6 `prompt_progress.processed` fix (all 5 sites), split slim release zip + optional CUDA 13.1 runtime DLL pack, incremental [`build.rs`](build.rs) + parallel `113/113` tests, `6/6` `production_gate` on P1/P2/P3 |
 | v0.2.5 | `948aa35` (CI-attested release) | Unified `uint4` `xq4` + persistent `Q4TC_QE` decode (`M=17..96`), `warpsplit tn=5..8`, INT8 TC shared-KV + 0-spill `mbarrier` global `Q4_1` attention, `grow_together`, prefill piggybacking, var-SWA, `return_progress` / `prompt_progress` SSE, multibyte UTF-8 stream buffering, P3 LoRA exact parity, `96/96` tests, GitHub Actions attested release |
 | v0.2.4 | `C2D631C7` | Stacked FP16 TC + fused LoRA (7.4x lower overhead, +3.7% at M=1024), MixedIq/DFlash-2 speedups, fair dynamic speculation, `N=128` + `--swa-kv-type q4_1`, 52-layer roofline profiler, modular Rust/CUDA architecture |
 | v0.2.3 | `710E686A` | Exact int8 prescaling (Q2_K/IQ1_M), shape-aware MixedIq MMA, fused 8-way split-K Q8_0 K+V MMA for M>=2 |
@@ -438,8 +439,20 @@ Full historical results, binary lineage, and compiler audits are in [RELEASE_NOT
 | Hardware | Verified on Windows 11 (RTX 3090 24 GB, `sm_86`, CUDA 13.1; community field-tested on RTX A4500 20 GB `500K` pool) and native Linux (Ubuntu 24.04 / Debian 12, RTX 3090 & RTX 3090 Ti, CUDA 13.2/13.3, up to `1M` pool; WSL2 CUDA 12.4). |
 | Auth | serve binds 127.0.0.1 with optional Bearer / `x-api-key` authentication (`--api-key` / `GLIMMER_API_KEY`). Configure an API key or authenticating reverse proxy before exposing beyond localhost. |
 
+## Contributors
+
+Code fixes, kernel work, bug reports, traces, and independent hardware testing from the community:
+
+| Contributor | Role | Contributions |
+|---|---|---|
+| [@ChriZzn](https://github.com/ChriZzn) | Core contributor, Linux 3090 / 3090 Ti tester | Full-KV-pool admission ([#7](https://github.com/ApatheticMioz/glimmer-forge/issues/7), [#8](https://github.com/ApatheticMioz/glimmer-forge/pull/8)), bounded CUDA graph cache ([#9](https://github.com/ApatheticMioz/glimmer-forge/pull/9)), LRU vision cache ([#10](https://github.com/ApatheticMioz/glimmer-forge/pull/10)), host-RAM vision & default reasoning effort ([#11](https://github.com/ApatheticMioz/glimmer-forge/pull/11)), DFlash FP16 overflow guard ([#13](https://github.com/ApatheticMioz/glimmer-forge/pull/13)), multi-stream/prefill profiling & wins ([#14](https://github.com/ApatheticMioz/glimmer-forge/pull/14)), short-message system-prompt retention ([#15](https://github.com/ApatheticMioz/glimmer-forge/pull/15)), speculative JSON decoding ([#16](https://github.com/ApatheticMioz/glimmer-forge/pull/16)) |
+| [@mkjplayer](https://github.com/mkjplayer) | Native Linux 3090 field tester & reporter | Native Linux (Debian 12, CUDA 13.2) 64K-1M testing, DFlash error 700 / MP4 / `12x32K` SnapCache isolation ([#12](https://github.com/ApatheticMioz/glimmer-forge/issues/12), [#16](https://github.com/ApatheticMioz/glimmer-forge/pull/16)) |
+| [@paciox](https://github.com/paciox) (`tracagnotto`) | RTX A4500 20 GB field tester & reporter | 1,367-turn OpenCode RTX A4500 20 GB benchmarks and 58-request `v0.3.1` cache-eviction trace ([#12](https://github.com/ApatheticMioz/glimmer-forge/issues/12)) |
+| [@Johnniedarkoo](https://github.com/Johnniedarkoo) | Contributor & reporter | Turn checkpointing before `<|eot|>` / generation header ([#5](https://github.com/ApatheticMioz/glimmer-forge/pull/5)) and `prompt_progress.processed` alignment ([#6](https://github.com/ApatheticMioz/glimmer-forge/issues/6)) |
+| [@marvinhinz](https://github.com/marvinhinz) | Contributor, Linux/WSL2 3090 Ti tester | Multibyte UTF-8 stream buffering ([#3](https://github.com/ApatheticMioz/glimmer-forge/pull/3)) and `Q4TC_QE` `warpsplit` / parity work ([#4](https://github.com/ApatheticMioz/glimmer-forge/pull/4)) |
+| [@plantpalboy](https://github.com/plantpalboy) | Early contributor | Uniform `Q4_K` load validation and Windows CUDA auto-detection ([#1](https://github.com/ApatheticMioz/glimmer-forge/pull/1)) |
+| [@ShockWave2048](https://github.com/ShockWave2048) | Bug reporter | Reported missing `cublas64_13.dll` on systems without CUDA SDK ([#2](https://github.com/ApatheticMioz/glimmer-forge/issues/2)), prompting the optional CUDA 13.1 runtime pack |
+
 ## License and Attributions
 
-Licensed under the MIT License; see [LICENSE](LICENSE). `src/planner.rs` adapts `HybridDraftPlanner`, `DraftEcho`, and `DRAFT_ODDS_TABLE` from [oscarsantanaarias/Sneo](https://github.com/oscarsantanaarias/Sneo) (MIT). Full attributions for OrtariaCore/Glimmer-3090, fjlmcm/glimmer-apex, lxe/mgx, HiDraft, ashhalliants/ninfer-3090, ggml-org/llama.cpp, and turboderp/exllamav3 are in [NOTICE](NOTICE).
-
-Community contributors and field testers: `@ChriZzn`, `@Johnniedarkoo`, `@marvinhinz`, `@plantpalboy`, `@mkjplayer`, `@paciox`, and `@ShockWave2048`.
+Licensed under the MIT License; see [LICENSE](LICENSE). [`src/planner.rs`](src/planner.rs) adapts `HybridDraftPlanner`, `DraftEcho`, and `DRAFT_ODDS_TABLE` from [oscarsantanaarias/Sneo](https://github.com/oscarsantanaarias/Sneo) (MIT). Full attributions for OrtariaCore/Glimmer-3090, fjlmcm/glimmer-apex, lxe/mgx, HiDraft, ashhalliants/ninfer-3090, ggml-org/llama.cpp, and turboderp/exllamav3 are in [NOTICE](NOTICE).

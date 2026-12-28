@@ -365,6 +365,35 @@ def check_anti_drift(allow_pending: bool) -> bool:
                 )
                 failed = True
 
+    if readme_path.is_file():
+        repo_path_re = re.compile(
+            r"(?:src|cuda|scripts|results|docs|\.github)/[A-Za-z0-9_.*-]*|"
+            r"\b(?:AGENTS|RELEASE_NOTES|NOTICE|LICENSE)\.(?:md|cff)\b|"
+            r"\b(?:Cargo\.toml|Cargo\.lock|build\.rs)\b"
+        )
+        in_fence = False
+        for lineno, line in enumerate(readme.splitlines(), start=1):
+            if line.strip().startswith("```"):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+            # Strip existing markdown links (including nested image badges), HTML tags, and multi-word shell commands.
+            stripped = re.sub(r"\[!\[[^\]]*\]\([^)]*(?:\([^)]*\)[^)]*)*\)\]\([^)]*\)", "", line)
+            stripped = re.sub(r"\[[^\]]*\]\([^\)]*\)", "", stripped)
+            stripped = re.sub(r"<[^>]+>", "", stripped)
+            stripped = re.sub(r"`[^`]*\s[^`]*`", "", stripped)
+            for m in repo_path_re.finditer(stripped):
+                tok = m.group(0).rstrip(".,;:")
+                if "*" in tok:
+                    continue
+                if (ROOT / tok.rstrip("/")).exists():
+                    print(
+                        f"FAIL: README.md:{lineno}: unlinked repo path {tok!r} (link it cleanly)",
+                        file=sys.stderr,
+                    )
+                    failed = True
+
     if not failed:
         print(f"OK: anti-drift checks clean (version {tag})")
     return failed
