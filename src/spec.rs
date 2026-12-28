@@ -722,20 +722,29 @@ pub struct SpecGovernor {
     pub skip_remaining: usize,
     pub probe_remaining: usize,
     pub backoff: usize,
+    break_even: f64,
 }
 
 impl Default for SpecGovernor {
     fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+impl SpecGovernor {
+    /// Drafting pays off once a step commits more tokens than plain steps would in the same time. On Q4TC a drafted
+    /// step takes 1.32 times as long as a plain one (24.6 ms and 18.6 ms). The bound is a constant rather than a
+    /// measurement, so that greedy output does not depend on timing.
+    pub fn new(is_mixed: bool) -> Self {
         Self {
             ema_committed: 5.0,
             skip_remaining: 0,
             probe_remaining: 0,
             backoff: 24,
+            break_even: if is_mixed { 1.75 } else { 1.4 },
         }
     }
-}
 
-impl SpecGovernor {
     pub fn should_speculate(&mut self) -> bool {
         if self.skip_remaining > 0 {
             self.skip_remaining -= 1;
@@ -752,14 +761,14 @@ impl SpecGovernor {
         if self.probe_remaining > 0 {
             self.probe_remaining -= 1;
             if self.probe_remaining == 0 {
-                if self.ema_committed < 1.85 {
+                if self.ema_committed < self.break_even + 0.1 {
                     self.backoff = (self.backoff * 2).min(128);
                     self.skip_remaining = self.backoff;
-                } else if self.ema_committed >= 2.2 {
+                } else if self.ema_committed >= self.break_even + 0.45 {
                     self.backoff = 24;
                 }
             }
-        } else if self.ema_committed < 1.75 {
+        } else if self.ema_committed < self.break_even {
             self.skip_remaining = self.backoff;
         }
     }
@@ -768,6 +777,27 @@ impl SpecGovernor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Share of drafted steps when the drafted ones commit `committed` tokens in turn.
+    fn drafted_share(mut gov: SpecGovernor, committed: &[usize]) -> f64 {
+        let mut drafted = 0;
+        for i in 0..1000 {
+            if gov.should_speculate() {
+                gov.record(committed[i % committed.len()]);
+                drafted += 1;
+            }
+        }
+        drafted as f64 / 1000.0
+    }
+
+    #[test]
+    fn governor_pauses_only_when_drafting_costs_time() {
+        // 1.67 tokens per step: worth 1.32 plain steps on Q4TC, not worth the slower MixedIq verification.
+        assert_eq!(drafted_share(SpecGovernor::new(false), &[1, 2, 2]), 1.0);
+        assert!(drafted_share(SpecGovernor::new(true), &[1, 2, 2]) < 0.2);
+        assert!(drafted_share(SpecGovernor::new(false), &[1]) < 0.2);
+        assert_eq!(drafted_share(SpecGovernor::new(true), &[2, 3]), 1.0);
+    }
 
     #[test]
     fn try_recent_gen_numeric_pattern_and_bounds() {
