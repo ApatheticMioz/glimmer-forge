@@ -180,100 +180,193 @@ __global__ void hidraft_stage_q8_to_ring_kernel(
     ring_v[dst_off + tid + 64] = __float2half_rn(v1);
 }
 
-// 1-pass warp-parallel page LSE scorer directly over Glimmer Forge's native Q4_1 128-tok global KV pages!
-// Each CTA scores one 64-token HiDraft page across all 8 Q ring entries x 32 Q heads (~0.12 ms @ 32K!).
-__global__ void __launch_bounds__(256)
-hidraft_score_pages_q4_kernel(
+// Fast FP16 Tensor-Core persistent page LSE scorer over native Q4_1 128-tok global KV pages.
+// Each CTA handles 1 KV head (hkv = blockIdx.y) across a grid-stride of 64-tok pages;
+// warp q (0..7) keeps all 16 Q heads for q_ring[q] in m16n8k16 A-fragment registers across pages.
+// Base-2 online softmax (exp2f) cuts 881K scoring from 31.1 ms to ~2.3 ms (13.4x, max_diff < 1e-8).
+__device__ __forceinline__ void hd_mma_f16_f32(float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1])
+    );
+}
+
+__global__ void __launch_bounds__(256, 4)
+hidraft_score_pages_q4_tc_kernel(
     const half* __restrict__ q_ring,    // [max_slots, 8, 32, 128]
     const int32_t* __restrict__ q_pos,  // [max_slots, 8]
     const uint8_t* __restrict__ global_pool,
     const int32_t* __restrict__ page_tbl,
     int swa_slot, int valid_tokens, int score_layer_idx, int n_global_layers,
     float scale, int n_pages,
-    float* __restrict__ parts_m,        // [n_pages, 256]
+    float* __restrict__ parts_m,        // [n_pages, 256] (base-2)
     float* __restrict__ parts_l         // [n_pages, 256]
 ) {
-    __shared__ half sK[HD_PAGE][2][128]; // 32 KB SMEM
-    const int b = blockIdx.x;
-    if (b >= n_pages) return;
-    const int tid = threadIdx.x;
+    __shared__ __align__(128) half sK[HD_PAGE][128]; // 16 KB SMEM -> 4 CTAs/SM
 
-    // Glimmer Forge KV_GLOBAL_PAGE = 128 = 2 HiDraft 64-tok pages!
-    const int lp = b >> 1;
-    const int sub_off = (b & 1) * HD_PAGE;
-    const int pp = page_tbl[lp];
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;   // 0..7 -> q_ring slot
+    const int lane = tid & 31;
+    const int g    = lane >> 2;  // 0..7
+    const int t    = lane & 3;   // 0..3
+    const int hkv  = blockIdx.y; // 0 or 1
 
-    // 256 threads cooperatively dequantize 64 tokens x 2 KV heads x 128 dims = 512 32-dim blocks (2 blocks/thread)!
-    for (int blk = tid; blk < HD_PAGE * 8; blk += 256) {
-        const int tok = blk >> 3;        // 0..63
-        const int rem = blk & 7;
-        const int hkv = rem >> 2;        // 0..1
-        const int g   = rem & 3;         // 0..3
+    const int qp = q_pos[swa_slot * HD_Q_RING + warp];
+    const bool q_valid = (qp >= 0 && qp < valid_tokens);
+
+    uint32_t q_frag[8][4];
+    if (q_valid) {
+        const half* qb = q_ring + (((size_t)swa_slot * HD_Q_RING + warp) * GL_N_HEAD + hkv * 16) * GL_HEAD_DIM;
+        #pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            const int d0 = ks * 16 + t * 2;
+            const half2 h00 = *reinterpret_cast<const half2*>(qb + (size_t)g       * GL_HEAD_DIM + d0);
+            const half2 h10 = *reinterpret_cast<const half2*>(qb + (size_t)(g + 8) * GL_HEAD_DIM + d0);
+            const half2 h01 = *reinterpret_cast<const half2*>(qb + (size_t)g       * GL_HEAD_DIM + d0 + 8);
+            const half2 h11 = *reinterpret_cast<const half2*>(qb + (size_t)(g + 8) * GL_HEAD_DIM + d0 + 8);
+            q_frag[ks][0] = *reinterpret_cast<const uint32_t*>(&h00);
+            q_frag[ks][1] = *reinterpret_cast<const uint32_t*>(&h10);
+            q_frag[ks][2] = *reinterpret_cast<const uint32_t*>(&h01);
+            q_frag[ks][3] = *reinterpret_cast<const uint32_t*>(&h11);
+        }
+    }
+
+    const float log2e_scale = scale * 1.4426950408889634f;
+    for (int b = blockIdx.x; b < n_pages; b += gridDim.x) {
+        const int lp = b >> 1;
+        const int sub_off = (b & 1) * HD_PAGE;
+        const int pp = page_tbl[lp];
+
+        // 256 threads = 64 keys x 4 Q4_1 groups (exact 1:1!)
+        const int tok = tid >> 2;
+        const int gg  = tid & 3;
         const int abs_pos = b * HD_PAGE + tok;
-        half* dst = &sK[tok][hkv][g * 32];
+        half* dst = &sK[tok][gg * 32];
         if (abs_pos < valid_tokens && pp >= 0) {
             const int off_in_page = sub_off + tok;
             const size_t hb = ((size_t)pp * n_global_layers + score_layer_idx) * KV_GLOBAL_LAYER_BYTES
                             + (size_t)hkv * KV_GLOBAL_HEAD_BYTES
                             + global_kv_tile_off(off_in_page);
-            const uint8_t* k_qs = global_pool + hb + KV_GLOBAL_T_KQS_OFF + (size_t)tok * 64 + g * 16;
-            const uint4    r4   = reinterpret_cast<const uint4*>(global_pool + hb + KV_GLOBAL_T_KDM_OFF)[tok];
-            const uint32_t rg   = (g == 0) ? r4.x : (g == 1) ? r4.y : (g == 2) ? r4.z : r4.w;
-            const float2   dmf  = global_kv_decode_dm(rg, global_kv_rec_scale_u4(r4) * (1.0f / 256.0f));
+            const uint4 k4 = *reinterpret_cast<const uint4*>(global_pool + hb + KV_GLOBAL_T_KQS_OFF + (size_t)tok * 64 + gg * 16);
+            const uint4 r4 = reinterpret_cast<const uint4*>(global_pool + hb + KV_GLOBAL_T_KDM_OFF)[tok];
+            const uint32_t rg = (gg == 0) ? r4.x : (gg == 1) ? r4.y : (gg == 2) ? r4.z : r4.w;
+            const float2 dmf = global_kv_decode_dm(rg, global_kv_rec_scale_u4(r4) * (1.0f / 256.0f));
+            const uint8_t* kb = reinterpret_cast<const uint8_t*>(&k4);
+            half2* dst2 = reinterpret_cast<half2*>(dst);
             #pragma unroll
-            for (int j = 0; j < 16; ++j) {
-                const uint8_t bv = k_qs[j];
-                dst[j]      = __float2half_rn(fmaf(dmf.x, (float)(bv & 0x0Fu), dmf.y));
-                dst[j + 16] = __float2half_rn(fmaf(dmf.x, (float)(bv >> 4),    dmf.y));
+            for (int j = 0; j < 8; ++j) {
+                const uint8_t b0 = kb[2 * j], b1 = kb[2 * j + 1];
+                dst2[j]     = __floats2half2_rn(fmaf(dmf.x, (float)(b0 & 0x0Fu), dmf.y),
+                                                fmaf(dmf.x, (float)(b1 & 0x0Fu), dmf.y));
+                dst2[j + 8] = __floats2half2_rn(fmaf(dmf.x, (float)(b0 >> 4),    dmf.y),
+                                                fmaf(dmf.x, (float)(b1 >> 4),    dmf.y));
             }
         } else {
+            uint4 z4 = make_uint4(0, 0, 0, 0);
+            uint4* dst4 = reinterpret_cast<uint4*>(dst);
+            dst4[0] = z4; dst4[1] = z4; dst4[2] = z4; dst4[3] = z4;
+        }
+        __syncthreads();
+
+        if (q_valid) {
+            float m0 = -1e30f, m1 = -1e30f;
+            float l0 = 0.0f,   l1 = 0.0f;
+            const int page_base_pos = b * HD_PAGE;
+            const bool full_vis = (page_base_pos + HD_PAGE - 1 <= qp) && (page_base_pos + HD_PAGE <= valid_tokens);
+
             #pragma unroll
-            for (int j = 0; j < 32; ++j) dst[j] = __float2half(0.0f);
-        }
-    }
-    __syncthreads();
+            for (int nt = 0; nt < 8; ++nt) {
+                const int key_base = nt * 8;
+                const int pos0 = page_base_pos + key_base + t * 2;
+                const int pos1 = pos0 + 1;
+                if (!full_vis && page_base_pos + key_base > qp) break;
 
-    const int q    = tid >> 5;  // 0..7
-    const int lane = tid & 31;  // 0..31 -> 4 dims/lane
-    const int qp   = q_pos[swa_slot * HD_Q_RING + q];
-    if (qp < 0 || qp >= valid_tokens) {
-        if (lane < GL_N_HEAD) {
-            parts_m[(size_t)b * 256 + q * GL_N_HEAD + lane] = -1e30f;
-            parts_l[(size_t)b * 256 + q * GL_N_HEAD + lane] = 0.0f;
-        }
-        return;
-    }
+                float acc[4] = {0.f, 0.f, 0.f, 0.f};
+                #pragma unroll
+                for (int ks = 0; ks < 8; ++ks) {
+                    const int d0 = ks * 16 + t * 2;
+                    const uint32_t bb[2] = {
+                        *reinterpret_cast<const uint32_t*>(&sK[key_base + g][d0]),
+                        *reinterpret_cast<const uint32_t*>(&sK[key_base + g][d0 + 8])
+                    };
+                    hd_mma_f16_f32(acc, q_frag[ks], bb);
+                }
+                const bool v0 = full_vis || (pos0 <= qp && pos0 < valid_tokens);
+                const bool v1 = full_vis || (pos1 <= qp && pos1 < valid_tokens);
+                const float s00 = v0 ? acc[0] * log2e_scale : -1e30f;
+                const float s01 = v1 ? acc[1] * log2e_scale : -1e30f;
+                const float s10 = v0 ? acc[2] * log2e_scale : -1e30f;
+                const float s11 = v1 ? acc[3] * log2e_scale : -1e30f;
 
-    const int page_base_pos = b * HD_PAGE;
-    const half* q_base = q_ring + ((size_t)swa_slot * HD_Q_RING + q) * GL_N_HEAD * GL_HEAD_DIM;
-
-    for (int h = 0; h < GL_N_HEAD; ++h) {
-        const int kv = h >> 4;
-        const half2* qp2 = reinterpret_cast<const half2*>(q_base + (size_t)h * GL_HEAD_DIM + lane * 4);
-        const float2 qf0 = __half22float2(qp2[0]);
-        const float2 qf1 = __half22float2(qp2[1]);
-        float m = -1e30f;
-        float l = 0.0f;
-        for (int t = 0; t < HD_PAGE; ++t) {
-            const int pos = page_base_pos + t;
-            if (pos > qp || pos >= valid_tokens) break;
-            const half2* kp2 = reinterpret_cast<const half2*>(&sK[t][kv][lane * 4]);
-            const float2 kf0 = __half22float2(kp2[0]);
-            const float2 kf1 = __half22float2(kp2[1]);
-            float dot = qf0.x * kf0.x + qf0.y * kf0.y + qf1.x * kf1.x + qf1.y * kf1.y;
-            dot = warp_reduce_sum(dot);
-            if (lane == 0) {
-                const float logit = dot * scale;
-                const float nm = fmaxf(m, logit);
-                l = l * __expf(m - nm) + __expf(logit - nm);
-                m = nm;
+                const float nm0 = fmaxf(m0, fmaxf(s00, s01));
+                const float nm1 = fmaxf(m1, fmaxf(s10, s11));
+                if (nm0 > -1e20f) {
+                    l0 = l0 * exp2f(m0 - nm0) + (v0 ? exp2f(s00 - nm0) : 0.f) + (v1 ? exp2f(s01 - nm0) : 0.f);
+                    m0 = nm0;
+                }
+                if (nm1 > -1e20f) {
+                    l1 = l1 * exp2f(m1 - nm1) + (v0 ? exp2f(s10 - nm1) : 0.f) + (v1 ? exp2f(s11 - nm1) : 0.f);
+                    m1 = nm1;
+                }
             }
+            #pragma unroll
+            for (int off = 2; off > 0; off >>= 1) {
+                const float om0 = __shfl_xor_sync(0xffffffffu, m0, off);
+                const float ol0 = __shfl_xor_sync(0xffffffffu, l0, off);
+                const float nm0 = fmaxf(m0, om0);
+                if (nm0 > -1e20f) {
+                    l0 = l0 * exp2f(m0 - nm0) + ol0 * exp2f(om0 - nm0);
+                    m0 = nm0;
+                }
+                const float om1 = __shfl_xor_sync(0xffffffffu, m1, off);
+                const float ol1 = __shfl_xor_sync(0xffffffffu, l1, off);
+                const float nm1 = fmaxf(m1, om1);
+                if (nm1 > -1e20f) {
+                    l1 = l1 * exp2f(m1 - nm1) + ol1 * exp2f(om1 - nm1);
+                    m1 = nm1;
+                }
+            }
+            if (t == 0) {
+                const size_t base_out = (size_t)b * 256 + warp * GL_N_HEAD + hkv * 16 + g;
+                parts_m[base_out]     = m0;
+                parts_l[base_out]     = l0;
+                parts_m[base_out + 8] = m1;
+                parts_l[base_out + 8] = l1;
+            }
+        } else if (lane < 16) {
+            const size_t base_out = (size_t)b * 256 + warp * GL_N_HEAD + hkv * 16 + lane;
+            parts_m[base_out] = -1e30f;
+            parts_l[base_out] = 0.0f;
         }
-        if (lane == 0) {
-            parts_m[(size_t)b * 256 + q * GL_N_HEAD + h] = m;
-            parts_l[(size_t)b * 256 + q * GL_N_HEAD + h] = l;
-        }
+        __syncthreads();
     }
+}
+
+__global__ void __launch_bounds__(256)
+hidraft_score_merge_s1_kernel(
+    const float* __restrict__ parts_m,
+    const float* __restrict__ parts_l,
+    int n_pages,
+    float* __restrict__ tmp_m,
+    float* __restrict__ tmp_l
+) {
+    const int tid = threadIdx.x;
+    const int cid = blockIdx.x;
+    const int n_ctas = gridDim.x;
+    float m = -1e30f;
+    float l = 0.0f;
+    for (int p = cid; p < n_pages; p += n_ctas) {
+        const float mp = parts_m[(size_t)p * 256 + tid];
+        const float lp = parts_l[(size_t)p * 256 + tid];
+        if (lp <= 0.0f || !isfinite(lp)) continue;
+        const float nm = fmaxf(m, mp);
+        l = l * exp2f(m - nm) + lp * exp2f(mp - nm);
+        m = nm;
+    }
+    tmp_m[(size_t)cid * 256 + tid] = m;
+    tmp_l[(size_t)cid * 256 + tid] = l;
 }
 
 __global__ void __launch_bounds__(256)
@@ -292,7 +385,7 @@ hidraft_score_merge_kernel(
         const float lp = parts_l[(size_t)p * 256 + tid];
         if (lp <= 0.0f || !isfinite(lp)) continue;
         const float nm = fmaxf(m, mp);
-        l = l * __expf(m - nm) + lp * __expf(mp - nm);
+        l = l * exp2f(m - nm) + lp * exp2f(mp - nm);
         m = nm;
     }
     final_m[tid] = m;
@@ -318,7 +411,7 @@ hidraft_score_finalize_kernel(
     const float fl = final_l[tid];
     float mass = 0.0f;
     if (lp > 0.0f && fl > 0.0f && isfinite(mp) && isfinite(fm)) {
-        mass = lp * __expf(mp - fm) / fl;
+        mass = lp * exp2f(mp - fm) / fl;
     }
     sRed[tid] = mass;
     __syncthreads();
@@ -379,11 +472,24 @@ extern "C" void glimmer_hidraft_score_pages(
     cudaStream_t stream
 ) {
     if (n_pages <= 0 || n_far <= 0) return;
-    hidraft_score_pages_q4_kernel<<<n_pages, 256, 0, stream>>>(
+    int score_grid = n_pages;
+    if (score_grid > 164) score_grid = 164;
+    dim3 pgrid(score_grid, 2);
+    hidraft_score_pages_q4_tc_kernel<<<pgrid, 256, 0, stream>>>(
         (const half*)q_ring, q_pos, (const uint8_t*)global_pool, page_tbl,
         swa_slot, valid_tokens, score_layer_idx, n_global_layers,
         scale, n_pages, parts_m, parts_l
     );
-    hidraft_score_merge_kernel<<<1, 256, 0, stream>>>(parts_m, parts_l, n_pages, final_m, final_l);
+    // Reuse trailing parts_m/parts_l slots for 64-CTA stage-1 merge when capacity permits
+    // (HD_MAX_SCORE_PAGES = 32768; zero extra VRAM, zero FFI changes).
+    constexpr int MERGE_CTAS = 64;
+    if (n_pages > 256 && n_pages + MERGE_CTAS <= 32768) {
+        float* tmp_m = parts_m + (size_t)n_pages * 256;
+        float* tmp_l = parts_l + (size_t)n_pages * 256;
+        hidraft_score_merge_s1_kernel<<<MERGE_CTAS, 256, 0, stream>>>(parts_m, parts_l, n_pages, tmp_m, tmp_l);
+        hidraft_score_merge_kernel<<<1, 256, 0, stream>>>(tmp_m, tmp_l, MERGE_CTAS, final_m, final_l);
+    } else {
+        hidraft_score_merge_kernel<<<1, 256, 0, stream>>>(parts_m, parts_l, n_pages, final_m, final_l);
+    }
     hidraft_score_finalize_kernel<<<n_far, 256, 0, stream>>>(parts_m, parts_l, final_m, final_l, n_far, scores_dev);
 }

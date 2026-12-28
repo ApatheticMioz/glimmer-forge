@@ -57,7 +57,8 @@ pub(super) fn planner_tree_floors(is_mixed: bool) -> [f32; 3] {
 
 /// Base maximum tree size for single-stream speculative verify.
 /// MixedIq: 16 below 32K, 12 at/above 32K. Q4TC: 32 below 64K, 24 in [64K, 128K),
-/// and 12 at/above 128K so 480K-1M fits inside 1x 12-warp global KV group (1.0x HBM read).
+/// and 8 at/above 128K so 480K-1M fits inside 1x 8-warp global KV group (fast8)
+/// and avoids 12->16 GEMM padding across all 52 layers.
 pub(super) fn single_spec_base_max_n(is_mixed: bool, pos: usize) -> usize {
     if is_mixed {
         if pos < 32768 { 16 } else { 12 }
@@ -66,7 +67,7 @@ pub(super) fn single_spec_base_max_n(is_mixed: bool, pos: usize) -> usize {
     } else if pos < 131072 {
         24
     } else {
-        12
+        8
     }
 }
 
@@ -84,7 +85,7 @@ pub(super) fn adaptive_draft_k(
     let base_cap = if is_mixed {
         if pos >= 32_768 { 12 } else { 16 }
     } else if pos >= 131_072 {
-        12
+        8
     } else {
         16
     };
@@ -417,8 +418,8 @@ mod tests {
         assert_eq!(adaptive_draft_k(2.8, 100, false, 128, 1024), 8);
         assert_eq!(adaptive_draft_k(4.0, 100, false, 128, 1024), 12);
         assert_eq!(adaptive_draft_k(5.5, 100, false, 128, 1024), 16);
-        // Long context caps Q4TC at 12 (pos >= 131072) and MixedIq at 12 (pos >= 32768).
-        assert_eq!(adaptive_draft_k(7.0, 480_000, false, 128, 1024), 12);
+        // Long context caps Q4TC at 8 (pos >= 131072) and MixedIq at 12 (pos >= 32768).
+        assert_eq!(adaptive_draft_k(7.0, 480_000, false, 128, 1024), 8);
         assert_eq!(adaptive_draft_k(7.0, 32_768, true, 128, 1024), 12);
         // Remaining budget clamps down to nearest {4, 8, 12, 16}.
         assert_eq!(adaptive_draft_k(7.0, 100, false, 10, 1024), 8);
@@ -439,12 +440,12 @@ mod tests {
         assert_eq!(single_spec_base_max_n(true, 32767), 16);
         assert_eq!(single_spec_base_max_n(true, 32768), 12);
         assert_eq!(single_spec_base_max_n(true, 480_000), 12);
-        // Q4TC: 32 below 64K, 24 in [64K, 128K), 12 at/above 128K.
+        // Q4TC: 32 below 64K, 24 in [64K, 128K), 8 at/above 128K.
         assert_eq!(single_spec_base_max_n(false, 0), 32);
         assert_eq!(single_spec_base_max_n(false, 65535), 32);
         assert_eq!(single_spec_base_max_n(false, 65536), 24);
         assert_eq!(single_spec_base_max_n(false, 131071), 24);
-        assert_eq!(single_spec_base_max_n(false, 131072), 12);
-        assert_eq!(single_spec_base_max_n(false, 480_000), 12);
+        assert_eq!(single_spec_base_max_n(false, 131072), 8);
+        assert_eq!(single_spec_base_max_n(false, 480_000), 8);
     }
 }

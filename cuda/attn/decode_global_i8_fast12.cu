@@ -1,41 +1,48 @@
 #include "decode_shared_kv_i8.cuh"
 
-// Dedicated zero-spill, 1-launch 4-slot TILE=64 INT8 TC kernel for shared-KV
+// Dedicated zero-spill, 1-launch TILE=64 INT8 TC kernels for shared-KV
 // single-sequence global Q4_1 attention (M = 1..12, including 480K/900K decode).
 //
-// Optimized 12+4 warp design (512 threads/CTA, 1 CTA/SM, 0 B stack / 0 B spills):
+// Three exact register-tuned specializations (all 0 B stack / 0 B spills on sm_86):
+//   - fast12  (M=9..12): 12W + 4LD, A_S=4, 1 CTA/SM,  512 thr, 128 regs, SMEM LO (grid = sms)
+//   - fast8   (M=5..8) :  8W + 4LD, A_S=4, 1 CTA/SM,  384 thr, 168 regs, REG  LO (grid = sms)
+//   - fast4x2 (M=1..4) :  4W + 4LD, A_S=2, 2 CTAs/SM, 256 thr, 128 regs, SMEM LO (grid = 2*sms)
+//
+// Shared design:
 //   - Main kernel runs ONLY 100% full-visible 64-key tiles [0, full_tiles).
-//   - Zero-barrier warp-local coalesced V loader (uint4 + shfl_xor(..., 4); drops
-//     both intra-loader bar.sync 3 barriers and 5 KB SMEM staging writes/reads).
-//   - Tile-constant sv max-reduction hoisted from 12 compute warps to 4 loader warps.
-//   - Lossless half K-scale plane (up5() has 4-bit mantissa; k_mul folded into sq_r):
-//     shrinks T8_K_OFF from 512 B (8x LDS.128) to 128 B (8x LDS.32) and eliminates spills.
-//   - bar_wait_asleep keeps waiting warps off the SM warp scheduler (-1.4 ms @ 890K vs spin).
+//   - Zero-barrier warp-local coalesced V loader (uint4 + shfl_xor(..., 4)).
+//   - Tile-constant sv max-reduction hoisted from compute warps to 4 loader warps.
+//   - Lossless half K-scale plane (up5() has 4-bit mantissa; k_mul folded into sq_r).
+//   - bar_wait_asleep keeps waiting warps off the SM warp scheduler.
 //   - n+=2 PV pairing, fmaf rescale, exact tail keys folded in FP32 by 4-way split combine.
 
 namespace gi8f {
 
-static constexpr int TILE         = 64;
-static constexpr int A_S          = 4;
-static constexpr int A_W          = 12;
-static constexpr int A_LD         = 4;
-static constexpr int WARPS        = A_W + A_LD;
-static constexpr int THREADS_COMP = A_W * 32;
-static constexpr int THREADS      = WARPS * 32;
-static constexpr int T8_K_OFF     = 16384; // half[64] lossless up5 S_k (128 B)
-static constexpr int T8_V_OFF     = 16512; // half[64] permuted S_v * 256 (128 B)
-static constexpr int T8_SV_OFF    = 16640; // float[4] per-loader-warp max S_v (16 B)
-static constexpr int T8_BYTES     = 16768; // 128 B aligned
+static constexpr int TILE      = 64;
+static constexpr int A_LD      = 4;
+static constexpr int T8_K_OFF  = 16384; // half[64] lossless up5 S_k (128 B)
+static constexpr int T8_V_OFF  = 16512; // half[64] permuted S_v * 256 (128 B)
+static constexpr int T8_SV_OFF = 16640; // float[4] per-loader-warp max S_v (16 B)
+static constexpr int T8_BYTES  = 16768; // 128 B aligned
 
-static constexpr int OFF_T8   = 0;                             // 67,072
-static constexpr int OFF_Q    = OFF_T8   + A_S * T8_BYTES;     // 67,072 (24,576)
-static constexpr int OFF_LO   = OFF_Q    + A_W * 2048;         // 91,648 (6,144)
-static constexpr int OFF_BARS = OFF_LO   + THREADS_COMP * 16;  // 97,792 (64)
-static constexpr int OFF_SQ   = OFF_BARS + A_S * 16;           // 97,856 (768)
-static constexpr int OFF_HDR  = OFF_SQ   + A_W * 64;           // 98,624 (32)
-static constexpr int SMEM_BYTES = ((OFF_HDR + 32 + 127) / 128) * 128; // 98,688 B
+template<int A_W, int A_S, int MAX_BLK, bool REG_LO>
+struct PlanCfg {
+    static constexpr int WARPS        = A_W + A_LD;
+    static constexpr int THREADS_COMP = A_W * 32;
+    static constexpr int THREADS      = WARPS * 32;
+    static constexpr int OFF_T8       = 0;
+    static constexpr int OFF_Q        = OFF_T8   + A_S * T8_BYTES;
+    static constexpr int OFF_LO       = OFF_Q    + A_W * 2048;
+    static constexpr int OFF_BARS     = OFF_LO   + (REG_LO ? 0 : THREADS_COMP * 16);
+    static constexpr int OFF_SQ       = OFF_BARS + A_S * 16;
+    static constexpr int OFF_HDR      = OFF_SQ   + A_W * 64;
+    static constexpr int SMEM_BYTES   = ((OFF_HDR + 32 + 127) / 128) * 128;
+    static_assert(SMEM_BYTES * MAX_BLK <= 101376, "fast kernel SMEM exceeds 99 KiB on sm_86");
+};
 
-static_assert(SMEM_BYTES <= 101376, "fast12 SMEM exceeds 99 KiB on sm_86");
+using Cfg12  = PlanCfg<12, 4, 1, false>;
+using Cfg8   = PlanCfg< 8, 4, 1, true>;
+using Cfg4x2 = PlanCfg< 4, 2, 2, false>;
 
 __device__ __forceinline__ void mma_s8(uint32_t (&c)[4], const uint4& a, uint32_t b0, uint32_t b1) {
     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
@@ -86,6 +93,7 @@ __device__ __forceinline__ void t4_store_k_u(
 
 // Zero-barrier warp-local coalesced V loader (1 warp = 16 consecutive keys,
 // two 512 B uint4 loads + two 128 B vdm loads, shfl_xor(..., 4) pairs adjacent keys).
+template<int A_W, int A_S>
 __device__ __forceinline__ void load_and_widen_full_tile(
     char* s_t8, uint64_t* s_empty, uint64_t* s_full,
     const uint8_t* __restrict__ kv_pool,
@@ -127,7 +135,7 @@ __device__ __forceinline__ void load_and_widen_full_tile(
     t4_store_k_u(k0_a, k0_b, k0_c, s_t8, u);
     t4_store_k_u(k1_a, k1_b, k1_c, s_t8, u2);
 
-    // Hoist tile-constant sv max-reduction into the 4 loader warps (1x/tile instead of 12x).
+    // Hoist tile-constant sv max-reduction into the 4 loader warps (1x/tile instead of A_W x).
     float sv_l = 0x1p-6f;
     if ((u & 3) == 0) {
         sv_l = fmaxf(sv_l, __half2float(__float2half_rn(global_kv_rec_scale_u4(k0_c) * 256.0f)));
@@ -179,8 +187,9 @@ __device__ __forceinline__ void load_and_widen_full_tile(
 
 } // namespace gi8f
 
-__global__ void __launch_bounds__(gi8f::THREADS, 1)
-gqa16_global_i8_fast12_kernel(
+template<int A_W, int A_S, int MAX_BLK, bool REG_LO>
+__global__ void __launch_bounds__(gi8f::PlanCfg<A_W, A_S, MAX_BLK, REG_LO>::THREADS, MAX_BLK)
+gqa16_global_i8_fast_kernel(
     const half* __restrict__ Q,
     const uint8_t* __restrict__ kv_pool,
     const int32_t* __restrict__ page_tbl,
@@ -189,11 +198,12 @@ gqa16_global_i8_fast12_kernel(
     float* __restrict__ part_L,
     int M, int layer_idx, int n_layers, float k_mul
 ) {
+    using C = gi8f::PlanCfg<A_W, A_S, MAX_BLK, REG_LO>;
     extern __shared__ __align__(128) char sm[];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
-    int* const s_hdr = reinterpret_cast<int*>(sm + gi8f::OFF_HDR);
-    uint64_t* const s_full  = reinterpret_cast<uint64_t*>(sm + gi8f::OFF_BARS);
-    uint64_t* const s_empty = s_full + gi8f::A_S;
+    int* const s_hdr = reinterpret_cast<int*>(sm + C::OFF_HDR);
+    uint64_t* const s_full  = reinterpret_cast<uint64_t*>(sm + C::OFF_BARS);
+    uint64_t* const s_empty = s_full + A_S;
 
     if (tid == 0) {
         const int n_splits = gridDim.x >> 1;
@@ -218,9 +228,9 @@ gqa16_global_i8_fast12_kernel(
         s_hdr[3] = (t_hi > t_lo) ? (t_hi - t_lo) : 0;
         s_hdr[4] = hkv;
         #pragma unroll
-        for (int s = 0; s < gi8f::A_S; ++s) {
+        for (int s = 0; s < A_S; ++s) {
             gi8::bar_init(&s_full[s], gi8f::A_LD);
-            gi8::bar_init(&s_empty[s], gi8f::A_W);
+            gi8::bar_init(&s_empty[s], A_W);
         }
     }
     __syncthreads();
@@ -228,21 +238,21 @@ gqa16_global_i8_fast12_kernel(
     const int n_loop = s_hdr[3];
     if (n_loop <= 0 || s_hdr[0] < 0) {
         if (warp < M && t == 0) {
-            const size_t base_h = ((size_t)blockIdx.x * gi8f::A_W + warp) * 16;
+            const size_t base_h = ((size_t)blockIdx.x * A_W + warp) * 16;
             reinterpret_cast<float2*>(part_L)[base_h + g]     = make_float2(-1e37f, 0.0f);
             reinterpret_cast<float2*>(part_L)[base_h + g + 8] = make_float2(-1e37f, 0.0f);
         }
         return;
     }
 
-    if (warp >= gi8f::A_W) {
-        const int ld_tid = tid - gi8f::THREADS_COMP;
+    if (warp >= A_W) {
+        const int ld_tid = tid - C::THREADS_COMP;
         const int p_off = s_hdr[0], t_lo = s_hdr[2], hkv = s_hdr[4];
         #pragma unroll 1
         for (int it = 0; it < n_loop; ++it) {
-            const int sl = it & (gi8f::A_S - 1);
-            gi8f::load_and_widen_full_tile(
-                sm + gi8f::OFF_T8 + sl * gi8f::T8_BYTES,
+            const int sl = it & (A_S - 1);
+            gi8f::load_and_widen_full_tile<A_W, A_S>(
+                sm + C::OFF_T8 + sl * gi8f::T8_BYTES,
                 &s_empty[sl], &s_full[sl],
                 kv_pool, page_tbl, p_off, layer_idx, n_layers, hkv,
                 t_lo + it, ld_tid, it
@@ -281,18 +291,22 @@ gqa16_global_i8_fast12_kernel(
                     ((uint32_t)(uint8_t)clamp_s8(__float2int_rn(qv[i][3] * inv)) << 24);
             }
         }
-        uint4* const qp_w = reinterpret_cast<uint4*>(sm + gi8f::OFF_Q + warp * 2048) + lane;
+        uint4* const qp_w = reinterpret_cast<uint4*>(sm + C::OFF_Q + warp * 2048) + lane;
         #pragma unroll
         for (int s = 0; s < 4; ++s) qp_w[s * 32] = make_uint4(qw[s][0], qw[s][1], qw[s][2], qw[s][3]);
-        if (t == 0) reinterpret_cast<uint2*>(sm + gi8f::OFF_SQ)[warp * 8 + g] = make_uint2(fa8_hu(sq[0]), fa8_hu(sq[1]));
-        reinterpret_cast<float4*>(sm + gi8f::OFF_LO)[tid] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (t == 0) reinterpret_cast<uint2*>(sm + C::OFF_SQ)[warp * 8 + g] = make_uint2(fa8_hu(sq[0]), fa8_hu(sq[1]));
+        if constexpr (!REG_LO) {
+            reinterpret_cast<float4*>(sm + C::OFF_LO)[tid] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
     }
 
-    const uint4* const qp = reinterpret_cast<const uint4*>(sm + gi8f::OFF_Q + warp * 2048) + lane;
-    float4* const lo = reinterpret_cast<float4*>(sm + gi8f::OFF_LO) + tid;
-    const uint2 sq_u = (warp < M) ? reinterpret_cast<const uint2*>(sm + gi8f::OFF_SQ)[warp * 8 + g] : make_uint2(0u, 0u);
+    const uint4* const qp = reinterpret_cast<const uint4*>(sm + C::OFF_Q + warp * 2048) + lane;
+    [[maybe_unused]] float4* const lo = REG_LO ? nullptr : (reinterpret_cast<float4*>(sm + C::OFF_LO) + tid);
+    const uint2 sq_u = (warp < M) ? reinterpret_cast<const uint2*>(sm + C::OFF_SQ)[warp * 8 + g] : make_uint2(0u, 0u);
     const __half2 sq_r[2] = { *reinterpret_cast<const __half2*>(&sq_u.x), *reinterpret_cast<const __half2*>(&sq_u.y) };
     float M_acc[2] = { -1e37f, -1e37f };
+    [[maybe_unused]] float L_reg[2] = { 0.0f, 0.0f };
+    [[maybe_unused]] float off_reg[2] = { 0.0f, 0.0f };
     float o[16][4];
     #pragma unroll
     for (int n = 0; n < 16; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.0f;
@@ -300,9 +314,9 @@ gqa16_global_i8_fast12_kernel(
     const uint32_t n_tiles_u = (uint32_t)s_hdr[3];
     #pragma unroll 1
     for (uint32_t fi_u = 0; fi_u < n_tiles_u; ++fi_u) {
-        const uint32_t sl = fi_u & (gi8f::A_S - 1);
-        const char* sl_p = sm + gi8f::OFF_T8 + sl * gi8f::T8_BYTES;
-        gi8::bar_wait_asleep(&s_full[sl], (fi_u / gi8f::A_S) & 1u);
+        const uint32_t sl = fi_u & (A_S - 1);
+        const char* sl_p = sm + C::OFF_T8 + sl * gi8f::T8_BYTES;
+        gi8::bar_wait_asleep(&s_full[sl], (fi_u / A_S) & 1u);
         if (warp >= M) {
             gi8::bar_arrive_flat(&s_empty[sl]);
             continue;
@@ -373,8 +387,13 @@ gqa16_global_i8_fast12_kernel(
             const float2 l0 = __half22float2(l[0]), l1 = __half22float2(l[1]);
             lt[0] = l0.x + l0.y; lt[1] = l1.x + l1.y;
         }
-        float4 x = *lo;
-        float L[2] = { x.x, x.y }, off[2] = { x.z, x.w }, f_s[2], al[2];
+        float L[2], off[2], f_s[2], al[2];
+        if constexpr (REG_LO) {
+            L[0] = L_reg[0]; L[1] = L_reg[1]; off[0] = off_reg[0]; off[1] = off_reg[1];
+        } else {
+            const float4 x = *lo;
+            L[0] = x.x; L[1] = x.y; off[0] = x.z; off[1] = x.w;
+        }
         bool move = false;
         #pragma unroll
         for (int r = 0; r < 2; ++r) {
@@ -410,13 +429,21 @@ gqa16_global_i8_fast12_kernel(
         }
         off[0] = fmaf(FA8_MAGIC, f_s[0], off[0]);
         off[1] = fmaf(FA8_MAGIC, f_s[1], off[1]);
-        *lo = make_float4(L[0], L[1], off[0], off[1]);
+        if constexpr (REG_LO) {
+            L_reg[0] = L[0]; L_reg[1] = L[1]; off_reg[0] = off[0]; off_reg[1] = off[1];
+        } else {
+            *lo = make_float4(L[0], L[1], off[0], off[1]);
+        }
     }
 
     if (warp < M) {
-        const float4 lo_v = *lo;
-        float L_acc[2] = { lo_v.x, lo_v.y };
-        const float off_s[2] = { lo_v.z, lo_v.w };
+        float L_acc[2], off_s[2];
+        if constexpr (REG_LO) {
+            L_acc[0] = L_reg[0]; L_acc[1] = L_reg[1]; off_s[0] = off_reg[0]; off_s[1] = off_reg[1];
+        } else {
+            const float4 lo_v = *lo;
+            L_acc[0] = lo_v.x; L_acc[1] = lo_v.y; off_s[0] = lo_v.z; off_s[1] = lo_v.w;
+        }
         float inv_l[2];
         #pragma unroll
         for (int r = 0; r < 2; ++r) {
@@ -426,7 +453,7 @@ gqa16_global_i8_fast12_kernel(
             if (!any) M_acc[r] = -1e37f;
             inv_l[r] = (any && L_acc[r] > 0.0f) ? (1.0f / L_acc[r]) : 0.0f;
         }
-        const size_t base_h = ((size_t)blockIdx.x * gi8f::A_W + warp) * 16;
+        const size_t base_h = ((size_t)blockIdx.x * A_W + warp) * 16;
         float* pO0 = part_O + (base_h + g) * GL_HEAD_DIM;
         float* pO1 = pO0 + 8 * GL_HEAD_DIM;
         #pragma unroll
@@ -464,8 +491,9 @@ __device__ __forceinline__ float4 load_q4_kv4_vec(
 // [tail_start, row_khi) (<= 128 keys: partial tile + ZE tree) cooperatively via
 // shared memory. Grid dim3(M, GL_N_HEAD_KV, 4) splits the 16 Q heads 4 ways
 // (4 warps/CTA, 1 Q head/warp, 56 regs, 0 spills).
+template<int A_W>
 __global__ void __launch_bounds__(128, 4)
-gqa16_global_i8_fast12_combine_kernel(
+gqa16_global_i8_fast_combine_kernel(
     const half* __restrict__ Q,
     const uint8_t* __restrict__ kv_pool,
     const int32_t* __restrict__ page_tbl,
@@ -509,14 +537,14 @@ gqa16_global_i8_fast12_combine_kernel(
     const int uid0 = hkv * n_splits;
     float mx = -1e37f;
     for (int sp = 0; sp < n_splits; ++sp) {
-        const float2 ml = reinterpret_cast<const float2*>(part_L)[((size_t)(uid0 + sp) * gi8f::A_W + row) * 16 + wh];
+        const float2 ml = reinterpret_cast<const float2*>(part_L)[((size_t)(uid0 + sp) * A_W + row) * 16 + wh];
         if (ml.y > 0.0f && ml.x > mx) mx = ml.x;
     }
     float4 acc0 = make_float4(0, 0, 0, 0);
     float w0 = 0.0f, m0 = mx;
     if (mx > -1e20f) {
         for (int sp = 0; sp < n_splits; ++sp) {
-            const size_t base_h = ((size_t)(uid0 + sp) * gi8f::A_W + row) * 16 + wh;
+            const size_t base_h = ((size_t)(uid0 + sp) * A_W + row) * 16 + wh;
             const float2 ml = reinterpret_cast<const float2*>(part_L)[base_h];
             if (ml.y <= 0.0f) continue;
             const float w = ml.y * gi8::ex2(ml.x - mx);
@@ -595,11 +623,18 @@ gqa16_global_i8_fast12_combine_kernel(
 }
 
 void global_i8_fast12_configure_attrs(int* out_smem_bytes, int* out_active_blocks) {
-    cudaFuncSetAttribute(gqa16_global_i8_fast12_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, gi8f::SMEM_BYTES);
-    cudaFuncSetAttribute(gqa16_global_i8_fast12_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    auto k12 = gqa16_global_i8_fast_kernel<12, 4, 1, false>;
+    auto k8  = gqa16_global_i8_fast_kernel< 8, 4, 1, true>;
+    auto k4  = gqa16_global_i8_fast_kernel< 4, 2, 2, false>;
+    cudaFuncSetAttribute(k12, cudaFuncAttributeMaxDynamicSharedMemorySize, gi8f::Cfg12::SMEM_BYTES);
+    cudaFuncSetAttribute(k12, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    cudaFuncSetAttribute(k8,  cudaFuncAttributeMaxDynamicSharedMemorySize, gi8f::Cfg8::SMEM_BYTES);
+    cudaFuncSetAttribute(k8,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    cudaFuncSetAttribute(k4,  cudaFuncAttributeMaxDynamicSharedMemorySize, gi8f::Cfg4x2::SMEM_BYTES);
+    cudaFuncSetAttribute(k4,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     int occ = 0;
-    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, gqa16_global_i8_fast12_kernel, gi8f::THREADS, gi8f::SMEM_BYTES);
-    if (out_smem_bytes) *out_smem_bytes = gi8f::SMEM_BYTES;
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, k12, gi8f::Cfg12::THREADS, gi8f::Cfg12::SMEM_BYTES);
+    if (out_smem_bytes) *out_smem_bytes = gi8f::Cfg12::SMEM_BYTES;
     if (out_active_blocks) *out_active_blocks = occ;
 }
 
@@ -608,15 +643,37 @@ void launch_gqa16_global_i8_fast12(
     float* part_O, float* part_L, half* out,
     int grid_sms, int M, int layer_idx, int n_layers, float kq_scale, cudaStream_t stream
 ) {
-    const int grid = (grid_sms & ~1);
     const float k_mul = kq_scale * FA8_LOG2E;
-    gqa16_global_i8_fast12_kernel<<<grid, gi8f::THREADS, gi8f::SMEM_BYTES, stream>>>(
-        Q, kv_pool, page_tbl, meta, part_O, part_L,
-        M, layer_idx, n_layers, k_mul
-    );
     dim3 cgrid(M, GL_N_HEAD_KV, 4);
-    gqa16_global_i8_fast12_combine_kernel<<<cgrid, 128, 0, stream>>>(
-        Q, kv_pool, page_tbl, meta, part_O, part_L, out,
-        M, grid, layer_idx, n_layers, k_mul
-    );
+    if (M <= 4) {
+        const int grid = (grid_sms & ~1) * 2;
+        gqa16_global_i8_fast_kernel<4, 2, 2, false><<<grid, gi8f::Cfg4x2::THREADS, gi8f::Cfg4x2::SMEM_BYTES, stream>>>(
+            Q, kv_pool, page_tbl, meta, part_O, part_L,
+            M, layer_idx, n_layers, k_mul
+        );
+        gqa16_global_i8_fast_combine_kernel<4><<<cgrid, 128, 0, stream>>>(
+            Q, kv_pool, page_tbl, meta, part_O, part_L, out,
+            M, grid, layer_idx, n_layers, k_mul
+        );
+    } else if (M <= 8) {
+        const int grid = (grid_sms & ~1);
+        gqa16_global_i8_fast_kernel<8, 4, 1, true><<<grid, gi8f::Cfg8::THREADS, gi8f::Cfg8::SMEM_BYTES, stream>>>(
+            Q, kv_pool, page_tbl, meta, part_O, part_L,
+            M, layer_idx, n_layers, k_mul
+        );
+        gqa16_global_i8_fast_combine_kernel<8><<<cgrid, 128, 0, stream>>>(
+            Q, kv_pool, page_tbl, meta, part_O, part_L, out,
+            M, grid, layer_idx, n_layers, k_mul
+        );
+    } else {
+        const int grid = (grid_sms & ~1);
+        gqa16_global_i8_fast_kernel<12, 4, 1, false><<<grid, gi8f::Cfg12::THREADS, gi8f::Cfg12::SMEM_BYTES, stream>>>(
+            Q, kv_pool, page_tbl, meta, part_O, part_L,
+            M, layer_idx, n_layers, k_mul
+        );
+        gqa16_global_i8_fast_combine_kernel<12><<<cgrid, 128, 0, stream>>>(
+            Q, kv_pool, page_tbl, meta, part_O, part_L, out,
+            M, grid, layer_idx, n_layers, k_mul
+        );
+    }
 }
