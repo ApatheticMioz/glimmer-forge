@@ -359,15 +359,15 @@ pub(crate) fn run_global_i8_section(
             };
             let base_kv = k_end - rows_per;
             q_h.extend_from_slice(&src_q[base_kv * 4096..k_end * 4096]);
-            for i in 0..rows_per {
-                let mask = match depths12[i] {
+            for (i, &d) in depths12.iter().enumerate().take(rows_per) {
+                let mask = match d {
                     0 => 1u64 << 0,
                     1 => (1u64 << 0) | (1u64 << i),
                     2 => (1u64 << 0) | (1u64 << 1) | (1u64 << i),
                     _ => (1u64 << 0) | (1u64 << 1) | (1u64 << 2) | (1u64 << i),
                 };
                 metas.push(TokenMeta {
-                    pos: (base_kv + depths12[i]) as i32,
+                    pos: (base_kv + d) as i32,
                     kv_pos: (base_kv + i) as i32,
                     kv_len: k_end as i32,
                     page_off: poff,
@@ -410,15 +410,15 @@ pub(crate) fn run_global_i8_section(
             };
             let base_kv = k_end - rows_per;
             q_h.extend_from_slice(&src_q[base_kv * 4096..k_end * 4096]);
-            for i in 0..rows_per {
-                let mask = match depths16[i] {
+            for (i, &d) in depths16.iter().enumerate().take(rows_per) {
+                let mask = match d {
                     0 => 1u64 << 0,
                     1 => (1u64 << 0) | (1u64 << i),
                     2 => (1u64 << 0) | (1u64 << 1) | (1u64 << i),
                     _ => (1u64 << 0) | (1u64 << 1) | (1u64 << 2) | (1u64 << i),
                 };
                 metas.push(TokenMeta {
-                    pos: (base_kv + depths16[i]) as i32,
+                    pos: (base_kv + d) as i32,
                     kv_pos: (base_kv + i) as i32,
                     kv_len: k_end as i32,
                     page_off: poff,
