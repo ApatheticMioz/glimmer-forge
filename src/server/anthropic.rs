@@ -1,7 +1,7 @@
 //! `/v1/messages` handler and its non-streaming response.
 
 use super::types::{
-    anthropic_invalid_request, anthropic_scheduler_error, parse_anthropic_thinking, AnthropicReq,
+    anthropic_invalid_request, anthropic_scheduler_error, parse_anthropic_thinking_with_default, AnthropicReq,
 };
 use super::{joined_token_text, record_raw_turn, HttpState};
 use crate::chat::{parse_assistant_tokens_ex, render_muse_chat_chunks_with_replay, ChatMessage};
@@ -25,7 +25,11 @@ pub(crate) async fn anthropic_messages_handler(
     };
 
     let (anth_thinking, anth_strength) =
-        match parse_anthropic_thinking(req.thinking.as_ref(), req.reasoning_effort.as_deref()) {
+        match parse_anthropic_thinking_with_default(
+            req.thinking.as_ref(),
+            req.reasoning_effort.as_deref(),
+            st.default_reasoning_strength,
+        ) {
             Ok(v) => v,
             Err(msg) => return anthropic_invalid_request(&msg),
         };

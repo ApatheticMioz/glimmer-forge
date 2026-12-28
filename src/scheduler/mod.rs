@@ -4,6 +4,7 @@
 mod admission;
 mod decode_plain;
 mod draft_pool;
+mod json_rows;
 mod logprobs;
 mod prefill;
 mod prefill_pack;
@@ -33,7 +34,7 @@ use crate::engine::{GlimmerEngine, KV_GLOBAL_PAGE};
 use crate::radix::RadixKvManager;
 use crate::server::{PromTelemetry, SlotSnapshot};
 use crate::tokenizer::Tokenizer;
-use crate::vision::VisionEncoder;
+use crate::vision::{ParkedVision, VisionEncoder};
 use std::collections::VecDeque;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
@@ -130,6 +131,7 @@ pub fn spawn_scheduler(
     mut eng: GlimmerEngine,
     mut drafter: Option<DFlash2Drafter>,
     vision: Option<VisionEncoder>,
+    mut parked_vision: Option<ParkedVision>,
     mmproj_swap_path: Option<std::path::PathBuf>,
     draft_swap_cfg: Option<(std::path::PathBuf, usize)>,
     tok: Arc<Tokenizer>,
@@ -192,6 +194,10 @@ pub fn spawn_scheduler(
                 .expect("tokenizer missing required <|image_end|> special token");
 
 
+            if let Some(pv) = parked_vision.as_ref() {
+                // Reserve VRAM headroom for parked vision weights plus encoder work buffers.
+                eng.set_graph_min_free(pv.weight_bytes() + 448 * 1024 * 1024);
+            }
             if let Some(df) = drafter.as_ref() {
                 warmup_draft_graphs(&mut eng, df, &mut rkv);
             }
@@ -214,6 +220,7 @@ pub fn spawn_scheduler(
                     &mut req_rx,
                     &tok,
                     vision.as_ref(),
+                    &mut parked_vision,
                     mmproj_swap_path.as_deref(),
                     draft_swap_ref,
                     img_start_id,
@@ -331,7 +338,6 @@ pub fn spawn_scheduler(
                                 }
                                 if s.dflash_slot.is_some()
                                     && s.df_taps_seeded >= 1
-                                    && !s.json_guard.enabled
                                     && s.pos + 17 < m_bg.max_ctx
                                 {
                                     dec_spec.push(i);
@@ -427,7 +433,7 @@ pub fn spawn_scheduler(
                 } else if let Some(dr) = drafter.as_ref().filter(|_| {
                     (2..=32).contains(&active.len())
                         && {
-                            let n_spec = active.iter().filter(|s| s.dflash_slot.is_some() && s.df_taps_seeded >= 1 && !s.json_guard.enabled).count();
+                            let n_spec = active.iter().filter(|s| s.dflash_slot.is_some() && s.df_taps_seeded >= 1).count();
                             n_spec >= 1 && (n_spec * 2 >= active.len() || n_spec >= 4)
                         }
                 }) {

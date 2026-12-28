@@ -4,7 +4,8 @@
 use super::health::PROM_CONTENT_TYPE;
 use super::stream::{format_openai_usage_chunk, format_prompt_progress_chunk};
 use super::types::{
-    parse_anthropic_thinking, parse_openai_logprobs_params, parse_reasoning_effort,
+    parse_anthropic_thinking, parse_default_reasoning_effort, parse_openai_logprobs_params,
+    parse_reasoning_effort, parse_reasoning_effort_with_default,
     validate_unsupported_openai_params, ChatCompletionReq,
 };
 use super::telemetry::{PromTelemetry, SlotSnapshot};
@@ -287,6 +288,13 @@ fn strict_validation_helpers_reject_unknown_and_unsupported() {
     assert_eq!(parse_reasoning_effort(Some("low")), Ok(8));
     assert_eq!(parse_reasoning_effort(Some("none")), Ok(0));
     assert!(parse_reasoning_effort(Some("ultra_mega")).is_err());
+    assert_eq!(parse_default_reasoning_effort(None), Ok(512));
+    assert_eq!(parse_default_reasoning_effort(Some(" medium ")), Ok(32));
+    assert_eq!(parse_default_reasoning_effort(Some("none")), Ok(0));
+    assert!(parse_default_reasoning_effort(Some("typo")).is_err());
+    assert!(parse_default_reasoning_effort(Some("")).is_err());
+    assert_eq!(parse_reasoning_effort_with_default(None, 32), Ok(32));
+    assert_eq!(parse_reasoning_effort_with_default(Some("high"), 32), Ok(256));
 
     assert!(validate_unsupported_openai_params(None, None, None, None).is_ok());
     assert!(validate_unsupported_openai_params(
@@ -373,7 +381,7 @@ async fn prometheus_metrics_and_no_metrics_json() {
             started_unix: 1770000000,
             vision_enabled: true,
             tok: Some(make_test_tokenizer()),
-            api_key: None, video_cfg: None,
+            ..ServerOptions::default()
         },
     )
     .await;
@@ -448,7 +456,7 @@ async fn discovery_tokenize_detokenize_and_count_tokens_endpoints() {
             started_unix: 1770001234,
             vision_enabled: true,
             tok: Some(make_test_tokenizer()),
-            api_key: None, video_cfg: None,
+            ..ServerOptions::default()
         },
     )
     .await;

@@ -70,18 +70,52 @@ pub struct ChatCompletionReq {
 
 /// Strictly map `reasoning_effort` to Meta Muse Glimmer 1.5 chat-template strength.
 /// Returns `Err` for any unknown string instead of silently defaulting to `xhigh`.
-pub fn parse_reasoning_effort(effort: Option<&str>) -> Result<u32, String> {
+fn parse_reasoning_effort_value(effort: &str) -> Result<u32, String> {
     match effort {
-        Some("none") | Some("off") | Some("minimal") | Some("disabled") | Some("0") => Ok(0),
-        Some("low") => Ok(8),
-        Some("medium") => Ok(32),
-        Some("high") => Ok(256),
-        Some("xhigh") | None => Ok(512),
-        Some(other) => Err(format!(
+        "none" | "off" | "minimal" | "disabled" | "0" => Ok(0),
+        "low" => Ok(8),
+        "medium" => Ok(32),
+        "high" => Ok(256),
+        "xhigh" => Ok(512),
+        other => Err(format!(
             "invalid 'reasoning_effort' value '{}': expected one of none, off, minimal, disabled, 0, low, medium, high, xhigh",
             other
         )),
     }
+}
+
+/// Strictly parse `GLIMMER_DEFAULT_REASONING_EFFORT` (unset -> `xhigh` = 512).
+pub fn parse_default_reasoning_effort(raw: Option<&str>) -> Result<u32, String> {
+    match raw {
+        None => Ok(512),
+        Some(v) => parse_reasoning_effort_value(v.trim()).map_err(|e| {
+            format!("invalid GLIMMER_DEFAULT_REASONING_EFFORT: {}", e)
+        }),
+    }
+}
+
+/// Read and strictly validate `GLIMMER_DEFAULT_REASONING_EFFORT` from the environment.
+pub fn resolve_default_reasoning_effort() -> Result<u32, String> {
+    match std::env::var("GLIMMER_DEFAULT_REASONING_EFFORT") {
+        Ok(raw) => parse_default_reasoning_effort(Some(&raw)),
+        Err(std::env::VarError::NotPresent) => Ok(512),
+        Err(e) => Err(format!("failed to read GLIMMER_DEFAULT_REASONING_EFFORT: {}", e)),
+    }
+}
+
+/// Strictly map optional `reasoning_effort` with an explicit fallback strength.
+pub fn parse_reasoning_effort_with_default(effort: Option<&str>, default_strength: u32) -> Result<u32, String> {
+    match effort {
+        None => Ok(default_strength),
+        Some(s) => parse_reasoning_effort_value(s),
+    }
+}
+
+/// Strictly map `reasoning_effort` to Meta Muse Glimmer 1.5 chat-template strength.
+/// Defaults to `xhigh` (512) when omitted; returns `Err` for any unknown string.
+#[allow(dead_code)]
+pub fn parse_reasoning_effort(effort: Option<&str>) -> Result<u32, String> {
+    parse_reasoning_effort_with_default(effort, 512)
 }
 
 /// Reject unsupported OpenAI sampling/tool-choice controls with an explicit HTTP 400
@@ -140,9 +174,10 @@ pub fn validate_unsupported_openai_params(
 
 /// Strictly validate Anthropic `thinking` object + `reasoning_effort`.
 /// Returns `(thinking_enabled, strength)`.
-pub fn parse_anthropic_thinking(
+pub fn parse_anthropic_thinking_with_default(
     thinking: Option<&Value>,
     reasoning_effort: Option<&str>,
+    default_strength: u32,
 ) -> Result<(bool, u32), String> {
     let disabled = match thinking {
         None | Some(Value::Null) => false,
@@ -182,12 +217,21 @@ pub fn parse_anthropic_thinking(
             );
         }
     };
-    let strength = parse_reasoning_effort(reasoning_effort)?;
+    let strength = parse_reasoning_effort_with_default(reasoning_effort, default_strength)?;
     if disabled {
         Ok((false, 0))
     } else {
         Ok((strength > 0, strength))
     }
+}
+
+/// Strictly validate Anthropic `thinking` object + `reasoning_effort` (default `xhigh` = 512).
+#[allow(dead_code)]
+pub fn parse_anthropic_thinking(
+    thinking: Option<&Value>,
+    reasoning_effort: Option<&str>,
+) -> Result<(bool, u32), String> {
+    parse_anthropic_thinking_with_default(thinking, reasoning_effort, 512)
 }
 
 pub fn parse_openai_logprobs_params(

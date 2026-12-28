@@ -1,5 +1,6 @@
 //! Single-sequence Exact ZE DFlash-2 speculative stepping.
 
+use super::json_rows::GuardedTreeRows;
 use super::logprobs::emit_seq_token_isolated;
 use super::prefill::{ensure_seq_pages, sample_with_guard};
 use super::state::{flush_hidraft_pending, ActiveSeq, ServerMetrics};
@@ -132,7 +133,7 @@ pub(super) fn step_single_spec(
     let mut prof_tree_n = 0usize;
     let mut prof_max_n = 0usize;
     let mut used_suffix = false;
-    let tree_opt: Option<DraftTree> = if seq.json_guard.enabled || seq.df_taps_seeded == 0 {
+    let tree_opt: Option<DraftTree> = if seq.df_taps_seeded == 0 {
         None
     } else if let Some(ref mut sf) = seq.suffix {
         if rem_ctx > 64 && seq.gen_tokens.len() + 64 <= seq.max_tokens {
@@ -173,7 +174,7 @@ pub(super) fn step_single_spec(
     let use_ze = *USE_ZE.get_or_init(|| std::env::var("GLIMMER_TREE_MODE").ok().as_deref() == Some("ze"));
     let tree_opt = if tree_opt.is_some() {
         tree_opt
-    } else if !seq.json_guard.enabled && seq.df_taps_seeded >= 1 && seq.gov.should_speculate() && rem_ctx > 32 {
+    } else if seq.df_taps_seeded >= 1 && seq.gov.should_speculate() && rem_ctx > 32 {
         let rem_tokens = seq.max_tokens.saturating_sub(seq.gen_tokens.len());
         let draft_k = adaptive_draft_k(
             seq.gov.ema_committed, seq.pos, eng.backend.is_mixed(), rem_tokens, rem_ctx,
@@ -251,11 +252,16 @@ pub(super) fn step_single_spec(
         let prof_verify_ms = t_v.elapsed().as_secs_f64() * 1000.0;
         // `forward_step_ex` already synced `eng.stream` -> flush any deferred HiDraft capture (e.g. suffix burst path) with 0 syncs!
         flush_hidraft_pending(eng, df, seq, false)?;
+        let guarded = seq.json_guard.enabled.then(|| GuardedTreeRows::new(&tree, &ti, &tv, MAX_TOPK, &seq.json_guard, tok));
+        let (row_ids, row_vals) = guarded.as_ref().map_or((&ti[..], &tv[..]), |g| (&g.ids[..], &g.vals[..]));
         let (path, accepted, bonus) = if use_ze {
-            verify_ze_tree(&tree, &ti, &tv, MAX_TOPK, seq.pos + 1, &seq.params)
+            verify_ze_tree(&tree, row_ids, row_vals, MAX_TOPK, seq.pos + 1, &seq.params)
         } else {
-            seq.planner.verify_tree(&tree, &ti, &tv, MAX_TOPK, &seq.params)
+            seq.planner.verify_tree(&tree, row_ids, row_vals, MAX_TOPK, &seq.params)
         };
+        if let Some(g) = &guarded {
+            g.check(&path)?;
+        }
         let n_keep = path.len();
 
         let is_contig = path.iter().enumerate().all(|(i, &p)| i == p);

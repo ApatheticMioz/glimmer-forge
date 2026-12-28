@@ -151,7 +151,105 @@ fn composite_onto_white(img: &image::DynamicImage) -> image::RgbImage {
     out
 }
 
+/// Vision encoder whose weights wait in pageable host RAM (`Vec<u8>`, 0 MiB
+/// WDDM shared GPU memory on Windows) and occupy VRAM only while images are
+/// encoded.
+pub struct ParkedVision {
+    enc: VisionEncoder,
+    host: Vec<u8>,
+    on_gpu: bool,
+}
+
+impl ParkedVision {
+    pub fn load(path: &Path) -> Result<Self> {
+        let mut enc = VisionEncoder::load(path)?;
+        let total: usize = enc
+            .weight_bufs_mut()
+            .iter()
+            .map(|b| b.bytes.next_multiple_of(256))
+            .sum();
+        let mut host = vec![0u8; total];
+        let mut off = 0usize;
+        for b in enc.weight_bufs_mut() {
+            b.copy_to_host(&mut host[off..off + b.bytes])?;
+            off += b.bytes.next_multiple_of(256);
+        }
+        let mut parked = Self { enc, host, on_gpu: true };
+        parked.release();
+        Ok(parked)
+    }
+
+    /// VRAM the weights need while loaded.
+    pub fn weight_bytes(&self) -> usize {
+        self.host.len()
+    }
+
+    /// Encoder with its weights on the GPU. Call `release` once all waiting images are encoded.
+    pub fn on_gpu(&mut self) -> Result<&VisionEncoder> {
+        if !self.on_gpu {
+            let t0 = std::time::Instant::now();
+            self.on_gpu = true; // ensure partial uploads are released on error
+            if let Err(e) = self.upload() {
+                self.release();
+                return Err(e);
+            }
+            tracing::info!(
+                "vision weights: {} MiB copied from host RAM in {:.0} ms, free VRAM {} MiB",
+                self.host.len() >> 20,
+                t0.elapsed().as_secs_f64() * 1e3,
+                vram_info()?.0 >> 20
+            );
+        }
+        Ok(&self.enc)
+    }
+
+    fn upload(&mut self) -> Result<()> {
+        let stream = self.enc.stream.raw;
+        let host = &self.host;
+        let mut off = 0usize;
+        for b in self.enc.weight_bufs_mut() {
+            *b = DevBuf::alloc(b.bytes)?;
+            b.copy_from_host_async(&host[off..off + b.bytes], stream)?;
+            off += b.bytes.next_multiple_of(256);
+        }
+        self.enc.stream.sync()
+    }
+
+    /// Free the GPU buffers; the copy in host RAM stays.
+    pub fn release(&mut self) {
+        if self.on_gpu {
+            let _ = self.enc.stream.sync();
+            for b in self.enc.weight_bufs_mut() {
+                *b = DevBuf { ptr: std::ptr::null_mut(), bytes: b.bytes };
+            }
+            self.on_gpu = false;
+        }
+    }
+}
+
 impl VisionEncoder {
+    /// Every weight buffer on the GPU, always in the same order.
+    fn weight_bufs_mut(&mut self) -> Vec<&mut DevBuf> {
+        let mut v = vec![
+            &mut self.patch_w_f16,
+            &mut self.pre_ln_w,
+            &mut self.pre_ln_b,
+            &mut self.post_ln_w,
+            &mut self.post_ln_b,
+            &mut self.mm0_w,
+            &mut self.mm1_w,
+            &mut self.mm2_w,
+        ];
+        for l in &mut self.layers {
+            v.extend([
+                &mut l.ln1_w, &mut l.ln1_b, &mut l.q_w, &mut l.q_b, &mut l.k_w, &mut l.k_b,
+                &mut l.v_w, &mut l.v_b, &mut l.out_w, &mut l.out_b, &mut l.ln2_w, &mut l.ln2_b,
+                &mut l.up_w, &mut l.up_b, &mut l.dn_w, &mut l.dn_b,
+            ]);
+        }
+        v
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let t0 = std::time::Instant::now();
         // Fail fast BEFORE allocating the ~350 CUDA buffers (~1.87 GiB) if headroom is already

@@ -109,6 +109,7 @@ fn prefill_boundary_cap_respects_eot_turn_ckpt_and_vision() {
     let pb_s = prefill_boundary_cap(&seq_s, 64, eot);
     assert_eq!(pb_s.cap, 1168 - 1130);
     assert!(pb_s.is_boundary && pb_s.is_turn_ckpt);
+    assert!(pb_s.is_system_end);
 
     // Vision end boundary aligns down to 16 tokens.
     let (mut seq_v, _rx3) = test_seq(toks, 100);
@@ -127,6 +128,39 @@ fn prefill_boundary_cap_respects_eot_turn_ckpt_and_vision() {
     // (104 + 20 + 1) / 16 * 16 = 112 -> cap = 12.
     assert_eq!(pb_v.cap, 12);
     assert!(pb_v.is_boundary);
+}
+
+/// A message of any length after a long system prompt must leave a snapshot that contains no token of that message.
+#[test]
+fn system_prompt_end_is_saved_before_a_message_of_any_length() {
+    let eot = 999u32;
+    for sys_len in 1200..1216usize {
+        for msg_len in 1..40usize {
+            let mut toks = vec![10u32; sys_len];
+            toks.push(eot);
+            toks.extend(vec![20u32; 3 + msg_len]); // message header and text
+            toks.extend([eot, 1, 2, 3, 4, 5]);
+            let (mut seq, _rx) = test_seq(toks, 0);
+            let mut saved = Vec::new();
+            while seq.pos < seq.prompt_len {
+                let pb = prefill_boundary_cap(&seq, 1024, eot);
+                seq.turn_ckpt_saved |= pb.save_turn_ckpt_now;
+                seq.pos += pb.cap;
+                if pb.is_boundary {
+                    saved.push((seq.pos, pb.is_system_end));
+                    seq.turn_ckpt_saved |= pb.is_turn_ckpt;
+                }
+            }
+            let want = (sys_len + 1) / 16 * 16;
+            assert!(saved.contains(&(want, true)), "system {sys_len} message {msg_len}: {saved:?}");
+            assert!(seq.turn_ckpt_saved);
+        }
+    }
+    // The end of a later message belongs to one conversation only.
+    let mut toks = vec![10u32; 1200];
+    (toks[600], toks[1100]) = (eot, eot);
+    let pb = prefill_boundary_cap(&test_seq(toks, 1000).0, 1024, eot);
+    assert_eq!((pb.cap, pb.is_boundary, pb.is_system_end), (1088 - 1000, true, false));
 }
 
 #[test]

@@ -2,6 +2,7 @@
 //! `grow_together` tree competition and optional asymmetric prefill piggybacking.
 
 use super::decode_plain::step_batched_decode_plain;
+use super::json_rows::GuardedTreeRows;
 use super::logprobs::emit_seq_token_isolated;
 use super::prefill::{
     ensure_seq_pages, finish_prefill_seq, prefill_boundary_cap, sample_with_guard,
@@ -138,7 +139,6 @@ pub(super) fn step_batched_spec(
         }
         if s.dflash_slot.is_some()
             && s.df_taps_seeded >= 1
-            && !s.json_guard.enabled
             && s.pos + 17 < metrics.max_ctx
         {
             spec_idx.push(i);
@@ -246,7 +246,7 @@ pub(super) fn step_batched_spec_wave(
             ensure_seq_pages(eng, rkv, seq, pf_rem.min(64) + 1, metrics.max_ctx)?;
             let pb = prefill_boundary_cap(seq, pf_rem.min(64), eot);
             if pb.save_turn_ckpt_now {
-                save_prefill_checkpoint(eng, Some(df), rkv, seq, true);
+                save_prefill_checkpoint(eng, Some(df), rkv, seq, true, false);
             }
             let raw_min = if n_spec + n_plain >= 4 { 12 } else { 16 };
             pf_min = raw_min.min(pf_rem).min(pb.cap);
@@ -496,11 +496,16 @@ pub(super) fn step_batched_spec_wave(
         let ti_seq = &ti[off * MAX_TOPK..(off + n_nodes) * MAX_TOPK];
         let tv_seq = &tv[off * MAX_TOPK..(off + n_nodes) * MAX_TOPK];
         let lse_seq = if need_lse { &eng.last_topk_lse[off..off + n_nodes] } else { &[][..] };
+        let guarded = seq.json_guard.enabled.then(|| GuardedTreeRows::new(&trees[k], ti_seq, tv_seq, MAX_TOPK, &seq.json_guard, tok));
+        let (row_ids, row_vals) = guarded.as_ref().map_or((ti_seq, tv_seq), |g| (&g.ids[..], &g.vals[..]));
         let (path, accepted, bonus) = if used_planner[k] {
-            seq.planner.verify_tree(&trees[k], ti_seq, tv_seq, MAX_TOPK, &seq.params)
+            seq.planner.verify_tree(&trees[k], row_ids, row_vals, MAX_TOPK, &seq.params)
         } else {
-            verify_ze_tree(&trees[k], ti_seq, tv_seq, MAX_TOPK, seq.pos + 1, &seq.params)
+            verify_ze_tree(&trees[k], row_ids, row_vals, MAX_TOPK, seq.pos + 1, &seq.params)
         };
+        if let Some(g) = &guarded {
+            g.check(&path)?;
+        }
         let n_keep = path.len();
         let is_contig = path.iter().enumerate().all(|(j, &p)| j == p);
         let tap_base = unsafe { (eng.scratch.taps_buf.ptr as *mut u8).add(off * tap_row_bytes) as *mut std::ffi::c_void };
@@ -665,7 +670,7 @@ pub(super) fn step_batched_spec_wave(
         }
         let is_last = seq.pos == seq.prompt_len;
         if pb.is_boundary && pf_take == pb.cap && !is_last {
-            save_prefill_checkpoint(eng, Some(df), rkv, seq, pb.is_turn_ckpt);
+            save_prefill_checkpoint(eng, Some(df), rkv, seq, pb.is_turn_ckpt, pb.is_system_end);
         }
         if is_last {
             let last_row = pf_off + pf_take - 1;

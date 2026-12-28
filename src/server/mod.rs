@@ -44,7 +44,9 @@ use types::{anthropic_error_response, openai_error_response};
 
 #[allow(unused_imports)]
 pub use types::{
-    parse_anthropic_thinking, parse_openai_logprobs_params, parse_reasoning_effort,
+    parse_anthropic_thinking, parse_anthropic_thinking_with_default,
+    parse_default_reasoning_effort, parse_openai_logprobs_params, parse_reasoning_effort,
+    parse_reasoning_effort_with_default, resolve_default_reasoning_effort,
     validate_unsupported_openai_params, AnthropicCountTokensReq, AnthropicReq, ChatCompletionReq,
     DetokenizeReq, StreamOptions, TokenizeReq,
 };
@@ -68,6 +70,7 @@ pub struct ServerOptions {
     pub started_unix: u64,
     pub telemetry: Arc<PromTelemetry>,
     pub video_cfg: Option<crate::video::VideoConfig>,
+    pub default_reasoning_strength: u32,
 }
 
 impl Default for ServerOptions {
@@ -79,6 +82,7 @@ impl Default for ServerOptions {
             started_unix: now_unix_secs(),
             telemetry: Arc::new(PromTelemetry::default()),
             video_cfg: None,
+            default_reasoning_strength: 512,
         }
     }
 }
@@ -91,6 +95,7 @@ pub(crate) struct HttpState {
     pub started_unix: u64,
     pub telemetry: Arc<PromTelemetry>,
     pub video_cfg: Option<crate::video::VideoConfig>,
+    pub default_reasoning_strength: u32,
 }
 
 pub(crate) fn now_unix_secs() -> u64 {
@@ -234,6 +239,7 @@ pub fn build_router_with_options(state: Arc<AppState>, opts: ServerOptions) -> R
         started_unix: opts.started_unix,
         telemetry: opts.telemetry,
         video_cfg: opts.video_cfg,
+        default_reasoning_strength: opts.default_reasoning_strength,
     });
 
     let open = Router::new()

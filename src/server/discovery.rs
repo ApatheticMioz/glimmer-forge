@@ -4,7 +4,7 @@
 
 use super::types::{
     anthropic_error_response, anthropic_invalid_request, openai_error_response,
-    openai_invalid_request, parse_anthropic_thinking, AnthropicCountTokensReq, DetokenizeReq,
+    openai_invalid_request, parse_anthropic_thinking_with_default, AnthropicCountTokensReq, DetokenizeReq,
     TokenizeReq,
 };
 use super::HttpState;
@@ -117,7 +117,11 @@ pub(crate) async fn anthropic_count_tokens_handler(
         Err(rej) => return anthropic_invalid_request(&rej.body_text()),
     };
     let (anth_thinking, anth_strength) =
-        match parse_anthropic_thinking(req.thinking.as_ref(), req.reasoning_effort.as_deref()) {
+        match parse_anthropic_thinking_with_default(
+            req.thinking.as_ref(),
+            req.reasoning_effort.as_deref(),
+            st.default_reasoning_strength,
+        ) {
             Ok(v) => v,
             Err(msg) => return anthropic_invalid_request(&msg),
         };

@@ -244,7 +244,7 @@ Passing `"return_progress": true` on a streaming `POST /v1/chat/completions` req
 
 ### Reasoning Control and Logprobs
 
-Reasoning control defaults to `xhigh` (512). Both endpoints accept these effort values:
+Reasoning control defaults to `xhigh` (512); set `GLIMMER_DEFAULT_REASONING_EFFORT` to change the default for requests that omit `reasoning_effort` (invalid values fail at startup). Both endpoints accept these effort values:
 
 | Value | Budget |
 |---|---|
@@ -351,7 +351,7 @@ Pass `--model`, `--draft`, and `--mmproj`, or set `GLIMMER_MODEL`, `GLIMMER_DRAF
 | serve --video-fps | 1.0 | Frame sampling rate (fps) for input video extraction |
 | serve --draft-slots | 8 | Concurrent DFlash-2 ring slots |
 | serve --mixed-batch | 512 | Prefill token budget while other slots decode |
-| serve --mmproj-vram-swap | off | Stage vision weights in host RAM and swap during encoding |
+| serve --mmproj-vram-swap | off | Park vision weights in pageable host RAM and copy them to the GPU only while images are encoded (automatic when less than 2.93 GiB is free) |
 | serve --no-draft / --no-vision | off | Disable drafter or vision |
 
 ### Environment variables
@@ -366,6 +366,8 @@ Pass `--model`, `--draft`, and `--mmproj`, or set `GLIMMER_MODEL`, `GLIMMER_DRAF
 | GLIMMER_W8A8 | 0 | Force W8A8 prefill on Profile 1 (requires --max-batch >= 1024) |
 | GLIMMER_HIDRAFT | 1 | Set 0 to disable HiDraft host tap staging |
 | GLIMMER_HIDRAFT_SNAP_MIB | 1024 | Separate host-RAM budget (MiB) for cached HiDraft snapshots (LRU-stripped) |
+| GLIMMER_SNAPSHOT_CACHE_MIB | 384 | Host-RAM budget (MiB) for SWA+DFlash prefix-cache snapshots (fails loud on invalid values) |
+| GLIMMER_DEFAULT_REASONING_EFFORT | xhigh | Default effort for requests that omit `reasoning_effort` (fails loud on invalid values) |
 | GLIMMER_TREE_MODE | planner | Set ze to force Zero-Entropy trees |
 | GLIMMER_SPEC_MAXN | 16 | Max nodes for Zero-Entropy trees in spec-bench |
 | GLIMMER_ZE_BETA | 0.40 | Beta parameter for ZE tree construction (> 0) |

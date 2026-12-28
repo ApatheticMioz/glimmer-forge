@@ -8,11 +8,12 @@
 //!   tracks ONLY `hidraft_q8` and evicts strictly by LRU-stripping
 //!   `hidraft_q8 = None`, never evicting the parent `SwaTailSnap`.
 //!
-//! Eviction fairness: non-turn snapshots are evicted LRU-first, except that
-//! when multiple turn checkpoints exist and only one non-turn snapshot remains
-//! (e.g., a shared system prompt or full assistant reply), a stale turn
-//! checkpoint (`turn.last_tick < non_turn.last_tick`) is evicted first so it
-//! cannot permanently starve fresher non-turn snapshots.
+//! Eviction fairness: non-kept snapshots are evicted LRU-first, except that
+//! when multiple kept snapshots (`keep = true`: pre-`<|eot|>` turn checkpoints
+//! and ends of system prompts) exist and only one non-kept snapshot remains
+//! (e.g., a full assistant reply), a stale kept snapshot
+//! (`kept.last_tick < non_kept.last_tick`) is evicted first so it cannot
+//! permanently starve fresher non-kept snapshots.
 
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
@@ -22,8 +23,31 @@ use std::sync::Arc;
 /// boundary, packed-prefill finishes and `finish_seq` all key off this.
 pub const SNAP_MIN_TOKENS: usize = 512;
 
-/// Host-RAM budget for all SWA/DFlash tail snapshots combined (excludes `hidraft_q8`).
+/// Default host-RAM budget for all SWA/DFlash tail snapshots combined (excludes `hidraft_q8`).
+/// Overridable via `GLIMMER_SNAPSHOT_CACHE_MIB`.
 pub const SNAP_BUDGET_BYTES: usize = 384 * 1024 * 1024; // 384 MiB
+
+/// Parse a positive integer MiB value for `GLIMMER_SNAPSHOT_CACHE_MIB`.
+pub fn parse_snap_budget_mib(raw: &str) -> Result<usize, String> {
+    let trimmed = raw.trim();
+    match trimmed.parse::<usize>() {
+        Ok(mib) if mib > 0 => Ok(mib.saturating_mul(1024 * 1024)),
+        _ => Err(format!(
+            "invalid GLIMMER_SNAPSHOT_CACHE_MIB={:?}: expected a positive integer (MiB)",
+            raw
+        )),
+    }
+}
+
+/// Resolve the active SWA/DFlash snapshot host-RAM budget in bytes, honoring
+/// `GLIMMER_SNAPSHOT_CACHE_MIB` when set and failing loudly on invalid values.
+pub fn resolve_snap_budget_bytes() -> Result<usize, String> {
+    match std::env::var("GLIMMER_SNAPSHOT_CACHE_MIB") {
+        Ok(raw) => parse_snap_budget_mib(&raw),
+        Err(std::env::VarError::NotPresent) => Ok(SNAP_BUDGET_BYTES),
+        Err(e) => Err(format!("failed to read GLIMMER_SNAPSHOT_CACHE_MIB: {}", e)),
+    }
+}
 
 /// Default cap on cached HiDraft host snapshots (separate from `SNAP_BUDGET_BYTES`;
 /// HiDraft pages are stripped LRU-first when this is exceeded). Overridable via
@@ -56,9 +80,10 @@ pub struct SwaTailSnap {
     pub dflash_v: Option<Vec<u8>>, // ~25.3 MiB host RAM (5 * 2592 * 1024 * 2 B FP16)
     pub hidraft_q8: Option<Arc<Vec<u8>>>, // Zero-copy Arc Q8_G32 HiDraft pages (separate budget)
     pub last_tick: u64,
-    /// Saved at a pre-`< |eot|>` turn checkpoint rather than at a full
-    /// prompt / generation header: prioritized over older/redundant non-turn snapshots.
-    pub turn_ckpt: bool,
+    /// Saved at a pre-`<|eot|>` turn checkpoint or at the end of a system
+    /// prompt rather than at a full prompt / generation header: prioritized
+    /// over older/redundant non-kept snapshots.
+    pub keep: bool,
 }
 
 impl SwaTailSnap {
@@ -118,10 +143,14 @@ impl SnapCache {
         }
     }
 
-    pub fn with_default_budget() -> Self {
+    /// Budget from `GLIMMER_SNAPSHOT_CACHE_MIB` (default `SNAP_BUDGET_BYTES`),
+    /// failing loudly on invalid values.
+    pub fn with_configured_budget() -> Self {
+        let budget_bytes = resolve_snap_budget_bytes()
+            .unwrap_or_else(|msg| panic!("{}", msg));
         Self {
             entries: FxHashMap::default(),
-            budget_bytes: SNAP_BUDGET_BYTES,
+            budget_bytes,
             hidraft_budget_bytes: hidraft_snap_budget_bytes(),
             snap_evictions: 0,
             hidraft_strips: 0,
@@ -175,37 +204,36 @@ impl SnapCache {
 
     pub fn evict_to_budget(&mut self) {
         while self.entries.len() > 1 && self.swa_dflash_total_bytes() > self.budget_bytes {
-            let mut non_turn_count = 0usize;
-            let mut turn_count = 0usize;
-            let mut oldest_non_turn: Option<(u64, u64)> = None; // (last_tick, hash)
-            let mut oldest_turn: Option<(u64, u64)> = None;
+            let mut non_kept_count = 0usize;
+            let mut kept_count = 0usize;
+            let mut oldest_non_kept: Option<(u64, u64)> = None; // (last_tick, hash)
+            let mut oldest_kept: Option<(u64, u64)> = None;
             for s in self.entries.values() {
-                if s.turn_ckpt {
-                    turn_count += 1;
-                    if oldest_turn.is_none_or(|(t, _)| s.last_tick < t) {
-                        oldest_turn = Some((s.last_tick, s.hash));
+                if s.keep {
+                    kept_count += 1;
+                    if oldest_kept.is_none_or(|(t, _)| s.last_tick < t) {
+                        oldest_kept = Some((s.last_tick, s.hash));
                     }
                 } else {
-                    non_turn_count += 1;
-                    if oldest_non_turn.is_none_or(|(t, _)| s.last_tick < t) {
-                        oldest_non_turn = Some((s.last_tick, s.hash));
+                    non_kept_count += 1;
+                    if oldest_non_kept.is_none_or(|(t, _)| s.last_tick < t) {
+                        oldest_non_kept = Some((s.last_tick, s.hash));
                     }
                 }
             }
-            // Prefer evicting non-turn snapshots LRU-first while keeping up to 1
-            // non-turn snapshot alive if it is fresher than the oldest of multiple
-            // turn checkpoints (prevents stale turn_ckpt entries starving fresh
-            // system-prompt / assistant-reply snapshots).
-            let victim = if non_turn_count > 1 {
-                oldest_non_turn.map(|(_, h)| h)
-            } else if let (Some((nt_tick, _)), Some((t_tick, t_hash))) = (oldest_non_turn, oldest_turn) {
-                if turn_count > 1 && nt_tick > t_tick {
-                    Some(t_hash)
+            // Prefer evicting non-kept snapshots LRU-first while keeping up to 1
+            // non-kept snapshot alive if it is fresher than the oldest of multiple
+            // kept snapshots (prevents stale kept entries starving fresh replies).
+            let victim = if non_kept_count > 1 {
+                oldest_non_kept.map(|(_, h)| h)
+            } else if let (Some((nk_tick, _)), Some((k_tick, k_hash))) = (oldest_non_kept, oldest_kept) {
+                if kept_count > 1 && nk_tick > k_tick {
+                    Some(k_hash)
                 } else {
-                    oldest_non_turn.map(|(_, h)| h)
+                    oldest_non_kept.map(|(_, h)| h)
                 }
             } else {
-                oldest_non_turn.or(oldest_turn).map(|(_, h)| h)
+                oldest_non_kept.or(oldest_kept).map(|(_, h)| h)
             };
             match victim {
                 Some(h) => {
@@ -219,7 +247,7 @@ impl SnapCache {
     }
 
     /// Upgrade an existing snapshot's missing DFlash halves in place,
-    /// preserving SWA/HiDraft bytes and the `turn_ckpt` protection flag,
+    /// preserving SWA/HiDraft bytes and the `keep` protection flag,
     /// then enforce the SWA/DFlash byte budget if new DFlash bytes were added.
     pub fn upgrade_dflash(&mut self, hash: u64, k: Vec<u8>, v: Vec<u8>) -> bool {
         let changed = match self.entries.get_mut(&hash) {
@@ -261,7 +289,7 @@ impl SnapCache {
 mod tests {
     use super::*;
 
-    fn snap(hash: u64, bytes: usize, tick: u64, turn_ckpt: bool) -> SwaTailSnap {
+    fn snap(hash: u64, bytes: usize, tick: u64, keep: bool) -> SwaTailSnap {
         SwaTailSnap {
             hash,
             swa_bytes: vec![0u8; bytes],
@@ -269,7 +297,7 @@ mod tests {
             dflash_v: None,
             hidraft_q8: None,
             last_tick: tick,
-            turn_ckpt,
+            keep,
         }
     }
 
@@ -286,22 +314,45 @@ mod tests {
     }
 
     #[test]
-    fn snap_cache_never_evicts_turn_ckpt_before_non_turn() {
-        // Turn checkpoint is the oldest entry, yet must survive while any
-        // non-turn snapshot is present, however fresh.
+    fn snap_cache_never_evicts_kept_before_non_kept() {
+        // Kept snapshot is the oldest entry, yet must survive while any
+        // non-kept snapshot is present, however fresh.
         let mut cache = SnapCache::new(100);
-        cache.insert(snap(1, 40, 1, true)); // turn ckpt, oldest
+        cache.insert(snap(1, 40, 1, true)); // kept, oldest
         cache.insert(snap(2, 40, 2, false));
         cache.insert(snap(3, 40, 3, false)); // over budget: evict 2, keep 1
-        assert!(cache.contains_key(&1), "turn ckpt evicted by full-prompt snaps");
+        assert!(cache.contains_key(&1), "kept snapshot evicted by full-prompt snaps");
         assert!(!cache.contains_key(&2));
         assert!(cache.contains_key(&3));
-        // With only turn checkpoints left, LRU turn eviction resumes.
-        let mut only_turns = SnapCache::new(100);
-        only_turns.insert(snap(1, 60, 1, true));
-        only_turns.insert(snap(2, 60, 2, true));
-        assert!(!only_turns.contains_key(&1));
-        assert!(only_turns.contains_key(&2));
+        // With only kept snapshots left, LRU eviction resumes.
+        let mut only_kept = SnapCache::new(100);
+        only_kept.insert(snap(1, 60, 1, true));
+        only_kept.insert(snap(2, 60, 2, true));
+        assert!(!only_kept.contains_key(&1));
+        assert!(only_kept.contains_key(&2));
+    }
+
+    #[test]
+    fn a_reused_kept_snapshot_survives_one_off_prompts() {
+        let mut cache = SnapCache::new(200);
+        cache.insert(snap(1, 40, 1, true)); // shared system prompt
+        for i in 1..50u64 {
+            cache.insert(snap(100 + i, 40, i * 3, true)); // turn checkpoint of a one-off prompt
+            cache.insert(snap(200 + i, 40, i * 3 + 1, false));
+            assert!(cache.contains_key(&1), "round {i}");
+            cache.get_mut(&1).unwrap().last_tick = i * 3 + 2; // restored by next request
+        }
+        assert!(cache.total_bytes() <= 200);
+    }
+
+    #[test]
+    fn parse_snap_budget_mib_validates_strictly() {
+        assert_eq!(parse_snap_budget_mib("512"), Ok(512 * 1024 * 1024));
+        assert_eq!(parse_snap_budget_mib(" 2048 "), Ok(2048 * 1024 * 1024));
+        assert!(parse_snap_budget_mib("0").is_err());
+        assert!(parse_snap_budget_mib("-16").is_err());
+        assert!(parse_snap_budget_mib("abc").is_err());
+        assert!(parse_snap_budget_mib("").is_err());
     }
 
     #[test]

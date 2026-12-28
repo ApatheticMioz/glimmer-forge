@@ -21,11 +21,12 @@ struct GraphLruState {
     used: HashMap<GraphKey, u64>,
     tick: u64,
     cap: usize,
+    min_free: usize,
 }
 
 impl GraphLruState {
     fn new() -> Self {
-        Self { used: HashMap::new(), tick: 0, cap: max_graphs() }
+        Self { used: HashMap::new(), tick: 0, cap: max_graphs(), min_free: GRAPH_MIN_FREE_BYTES }
     }
 }
 
@@ -43,6 +44,12 @@ fn graph_lru_map() -> &'static Mutex<HashMap<usize, GraphLruState>> {
 }
 
 impl GlimmerEngine {
+    pub(crate) fn set_graph_min_free(&self, bytes: usize) {
+        let mut map = graph_lru_map().lock().unwrap();
+        let st = map.entry(self.stream.raw as usize).or_insert_with(GraphLruState::new);
+        st.min_free = bytes;
+    }
+
     fn touch_graph_lru(&self, key: GraphKey) {
         let mut map = graph_lru_map().lock().unwrap();
         let st = map.entry(self.stream.raw as usize).or_insert_with(GraphLruState::new);
@@ -81,7 +88,7 @@ impl GlimmerEngine {
         let drop_to = {
             let mut map = graph_lru_map().lock().unwrap();
             let st = map.entry(self.stream.raw as usize).or_insert_with(GraphLruState::new);
-            if free < GRAPH_MIN_FREE_BYTES && n < st.cap {
+            if free < st.min_free && n < st.cap {
                 tracing::info!("graph cache: limited to {} graphs, free VRAM {} MiB", n, free >> 20);
                 st.cap = n;
             }

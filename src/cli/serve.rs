@@ -99,6 +99,8 @@ pub fn validate_serve_args(
         }
     }
     let _ = args.build_video_config()?;
+    let _ = server::resolve_default_reasoning_effort().map_err(|e| anyhow::anyhow!(e))?;
+    let _ = crate::radix::resolve_snap_budget_bytes().map_err(|e| anyhow::anyhow!(e))?;
     Ok(())
 }
 
@@ -154,7 +156,33 @@ pub fn run_serve(
         None
     };
 
-    let mmproj_swap_path = if vision.is_none() && !args.no_vision {
+    let default_reasoning_strength =
+        server::resolve_default_reasoning_effort().map_err(|e| anyhow::anyhow!(e))?;
+    let parked_vision = if vision.is_none() && !args.no_vision {
+        let mm_path = mmproj_path
+            .as_ref()
+            .expect("validated by validate_serve_args");
+        match vision::ParkedVision::load(mm_path) {
+            Ok(pv) => {
+                tracing::info!(
+                    "vision weights parked in host RAM ({} MiB, pageable), copied to GPU per image",
+                    pv.weight_bytes() >> 20
+                );
+                Some(pv)
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "cannot park vision weights in host RAM ({}); falling back to on-demand disk load per image",
+                    e
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let mmproj_swap_path = if vision.is_none() && parked_vision.is_none() && !args.no_vision {
         let mm_path = mmproj_path.expect("validated by validate_serve_args");
         tracing::info!(
             "1M/Tight-VRAM Vision Swap ENABLED (on-demand load/drop from {})",
@@ -176,6 +204,7 @@ pub fn run_serve(
         eng,
         drafter,
         vision,
+        parked_vision,
         mmproj_swap_path,
         draft_swap_cfg,
         tok_arc.clone(),
@@ -195,6 +224,7 @@ pub fn run_serve(
         vision_enabled: !args.no_vision,
         telemetry,
         video_cfg: Some(video_cfg),
+        default_reasoning_strength,
         ..server::ServerOptions::default()
     };
     let addr: std::net::SocketAddr = format!("{}:{}", args.host, args.port).parse()?;

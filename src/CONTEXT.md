@@ -45,6 +45,8 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   Radix prefix matching, retirement/cleanup), `prefill` (chunked and
   short-prompt batched prefill), `draft_pool` (fair value-aware dynamic
   draft-slot reclaim/aging/grant), `spec_single`, `spec_batch`, `decode_plain`,
+  `json_rows` (JSON-mode candidate filtering for single rows and draft trees so
+  JSON requests speculate cleanly without silent prompt-tail schema injection),
   and `logprobs`.
 - `dflash/` (via `src/dflash/mod.rs`, which holds `DFlash2Drafter` and the
   `DF_*`/`HD_*` constants): `weights` (GGUF loading, tensor validation,
@@ -74,11 +76,12 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   (activation->matmul parity 2-3 and LoRA epilogue kernels, 4), and
   `attn_logprobs`.
 - `radix/` (via `src/radix/mod.rs` re-exports: `hash_span`, `InFlightPrefix`,
-  `RadixKvManager`, `SNAP_MIN_TOKENS`): `blocks` (refcounted 128-token global
-  Q4_1 pages and 16-token sub-page radix blocks), `snaps` (decoupled
-  byte-budgeted LRU `SnapCache`: `SNAP_BUDGET_BYTES` SWA+DFlash separate from
-  `GLIMMER_HIDRAFT_SNAP_MIB` HiDraft LRU-strip, `SNAP_MIN_TOKENS = 512`, turn
-  fairness),
+  `RadixKvManager`, `SNAP_MIN_TOKENS`, `resolve_snap_budget_bytes`): `blocks`
+  (refcounted 128-token global Q4_1 pages and 16-token sub-page radix blocks),
+  `snaps` (decoupled byte-budgeted LRU `SnapCache`: `SNAP_BUDGET_BYTES` /
+  `GLIMMER_SNAPSHOT_CACHE_MIB` for SWA+DFlash separate from
+  `GLIMMER_HIDRAFT_SNAP_MIB` HiDraft LRU-strip, `SNAP_MIN_TOKENS = 512`, `keep`
+  priority for turn checkpoints and system-prompt boundaries with fairness),
   and `restore` (`find_best_match`, CoW restore, `insert_prefix*`, and DFlash
   upgrade).
 - `cuda.rs` owns CUDA runtime/stream handling; `engine/` (`GlimmerEngine`)

@@ -2,7 +2,7 @@
 
 use super::types::{
     count_reasoning_tokens, openai_invalid_request, openai_scheduler_error,
-    parse_openai_logprobs_params, parse_reasoning_effort, parse_stops,
+    parse_openai_logprobs_params, parse_reasoning_effort_with_default, parse_stops,
     validate_unsupported_openai_params, ChatCompletionReq,
 };
 use super::{joined_token_text, now_unix_secs, record_raw_turn, HttpState};
@@ -111,7 +111,7 @@ pub(crate) async fn chat_completions_handler(
         None
     };
 
-    let strength = match parse_reasoning_effort(effort_str) {
+    let strength = match parse_reasoning_effort_with_default(effort_str, st.default_reasoning_strength) {
         Ok(s) => s,
         Err(msg) => return openai_invalid_request(&msg, Some("reasoning_effort")),
     };

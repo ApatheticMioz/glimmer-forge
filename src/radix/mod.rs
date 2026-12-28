@@ -15,4 +15,4 @@ mod restore;
 mod snaps;
 
 pub use blocks::{hash_span, InFlightPrefix, RadixKvManager};
-pub use snaps::SNAP_MIN_TOKENS;
+pub use snaps::{resolve_snap_budget_bytes, SNAP_MIN_TOKENS};

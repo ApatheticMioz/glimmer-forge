@@ -54,7 +54,7 @@ impl RadixKvManager {
             active_refs: vec![0u32; max_global_pages],
             block_refs: vec![0u32; max_global_pages],
             blocks: FxHashMap::default(),
-            swa_snaps: SnapCache::with_default_budget(),
+            swa_snaps: SnapCache::with_configured_budget(),
             in_flight: Vec::new(),
             tick: 0,
             hits_tokens: 0,

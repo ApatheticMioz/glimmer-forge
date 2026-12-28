@@ -154,7 +154,7 @@ fn save_packed_turn_ckpts(
             && turn_ckpt_target(&active[idx].prompt_tokens, eot, active[idx].cached_len)
                 == Some(active[idx].pos);
         if at_ckpt {
-            save_prefill_checkpoint(eng, drafter, rkv, &mut active[idx], true);
+            save_prefill_checkpoint(eng, drafter, rkv, &mut active[idx], true, false);
         }
     }
 }
