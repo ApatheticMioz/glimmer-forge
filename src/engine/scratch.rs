@@ -6,6 +6,7 @@ use crate::ffi::TokenMeta;
 use anyhow::{bail, Result};
 use std::ffi::c_void;
 
+use super::kv_groups::KV_GROUP_TABLE_ROWS;
 use super::MAX_TOPK;
 use crate::ffi::*;
 /// Pre-allocated GPU scratch arena for forward pass up to `max_batch` tokens.
@@ -13,7 +14,7 @@ pub struct ScratchArena {
     pub max_batch: usize,
     pub max_splits: usize,
     pub tokens_dev: DevBuf,   // [max_batch] i32
-    pub meta_dev: DevBuf,     // [max_batch] TokenMeta
+    pub meta_dev: DevBuf,     // [max_batch + KV_GROUP_TABLE_ROWS] TokenMeta
     pub page_tbl_dev: DevBuf, // [65536] i32
     // Double-buffered eager-prefill input staging (pinned H2D + device slots)
     pub tokens_dev_b: DevBuf,
@@ -37,10 +38,10 @@ pub struct ScratchArena {
     pub act_ratios: DevBuf,   // [78][max_m_pad] f32
     pub act_scales: DevBuf,   // [3][max_m_pad] f32
     pub act_sums: DevBuf,     // [3][max_nt][64] uint2
-    // Attention split-KV partial buffers & 8.5 MiB 16K-chunked fa8_int8 scratch (even at 1M!)
+    // Attention split-KV partial buffers & 16.5 MiB 32K-chunked fa8_int8 scratch (18 MiB alloc, even at 1M!)
     pub part_o: DevBuf,       // [max_splits_total, 32, 128] f32
     pub part_l: DevBuf,       // [max_splits_total, 32, 2] f32
-    pub fa8_scratch: DevBuf,  // 8.5 MiB (K8 4M + V8 4M + SK/SV 256K)
+    pub fa8_scratch: DevBuf,  // 18 MiB alloc (FA8_CHUNK=32768: K8 8M + V8 8M + SK/SV 0.5M = 16.5 MiB)
     pub rope_tab: DevBuf,     // [max_batch, 64] float2 precomputed RoPE sin/cos
     // Logits & Top-K output (sized for up to 64 output rows at once)
     pub max_logit_rows: usize,
@@ -91,9 +92,8 @@ impl ScratchArena {
 
         let ptbl_bytes = page_tbl_cap.max(131072) * 4;
         let tok_bytes = max_batch * 4;
-        let meta_bytes = max_batch * std::mem::size_of::<TokenMeta>();
-        const TAP_ROWS_CAP: usize = 2592; // == DFlash DF_RING_CAP
-        let taps_rows = max_batch.min(TAP_ROWS_CAP);
+        let meta_bytes = (max_batch + KV_GROUP_TABLE_ROWS) * std::mem::size_of::<TokenMeta>();
+        let taps_rows = max_batch.min(crate::dflash::DF_RING_CAP);
         let arena = Self {
             max_batch,
             max_splits,

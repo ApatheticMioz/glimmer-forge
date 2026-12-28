@@ -40,6 +40,8 @@ pub struct LmHeadScreen {
     pub h_alpha: DevBuf,   // [3][16] f32
     pub cand_ids: DevBuf,  // [16][4096] i32
     pub cand_vals: DevBuf, // [16][4096] f32
+    pub dense_ids: DevBuf,  // [128][DF_TOP_K] i32: exact top-k over the first SCREEN_DENSE_VOCAB ids
+    pub dense_vals: DevBuf, // [128][DF_TOP_K] f32
 }
 
 pub struct DFlash2Drafter {

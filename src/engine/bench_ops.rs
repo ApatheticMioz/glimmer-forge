@@ -57,7 +57,7 @@ impl GlimmerEngine {
             }
             let reps = 20;
             ev0.record(self.stream.raw)?;
-            let key = (m, 256, false, Self::detect_kv_group_size(&meta), false);
+            let key = (m, 256, false, super::kv_groups::detect_kv_group_size(&meta), false);
             let g = self.graphs.get(&key).unwrap();
             for _ in 0..reps {
                 g.launch(self.stream.raw)?;

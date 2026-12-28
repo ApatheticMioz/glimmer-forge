@@ -8,8 +8,8 @@
 // ============================================================================
 // 9. Native Glimmer Forge HiDraft (arXiv:2612.14420) Kernels — Zero WDDM Shared Bloat!
 //    - HD_PAGE = 64 (exact half of KV_GLOBAL_PAGE = 128!)
-//    - Q8_H128 pre-RoPE draft K/V capture: 132 B/head (128 int8 + f16 scale + 2B pad)
-//    - 10,560 B/tok -> 660 KiB / 64-tok page in ordinary Rust host Vec<u8>!
+//    - Q8_G32 pre-RoPE draft K/V capture: 136 B/head (128 int8 + 4x2B f16 scales)
+//    - 10,880 B/tok -> 680 KiB / 64-tok page in ordinary Rust host Vec<u8>!
 //    - Stages selected far + local pages directly into df.ring_k/ring_v (0 extra VRAM!)
 // ============================================================================
 static constexpr int HD_PAGE           = 64;

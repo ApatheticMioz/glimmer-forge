@@ -11,6 +11,11 @@
 //     W_sign ONCE (round-robin interleaved tiles) and keeps top-C_w per warp/row.
 //   - Stage 2: exact FP32 dot products on Q4TcQeMatrix ONLY for the V_cand candidates.
 //   - Stage 3: fused per-row top-16 selection into scratch topk_ids / topk_vals.
+//
+// Stage 1 keeps only C_w tokens per warp and row, so tokens of one tile (16 neighbouring ids) evict
+// each other. The most frequent tokens have the lowest ids and sit side by side (punctuation, common
+// words); on the Q4TC_QE path the caller therefore scores ids < 16 * first_tile exactly with the normal
+// GEMM + top-k and stage 3 merges that top-16 (`dense_ids` / `dense_vals`) with the screened tail.
 
 static constexpr int SC_NG = 26; // 6656 / 256
 static constexpr int SC_K = 6656;
@@ -235,7 +240,7 @@ dflash_screen_b1_bmma_rt_kernel(
     const uint2* __restrict__ h_bits,    // [3][n_bt][26][32] uint2
     const float* __restrict__ h_alpha,   // [3][SC_MAX_ROWS]
     int32_t* __restrict__ cand_ids,      // [out_rows, SC_N_WARPS_TOT * C_W]
-    int n_vtiles, int n_vocab, int out_rows, int n_bt
+    int first_tile, int n_vtiles, int n_vocab, int out_rows, int n_bt
 ) {
     const int rt = blockIdx.y;
     const int r0 = rt * 16;
@@ -293,7 +298,7 @@ dflash_screen_b1_bmma_rt_kernel(
     const float a2_lo2 = s_ha[2][8 + 2 * c], a2_hi2 = s_ha[2][8 + 2 * c + 1];
     const float c_lo2  = s_hc[8 + 2 * c],    c_hi2  = s_hc[8 + 2 * c + 1];
 
-    for (int tile = gwarp; tile < n_vtiles; tile += SC_N_WARPS_TOT) {
+    for (int tile = first_tile + gwarp; tile < n_vtiles; tile += SC_N_WARPS_TOT) {
         const size_t tile_base = (size_t)tile * SC_NG * 32 + lane;
         const int v_lo = tile * 16 + r;
         const int v_hi = v_lo + 8;
@@ -479,6 +484,8 @@ __global__ void __launch_bounds__(256)
 dflash_screen_topk16_kernel(
     const int32_t* __restrict__ cand_ids,
     const float* __restrict__ cand_vals,
+    const int32_t* __restrict__ dense_ids,  // [out_rows, 16] or null
+    const float* __restrict__ dense_vals,   // [out_rows, 16] or null
     int32_t* __restrict__ topk_ids,
     float* __restrict__ topk_vals,
     int out_rows, int v_cand
@@ -492,15 +499,18 @@ dflash_screen_topk16_kernel(
     __shared__ uint64_t s_top[16];
     __shared__ uint64_t s_wmax[8];
     __shared__ uint64_t s_picked;
-    __shared__ uint64_t s_keys[4096]; // 32 KB SMEM -> 0 bytes local stack frame!
+    __shared__ uint64_t s_keys[4096 + 16]; // 32 KB SMEM -> 0 bytes local stack frame!
 
     const int32_t* r_ids = cand_ids + (size_t)row * v_cand;
     const float* r_vals = cand_vals + (size_t)row * v_cand;
-    const int n_cand = (v_cand <= 4096) ? v_cand : 4096;
+    const int n_screen = (v_cand <= 4096) ? v_cand : 4096;
+    const int n_cand = n_screen + (dense_ids ? 16 : 0);
 
     for (int i = tid; i < n_cand; i += 256) {
-        const float v = r_vals[i];
-        s_keys[i] = isfinite(v) ? sc_make_key(v, r_ids[i]) : 0ull;
+        const size_t d = (size_t)row * 16 + (i - n_screen);
+        const float v = (i < n_screen) ? r_vals[i] : dense_vals[d];
+        const int id = (i < n_screen) ? r_ids[i] : dense_ids[d];
+        s_keys[i] = isfinite(v) ? sc_make_key(v, id) : 0ull;
     }
     __syncthreads();
 
@@ -739,24 +749,24 @@ dflash_screen_rescore_iq4xs_kernel(
 
 static void sc_launch_bmma(
     const void* w_sign, const float* row_scale, const void* h_bits, const float* h_alpha,
-    int32_t* cand_ids, int n_vtiles, int n_vocab, int out_rows, int n_bt, int c_per_warp, cudaStream_t stream
+    int32_t* cand_ids, int first_tile, int n_vtiles, int n_vocab, int out_rows, int n_bt, int c_per_warp, cudaStream_t stream
 ) {
     const int n_rt = (out_rows + 15) >> 4;
     dim3 g(SC_N_CTA, n_rt);
     if (c_per_warp <= 1) {
         dflash_screen_b1_bmma_rt_kernel<1><<<g, 256, 0, stream>>>(
             (const uint4*)w_sign, row_scale, (const uint2*)h_bits, h_alpha,
-            cand_ids, n_vtiles, n_vocab, out_rows, n_bt
+            cand_ids, first_tile, n_vtiles, n_vocab, out_rows, n_bt
         );
     } else if (c_per_warp <= 2) {
         dflash_screen_b1_bmma_rt_kernel<2><<<g, 256, 0, stream>>>(
             (const uint4*)w_sign, row_scale, (const uint2*)h_bits, h_alpha,
-            cand_ids, n_vtiles, n_vocab, out_rows, n_bt
+            cand_ids, first_tile, n_vtiles, n_vocab, out_rows, n_bt
         );
     } else {
         dflash_screen_b1_bmma_rt_kernel<4><<<g, 256, 0, stream>>>(
             (const uint4*)w_sign, row_scale, (const uint2*)h_bits, h_alpha,
-            cand_ids, n_vtiles, n_vocab, out_rows, n_bt
+            cand_ids, first_tile, n_vtiles, n_vocab, out_rows, n_bt
         );
     }
 }
@@ -779,8 +789,9 @@ extern "C" void glimmer_dflash_screen_forward_q4tcqe(
     const void* w_qe, const void* os_qe, const float* grid_qe,
     const void* h_in, void* h_bits, float* h_alpha,
     int32_t* cand_ids, float* cand_vals,
+    const int32_t* dense_ids, const float* dense_vals,
     int32_t* topk_ids, float* topk_vals,
-    int out_rows, int n_vocab, int c_per_warp, cudaStream_t stream
+    int out_rows, int n_vocab, int n_dense, int c_per_warp, cudaStream_t stream
 ) {
     static int prof_sc = -1;
     if (prof_sc < 0) {
@@ -800,7 +811,7 @@ extern "C" void glimmer_dflash_screen_forward_q4tcqe(
         (const half*)h_in, col_abs, (uint2*)h_bits, h_alpha, out_rows, n_bt
     );
     if (prof_sc) cudaEventRecord(ev1, stream);
-    sc_launch_bmma(w_sign, row_scale, h_bits, h_alpha, cand_ids, n_vtiles, n_vocab, out_rows, n_bt, c_per_warp, stream);
+    sc_launch_bmma(w_sign, row_scale, h_bits, h_alpha, cand_ids, n_dense / 16, n_vtiles, n_vocab, out_rows, n_bt, c_per_warp, stream);
     if (prof_sc) cudaEventRecord(ev2, stream);
     dim3 rgrid((v_cand + 31) / 32, out_rows);
     dflash_screen_rescore_q4tcqe_kernel<<<rgrid, 256, 0, stream>>>(
@@ -809,7 +820,7 @@ extern "C" void glimmer_dflash_screen_forward_q4tcqe(
     );
     if (prof_sc) cudaEventRecord(ev3, stream);
     dflash_screen_topk16_kernel<<<out_rows, 256, 0, stream>>>(
-        cand_ids, cand_vals, topk_ids, topk_vals, out_rows, v_cand
+        cand_ids, cand_vals, dense_ids, dense_vals, topk_ids, topk_vals, out_rows, v_cand
     );
     if (prof_sc) {
         cudaEventRecord(ev4, stream);
@@ -853,12 +864,12 @@ extern "C" void glimmer_dflash_screen_forward_iq4xs(
     dflash_screen_quant_b1_kernel<<<out_rows, 256, 0, stream>>>(
         (const half*)h_in, col_abs, (uint2*)h_bits, h_alpha, out_rows, n_bt
     );
-    sc_launch_bmma(w_sign, row_scale, h_bits, h_alpha, cand_ids, n_vtiles, n_vocab, out_rows, n_bt, c_per_warp, stream);
+    sc_launch_bmma(w_sign, row_scale, h_bits, h_alpha, cand_ids, 0, n_vtiles, n_vocab, out_rows, n_bt, c_per_warp, stream);
     dim3 rgrid((v_cand + 31) / 32, out_rows);
     dflash_screen_rescore_iq4xs_kernel<<<rgrid, 256, 0, stream>>>(
         (const uint8_t*)w_iq, (const half*)h_in, cand_ids, cand_vals, out_rows, v_cand
     );
     dflash_screen_topk16_kernel<<<out_rows, 256, 0, stream>>>(
-        cand_ids, cand_vals, topk_ids, topk_vals, out_rows, v_cand
+        cand_ids, cand_vals, nullptr, nullptr, topk_ids, topk_vals, out_rows, v_cand
     );
 }

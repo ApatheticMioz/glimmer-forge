@@ -1,4 +1,5 @@
 #include "common.cuh"
+#include "kv_group_table.cuh"
 
 // Shared-KV multi-query split-KV kernel (Q_PER_CTA in {2,4,8,16}), moved
 // verbatim from cuda/glimmer_attn.cu.
@@ -134,43 +135,20 @@ gqa16_splitkv_shared_kernel(
     int q_beg = blockIdx.x * Q_PER_CTA;
     int q_cnt = (M - q_beg < Q_PER_CTA) ? (M - q_beg) : Q_PER_CTA;
     if constexpr (VAR_GRP) {
+        const KvGroupTable* tbl = reinterpret_cast<const KvGroupTable*>(meta + M);
         if (blockIdx.x == 0) {
-            for (int di = 0; di < M; ++di) {
-                const TokenMeta td = meta[di];
-                if (td.swa_slot < 0 || td.page_off < 0 || td.kv_len <= 0) {
-                    if (n_splits == 1) {
-                        half* od = out_direct + ((size_t)di * GL_N_HEAD + hkv * 16) * GL_HEAD_DIM;
-                        for (int x = tid; x < 16 * GL_HEAD_DIM; x += Q_PER_CTA * 32) od[x] = __float2half(0.0f);
-                    } else if (tid < 16) {
-                        part_L[((size_t)di * n_splits + split) * GL_N_HEAD + hkv * 16 + tid] = -1e30f;
-                    }
+            for (int di = tbl->first_dummy; di < M; ++di) {
+                if (n_splits == 1) {
+                    half* od = out_direct + ((size_t)di * GL_N_HEAD + hkv * 16) * GL_HEAD_DIM;
+                    for (int x = tid; x < 16 * GL_HEAD_DIM; x += Q_PER_CTA * 32) od[x] = __float2half(0.0f);
+                } else if (tid < 16) {
+                    part_L[((size_t)di * n_splits + split) * GL_N_HEAD + hkv * 16 + tid] = -1e30f;
                 }
             }
         }
-        __shared__ int s_grp[2];
-        if (tid == 0) {
-            int g = 0, i = 0, fb = -1, fc = 0;
-            while (i < M) {
-                const TokenMeta tm = meta[i];
-                if (tm.swa_slot < 0 || tm.page_off < 0 || tm.kv_len <= 0) { ++i; continue; }
-                const int s0 = tm.swa_slot;
-                int j = i + 1;
-                while (j < M && (j - i) < Q_PER_CTA) {
-                    const TokenMeta tj = meta[j];
-                    if (tj.swa_slot != s0 || tj.page_off < 0 || tj.kv_len <= 0) break;
-                    ++j;
-                }
-                if (g == (int)blockIdx.x) { fb = i; fc = j - i; break; }
-                ++g;
-                i = j;
-            }
-            s_grp[0] = fb;
-            s_grp[1] = fc;
-        }
-        __syncthreads();
-        q_beg = s_grp[0];
-        q_cnt = s_grp[1];
-        if (q_beg < 0) return;
+        if ((int)blockIdx.x >= tbl->n_groups) return;
+        q_beg = tbl->beg[blockIdx.x];
+        q_cnt = tbl->cnt[blockIdx.x];
     } else {
         if (q_beg >= M) return;
     }

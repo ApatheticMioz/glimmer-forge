@@ -5,7 +5,7 @@
 
 // ============================================================================
 // C FFI Entry Point: Unified Attention Dispatch
-//   - Prefill Global Q4_1 long-ctx (is_causal_prefill && M>=128 && kv>=4096): 285-TOPS fa8_int8 (8.25 MiB chunked!)
+//   - Prefill Global Q4_1 long-ctx (is_causal_prefill && M>=128 && kv>=4096): 285-TOPS fa8_int8 (16.5 MiB 32K-chunked!)
 //   - Prefill SWA / short Global (is_causal_prefill && M>=16): 142-TFLOPS FP16-accum multi-query prefill
 //   - Batched Decode / Tree-Verify / Mixed Ragged: Split-KV GQA-16 TC Attention
 // ============================================================================
@@ -358,7 +358,7 @@ static int launch_paged_attn_core(
     }
 
     // Keep bit-exact tc kernel for M < 16 (except M=12 shared-KV SWA long-ctx) or short <= 256 parity path.
-    if ((M < 16 && !(is_swa && M == 12 && max_kv_len > 256 && (kv_group_size == 12 || kv_group_size == 4 || kv_group_size == -1)))
+    if ((M < 16 && !(is_swa && M == 12 && max_kv_len > 256 && (kv_group_size == 12 || kv_group_size == 4 || kv_group_size < 0)))
         || (M == 16 && max_kv_len <= 256)) {
         int n_splits = (max_kv_len + 31) / 32;
         if (n_splits > 128) n_splits = 128;
@@ -374,18 +374,19 @@ static int launch_paged_attn_core(
         return n_splits;
     }
 
-    // 3A-var. Variable-group SWA Shared-KV FlashDecoding (kv_group_size == -1: consecutive runs sharing swa_slot, <= 8/CTA)
-    if (is_swa && kv_group_size == -1 && M >= 12 && M <= 64) {
+    // 3A-var. Variable-group SWA Shared-KV FlashDecoding: consecutive runs sharing swa_slot, <= 8 rows per CTA.
+    //         kv_group_size == -n: the KvGroupTable behind the M meta rows holds at most n groups.
+    if (is_swa && kv_group_size < 0 && M >= 12 && M <= 64) {
         const int eff_kv = max_kv_len < GL_SWA_WINDOW ? max_kv_len : GL_SWA_WINDOW;
         if (eff_kv >= 64) {
-            const int est_grps = (M + 7) / 8;
-            int n_splits = (328 + est_grps * GL_N_HEAD_KV - 1) / (est_grps * GL_N_HEAD_KV);
+            const int n_qgrps = -kv_group_size;
+            // One full hardware wave at 2 CTAs/SM (see the occupancy note in 3A).
+            int n_splits = g_attn_sms * 2 / (n_qgrps * GL_N_HEAD_KV);
             const int max_useful = (eff_kv + 23) / 24;
             if (n_splits > max_useful) n_splits = max_useful;
-            if (n_splits > 16) n_splits = 16;
             if (n_splits > max_splits) n_splits = max_splits;
             if (n_splits < 1) n_splits = 1;
-            dim3 sgrid(M, GL_N_HEAD_KV, n_splits);
+            dim3 sgrid(n_qgrps, GL_N_HEAD_KV, n_splits);
             gqa16_splitkv_shared_kernel<1, 8, true><<<sgrid, 256, 0, stream>>>(
                 (const half*)Q, (const uint8_t*)kv_pool, page_tbl, (const TokenMeta*)meta,
                 part_O, part_L, (half*)out, M, n_splits, layer_idx, n_layers, kq_scale, swa_q4

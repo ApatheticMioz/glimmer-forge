@@ -534,7 +534,6 @@ pub(super) fn step_packed_prefill(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::GlimmerEngine;
 
     fn meta_for(segments: &[PackSegment], page_offs: &[i32]) -> Vec<TokenMeta> {
         segments
@@ -601,7 +600,7 @@ mod tests {
         plan[0].start = 0;
         plan[1].start = 0;
         let meta = meta_for(&plan, &[0, 8]);
-        assert_eq!(GlimmerEngine::detect_kv_group_size(&meta), 16);
+        assert_eq!(crate::engine::detect_kv_group_size(&meta), 16);
     }
 
     #[test]

@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
 
+use super::kv_groups::{detect_kv_group_size, with_group_table};
 use super::GlimmerEngine;
 
 use super::MAX_TOPK;
@@ -135,37 +136,6 @@ impl GlimmerEngine {
         (true, m0.page_off, m0.kv_pos)
     }
 
-    /// Detect if consecutive groups of 16, 8, 4, or 2 queries share the exact same `(page_off, swa_slot)`
-    /// (enables 2x-16x Register-Q Shared-KV FlashDecoding on BOTH all 39 SWA layers AND all 13 Global layers!).
-    pub(crate) fn detect_kv_group_size(meta: &[TokenMeta]) -> i32 {
-        let m = meta.len();
-        for g in [16usize, 12, 8, 4, 2] {
-            if m >= g && m.is_multiple_of(g) && meta.chunks(g).all(|ch| {
-                let p0 = ch[0].page_off;
-                let s0 = ch[0].swa_slot;
-                let tb0 = ch[0].tree_base_kv;
-                ch.iter().all(|tm| tm.page_off == p0 && tm.swa_slot == s0 && (tm.tree_base_kv >= 0) == (tb0 >= 0))
-            }) {
-                return g as i32;
-            }
-        }
-        // Variable-group SWA sentinel (-1): heterogeneous grow_together / piggybacked prefill
-        // runs sharing swa_slot (skips dummy rows in gqa16_splitkv_shared_kernel<1, 8, true>).
-        if (16..=64).contains(&m)
-            && meta.windows(2).any(|w| {
-                w[0].swa_slot >= 0
-                    && w[0].page_off >= 0
-                    && w[0].kv_len > 0
-                    && w[1].swa_slot == w[0].swa_slot
-                    && w[1].page_off >= 0
-                    && w[1].kv_len > 0
-            })
-        {
-            return -1;
-        }
-        1
-    }
-
     /// Run the 52 transformer layers ONCE with `logit_rows == 0`, leaving
     /// `residual[0..m]` clean and unquantized for later `lm_head` slicing.
     /// Split from the chunked tail so a caller can re-slice the *same*
@@ -191,8 +161,10 @@ impl GlimmerEngine {
         let kv_group_size = if is_causal_prefill {
             1
         } else {
-            Self::detect_kv_group_size(meta)
+            detect_kv_group_size(meta)
         };
+        let grouped_meta = if kv_group_size < 0 { with_group_table(meta) } else { Vec::new() };
+        let meta_rows = if kv_group_size < 0 { &grouped_meta[..] } else { meta };
         let eager_slot = self.pf_slot;
         if self.pf_used[eager_slot as usize] {
             if let Some(ev) = &self.pf_ev[eager_slot as usize] {
@@ -203,7 +175,7 @@ impl GlimmerEngine {
         self.scratch.stage_inputs_async(
             eager_slot,
             bytemuck::cast_slice(tokens),
-            bytemuck::cast_slice(meta),
+            bytemuck::cast_slice(meta_rows),
             bytemuck::cast_slice(page_table),
             self.stream.raw,
         )?;
@@ -389,7 +361,7 @@ impl GlimmerEngine {
         let vis_ptr = vis_buf.as_ref().map(|b| b.ptr as *const c_void).unwrap_or(std::ptr::null());
 
         let (is_causal_prefill, page_off_prefill, stage_pos0) = Self::detect_causal_prefill(meta);
-        let kv_group_size = if is_causal_prefill { 1 } else { Self::detect_kv_group_size(meta) };
+        let kv_group_size = if is_causal_prefill { 1 } else { detect_kv_group_size(meta) };
         if logit_rows > self.scratch.max_logit_rows {
             // Single-pass chunked lm_head (M = 65..=max_batch, zero extra
             // VRAM): run the 52 transformer layers ONCE with
@@ -417,6 +389,8 @@ impl GlimmerEngine {
             drop(vis_buf);
             return self.collect_lm_head_slices(&slices, m, need_lse);
         }
+        let grouped_meta = if kv_group_size < 0 { with_group_table(meta) } else { Vec::new() };
+        let meta_rows = if kv_group_size < 0 { &grouped_meta[..] } else { meta };
         let decode_graph_path = use_graph && m <= 64 && logit_rows == m && !is_causal_prefill && vis_ptr.is_null();
         let eager_slot: u8;
         if decode_graph_path {
@@ -426,7 +400,7 @@ impl GlimmerEngine {
                 .copy_from_host_async(bytemuck::cast_slice(tokens), self.stream.raw)?;
             self.scratch
                 .meta_dev
-                .copy_from_host_async(bytemuck::cast_slice(meta), self.stream.raw)?;
+                .copy_from_host_async(bytemuck::cast_slice(meta_rows), self.stream.raw)?;
             if !page_table.is_empty() {
                 self.scratch
                     .page_tbl_dev
@@ -444,7 +418,7 @@ impl GlimmerEngine {
             self.scratch.stage_inputs_async(
                 eager_slot,
                 bytemuck::cast_slice(tokens),
-                bytemuck::cast_slice(meta),
+                bytemuck::cast_slice(meta_rows),
                 bytemuck::cast_slice(page_table),
                 self.stream.raw,
             )?;

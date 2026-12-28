@@ -26,6 +26,11 @@ pub(super) fn lmhead_screen_enabled() -> bool {
     })
 }
 
+/// Ids below this bound are scored exactly on the Q4TC path. The tokenizer assigns the lowest ids to the
+/// most frequent tokens, and the 1-bit screen would lose many of them: neighbouring ids share a tile and
+/// only `c_per_warp` tokens per warp survive. 4% of the vocabulary, about 0.05 ms per draft.
+const SCREEN_DENSE_VOCAB: usize = 8192;
+
 pub(super) fn lmhead_screen_c_per_warp() -> i32 {
     static V: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
@@ -136,6 +141,8 @@ impl DFlash2Drafter {
             h_alpha,
             cand_ids,
             cand_vals,
+            dense_ids: DevBuf::alloc(128 * DF_TOP_K * 4)?,
+            dense_vals: DevBuf::alloc(128 * DF_TOP_K * 4)?,
         });
         Ok(())
     }
@@ -334,13 +341,33 @@ impl DFlash2Drafter {
                         if let WeightMat::Qe(q) = &w.output {
                             let guard = self.lm_screen.lock().unwrap();
                             if let Some(sc) = guard.as_ref().filter(|s| s.output_ptr == q.w.ptr as usize && s.n_vocab == eng.cfg().n_vocab) {
+                                glimmer_quant_half_to_qe(
+                                    self.norm_buf.ptr, self.act_xq.ptr, self.act_ratios.ptr,
+                                    self.act_scales.as_mut_ptr(), out_rows as i32, 6656, out_pad as i32, stream,
+                                );
+                                glimmer_q4tcqe_matmul(
+                                    q.w.ptr, q.os.ptr, q.grid.ptr,
+                                    self.act_xq.ptr, self.act_ratios.ptr, self.act_scales.as_ptr(),
+                                    eng.scratch.logits_raw.ptr,
+                                    out_rows as i32, SCREEN_DENSE_VOCAB as i32, 6656, out_pad as i32, stream,
+                                );
+                                glimmer_logit_softcap_topk(
+                                    eng.scratch.logits_raw.ptr,
+                                    eng.scratch.topk_tmp_ids.as_mut_ptr(), eng.scratch.topk_tmp_vals.as_mut_ptr(),
+                                    std::ptr::null_mut(), std::ptr::null_mut(),
+                                    sc.dense_ids.as_mut_ptr(), sc.dense_vals.as_mut_ptr(),
+                                    std::ptr::null_mut(),
+                                    out_rows as i32, SCREEN_DENSE_VOCAB as i32, DF_TOP_K as i32,
+                                    1.0, 0.0, stream,
+                                );
                                 glimmer_dflash_screen_forward_q4tcqe(
                                     sc.w_sign.ptr, sc.row_scale.as_ptr(), sc.col_abs.as_ptr(),
                                     q.w.ptr, q.os.ptr, q.grid.as_ptr(),
                                     self.norm_buf.ptr, sc.h_bits.ptr, sc.h_alpha.as_mut_ptr(),
                                     sc.cand_ids.as_mut_ptr(), sc.cand_vals.as_mut_ptr(),
+                                    sc.dense_ids.as_ptr(), sc.dense_vals.as_ptr(),
                                     eng.scratch.topk_ids.as_mut_ptr(), eng.scratch.topk_vals.as_mut_ptr(),
-                                    out_rows as i32, sc.n_vocab as i32, c_per_warp, stream,
+                                    out_rows as i32, sc.n_vocab as i32, SCREEN_DENSE_VOCAB as i32, c_per_warp, stream,
                                 );
                                 true
                             } else {
