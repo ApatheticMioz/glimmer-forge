@@ -1,6 +1,6 @@
 //! `/v1/chat/completions` handler and its non-streaming response.
 
-use crate::chat::{parse_assistant_tokens_ex, render_muse_chat_chunks_with_replay};
+use crate::chat::{parse_assistant_tokens_ex, render_muse_chat_chunks_with_replay, ChatMessage};
 use crate::scheduler::{GenRequest, StreamEvent};
 use crate::spec::SampleParams;
 use axum::extract::rejection::JsonRejection;
@@ -15,6 +15,21 @@ use super::types::{openai_invalid_request, parse_openai_logprobs_params, parse_s
 use super::{record_raw_turn, AppState};
 
 use super::joined_token_text;
+
+/// The schema of a `json_schema` response format as a system message. JSON mode enforces the syntax only, so the
+/// model has to read which fields are wanted.
+fn json_schema_message(format: &Value) -> Option<ChatMessage> {
+    let schema = format.get("json_schema")?.get("schema").filter(|s| s.is_object())?;
+    Some(ChatMessage {
+        role: "system".into(),
+        content: format!("Reply only with JSON that follows this JSON Schema, without a code fence:\n{schema}").into(),
+        reasoning_content: None,
+        tool_calls: None,
+        tool_call_id: None,
+        name: None,
+    })
+}
+
 pub(crate) async fn chat_completions_handler(
     State(st): State<Arc<AppState>>,
     payload: Result<Json<ChatCompletionReq>, JsonRejection>,
@@ -100,13 +115,17 @@ pub(crate) async fn chat_completions_handler(
 
     // If strict JSON mode requested, skip thinking prefix so JSON starts cleanly at `{`!
     let start_thinking = eff_thinking && !json_mode;
+    let mut messages = req.messages;
+    if let Some(m) = req.response_format.as_ref().and_then(json_schema_message) {
+        messages.push(m);
+    }
     let tools_owned = req.tools;
     let has_tools = tools_owned.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
 
     let prompt_parts = {
         let rc_guard = st.raw_turn_cache.read().ok();
         render_muse_chat_chunks_with_replay(
-            &req.messages,
+            &messages,
             tools_owned.as_deref(),
             start_thinking,
             strength,
@@ -268,4 +287,23 @@ pub(crate) async fn chat_completions_handler(
         }
     }))
     .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_schema_reaches_the_prompt_in_its_own_key_order() {
+        let format = json!({"type": "json_schema", "json_schema": {"name": "A", "schema": {
+            "type": "object", "properties": {"summary": {"type": "string"}, "impact": {"type": "string"}}, "required": ["summary"]
+        }}});
+        let m = json_schema_message(&format).unwrap();
+        assert_eq!(m.role, "system");
+        assert!(m.content.as_str().unwrap().ends_with(
+            r#"{"type":"object","properties":{"summary":{"type":"string"},"impact":{"type":"string"}},"required":["summary"]}"#
+        ));
+        assert!(json_schema_message(&json!({"type": "json_object"})).is_none());
+        assert!(json_schema_message(&json!({"type": "json_schema", "json_schema": {"name": "A"}})).is_none());
+    }
 }

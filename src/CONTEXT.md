@@ -41,7 +41,10 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   short-prompt batched prefill), `draft_pool` (fair value-aware dynamic
   draft-slot reclaim/aging/grant), `spec_single`, `spec_batch`, `spec_mixed`
   (`decode_with_prefill_rows`: decode steps that carry prompt rows),
-  `decode_plain`, and `logprobs`.
+  `decode_plain`, `json_rows` (JSON-mode candidates of a sampled row and of a
+  draft tree; JSON requests draft like all others), and `logprobs`.
+- JSON mode enforces syntax only. The schema of a `json_schema` response format
+  is appended to the system prompt (`server/openai.rs`).
 - All sequences share one host buffer for deferred HiDraft captures
   (`hd_cap_host`, `HD_CAP_ROWS` rows). Call `flush_all_hidraft_pending` (or
   `flush_hidraft_pending` when only one sequence can be pending) before

@@ -150,7 +150,7 @@ pub(super) fn decode_with_prefill_rows(
 
 /// Whether the next batched step may draft for this decoding sequence.
 pub(super) fn can_speculate(seq: &ActiveSeq, metrics: &ServerMetrics) -> bool {
-    seq.dflash_slot.is_some() && seq.df_taps_seeded >= 1 && !seq.json_guard.enabled && seq.pos + 17 < metrics.max_ctx
+    seq.dflash_slot.is_some() && seq.df_taps_seeded >= 1 && seq.pos + 17 < metrics.max_ctx
 }
 
 pub(super) fn decode_after_prefill_mixed(
@@ -188,7 +188,7 @@ pub(super) fn decode_after_prefill_mixed(
         (2..=32).contains(&dec_indices.len()) && {
             let n_spec = dec_indices
                 .iter()
-                .filter(|&&i| active[i].dflash_slot.is_some() && active[i].df_taps_seeded >= 1 && !active[i].json_guard.enabled)
+                .filter(|&&i| active[i].dflash_slot.is_some() && active[i].df_taps_seeded >= 1)
                 .count();
             n_spec >= 1 && (n_spec * 2 >= dec_indices.len() || n_spec >= 4)
         }

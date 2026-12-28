@@ -1,5 +1,6 @@
 //! Chunked prefill and short-prompt batched prefill, plus shared sampling and page allocation.
 
+use super::json_rows::allowed_candidates;
 use super::logprobs::emit_seq_token_isolated;
 use super::state::{flush_hidraft_pending, ActiveSeq};
 use crate::chat::FastJsonGuard;
@@ -28,17 +29,7 @@ pub(super) fn sample_with_guard(
             exp_race_draw(&dist, params.seed, abs_pos).0
         });
     }
-    let mut f_ids = Vec::with_capacity(ids.len());
-    let mut f_vals = Vec::with_capacity(vals.len());
-    for (&id, &v) in ids.iter().zip(vals.iter()) {
-        if guard.allow_bytes(tok.decode_token_bytes(id as u32)) {
-            f_ids.push(id);
-            f_vals.push(v);
-        }
-    }
-    if f_ids.is_empty() {
-        anyhow::bail!("JSON guard excluded all top-k candidate tokens (no silent unfiltered fallback)");
-    }
+    let (f_ids, f_vals) = allowed_candidates(ids, vals, guard, tok)?;
     let dist = target_dist(&f_ids, &f_vals, params);
     Ok(if params.temperature <= 1e-5 {
         dist[0].0

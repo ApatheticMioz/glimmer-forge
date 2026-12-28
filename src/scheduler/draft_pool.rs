@@ -17,7 +17,7 @@ const LOW_EMA: f64 = 1.5;
 
 #[inline]
 fn is_eligible_decoder(seq: &ActiveSeq) -> bool {
-    seq.prefill_done && !seq.json_guard.enabled
+    seq.prefill_done
 }
 
 #[inline]
@@ -76,12 +76,6 @@ pub(super) fn rebalance_draft_slots(
     if max_df_slots == 0 || active.is_empty() {
         return;
     }
-    // (b) JSON-guarded sequences never speculate: reclaim immediately.
-    for seq in active.iter_mut() {
-        if seq.json_guard.enabled && seq.dflash_slot.is_some() {
-            reclaim(seq, free_df);
-        }
-    }
     // (a) Prefilling sequences yield to any unslotted eligible decoder.
     if active.iter().any(is_unslotted_eligible) {
         for seq in active.iter_mut() {
@@ -90,7 +84,7 @@ pub(super) fn rebalance_draft_slots(
             }
         }
     }
-    // (c) Low-acceptance decoders, gated by tenure hysteresis.
+    // (b) Low-acceptance decoders, gated by tenure hysteresis.
     // Evicted decoders must not win the Phase 1 grant back in this call.
     let mut evicted_decoder: Vec<usize> = Vec::new();
     if active.iter().any(is_unslotted_eligible) {
@@ -105,7 +99,7 @@ pub(super) fn rebalance_draft_slots(
             }
         }
     }
-    // (d) Single aging rotation: only when no free slot exists, so the
+    // (c) Single aging rotation: only when no free slot exists, so the
     // grant phase below cannot already serve the waiter. A strictly
     // higher-scoring waiter displaces the lowest-scoring aged holder.
     if free_df.is_empty() {
@@ -161,7 +155,7 @@ pub(super) fn rebalance_draft_slots(
         let mut cand: Vec<usize> = active
             .iter()
             .enumerate()
-            .filter(|(_, s)| !s.prefill_done && !s.json_guard.enabled && s.dflash_slot.is_none())
+            .filter(|(_, s)| !s.prefill_done && s.dflash_slot.is_none())
             .map(|(i, _)| i)
             .collect();
         cand.sort_by_key(|&i| (active[i].prompt_len.saturating_sub(active[i].pos), i));
@@ -248,7 +242,7 @@ mod tests {
     }
 
     #[test]
-    fn prefilling_and_json_slots_reclaimed_for_unslotted_decoder() {
+    fn prefilling_slots_reclaimed_for_unslotted_decoder() {
         // Single slot: the prefilling holder yields it to the decoder.
         let mut active = vec![
             seq(1, false, false, Some(0), 10, 100),
@@ -270,30 +264,28 @@ mod tests {
         assert_eq!(active[1].df_taps_seeded, 0);
         assert!(free.is_empty());
 
-        // Two slots: JSON is reclaimed and never re-granted; the decoder
-        // gets Phase 1 priority and the prefilling seq gets Phase 2.
+        // Two slots, both held: a JSON-mode decoder keeps its slot, the
+        // prefilling seq yields to the unslotted decoder.
         let mut active = vec![
             seq(1, false, false, Some(0), 10, 100),
             seq(2, true, true, Some(1), 20, 50),
             seq(3, true, false, None, 30, 40),
         ];
         active[1].df_taps_seeded = 5;
-        active[1].hidraft_staged_len = 42;
         let mut free: Vec<usize> = Vec::new();
         rebalance_draft_slots(&mut active, &mut free, 2);
-        assert_eq!(active[1].dflash_slot, None);
-        assert_eq!(active[1].df_taps_seeded, 0);
-        assert_eq!(active[1].hidraft_staged_len, 0);
-        assert!(active[2].dflash_slot.is_some());
-        assert!(active[0].dflash_slot.is_some());
+        assert_eq!(active[1].dflash_slot, Some(1));
+        assert_eq!(active[1].df_taps_seeded, 5);
+        assert_eq!(active[2].dflash_slot, Some(0));
+        assert_eq!(active[0].dflash_slot, None);
         assert!(free.is_empty());
 
-        // JSON reclaim is unconditional, even with no unslotted decoder.
-        let mut json_only = vec![seq(1, true, true, Some(3), 5, 30)];
-        let mut free2: Vec<usize> = Vec::new();
+        // A JSON-mode decoder without a slot gets a free one.
+        let mut json_only = vec![seq(1, true, true, None, 5, 30)];
+        let mut free2: Vec<usize> = vec![3];
         rebalance_draft_slots(&mut json_only, &mut free2, 4);
-        assert_eq!(json_only[0].dflash_slot, None);
-        assert_eq!(free2, vec![3]);
+        assert_eq!(json_only[0].dflash_slot, Some(3));
+        assert!(free2.is_empty());
     }
 
     #[test]
@@ -325,7 +317,7 @@ mod tests {
             seq(1, true, false, Some(0), 50, 40),
             seq(2, true, false, None, 10, 30),
         ];
-        young[0].df_tenure_steps = 23; // df_ema stays healthy (2.5): no (c) eviction either
+        young[0].df_tenure_steps = 23; // df_ema stays healthy (2.5): no (b) eviction either
         young[1].df_wait_steps = 100;
         let mut free3: Vec<usize> = Vec::new();
         rebalance_draft_slots(&mut young, &mut free3, 1);
@@ -394,6 +386,6 @@ mod tests {
         assert_eq!(active[0].df_wait_steps, 1);
         assert_eq!(active[1].df_tenure_steps, 1);
         assert_eq!(active[2].df_wait_steps, 0);
-        assert_eq!(active[3].df_wait_steps, 0);
+        assert_eq!(active[3].df_wait_steps, 1);
     }
 }

@@ -2,6 +2,7 @@
 //! `grow_together` tree competition and optional asymmetric prefill piggybacking.
 
 use super::decode_plain::step_batched_decode_plain;
+use super::json_rows::GuardedTreeRows;
 use super::logprobs::emit_seq_token_isolated;
 use super::prefill::{
     ensure_seq_pages, finish_prefill_seq, prefill_boundary_cap, sample_with_guard,
@@ -400,11 +401,16 @@ pub(super) fn step_batched_spec_wave(
         let seq = &mut active[si];
         let ti_seq = &ti[off * MAX_TOPK..(off + n_nodes) * MAX_TOPK];
         let tv_seq = &tv[off * MAX_TOPK..(off + n_nodes) * MAX_TOPK];
+        let guarded = seq.json_guard.enabled.then(|| GuardedTreeRows::new(&trees[k], ti_seq, tv_seq, MAX_TOPK, &seq.json_guard, tok));
+        let (row_ids, row_vals) = guarded.as_ref().map_or((ti_seq, tv_seq), |g| (&g.ids[..], &g.vals[..]));
         let (path, accepted, bonus) = if used_planner[k] {
-            seq.planner.verify_tree(&trees[k], ti_seq, tv_seq, MAX_TOPK, &seq.params)
+            seq.planner.verify_tree(&trees[k], row_ids, row_vals, MAX_TOPK, &seq.params)
         } else {
-            verify_ze_tree(&trees[k], ti_seq, tv_seq, MAX_TOPK, seq.pos + 1, &seq.params)
+            verify_ze_tree(&trees[k], row_ids, row_vals, MAX_TOPK, seq.pos + 1, &seq.params)
         };
+        if let Some(g) = &guarded {
+            g.check(&path)?;
+        }
         let n_keep = path.len();
         let is_contig = path.iter().enumerate().all(|(j, &p)| j == p);
         let tap_base = unsafe { (eng.scratch.taps_buf.ptr as *mut u8).add(off * tap_row_bytes) as *mut std::ffi::c_void };

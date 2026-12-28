@@ -4,6 +4,7 @@
 mod admission;
 mod decode_plain;
 mod draft_pool;
+mod json_rows;
 mod logprobs;
 mod prefill;
 mod prefill_pack;
@@ -321,7 +322,7 @@ pub fn spawn_scheduler(
                 } else if let Some(dr) = drafter.as_ref().filter(|_| {
                     (2..=32).contains(&active.len())
                         && {
-                            let n_spec = active.iter().filter(|s| s.dflash_slot.is_some() && s.df_taps_seeded >= 1 && !s.json_guard.enabled).count();
+                            let n_spec = active.iter().filter(|s| s.dflash_slot.is_some() && s.df_taps_seeded >= 1).count();
                             n_spec >= 1 && (n_spec * 2 >= active.len() || n_spec >= 4)
                         }
                 }) {
