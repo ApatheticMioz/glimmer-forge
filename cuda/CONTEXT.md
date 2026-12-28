@@ -28,7 +28,9 @@ Present-state contract for `cuda/` only. See `AGENTS.md` for global rules and
   `attn/common.cuh` (device helpers as `static __device__ __forceinline__`,
   FA8 constants, `extern` state, kernel declarations; state defined once in
   `attn/dispatch.cu`): `decode_gqa16.cu` (split-KV decode + FP16-accum
-  prefill fallback), `decode_shared_kv.cu` (shared-KV `M=2/4/8/16`),
+  prefill fallback), `decode_shared_kv.cu` (shared-KV `M=2/4/8/16`, and
+  variable groups planned by the host in `struct KvGroupTable`, which must stay
+  byte-identical to `src/engine/kv_groups.rs`),
   `decode_shared_kv_i8.cu` (101 KB persistent INT8 TC global `M=65..256`),
   `decode_global_i8_48k.cuh` + `decode_global_i8_48k.cu` (INT8 TC global `M=1..64`: `M=1..4` HEAD_MODE 47,104 B 2-CTA/SM, `M=5..8` 8-row 47,488 B 2-CTA/SM `lmem==0`, `M=9..64` 16-row 95,616 B 1-CTA/SM `lmem==0`),
   `prefill_fa8.cu` (`fa8_v2` chunk), `prefill_fa8_stage.cu` (K8/V8 prepare),

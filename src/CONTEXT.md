@@ -29,15 +29,23 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
 - `engine/` (via `src/engine/mod.rs`, which holds `GlimmerEngine`,
   `ModelBackend`, the `KV_*`/`MAX_TOPK` constants, constructors, and
   `launch_*` helpers): `kv_pool`, `scratch`, `forward_q4tc` (+ `q4tc_layers`
-  per-layer loop), `forward_iq`, `graph`, `bench_ops`, `bench_roofline`
+  per-layer loop), `forward_iq`, `graph`, `kv_groups` (which rows of a batch
+  share a KV cache; its `KvGroupTable` is staged behind the `TokenMeta` rows
+  and must stay byte-identical to `struct KvGroupTable` in
+  `cuda/glimmer_common.cuh`), `bench_ops`, `bench_roofline`
   (all-52-layer per-op profiler + RTX 3090 roofline accounting).
 - `scheduler/` (via `src/scheduler/mod.rs`, which holds `spawn_scheduler`
   and the main loop): `state` (request/event/metrics types, `ActiveSeq`,
   scheduler handle), `admission` (`prepare_request`, queue admission with
   Radix prefix matching, retirement/cleanup), `prefill` (chunked and
   short-prompt batched prefill), `draft_pool` (fair value-aware dynamic
-  draft-slot reclaim/aging/grant), `spec_single`, `spec_batch`, `decode_plain`,
-  and `logprobs`.
+  draft-slot reclaim/aging/grant), `spec_single`, `spec_batch`, `spec_mixed`
+  (`decode_with_prefill_rows`: decode steps that carry prompt rows),
+  `decode_plain`, and `logprobs`.
+- All sequences share one host buffer for deferred HiDraft captures
+  (`hd_cap_host`, `HD_CAP_ROWS` rows). Call `flush_all_hidraft_pending` (or
+  `flush_hidraft_pending` when only one sequence can be pending) before
+  anything else captures.
 - `dflash/` (via `src/dflash/mod.rs`, which holds `DFlash2Drafter` and the
   `DF_*`/`HD_*` constants): `weights` (GGUF loading, tensor validation,
   weight packing), `draft` (tap injection and `draft_block*`), `graph`
