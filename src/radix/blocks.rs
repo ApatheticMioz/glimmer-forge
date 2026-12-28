@@ -44,6 +44,8 @@ pub struct RadixKvManager {
     pub tick: u64,
     pub hits_tokens: u64,
     pub hits_count: u64,
+    pub evictions: u64,
+    pub miss_no_snap: u64,
 }
 
 impl RadixKvManager {
@@ -57,6 +59,8 @@ impl RadixKvManager {
             tick: 0,
             hits_tokens: 0,
             hits_count: 0,
+            evictions: 0,
+            miss_no_snap: 0,
         }
     }
 
@@ -109,20 +113,63 @@ impl RadixKvManager {
                 if self.active_refs[idx] == 0 && self.block_refs[idx] == 0 {
                     kv.free_pages.push(p);
                 }
+                self.evictions += 1;
                 return true;
             }
         }
         false
     }
 
+    /// Count how many physical KV pages could actually be freed by repeated
+    /// `evict_one_leaf()` calls without mutating `blocks` (peels only leaves
+    /// whose `active_refs == 0`, so interior pages pinned by active descendants
+    /// are never overcounted).
+    pub fn count_evictable_pages(&self) -> usize {
+        let mut sim_children: FxHashMap<u64, u32> =
+            FxHashMap::with_capacity_and_hasher(self.blocks.len(), Default::default());
+        let mut sim_block_refs = self.block_refs.clone();
+        let mut queue: Vec<u64> = Vec::new();
+        for b in self.blocks.values() {
+            sim_children.insert(b.hash, b.pin_children);
+            if b.pin_children == 0 && self.active_refs[b.phys_page as usize] == 0 {
+                queue.push(b.hash);
+            }
+        }
+        let mut evictable = 0usize;
+        while let Some(h) = queue.pop() {
+            let Some(blk) = self.blocks.get(&h) else {
+                continue;
+            };
+            let idx = blk.phys_page as usize;
+            if sim_block_refs[idx] > 0 {
+                sim_block_refs[idx] -= 1;
+                if sim_block_refs[idx] == 0 && self.active_refs[idx] == 0 {
+                    evictable += 1;
+                }
+            }
+            if blk.parent_hash != 0 {
+                if let Some(c) = sim_children.get_mut(&blk.parent_hash) {
+                    *c = c.saturating_sub(1);
+                    if *c == 0 {
+                        if let Some(par) = self.blocks.get(&blk.parent_hash) {
+                            if self.active_refs[par.phys_page as usize] == 0 {
+                                queue.push(blk.parent_hash);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        evictable
+    }
+
     /// Clear any cached DFlash-2 ring tap slot bindings on radix
-    /// snapshots while leaving all LLM KV pages and SWA snapshot bytes
-    /// 100% intact (used around DFlash VRAM swap).
+    /// snapshots while leaving all LLM KV pages, SWA snapshot bytes,
+    /// and host Q8 HiDraft snapshots 100% intact (used around DFlash VRAM swap).
     pub fn clear_dflash_bindings(&mut self) {
         for snap in self.swa_snaps.values_mut() {
             snap.dflash_k = None;
             snap.dflash_v = None;
-            snap.hidraft_q8 = None;
         }
     }
 
@@ -245,5 +292,36 @@ mod tests {
         // 15 stale p1 pages.
         insert_sim(&mut rkv, &mut free_pages, &toks, &p2);
         assert_eq!(free_pages.len(), 15);
+    }
+
+    #[test]
+    fn count_evictable_pages_ignores_interior_pinned_by_active_child() {
+        let mut rkv = RadixKvManager::new(8);
+        // Root (page 0, inactive) -> Mid (page 1, inactive) -> Active leaf (page 2, active)
+        //                                                    \-> Inactive leaf (page 3, inactive)
+        rkv.blocks.insert(1, RadixBlock {
+            hash: 1, parent_hash: 0, block_idx: 0, block_len: 128, phys_page: 0, pin_children: 1, last_tick: 1,
+        });
+        rkv.blocks.insert(2, RadixBlock {
+            hash: 2, parent_hash: 1, block_idx: 1, block_len: 128, phys_page: 1, pin_children: 2, last_tick: 2,
+        });
+        rkv.blocks.insert(3, RadixBlock {
+            hash: 3, parent_hash: 2, block_idx: 2, block_len: 128, phys_page: 2, pin_children: 0, last_tick: 3,
+        });
+        rkv.blocks.insert(4, RadixBlock {
+            hash: 4, parent_hash: 2, block_idx: 2, block_len: 128, phys_page: 3, pin_children: 0, last_tick: 4,
+        });
+        rkv.block_refs[0] = 1;
+        rkv.block_refs[1] = 1;
+        rkv.block_refs[2] = 1;
+        rkv.block_refs[3] = 1;
+        rkv.active_refs[2] = 1; // pins pages 0, 1, and 2
+
+        // Only page 3 is evictable (pages 0 & 1 are inactive interior pinned by active child 3).
+        assert_eq!(rkv.count_evictable_pages(), 1);
+
+        // Once child 3 finishes, peeling unblocks pages 2, 1, and 0 -> all 4 evictable.
+        rkv.active_refs[2] = 0;
+        assert_eq!(rkv.count_evictable_pages(), 4);
     }
 }

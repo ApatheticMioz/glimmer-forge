@@ -405,7 +405,10 @@ fn final_stop_tap_flush_gate_cases() {
     seq.history.pop();
 
     seq.turn_ckpt_saved = true;
-    assert!(!needs_final_stop_tap_flush(&seq, true, SNAP_MIN_TOKENS + 64));
+    // Full assistant-reply history is cached at finish_seq even when a
+    // pre-<|eot|> turn checkpoint was already saved, so the final stop
+    // token tap must still be flushed.
+    assert!(needs_final_stop_tap_flush(&seq, true, SNAP_MIN_TOKENS + 64));
     seq.turn_ckpt_saved = false;
 
     seq.hidraft_staged_len = 64;
@@ -428,4 +431,29 @@ fn vis_cache_drops_only_the_least_recently_used_image() {
     cache.insert(1000, img());
     assert!(cache.get(1).is_none());
     assert!(cache.get(0).is_some() && cache.get(2).is_some() && cache.get(1000).is_some());
+}
+
+#[test]
+fn vis_cache_enforces_byte_budget_and_tracks_bytes() {
+    use super::admission::VisCache;
+    // Verify exact byte tracking across insert, miss, and key replacement.
+    let small = |n_u16: usize| {
+        Arc::new(EncodedImage {
+            n_tokens: 1,
+            grid_w: 2,
+            grid_h: 2,
+            content_hash: 0,
+            token_ids: vec![-1, -2],
+            embds_f16: vec![0u16; n_u16],
+        })
+    };
+    let mut cache = VisCache::default();
+    assert_eq!(cache.total_bytes(), 0);
+    cache.insert(1, small(10));
+    assert_eq!(cache.total_bytes(), 10 * 2 + 2 * 4);
+    assert!(cache.get(999).is_none()); // miss must not crash or alter bytes
+    assert_eq!(cache.total_bytes(), 10 * 2 + 2 * 4);
+    // Replace existing key updates total_bytes cleanly.
+    cache.insert(1, small(4));
+    assert_eq!(cache.total_bytes(), 4 * 2 + 2 * 4);
 }

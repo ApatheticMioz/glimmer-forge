@@ -214,7 +214,8 @@ mod tests {
             true,
             512,
             Some(&*guard),
-        );
+        )
+        .unwrap();
         let crate::chat::PromptPart::TextChunk(ref chunk) = parts[2] else {
             panic!("expected assistant chunk");
         };

@@ -205,7 +205,7 @@ fn raw_turn_cache_replays_lossy_muse_turns_identically() {
     ];
 
     // With replay cache -> exact token-identical raw stream (`<|eot|>` + `to=tool` preserved!)
-    let parts = render_muse_chat_chunks_with_replay(&msgs, None, true, 512, Some(&cache));
+    let parts = render_muse_chat_chunks_with_replay(&msgs, None, true, 512, Some(&cache)).unwrap();
     let PromptPart::TextChunk(ref asst_chunk) = parts[2] else {
         panic!("expected assistant chunk");
     };
@@ -221,7 +221,7 @@ fn raw_turn_cache_replays_lossy_muse_turns_identically() {
         "type": "function",
         "function": { "name": "bash", "arguments": "{\"command\":\"ls\"}" }
     })]);
-    let parts_edited = render_muse_chat_chunks_with_replay(&edited, None, true, 512, Some(&cache));
+    let parts_edited = render_muse_chat_chunks_with_replay(&edited, None, true, 512, Some(&cache)).unwrap();
     let PromptPart::TextChunk(ref edited_chunk) = parts_edited[2] else {
         panic!("expected edited assistant chunk");
     };
@@ -379,7 +379,7 @@ fn raw_turn_cache_canonical_json_whitespace_and_reasoning_newlines() {
         "bash",
         " { \"command\" : \"git status -s\" } ",
     );
-    let parts = render_muse_chat_chunks_with_replay(&msgs, Some(&tools), true, 512, Some(&cache));
+    let parts = render_muse_chat_chunks_with_replay(&msgs, Some(&tools), true, 512, Some(&cache)).unwrap();
     assert_replay(&parts, raw);
 }
 
@@ -399,7 +399,7 @@ fn raw_turn_cache_canonical_segment_join_and_bash_bash() {
         "bash",
         "{\"command\":\"pwd\"}",
     );
-    let parts = render_muse_chat_chunks_with_replay(&msgs, Some(&tools), true, 512, Some(&cache));
+    let parts = render_muse_chat_chunks_with_replay(&msgs, Some(&tools), true, 512, Some(&cache)).unwrap();
     assert_replay(&parts, raw_join);
 
     let raw_dup = r#"Run it.<|eom|><|start|>assistant to=bash<|message|><atem:function_calls>
@@ -414,7 +414,7 @@ fn raw_turn_cache_canonical_segment_join_and_bash_bash() {
         "bash.bash",
         "{\"command\":\"pwd\"}",
     );
-    let parts = render_muse_chat_chunks_with_replay(&msgs, Some(&tools), true, 512, Some(&cache));
+    let parts = render_muse_chat_chunks_with_replay(&msgs, Some(&tools), true, 512, Some(&cache)).unwrap();
     assert_replay(&parts, raw_dup);
 }
 
@@ -433,4 +433,36 @@ fn control_ids_resolve_exact_spellings_with_fallback() {
     assert_eq!(resolved.message, Some(200123));
     assert_eq!(resolved.eom, Some(200107));
     assert_eq!(resolved.eot, Some(MUSE_FALLBACK_EOT_ID));
+}
+
+#[test]
+fn unsupported_media_parts_return_error_not_silent_drop() {
+    let remote_img = vec![ChatMessage {
+        role: "user".into(),
+        content: json!([
+            {"type": "text", "text": "describe"},
+            {"type": "image_url", "image_url": {"url": "https://example.com/cat.png"}}
+        ]),
+        reasoning_content: None,
+        tool_calls: None,
+        tool_call_id: None,
+        name: None,
+    }];
+    let err = render_muse_chat_chunks_with_replay(&remote_img, None, false, 0, None)
+        .expect_err("remote image_url must be rejected");
+    assert!(err.contains("data:"), "unexpected error: {err}");
+
+    let video = vec![ChatMessage {
+        role: "user".into(),
+        content: json!([
+            {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AA=="}}
+        ]),
+        reasoning_content: None,
+        tool_calls: None,
+        tool_call_id: None,
+        name: None,
+    }];
+    let err = render_muse_chat_chunks_with_replay(&video, None, false, 0, None)
+        .expect_err("video_url must be rejected");
+    assert!(err.contains("not yet supported"), "unexpected error: {err}");
 }

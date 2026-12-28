@@ -72,13 +72,28 @@ pub(crate) async fn anthropic_messages_handler(
 
     let prompt_parts = {
         let rc_guard = st.raw_turn_cache.read().ok();
-        render_muse_chat_chunks_with_replay(
+        match render_muse_chat_chunks_with_replay(
             &msgs,
             tools_owned.as_deref(),
             anth_thinking,
             anth_strength,
             rc_guard.as_deref(),
-        )
+        ) {
+            Ok(parts) => parts,
+            Err(msg) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "type": "error",
+                        "error": {
+                            "type": "invalid_request_error",
+                            "message": msg
+                        }
+                    })),
+                )
+                    .into_response();
+            }
+        }
     };
     let (tx, mut rx) = mpsc::unbounded_channel();
     let req_id = st.sched.submit(GenRequest {

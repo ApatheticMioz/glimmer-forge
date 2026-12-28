@@ -23,31 +23,59 @@ use tokio::sync::mpsc;
 /// Tokenized prompt text and image placements ready for admission.
 pub(super) type PreparedRequest = (Vec<u32>, Vec<(usize, Arc<EncodedImage>)>);
 
-/// Encoded images (host RAM, ~13 MB each) by content hash. When full, only the least recently
-/// used entry goes, so a long agent conversation does not re-encode its whole image history.
+/// Encoded images (host RAM, ~13 MB each) by content hash. Byte-budgeted LRU
+/// (512 MiB default, capped at 256 entries as a safety backstop) so long agent
+/// conversations do not re-encode their image history or blow host RAM.
 #[derive(Default)]
 pub(super) struct VisCache {
     map: FxHashMap<u64, (u64, Arc<EncodedImage>)>,
     tick: u64,
+    total_bytes: usize,
 }
 
 impl VisCache {
-    pub(super) const MAX: usize = 128;
+    pub(super) const MAX: usize = 256;
+    pub(super) const MAX_BYTES: usize = 512 * 1024 * 1024; // 512 MiB
+
+    #[inline]
+    fn image_bytes(image: &EncodedImage) -> usize {
+        image.embds_f16.len().saturating_mul(std::mem::size_of::<u16>())
+            .saturating_add(image.token_ids.len().saturating_mul(std::mem::size_of::<i32>()))
+    }
+
+    pub(super) fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
 
     pub(super) fn get(&mut self, hash: u64) -> Option<Arc<EncodedImage>> {
-        self.tick += 1;
         let entry = self.map.get_mut(&hash)?;
+        self.tick += 1;
         entry.0 = self.tick;
         Some(entry.1.clone())
     }
 
     pub(super) fn insert(&mut self, hash: u64, image: Arc<EncodedImage>) {
-        if self.map.len() >= Self::MAX && !self.map.contains_key(&hash) {
+        let add_bytes = Self::image_bytes(&image);
+        if add_bytes > Self::MAX_BYTES {
+            return;
+        }
+        if let Some((_, old)) = self.map.remove(&hash) {
+            self.total_bytes = self.total_bytes.saturating_sub(Self::image_bytes(&old));
+        }
+        while !self.map.is_empty()
+            && (self.map.len() >= Self::MAX
+                || self.total_bytes.saturating_add(add_bytes) > Self::MAX_BYTES)
+        {
             if let Some(oldest) = self.map.iter().min_by_key(|(_, (used, _))| *used).map(|(h, _)| *h) {
-                self.map.remove(&oldest);
+                if let Some((_, evicted)) = self.map.remove(&oldest) {
+                    self.total_bytes = self.total_bytes.saturating_sub(Self::image_bytes(&evicted));
+                }
+            } else {
+                break;
             }
         }
         self.tick += 1;
+        self.total_bytes = self.total_bytes.saturating_add(add_bytes);
         self.map.insert(hash, (self.tick, image));
     }
 }
@@ -229,7 +257,6 @@ pub(super) fn needs_final_stop_tap_flush(
         && seq.dflash_slot.is_some()
         && seq.df_taps_seeded > 0
         && seq.hidraft_staged_len == 0
-        && !seq.turn_ckpt_saved
         && seq.history.len() == seq.pos
         && seq.pos + 1 < max_ctx
         && seq.history.len() + 1 >= SNAP_MIN_TOKENS
@@ -285,12 +312,10 @@ pub(super) fn finish_seq(
         }
     }
 
-    // Cache multi-turn prefixes >= SNAP_MIN_TOKENS into the 16-tok CoW
-    // Radix cache, but not when a turn checkpoint was already saved: the
-    // full history (including the generation header) is a redundant
-    // snapshot that would pollute the SnapCache and risk evicting the
-    // live turn checkpoint.
-    if seq.prefill_done && seq.history.len() >= SNAP_MIN_TOKENS && !seq.turn_ckpt_saved {
+    // Cache full multi-turn history (including the generated assistant reply)
+    // >= SNAP_MIN_TOKENS as a non-turn snapshot so it sits alongside any
+    // pre-`<|eot|>` turn checkpoint without clearing `turn_ckpt`.
+    if seq.prefill_done && !seq.errored && seq.history.len() >= SNAP_MIN_TOKENS {
         let _ = rkv.insert_prefix(
             &mut eng.kv,
             if seq.dflash_slot.is_some() && seq.df_taps_seeded > 0 && seq.hidraft_staged_len == 0 { drafter } else { None },
@@ -368,16 +393,21 @@ pub(super) fn admit_waiting(
     if active.is_empty() && waiting.is_empty() {
         match req_rx.blocking_recv() {
             Some(req) => {
-                let t_sub = Instant::now();
-                match prepare_request(&req, tok, vision, mmproj_swap_path, draft_swap_ref, drafter, active, free_df, rkv, vis_cache, img_start_id, img_end_id) {
-                    Ok((ptoks, vimgs)) => waiting.push_back((req, ptoks, vimgs, t_sub)),
-                    Err(e) => { let _ = req.tx.send(StreamEvent::Error(format!("{}", e))); }
+                if !req.tx.is_closed() {
+                    let t_sub = Instant::now();
+                    match prepare_request(&req, tok, vision, mmproj_swap_path, draft_swap_ref, drafter, active, free_df, rkv, vis_cache, img_start_id, img_end_id) {
+                        Ok((ptoks, vimgs)) => waiting.push_back((req, ptoks, vimgs, t_sub)),
+                        Err(e) => { let _ = req.tx.send(StreamEvent::Error(format!("{}", e))); }
+                    }
                 }
             }
             None => return true,
         }
     }
     while let Ok(req) = req_rx.try_recv() {
+        if req.tx.is_closed() {
+            continue;
+        }
         let t_sub = Instant::now();
         match prepare_request(&req, tok, vision, mmproj_swap_path, draft_swap_ref, drafter, active, free_df, rkv, vis_cache, img_start_id, img_end_id) {
             Ok((ptoks, vimgs)) => waiting.push_back((req, ptoks, vimgs, t_sub)),
@@ -444,8 +474,7 @@ pub(super) fn admit_waiting(
             .map(|s| (s.max_tokens, s.gen_tokens.len()))
             .collect();
         let reserve_pages = decode_reserve_pages(&active_pairs, req.max_tokens, !active.is_empty());
-        let avail_plus_evict = eng.kv.free_pages.len()
-            + (0..rkv.active_refs.len()).filter(|&p| rkv.active_refs[p] == 0 && rkv.block_refs[p] > 0).count();
+        let avail_plus_evict = eng.kv.free_pages.len() + rkv.count_evictable_pages();
         if !active.is_empty() && extra_needed + reserve_pages > avail_plus_evict {
             rkv.release_pages(&mut eng.kv, &page_tbl);
             free_swa.push(swa_slot);
@@ -524,6 +553,9 @@ pub(super) fn admit_waiting(
         let history = ptoks.clone();
 
         let prefill_start = Instant::now();
+        let queue_wait_ms = prefill_start.saturating_duration_since(t_sub).as_millis() as u64;
+        metrics.queue_wait_ms_total.fetch_add(queue_wait_ms, Ordering::Relaxed);
+        metrics.queue_wait_ms_last.store(queue_wait_ms, Ordering::Relaxed);
         if req.return_progress && matched > 0 {
             let _ = req.tx.send(StreamEvent::PromptProgress {
                 total: prompt_len,
@@ -598,6 +630,7 @@ pub(super) fn admit_waiting(
     super::draft_pool::rebalance_draft_slots(active, free_df, max_df_slots);
     metrics.active_seqs.store(active.len() as u64, Ordering::Relaxed);
     metrics.waiting_seqs.store(waiting.len() as u64, Ordering::Relaxed);
+    metrics.sync_cache_stats(rkv, vis_cache.total_bytes());
     false
 }
 

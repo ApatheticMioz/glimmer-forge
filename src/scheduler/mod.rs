@@ -95,6 +95,16 @@ pub fn spawn_scheduler(
         gen_tokens_total: AtomicU64::new(0),
         spec_steps_total: AtomicU64::new(0),
         spec_accepted_total: AtomicU64::new(0),
+        radix_evictions_total: AtomicU64::new(0),
+        snap_evictions_total: AtomicU64::new(0),
+        hidraft_strips_total: AtomicU64::new(0),
+        radix_miss_no_snap_total: AtomicU64::new(0),
+        queue_wait_ms_total: AtomicU64::new(0),
+        queue_wait_ms_last: AtomicU64::new(0),
+        swa_snaps_count: AtomicU64::new(0),
+        swa_dflash_bytes: AtomicU64::new(0),
+        hidraft_snap_bytes: AtomicU64::new(0),
+        vis_cache_bytes: AtomicU64::new(0),
         max_ctx: eng.kv.max_global_pages * KV_GLOBAL_PAGE,
         max_slots: eng.kv.max_swa_slots,
         model_name,
@@ -425,6 +435,7 @@ pub fn spawn_scheduler(
                 //    then age fairness counters once for this step and rebalance
                 //    draft slots (admission::admit_waiting rebalances too).
                 reap_finished(&mut eng, drafter.as_ref(), &mut rkv, &mut active, &mut free_swa, &mut free_df, &m_bg);
+                m_bg.sync_cache_stats(&rkv, vis_cache.total_bytes());
                 age_draft_fairness(&mut active);
                 rebalance_draft_slots(&mut active, &mut free_df, max_df_slots);
 

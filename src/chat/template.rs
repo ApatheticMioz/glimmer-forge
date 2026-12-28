@@ -16,7 +16,12 @@ pub enum PromptPart {
 }
 
 /// Extract text + any inline base64 images from an OpenAI/Anthropic message `content` field.
-pub(crate) fn extract_content_parts(content: &Value, out: &mut Vec<PromptPart>, cur_text: &mut String) {
+/// Returns an error instead of silently dropping unsupported or invalid media parts.
+pub(crate) fn extract_content_parts(
+    content: &Value,
+    out: &mut Vec<PromptPart>,
+    cur_text: &mut String,
+) -> Result<(), String> {
     match content {
         Value::String(s) => cur_text.push_str(&esc_text(s)),
         Value::Array(arr) => {
@@ -34,27 +39,45 @@ pub(crate) fn extract_content_parts(content: &Value, out: &mut Vec<PromptPart>, 
                             .and_then(|u| u.get("url").or(Some(u)))
                             .and_then(|v| v.as_str())
                             .unwrap_or("");
-                        if let Some(b64) = decode_data_uri_base64(url) {
-                            if !cur_text.is_empty() {
-                                out.push(PromptPart::TextChunk(std::mem::take(cur_text)));
-                            }
-                            out.push(PromptPart::ImageBytes(b64));
+                        if url.is_empty() {
+                            return Err("image_url / input_image content part is missing a URL".to_string());
                         }
+                        let bytes = decode_data_uri_base64_checked(url)?;
+                        if !cur_text.is_empty() {
+                            out.push(PromptPart::TextChunk(std::mem::take(cur_text)));
+                        }
+                        out.push(PromptPart::ImageBytes(bytes));
                     }
                     "image" => {
                         // Anthropic format: {type:"image", source:{type:"base64", data:"..."}}
-                        if let Some(data) = item
-                            .get("source")
+                        let src = item.get("source");
+                        let src_type = src
+                            .and_then(|s| s.get("type"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("base64");
+                        if src_type != "base64" {
+                            return Err(format!(
+                                "only base64 image sources are supported (got '{}')",
+                                src_type
+                            ));
+                        }
+                        let data = src
                             .and_then(|s| s.get("data"))
                             .and_then(|v| v.as_str())
-                        {
-                            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data.trim()) {
-                                if !cur_text.is_empty() {
-                                    out.push(PromptPart::TextChunk(std::mem::take(cur_text)));
-                                }
-                                out.push(PromptPart::ImageBytes(bytes));
-                            }
+                            .ok_or_else(|| "image content part is missing source.data".to_string())?;
+                        let bytes = base64::engine::general_purpose::STANDARD
+                            .decode(data.trim())
+                            .map_err(|e| format!("invalid base64 image data: {}", e))?;
+                        if !cur_text.is_empty() {
+                            out.push(PromptPart::TextChunk(std::mem::take(cur_text)));
                         }
+                        out.push(PromptPart::ImageBytes(bytes));
+                    }
+                    "video_url" | "input_video" | "video" => {
+                        return Err(format!("{} content parts are not yet supported", typ));
+                    }
+                    "audio_url" | "input_audio" | "audio" => {
+                        return Err(format!("{} content parts are not yet supported", typ));
                     }
                     // Handled structurally by assistant/user role loops
                     "thinking" | "tool_use" | "tool_result" => {}
@@ -64,23 +87,34 @@ pub(crate) fn extract_content_parts(content: &Value, out: &mut Vec<PromptPart>, 
         }
         _ => {}
     }
+    Ok(())
 }
 
-pub(crate) fn decode_data_uri_base64(url: &str) -> Option<Vec<u8>> {
-    if let Some(idx) = url.find("base64,") {
-        let raw = &url[idx + 7..];
-        base64::engine::general_purpose::STANDARD.decode(raw.trim()).ok()
-    } else if std::env::var("GLIMMER_ALLOW_LOCAL_FILES").ok().as_deref() == Some("1") {
-        if url.starts_with("file://") {
-            std::fs::read(url.trim_start_matches("file://")).ok()
-        } else if std::path::Path::new(url).exists() {
-            std::fs::read(url).ok()
-        } else {
-            None
-        }
-    } else {
-        None
+fn decode_data_uri_base64_checked(url: &str) -> Result<Vec<u8>, String> {
+    let trimmed = url.trim();
+    if trimmed.starts_with("data:") {
+        let Some(idx) = trimmed.find("base64,") else {
+            return Err("only base64-encoded data: image URIs are supported".to_string());
+        };
+        let raw = &trimmed[idx + 7..];
+        return base64::engine::general_purpose::STANDARD
+            .decode(raw.trim())
+            .map_err(|e| format!("invalid base64 in data: image URI: {}", e));
     }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return Err("only data: image URIs are supported (remote http/https image_url is not supported)".to_string());
+    }
+    if std::env::var("GLIMMER_ALLOW_LOCAL_FILES").ok().as_deref() == Some("1") {
+        if let Some(path) = trimmed.strip_prefix("file://") {
+            return std::fs::read(path)
+                .map_err(|e| format!("failed to read local image file '{}': {}", path, e));
+        }
+        if std::path::Path::new(trimmed).exists() {
+            return std::fs::read(trimmed)
+                .map_err(|e| format!("failed to read local image file '{}': {}", trimmed, e));
+        }
+    }
+    Err("only data: image URIs are supported".to_string())
 }
 
 pub(crate) fn render_atem_call(name: &str, args: &Value, buf: &mut String) {
@@ -120,17 +154,19 @@ pub fn render_muse_chat_chunks(
     reasoning_strength: u32,
 ) -> Vec<PromptPart> {
     render_muse_chat_chunks_with_replay(messages, tools, enable_thinking, reasoning_strength, None)
+        .expect("test prompt rendering failed")
 }
 
 /// Same as `render_muse_chat_chunks`, but optionally replays exact raw Muse assistant outputs
 /// from `raw_cache` so multi-turn Radix KV prefixes never diverge on lossy OpenAI round-trips.
+/// Returns `Err` on unsupported or invalid media content parts instead of silently dropping them.
 pub fn render_muse_chat_chunks_with_replay(
     messages: &[ChatMessage],
     tools: Option<&[Value]>,
     enable_thinking: bool,
     reasoning_strength: u32,
     raw_cache: Option<&RawTurnCache>,
-) -> Vec<PromptPart> {
+) -> Result<Vec<PromptPart>, String> {
     let mut parts: Vec<PromptPart> = Vec::with_capacity(messages.len() + 2);
     let tool_id_map = build_tool_id_map(messages);
     let has_tools = tools.map(|t| !t.is_empty()).unwrap_or(false);
@@ -232,7 +268,7 @@ pub fn render_muse_chat_chunks_with_replay(
                                     esc_attr(tname)
                                 ));
                                 if let Some(c) = item.get("content") {
-                                    extract_content_parts(c, &mut parts, &mut buf);
+                                    extract_content_parts(c, &mut parts, &mut buf)?;
                                 }
                                 buf.push_str("\n</tool_output><|eot|>");
                             } else {
@@ -241,7 +277,7 @@ pub fn render_muse_chat_chunks_with_replay(
                         }
                         if !non_tool_items.is_empty() {
                             buf.push_str("<|start|>user<|message|>");
-                            extract_content_parts(&Value::Array(non_tool_items), &mut parts, &mut buf);
+                            extract_content_parts(&Value::Array(non_tool_items), &mut parts, &mut buf)?;
                             buf.push_str("<|eot|>");
                         }
                     }
@@ -250,7 +286,7 @@ pub fn render_muse_chat_chunks_with_replay(
                     }
                 } else {
                     buf.push_str("<|start|>user<|message|>");
-                    extract_content_parts(&m.content, &mut parts, &mut buf);
+                    extract_content_parts(&m.content, &mut parts, &mut buf)?;
                     buf.push_str("<|eot|>");
                     parts.push(PromptPart::TextChunk(buf));
                 }
@@ -382,7 +418,7 @@ pub fn render_muse_chat_chunks_with_replay(
 
                 // 2) Extract plain body text
                 let mut body_text = String::new();
-                extract_content_parts(&m.content, &mut parts, &mut body_text);
+                extract_content_parts(&m.content, &mut parts, &mut body_text)?;
 
                 // 3) Collect OpenAI or Anthropic tool calls
                 let mut calls: Vec<(String, Value)> = Vec::new();
@@ -442,13 +478,13 @@ pub fn render_muse_chat_chunks_with_replay(
                     esc_header(tname),
                     esc_attr(tname)
                 ));
-                extract_content_parts(&m.content, &mut parts, &mut buf);
+                extract_content_parts(&m.content, &mut parts, &mut buf)?;
                 buf.push_str("\n</tool_output><|eot|>");
                 parts.push(PromptPart::TextChunk(buf));
             }
             other => {
                 buf.push_str(&format!("<|start|>{}<|message|>", esc_header(other)));
-                extract_content_parts(&m.content, &mut parts, &mut buf);
+                extract_content_parts(&m.content, &mut parts, &mut buf)?;
                 buf.push_str("<|eot|>");
                 parts.push(PromptPart::TextChunk(buf));
             }
@@ -461,5 +497,5 @@ pub fn render_muse_chat_chunks_with_replay(
     } else {
         parts.push(PromptPart::TextChunk("<|start|>assistant to=user<|message|>".to_string()));
     }
-    parts
+    Ok(parts)
 }

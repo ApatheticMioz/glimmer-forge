@@ -98,6 +98,59 @@ pub struct VisionEncoder {
     pub stream: Stream,
 }
 
+/// Compute ViT-G/14 resized dimensions snapped to `VIT_CELL = 28` px while
+/// guaranteeing `rw >= 28`, `rh >= 28`, and `rw * rh <= max_pixels` even for
+/// extreme aspect ratios (e.g., `50000x10` rounding up to `50008x28`).
+pub(crate) fn compute_vit_dims(orig_w: u32, orig_h: u32, max_pixels: usize) -> (u32, u32) {
+    let w = orig_w.max(1);
+    let h = orig_h.max(1);
+    let cell_u32 = VIT_CELL as u32;
+    let cell_u64 = VIT_CELL as u64;
+    let cell_f64 = VIT_CELL as f64;
+    let max_px = (max_pixels as u64).max(cell_u64 * cell_u64);
+    let area = (w as f64) * (h as f64);
+    let scale = if area > max_px as f64 {
+        (max_px as f64 / area).sqrt()
+    } else {
+        1.0
+    };
+    let mut rw = ((w as f64 * scale) / cell_f64).round().max(1.0) as u32 * cell_u32;
+    let mut rh = ((h as f64 * scale) / cell_f64).round().max(1.0) as u32 * cell_u32;
+    while (rw as u64) * (rh as u64) > max_px {
+        if rw >= rh && rw > cell_u32 {
+            let cap = ((max_px / (rh as u64)) / cell_u64).max(1) as u32 * cell_u32;
+            rw = cap.min(rw - cell_u32);
+        } else if rh > cell_u32 {
+            let cap = ((max_px / (rw as u64)) / cell_u64).max(1) as u32 * cell_u32;
+            rh = cap.min(rh - cell_u32);
+        } else {
+            break;
+        }
+    }
+    (rw, rh)
+}
+
+/// Composite transparent pixels onto white (`[255, 255, 255]`) before
+/// resizing so Lanczos resampling never bleeds uninitialized RGB from
+/// transparent regions into opaque edges.
+fn composite_onto_white(img: image::DynamicImage) -> image::RgbImage {
+    if !img.color().has_alpha() {
+        return img.to_rgb8();
+    }
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut out = image::RgbImage::new(w, h);
+    for (dst, src) in out.pixels_mut().zip(rgba.pixels()) {
+        let a = src[3] as u32;
+        let inv_a = 255 - a;
+        let r = (src[0] as u32 * a + 255 * inv_a + 127) / 255;
+        let g = (src[1] as u32 * a + 255 * inv_a + 127) / 255;
+        let b = (src[2] as u32 * a + 255 * inv_a + 127) / 255;
+        *dst = image::Rgb([r as u8, g as u8, b as u8]);
+    }
+    out
+}
+
 impl VisionEncoder {
     pub fn load(path: &Path) -> Result<Self> {
         let t0 = std::time::Instant::now();
@@ -212,22 +265,19 @@ impl VisionEncoder {
         let t0 = std::time::Instant::now();
         let img = image::load_from_memory(raw_bytes)?;
         let (orig_w, orig_h) = img.dimensions();
+        if orig_w == 0 || orig_h == 0 {
+            bail!("invalid image dimensions: {}x{}", orig_w, orig_h);
+        }
 
         // Preserve aspect ratio, cap total pixels to `max_pixels` (e.g. 896*896 = 802816 or 1920*1080),
-        // and snap both dims to multiples of VIT_CELL = 28 px!
-        let area = (orig_w as f64) * (orig_h as f64);
-        let scale = if area > max_pixels as f64 {
-            (max_pixels as f64 / area).sqrt()
-        } else {
-            1.0
-        };
-        let rw = (((orig_w as f64 * scale) / VIT_CELL as f64).round().max(1.0) as u32) * VIT_CELL as u32;
-        let rh = (((orig_h as f64 * scale) / VIT_CELL as f64).round().max(1.0) as u32) * VIT_CELL as u32;
+        // and snap both dims to multiples of VIT_CELL = 28 px without exceeding `max_pixels`.
+        let (rw, rh) = compute_vit_dims(orig_w, orig_h, max_pixels);
 
+        let rgb = composite_onto_white(img);
         let resized = if rw != orig_w || rh != orig_h {
-            img.resize_exact(rw, rh, FilterType::Lanczos3).to_rgb8()
+            image::imageops::resize(&rgb, rw, rh, FilterType::Lanczos3)
         } else {
-            img.to_rgb8()
+            rgb
         };
 
         let grid_w = (rw as usize) / VIT_PATCH;
@@ -501,5 +551,32 @@ impl VisionEncoder {
             token_ids,
             embds_f16,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_vit_dims_clamps_extreme_aspect_ratios() {
+        let max_px = 896 * 896;
+        for (w, h) in [(50_000, 10), (10, 50_000), (100_000, 1), (896, 896), (1920, 1080)] {
+            let (rw, rh) = compute_vit_dims(w, h, max_px);
+            assert_eq!(rw % VIT_CELL as u32, 0, "{w}x{h} -> {rw}x{rh}");
+            assert_eq!(rh % VIT_CELL as u32, 0, "{w}x{h} -> {rw}x{rh}");
+            assert!(rw >= VIT_CELL as u32 && rh >= VIT_CELL as u32);
+            assert!((rw as u64) * (rh as u64) <= max_px as u64, "{w}x{h} -> {rw}x{rh}");
+        }
+    }
+
+    #[test]
+    fn composite_onto_white_handles_transparent_pixels() {
+        let mut rgba = image::RgbaImage::new(2, 1);
+        rgba.put_pixel(0, 0, image::Rgba([12, 34, 56, 0])); // fully transparent garbage RGB
+        rgba.put_pixel(1, 0, image::Rgba([10, 20, 30, 255])); // opaque
+        let rgb = composite_onto_white(image::DynamicImage::ImageRgba8(rgba));
+        assert_eq!(rgb.get_pixel(0, 0).0, [255, 255, 255]);
+        assert_eq!(rgb.get_pixel(1, 0).0, [10, 20, 30]);
     }
 }

@@ -4,7 +4,7 @@
 //! checkpoint can hit on the next turn.
 
 use super::blocks::{hash_span, RadixBlock, RadixKvManager, RADIX_SUB_ALIGN};
-use super::snaps::{SwaTailSnap, MAX_HIDRAFT_SNAP_BYTES, SNAP_MIN_TOKENS};
+use super::snaps::{SwaTailSnap, SNAP_MIN_TOKENS};
 use crate::cuda::{
     cudaMemcpyAsync, cuda_check, CUDA_MEMCPY_DEVICE_TO_DEVICE,
     CUDA_MEMCPY_DEVICE_TO_HOST, CUDA_MEMCPY_HOST_TO_DEVICE,
@@ -103,12 +103,17 @@ impl RadixKvManager {
         // Walk backward through matched full pages; at each page check
         // BOTH the full-page snap AND any partial sub-page snap sharing
         // its parent.
+        let mut saw_no_snap = false;
         for i in (0..matched_pages.len()).rev() {
             let (len_end, h, _, _) = matched_pages[i];
             if self.swa_snaps.contains_key(&h) {
+                if saw_no_snap {
+                    self.miss_no_snap += 1;
+                }
                 let full_pages: Vec<i32> = matched_pages[..=i].iter().map(|x| x.2).collect();
                 return Some((len_end, h, full_pages, None));
             }
+            saw_no_snap = true;
             let par_hash = if i == 0 { 0u64 } else { matched_pages[i - 1].1 };
             let page_off = i * KV_GLOBAL_PAGE;
             let mut psub = KV_GLOBAL_PAGE - RADIX_SUB_ALIGN;
@@ -118,6 +123,7 @@ impl RadixKvManager {
                     if let Some(blk) = self.blocks.get_mut(&ph) {
                         if blk.parent_hash == par_hash && blk.block_idx == i && blk.block_len == psub {
                             blk.last_tick = tick;
+                            self.miss_no_snap += 1;
                             let full_pages: Vec<i32> = matched_pages[..i].iter().map(|x| x.2).collect();
                             return Some((page_off + psub, ph, full_pages, Some(blk.phys_page)));
                         }
@@ -125,6 +131,9 @@ impl RadixKvManager {
                 }
                 psub -= RADIX_SUB_ALIGN;
             }
+        }
+        if saw_no_snap {
+            self.miss_no_snap += 1;
         }
         None
     }
@@ -155,50 +164,79 @@ impl RadixKvManager {
             page_tbl.push(p);
         }
         if let Some(src_page) = partial_src_page {
-            let new_pages = self.alloc_pages(kv, 1)?;
-            let dst_page = new_pages[0];
+            // Pin src_page before alloc_pages so evict_one_leaf cannot evict
+            // snap_hash or recycle src_page as dst_page for a D2D self-copy.
+            self.active_refs[src_page as usize] += 1;
+            let dst_page = match self.alloc_pages(kv, 1) {
+                Ok(new_pages) => new_pages[0],
+                Err(e) => {
+                    self.release_pages(kv, &[src_page]);
+                    self.release_pages(kv, &page_tbl);
+                    return Err(e);
+                }
+            };
             let page_bytes = kv.n_global_layers * KV_GLOBAL_LAYER_BYTES;
-            unsafe {
-                let src_ptr = (kv.global_pool.ptr as *const u8).add(src_page as usize * page_bytes) as *const c_void;
-                let dst_ptr = (kv.global_pool.ptr as *mut u8).add(dst_page as usize * page_bytes) as *mut c_void;
+            let copy_res = unsafe {
+                let src_ptr = (kv.global_pool.ptr as *const u8)
+                    .add(src_page as usize * page_bytes) as *const c_void;
+                let dst_ptr = (kv.global_pool.ptr as *mut u8)
+                    .add(dst_page as usize * page_bytes) as *mut c_void;
                 cuda_check(
                     cudaMemcpyAsync(dst_ptr, src_ptr, page_bytes, CUDA_MEMCPY_DEVICE_TO_DEVICE, stream),
                     "radix CoW tail page copy",
-                )?;
+                )
+            };
+            self.release_pages(kv, &[src_page]);
+            if let Err(e) = copy_res {
+                self.release_pages(kv, &[dst_page]);
+                self.release_pages(kv, &page_tbl);
+                return Err(e);
             }
             page_tbl.push(dst_page);
         }
 
+        let Some(snap) = self.swa_snaps.get_mut(&snap_hash) else {
+            tracing::warn!(
+                "radix match_and_restore: missing SwaTailSnap for hash {:#x}; returning clean miss",
+                snap_hash
+            );
+            self.miss_no_snap += 1;
+            self.release_pages(kv, &page_tbl);
+            return Ok((0, Vec::new(), false, None));
+        };
         let mut df_restored = false;
         let mut hd_restored = None;
-        if let Some(snap) = self.swa_snaps.get_mut(&snap_hash) {
-            snap.last_tick = tick;
-            let swa_slot_bytes = 33 * kv.n_swa_layers * kv.swa_layer_bytes;
-            unsafe {
-                let dst = (kv.swa_pool.ptr as *mut u8).add(swa_slot * swa_slot_bytes) as *mut c_void;
+        snap.last_tick = tick;
+        let swa_slot_bytes = 33 * kv.n_swa_layers * kv.swa_layer_bytes;
+        let restore_res: Result<()> = unsafe {
+            let dst = (kv.swa_pool.ptr as *mut u8).add(swa_slot * swa_slot_bytes) as *mut c_void;
+            cuda_check(
+                cudaMemcpyAsync(dst, snap.swa_bytes.as_ptr() as *const c_void, swa_slot_bytes, CUDA_MEMCPY_HOST_TO_DEVICE, stream),
+                "radix restore SWA tail",
+            )?;
+            if let (Some(df), Some(dk), Some(dv)) = (drafter, &snap.dflash_k, &snap.dflash_v) {
+                let df_slot_bytes = dflash_slot_bytes(df);
+                let dst_k = (df.ring_k.ptr as *mut u8).add(dflash_slot * df_slot_bytes) as *mut c_void;
+                let dst_v = (df.ring_v.ptr as *mut u8).add(dflash_slot * df_slot_bytes) as *mut c_void;
                 cuda_check(
-                    cudaMemcpyAsync(dst, snap.swa_bytes.as_ptr() as *const c_void, swa_slot_bytes, CUDA_MEMCPY_HOST_TO_DEVICE, stream),
-                    "radix restore SWA tail",
+                    cudaMemcpyAsync(dst_k, dk.as_ptr() as *const c_void, df_slot_bytes, CUDA_MEMCPY_HOST_TO_DEVICE, stream),
+                    "radix restore DFlash K",
                 )?;
-                if let (Some(df), Some(dk), Some(dv)) = (drafter, &snap.dflash_k, &snap.dflash_v) {
-                    let df_slot_bytes = dflash_slot_bytes(df);
-                    let dst_k = (df.ring_k.ptr as *mut u8).add(dflash_slot * df_slot_bytes) as *mut c_void;
-                    let dst_v = (df.ring_v.ptr as *mut u8).add(dflash_slot * df_slot_bytes) as *mut c_void;
-                    cuda_check(
-                        cudaMemcpyAsync(dst_k, dk.as_ptr() as *const c_void, df_slot_bytes, CUDA_MEMCPY_HOST_TO_DEVICE, stream),
-                        "radix restore DFlash K",
-                    )?;
-                    cuda_check(
-                        cudaMemcpyAsync(dst_v, dv.as_ptr() as *const c_void, df_slot_bytes, CUDA_MEMCPY_HOST_TO_DEVICE, stream),
-                        "radix restore DFlash V",
-                    )?;
-                    df_restored = true;
-                }
+                cuda_check(
+                    cudaMemcpyAsync(dst_v, dv.as_ptr() as *const c_void, df_slot_bytes, CUDA_MEMCPY_HOST_TO_DEVICE, stream),
+                    "radix restore DFlash V",
+                )?;
+                df_restored = true;
             }
-            if let Some(ref hd) = snap.hidraft_q8 {
-                if drafter.is_some() {
-                    hd_restored = Some(Arc::clone(hd));
-                }
+            Ok(())
+        };
+        if let Err(e) = restore_res {
+            self.release_pages(kv, &page_tbl);
+            return Err(e);
+        }
+        if let Some(ref hd) = snap.hidraft_q8 {
+            if drafter.is_some() {
+                hd_restored = Some(Arc::clone(hd));
             }
         }
 
@@ -361,11 +399,12 @@ impl RadixKvManager {
             )?;
             cuda_check(crate::cuda::cudaStreamSynchronize(stream), "radix snapshot sync")?;
         }
+        let hd_cap = self.swa_snaps.hidraft_budget_bytes();
         let hidraft_q8 = hidraft_arc.and_then(|arc| {
-            if arc.is_empty() || arc.len() > MAX_HIDRAFT_SNAP_BYTES {
+            if arc.is_empty() || arc.len() > hd_cap {
                 return None;
             }
-            self.swa_snaps.make_room_for_hidraft(arc.len(), MAX_HIDRAFT_SNAP_BYTES);
+            self.swa_snaps.make_room_for_hidraft(arc.len(), hd_cap);
             Some(arc)
         });
         self.swa_snaps.insert(SwaTailSnap {

@@ -64,9 +64,32 @@ pub struct ServerMetrics {
     pub gen_tokens_total: AtomicU64,
     pub spec_steps_total: AtomicU64,
     pub spec_accepted_total: AtomicU64,
+    pub radix_evictions_total: AtomicU64,
+    pub snap_evictions_total: AtomicU64,
+    pub hidraft_strips_total: AtomicU64,
+    pub radix_miss_no_snap_total: AtomicU64,
+    pub queue_wait_ms_total: AtomicU64,
+    pub queue_wait_ms_last: AtomicU64,
+    pub swa_snaps_count: AtomicU64,
+    pub swa_dflash_bytes: AtomicU64,
+    pub hidraft_snap_bytes: AtomicU64,
+    pub vis_cache_bytes: AtomicU64,
     pub max_ctx: usize,
     pub max_slots: usize,
     pub model_name: String,
+}
+
+impl ServerMetrics {
+    pub(super) fn sync_cache_stats(&self, rkv: &crate::radix::RadixKvManager, vis_cache_bytes: usize) {
+        self.radix_evictions_total.store(rkv.evictions, Ordering::Relaxed);
+        self.snap_evictions_total.store(rkv.swa_snaps.snap_evictions, Ordering::Relaxed);
+        self.hidraft_strips_total.store(rkv.swa_snaps.hidraft_strips, Ordering::Relaxed);
+        self.radix_miss_no_snap_total.store(rkv.miss_no_snap, Ordering::Relaxed);
+        self.swa_snaps_count.store(rkv.swa_snaps.len() as u64, Ordering::Relaxed);
+        self.swa_dflash_bytes.store(rkv.swa_snaps.swa_dflash_total_bytes() as u64, Ordering::Relaxed);
+        self.hidraft_snap_bytes.store(rkv.swa_snaps.hidraft_total_bytes() as u64, Ordering::Relaxed);
+        self.vis_cache_bytes.store(vis_cache_bytes as u64, Ordering::Relaxed);
+    }
 }
 
 pub(super) struct ActiveSeq {

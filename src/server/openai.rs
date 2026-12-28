@@ -105,13 +105,16 @@ pub(crate) async fn chat_completions_handler(
 
     let prompt_parts = {
         let rc_guard = st.raw_turn_cache.read().ok();
-        render_muse_chat_chunks_with_replay(
+        match render_muse_chat_chunks_with_replay(
             &req.messages,
             tools_owned.as_deref(),
             start_thinking,
             strength,
             rc_guard.as_deref(),
-        )
+        ) {
+            Ok(parts) => parts,
+            Err(msg) => return openai_invalid_request(msg, Some("messages")),
+        }
     };
     let max_tokens = req.max_completion_tokens.or(req.max_tokens).unwrap_or(8192);
     let stop_strings = parse_stops(&req.stop);

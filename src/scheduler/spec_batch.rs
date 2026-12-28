@@ -52,7 +52,9 @@ pub(super) fn step_batched_spec(
         }
     }
     let decoding_count = spec_idx.len() + plain_idx.len();
-    if decoding_count > 64 || spec_idx.is_empty() {
+    // Aligned with the 2..=32 dispatch gates in `scheduler/mod.rs` and
+    // `spec_mixed.rs`; batched speculation for 33..=64 sequences is untested.
+    if decoding_count > 32 || spec_idx.is_empty() {
         let dec_all: Vec<usize> = active.iter().enumerate().filter(|(_, s)| s.prefill_done).map(|(i, _)| i).collect();
         if dec_all.is_empty() {
             return Ok(());
