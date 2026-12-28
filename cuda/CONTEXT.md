@@ -82,7 +82,10 @@ Present-state contract for `cuda/` only. See `AGENTS.md` for global rules and
   `cuda/attn/decode_gqa16.cu` are covered). Those units additionally get
   `-static-global-template-stub=false`, so explicit template
   instantiations in the defining units emit external-linkage host stubs
-  for `dispatch.cu`. No `cargo:warning` is emitted on normal builds.
+  for `dispatch.cu`. On normal builds, `build.rs` emits
+  `cargo:warning=CUDA incremental build: <N> up-to-date, <M> compiling`.
+- Editing `cuda/glimmer_common.cuh` invalidates all 41 `.cu` stamps and
+  triggers a full CUDA rebuild.
 - `GLIMMER_CHECK_ONLY=1` skips all `nvcc` work (still emits rerun directives).
 - Zero register spills (`lmem == 0`) is the target on hot decode/attention
   kernels; `-Xptxas -v` output is the evidence. Do not trade spills for
@@ -97,10 +100,19 @@ unless waived below. Enforced by `python -I scripts/check_hygiene.py`.
 
 WAIVE: cuda/iq/iq_tables.cuh — pure static __device__ lookup tables (block-kind IDs and grid LUTs, no kernel logic); splitting would fragment table data only.
 
-## Verification
+## Verification (Tier 0–3, stop on fail)
+
+Keep `target\staging` warm across iterations; prune only at milestone close if reclaiming disk.
 
 ```powershell
-python -I scripts/check_hygiene.py
-cargo clippy --release --all-targets --target-dir target\staging -- -D warnings
-cargo test --release --target-dir target\staging
+# Tier 0 (<5s, zero compile)
+python -I scripts/check_hygiene.py --cuda-only
+
+# Tier 1 (incremental; note: cuda/glimmer_common.cuh rebuilds all 41 .cu TUs)
+cargo build --profile dev-release --target-dir target\staging
+
+# Tier 2 (targeted GPU smoke, ~1-2 min, GPU free & behavior changed): single-profile selftest/repro
+# Tier 3 (release gate only, end of milestone)
+cargo clippy --release --locked --all-targets --target-dir target\staging -- -D warnings
+cargo test --release --locked --target-dir target\staging
 ```

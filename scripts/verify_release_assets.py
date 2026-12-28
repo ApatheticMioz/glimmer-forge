@@ -2,10 +2,11 @@
 """Verify split Windows release archives have no missing DLL dependencies.
 
 Scans every tracked PE binary (``*.exe``/``*.dll``) in the slim and CUDA runtime
-directories, parses its PE import table with the standard library only, and fails
-if an imported DLL is neither staged in one of the two archives nor a standard
-Windows / Visual C++ runtime DLL. This catches undeclared dependencies such as
-``libssl-3-x64.dll`` / ``libcrypto-3-x64.dll`` before a release is published.
+directories, parses its PE import and delay-load import tables with the standard
+library only, and fails if an imported DLL is neither staged in one of the two
+archives nor a standard Windows / Visual C++ runtime DLL. This catches undeclared
+dependencies such as ``libssl-3-x64.dll`` / ``libcrypto-3-x64.dll`` before a
+release is published.
 
 Usage:
     python -I scripts/verify_release_assets.py SLIM_DIR RUNTIME_DIR
@@ -39,29 +40,51 @@ def is_system_dll(name: str) -> bool:
 
 
 def pe_imports(path: Path) -> list[str]:
-    """Return the DLL names imported by a PE32/PE32+ file (pure stdlib)."""
+    """Return DLL names from standard and delay-load import tables (pure stdlib)."""
     data = path.read_bytes()
     if len(data) < 0x40 or data[:2] != b"MZ":
         raise ValueError(f"not a PE file: {path}")
     pe_off = struct.unpack_from("<I", data, 0x3C)[0]
-    if data[pe_off:pe_off + 4] != b"PE\0\0":
+    if pe_off + 24 > len(data) or data[pe_off:pe_off + 4] != b"PE\0\0":
         raise ValueError(f"missing PE signature: {path}")
     coff = pe_off + 4
     _machine, nsects, _ts, _sym, _nsym, opt_size, _chars = struct.unpack_from(
         "<HHIIIHH", data, coff)
     opt = coff + 20
+    if opt + opt_size > len(data) or opt_size < 2:
+        raise ValueError(f"truncated optional header: {path}")
     magic = struct.unpack_from("<H", data, opt)[0]
     if magic == 0x20B:
+        if opt_size < 112:
+            raise ValueError(f"truncated PE32+ optional header: {path}")
+        image_base = struct.unpack_from("<Q", data, opt + 24)[0]
+        num_dd = struct.unpack_from("<I", data, opt + 108)[0]
         dd_off = opt + 112
     elif magic == 0x10B:
+        if opt_size < 96:
+            raise ValueError(f"truncated PE32 optional header: {path}")
+        image_base = struct.unpack_from("<I", data, opt + 28)[0]
+        num_dd = struct.unpack_from("<I", data, opt + 92)[0]
         dd_off = opt + 96
     else:
         raise ValueError(f"unsupported optional header magic 0x{magic:04x}: {path}")
-    imp_rva, imp_size = struct.unpack_from("<II", data, dd_off + 8)
-    if not imp_rva or not imp_size:
+
+    def read_data_dir(index: int) -> tuple[int, int]:
+        if index >= num_dd:
+            return 0, 0
+        off = dd_off + index * 8
+        if off + 8 > opt + opt_size or off + 8 > len(data):
+            raise ValueError(f"truncated data directory entry {index}: {path}")
+        return struct.unpack_from("<II", data, off)
+
+    imp_rva, imp_size = read_data_dir(1)
+    delay_rva, delay_size = read_data_dir(13)  # IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT
+    if (not imp_rva or not imp_size) and (not delay_rva or not delay_size):
         return []
     sections = []
     sec_off = opt + opt_size
+    if sec_off + nsects * 40 > len(data):
+        raise ValueError(f"truncated section table: {path}")
     for i in range(nsects):
         raw = data[sec_off + i * 40: sec_off + (i + 1) * 40]
         vsize, vaddr, rawsize, rawptr = struct.unpack_from("<IIII", raw, 8)
@@ -76,18 +99,49 @@ def pe_imports(path: Path) -> list[str]:
 
     def read_cstr(rva: int) -> str:
         start = rva_to_off(rva)
-        end = data.index(b"\0", start)
+        end = data.find(b"\0", start)
+        if end == -1:
+            raise ValueError(f"unterminated DLL name at RVA 0x{rva:x} in {path}")
         return data[start:end].decode("ascii", errors="replace")
 
     imported: set[str] = set()
-    desc = rva_to_off(imp_rva)
-    while True:
-        orig_thunk, _ts, _fwd, name_rva, _ft = struct.unpack_from("<IIIII", data, desc)
-        if not any((orig_thunk, _ts, _fwd, name_rva, _ft)):
-            break
-        if name_rva:
+    if imp_rva and imp_size:
+        desc = rva_to_off(imp_rva)
+        while True:
+            if desc + 20 > len(data):
+                raise ValueError(f"truncated import directory in {path}")
+            orig_thunk, _ts, _fwd, name_rva, _ft = struct.unpack_from("<IIIII", data, desc)
+            if not any((orig_thunk, _ts, _fwd, name_rva, _ft)):
+                break
+            if name_rva:
+                imported.add(read_cstr(name_rva))
+            desc += 20
+
+    if delay_rva and delay_size:
+        if delay_size < 32:
+            raise ValueError(f"truncated delay-load import directory (size {delay_size}) in {path}")
+        delay_off = rva_to_off(delay_rva)
+        desc = delay_off
+        while True:
+            if desc - delay_off + 32 > delay_size:
+                break
+            if desc + 32 > len(data):
+                raise ValueError(f"truncated delay-load import descriptor in {path}")
+            gr_attrs, dll_name_rva, _hmod, _iat, _int, _biat, _uiat, _ts = struct.unpack_from(
+                "<IIIIIIII", data, desc)
+            if not dll_name_rva:
+                break
+            if gr_attrs & 1:
+                name_rva = dll_name_rva
+            else:
+                if dll_name_rva < image_base:
+                    raise ValueError(
+                        f"invalid delay-load DLL VA 0x{dll_name_rva:x} "
+                        f"(< ImageBase 0x{image_base:x}) in {path}")
+                name_rva = dll_name_rva - image_base
             imported.add(read_cstr(name_rva))
-        desc += 20
+            desc += 32
+
     return sorted(imported, key=str.lower)
 
 

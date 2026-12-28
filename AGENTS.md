@@ -20,16 +20,20 @@ Route by area; do not re-derive contracts from history — read the linked file 
 - **Register spills:** measure `lmem` and real RTX 3090 throughput together.
   Prefer `lmem == 0`, but never sacrifice verified ILP/throughput just to
   zero small spills (see `cuda/CONTEXT.md`).
-- `cargo clippy --release --all-targets -- -D warnings` must stay clean.
 - **Build/swap:** while a live server holds a Windows file lock on
   `target/release/glimmer-forge.exe`, build/test with
-  `--target-dir target/staging`. Once verified and the server is stopped,
-  swap cleanly into `target/release/glimmer-forge.exe` and remove
-  `target/staging` so no duplicate build bloat sits on disk.
-- **Git:** make clean, atomic local commits after verified milestones —
-  `cargo clippy`, `cargo test`, `python -I scripts/check_hygiene.py`, and
-  GPU `selftest` when kernels/runtime change. Never `git push`, force-push,
-  or rewrite published history without explicit user approval.
+  `--target-dir target/staging`. Keep `target/staging` warm across iterations;
+  once verified and the server is stopped, swap cleanly into
+  `target/release/glimmer-forge.exe`. Prune `target/staging` only at milestone
+  close if reclaiming disk.
+- **Verification (Tier 0–3, stop on fail):**
+  - Tier 0 (<5s): `python -I scripts/check_hygiene.py`; `GLIMMER_CHECK_ONLY=1 cargo clippy --all-targets -- -D warnings`.
+  - Tier 1 (incremental): `cargo test --profile dev-release --target-dir target\staging <module_filter>` (Rust) or `cargo build --profile dev-release --target-dir target\staging` (CUDA).
+  - Tier 2 (GPU smoke, ~1–2 min): single-profile `selftest`/repro when GPU is free and behavior changed.
+  - Tier 3 (release gate only): `cargo clippy --release --locked --all-targets -- -D warnings`, `cargo test --release --locked`, full GPU `selftest`, and public docs read-back.
+- **Git:** make clean, atomic local commits after verified milestones. Never
+  `git push`, force-push, or rewrite published history without explicit user
+  approval.
 - `build.rs` compiles every `cuda/**/*.cu` (recursive, sorted) in parallel;
   `GLIMMER_CHECK_ONLY=1` must keep working without a CUDA toolkit.
 - No stray `*.log` files (`*.log` is gitignored; delete strays, do not commit).

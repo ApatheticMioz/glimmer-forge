@@ -7,6 +7,41 @@ on:
     branches: [main]
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: filter
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE="${{ github.event.pull_request.base.sha }}"
+            HEAD="${{ github.event.pull_request.head.sha }}"
+          else
+            BASE="${{ github.event.before }}"
+            HEAD="${{ github.sha }}"
+          fi
+          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          CHANGED=$(git diff --name-only "$BASE" "$HEAD")
+          echo "Changed files:"
+          echo "$CHANGED"
+          CODE=false
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            case "$f" in
+              *.md|docs/*) ;;
+              *) CODE=true; break ;;
+            esac
+          done <<< "$CHANGED"
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
+
   check-hygiene:
     runs-on: ubuntu-latest
     steps:
@@ -33,6 +68,8 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
 
   cuda-tests:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: windows-2022
     env:
       GLIMMER_CUDA_ARCH: sm_86
@@ -70,10 +107,12 @@ jobs:
           if (-not (Test-Path -LiteralPath $dir)) { $dir = Join-Path $env:CUDA_PATH 'bin' }
           $dir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
-      - name: Run unit tests with CUDA
-        # GPU-only parity tests and the ISTA GGUF fixture test cannot run on the CPU runner.
+      - name: Run unit tests with CUDA (dev-release profile)
+        # Release builds (--release --locked) run in release.yml.
+        # GPU-only parity tests and the ISTA GGUF fixture test cannot run on
+        # the CPU runner and are gated by local Tier 3 GPU verification.
         run: >-
-          cargo test --release --locked --
+          cargo test --profile dev-release --locked --
           --skip ista_gguf_header_731_tensors_and_real_block_parity_all_13_kinds
           --skip qe_glu_split_lora_parity
           --skip qe_cross_m_bitwise_parity_tmp

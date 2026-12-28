@@ -91,10 +91,19 @@ Single concern per file; soft target ~500 lines, warn > 700, hard fail > 1,000.
 No WAIVEs: every `.rs` file is within the hard limit. Enforced by
 `python -I scripts/check_hygiene.py`.
 
-## Verification
+## Verification (Tier 0–3, stop on fail)
+
+Keep `target\staging` warm across iterations; prune only at milestone close if reclaiming disk.
 
 ```powershell
+# Tier 0 (<5s, zero compile)
 python -I scripts/check_hygiene.py --rust-only
-cargo clippy --release --all-targets --target-dir target\staging -- -D warnings
-cargo test --release --target-dir target\staging
+$env:GLIMMER_CHECK_ONLY="1"; cargo clippy --all-targets -- -D warnings; Remove-Item Env:GLIMMER_CHECK_ONLY
+
+# Tier 1 (incremental, changed module only; [profile.dev-release]: lto=false, codegen-units=16)
+cargo test --profile dev-release --target-dir target\staging <module_filter>
+
+# Tier 3 (release gate only, end of milestone)
+cargo clippy --release --locked --all-targets --target-dir target\staging -- -D warnings
+cargo test --release --locked --target-dir target\staging
 ```
