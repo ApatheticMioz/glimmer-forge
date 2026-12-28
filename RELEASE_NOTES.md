@@ -16,13 +16,14 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
   - Added strictly validated `GLIMMER_DEFAULT_REASONING_EFFORT` (default `xhigh`; invalid values fail loudly at startup) for requests that omit `reasoning_effort`.
   - Moved `ParkedVision` weights to pageable host RAM (`Vec<u8>`), saving 1.80 GiB VRAM while keeping Windows WDDM shared memory flat at 100.0 MiB.
 
-**Release assets:** `v0.3.3` hashes are published in `SHA256SUMS.txt` on the GitHub Release and will be pinned here after `release.yml` completes.
+**Release assets (`5bf8724`, GitHub Actions run `52397228892`):** slim `glimmer-forge-v0.3.3-win-x64-sm86.zip` (`11,233,827 B`, SHA-256 `3adcf6c235b5095caa971ad6ec0a812659fb93c86a905c7dd2bed391aae3cf84`; inner `glimmer-forge.exe` `26,040,832 B`, SHA-256 `DDABFCE1AC3BF52772C4278A1B9A6E6429C959ABF3C2AB6D87FC1D4D81E53A81`), optional `cuda131-runtime-dlls-win-x64.zip` (`403,887,915 B`, SHA-256 `3dd338d8beca1ab87cbe659363442623f2e56b436f0cfdee7677a18478672d33`, byte-identical to the v0.3.0, v0.3.1, and v0.3.2 runtime pack), and `SHA256SUMS.txt` (`205 B`, SHA-256 `949bed4e9dba42b676a79e960a797456b478790f1d21bdeacab84ec2ac82fd3d`).
 
 ## Verification (v0.3.3, Windows 11, RTX 3090 24 GB, `262.5 W`)
 
-- `python -I scripts/check_hygiene.py --allow-pending`: `hygiene: OK`.
+- `python -I scripts/check_hygiene.py`: `hygiene: OK`.
 - `cargo clippy --release --locked --all-targets -- -D warnings`: 0 warnings.
 - `cargo test --release --locked`: `146/146 passed`; `141 passed, 5 filtered out` with the 5 CI CPU-runner skips.
+- GitHub Actions (`5bf872412b8b0357e6975473943d2c0871e194a9`): Release run `52397228892` passed green (`actions/attest-build-provenance@v4`); Windows CUDA CI (`cuda-tests` in run `52397223172`) passed green (`141 passed, 5 skipped`).
 
 ---
 
