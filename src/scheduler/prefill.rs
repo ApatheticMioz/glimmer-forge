@@ -62,12 +62,13 @@ const GEN_HEADER_MAX: usize = 15;
 /// `RadixKvManager::find_best_match`, which caps a warm match at
 /// `tokens.len() - 1` for logits).
 pub(super) fn turn_ckpt_pos(prompt: &[u32], eot: u32) -> usize {
+    (last_message_end(prompt, eot).saturating_sub(1) / 16) * 16
+}
+
+/// Index of the `<|eot|>` that closes the last message, or the prompt length when no header follows it.
+fn last_message_end(prompt: &[u32], eot: u32) -> usize {
     let tail_start = prompt.len().saturating_sub(GEN_HEADER_MAX);
-    let end = prompt[tail_start..]
-        .iter()
-        .rposition(|&t| t == eot)
-        .map_or(prompt.len(), |i| tail_start + i);
-    (end.saturating_sub(1) / 16) * 16
+    prompt[tail_start..].iter().rposition(|&t| t == eot).map_or(prompt.len(), |i| tail_start + i)
 }
 
 /// The turn checkpoint to save for `prompt`, if any: `>= SNAP_MIN_TOKENS`
@@ -92,6 +93,8 @@ pub(super) struct PrefillBoundary {
     pub save_turn_ckpt_now: bool,
     pub is_boundary: bool,
     pub is_turn_ckpt: bool,
+    /// The boundary ends the first message (the system prompt), which other conversations share.
+    pub is_system_end: bool,
 }
 
 /// Compute the safe chunk cap stopping at 16-aligned vision-end, shared `<|eot|>`,
@@ -100,6 +103,7 @@ pub(super) fn prefill_boundary_cap(seq: &ActiveSeq, max_len: usize, eot: u32) ->
     let mut eff_chunk = (seq.prompt_len.saturating_sub(seq.pos)).min(max_len);
     let mut is_boundary = false;
     let mut is_turn_ckpt = false;
+    let mut is_system_end = false;
     let mut save_turn_ckpt_now = false;
     if !seq.vis_images.is_empty() {
         for (vstart, enc) in &seq.vis_images {
@@ -125,12 +129,14 @@ pub(super) fn prefill_boundary_cap(seq: &ActiveSeq, max_len: usize, eot: u32) ->
         }
     }
     if !is_boundary && seq.prompt_len >= SNAP_MIN_TOKENS {
-        let search_end = seq.prompt_len.saturating_sub(16);
+        // Up to the last message, however short it is.
+        let search_end = last_message_end(&seq.prompt_tokens, eot);
         if let Some(last_eot) = seq.prompt_tokens[..search_end].iter().rposition(|&t| t == eot) {
             let eot_aligned = ((last_eot + 1) / 16) * 16;
             if eot_aligned >= SNAP_MIN_TOKENS && eot_aligned > seq.pos && eot_aligned <= seq.pos + eff_chunk && eot_aligned < seq.prompt_len {
                 eff_chunk = eot_aligned - seq.pos;
                 is_boundary = true;
+                is_system_end = !seq.prompt_tokens[..last_eot].contains(&eot);
             }
         }
     }
@@ -152,7 +158,7 @@ pub(super) fn prefill_boundary_cap(seq: &ActiveSeq, max_len: usize, eot: u32) ->
             }
         }
     }
-    PrefillBoundary { cap: eff_chunk, save_turn_ckpt_now, is_boundary, is_turn_ckpt }
+    PrefillBoundary { cap: eff_chunk, save_turn_ckpt_now, is_boundary, is_turn_ckpt, is_system_end }
 }
 
 pub(super) fn save_prefill_checkpoint(
@@ -161,6 +167,7 @@ pub(super) fn save_prefill_checkpoint(
     rkv: &mut RadixKvManager,
     seq: &mut ActiveSeq,
     is_turn_ckpt: bool,
+    is_system_end: bool,
 ) {
     let aligned = (seq.pos / 16) * 16;
     // Zero-copy Arc wrap ONLY at final turn checkpoint (never consume hidraft_tail early at a system <|eot|>!)
@@ -175,8 +182,8 @@ pub(super) fn save_prefill_checkpoint(
     } else {
         None
     };
-    let insert = if is_turn_ckpt {
-        rkv.insert_prefix_turn_ckpt(
+    let insert = if is_turn_ckpt || is_system_end {
+        rkv.insert_prefix_kept(
             &mut eng.kv,
             if seq.dflash_slot.is_some() && seq.df_taps_seeded > 0 { drafter } else { None },
             &seq.prompt_tokens[..seq.pos],
@@ -257,7 +264,7 @@ pub(super) fn step_prefill_chunk(
 ) -> Result<()> {
     let pb = prefill_boundary_cap(seq, chunk_budget, eot);
     if pb.save_turn_ckpt_now {
-        save_prefill_checkpoint(eng, drafter, rkv, seq, true);
+        save_prefill_checkpoint(eng, drafter, rkv, seq, true, false);
     }
     let chunk = pb.cap;
     let is_last = seq.pos + chunk == seq.prompt_len;
@@ -354,7 +361,7 @@ pub(super) fn step_prefill_chunk(
         });
     }
     if pb.is_boundary && !is_last {
-        save_prefill_checkpoint(eng, drafter, rkv, seq, pb.is_turn_ckpt);
+        save_prefill_checkpoint(eng, drafter, rkv, seq, pb.is_turn_ckpt, pb.is_system_end);
     }
     if is_last {
         let lse_val = if need_lse { Some(eng.last_topk_lse[0]) } else { None };

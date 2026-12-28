@@ -4,9 +4,9 @@
 //! pin ~2.3 GiB. `SnapCache` instead evicts by `last_tick` (LRU) once the
 //! summed snapshot bytes pass `SNAP_BUDGET_BYTES` (384 MiB, holding 4 full
 //! SWA+DFlash turn checkpoints while keeping RSS growth inside the 512 MiB
-//! production soak budget). Turn checkpoints are evicted only after every
-//! non-turn snapshot, so a live turn checkpoint is never displaced by
-//! redundant full-prompt snapshots.
+//! production soak budget; `GLIMMER_SNAPSHOT_CACHE_MIB` changes it). Snapshots
+//! marked `keep` (turn checkpoints and ends of system prompts) are evicted only
+//! after all others, so redundant full-prompt snapshots never displace them.
 
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
@@ -16,7 +16,7 @@ use std::sync::Arc;
 /// boundary, packed-prefill finishes and `finish_seq` all key off this.
 pub const SNAP_MIN_TOKENS: usize = 512;
 
-/// Host-RAM budget for all SWA/DFlash tail snapshots combined.
+/// Default host-RAM budget for all SWA/DFlash tail snapshots combined.
 pub const SNAP_BUDGET_BYTES: usize = 384 * 1024 * 1024; // 384 MiB
 
 /// Cap on cached HiDraft host snapshots (separate from the SWA budget;
@@ -30,13 +30,13 @@ pub struct SwaTailSnap {
     pub dflash_v: Option<Vec<u8>>, // ~6.3 MiB host RAM per side
     pub hidraft_q8: Option<Arc<Vec<u8>>>, // Zero-copy Arc Q8_G32 HiDraft pages
     pub last_tick: u64,
-    /// Saved at a pre-`< |eot|>` turn checkpoint rather than at a full
-    /// prompt / generation header: evicted only after non-turn snapshots.
-    pub turn_ckpt: bool,
+    /// Saved at a pre-`< |eot|>` turn checkpoint or at the end of a system
+    /// prompt rather than at a full prompt / generation header: evicted last.
+    pub keep: bool,
 }
 
 impl SwaTailSnap {
-    /// Host bytes charged against `SNAP_BUDGET_BYTES`.
+    /// Host bytes charged against the budget.
     pub fn byte_len(&self) -> usize {
         self.swa_bytes.len()
             + self.dflash_k.as_ref().map_or(0, Vec::len)
@@ -78,8 +78,10 @@ impl SnapCache {
         Self { entries: FxHashMap::default(), budget_bytes }
     }
 
-    pub fn with_default_budget() -> Self {
-        Self::new(SNAP_BUDGET_BYTES)
+    /// Budget from `GLIMMER_SNAPSHOT_CACHE_MIB`, or `SNAP_BUDGET_BYTES` when it is unset.
+    pub fn with_configured_budget() -> Self {
+        let mib = std::env::var("GLIMMER_SNAPSHOT_CACHE_MIB").ok().and_then(|v| v.trim().parse::<usize>().ok());
+        Self::new(mib.map_or(SNAP_BUDGET_BYTES, |m| m << 20))
     }
 
     pub fn contains_key(&self, hash: &u64) -> bool {
@@ -106,8 +108,8 @@ impl SnapCache {
         self.entries.values().filter_map(|s| s.hidraft_q8.as_ref().map(|v| v.len())).sum()
     }
 
-    /// Insert a snapshot, then evict LRU-first (non-turn snapshots before
-    /// turn checkpoints) while over budget. A lone oversized snapshot is
+    /// Insert a snapshot, then evict LRU-first (those without `keep` before
+    /// the kept ones) while over budget. A lone oversized snapshot is
     /// kept: evicting it would leave nothing to restore.
     pub fn insert(&mut self, snap: SwaTailSnap) {
         self.entries.insert(snap.hash, snap);
@@ -119,7 +121,7 @@ impl SnapCache {
             let victim = self
                 .entries
                 .values()
-                .filter(|s| !s.turn_ckpt)
+                .filter(|s| !s.keep)
                 .min_by_key(|s| s.last_tick)
                 .or_else(|| self.entries.values().min_by_key(|s| s.last_tick))
                 .map(|s| s.hash);
@@ -133,7 +135,7 @@ impl SnapCache {
     }
 
     /// Upgrade an existing snapshot's missing DFlash halves in place,
-    /// preserving SWA/HiDraft bytes and the `turn_ckpt` protection flag.
+    /// preserving SWA/HiDraft bytes and the `keep` flag.
     pub fn upgrade_dflash(&mut self, hash: u64, k: Vec<u8>, v: Vec<u8>) -> bool {
         match self.entries.get_mut(&hash) {
             Some(snap) => snap.upgrade_dflash(k, v),
@@ -168,7 +170,7 @@ impl SnapCache {
 mod tests {
     use super::*;
 
-    fn snap(hash: u64, bytes: usize, tick: u64, turn_ckpt: bool) -> SwaTailSnap {
+    fn snap(hash: u64, bytes: usize, tick: u64, keep: bool) -> SwaTailSnap {
         SwaTailSnap {
             hash,
             swa_bytes: vec![0u8; bytes],
@@ -176,7 +178,7 @@ mod tests {
             dflash_v: None,
             hidraft_q8: None,
             last_tick: tick,
-            turn_ckpt,
+            keep,
         }
     }
 
@@ -209,6 +211,20 @@ mod tests {
         only_turns.insert(snap(2, 60, 2, true));
         assert!(!only_turns.contains_key(&1));
         assert!(only_turns.contains_key(&2));
+    }
+
+    /// A system prompt that every request restores outlives any number of one-off prompts.
+    #[test]
+    fn a_reused_kept_snapshot_survives_one_off_prompts() {
+        let mut cache = SnapCache::new(200);
+        cache.insert(snap(1, 40, 1, true)); // the shared system prompt
+        for i in 1..50u64 {
+            cache.insert(snap(100 + i, 40, i * 3, true)); // turn checkpoint of a one-off prompt
+            cache.insert(snap(200 + i, 40, i * 3 + 1, false));
+            assert!(cache.contains_key(&1), "round {i}");
+            cache.get_mut(&1).unwrap().last_tick = i * 3 + 2; // restored by the next request
+        }
+        assert!(cache.total_bytes() <= 200);
     }
 
     #[test]

@@ -207,7 +207,7 @@ impl RadixKvManager {
         Ok((matched_len, page_tbl, df_restored, hd_restored))
     }
 
-    /// Insert a prefix as a non-turn snapshot (full-prompt/boundary/history).
+    /// Insert a prefix as a snapshot without `keep` (full-prompt/boundary/history).
     pub fn insert_prefix(
         &mut self,
         kv: &mut PagedKvPool,
@@ -222,9 +222,9 @@ impl RadixKvManager {
         self.insert_prefix_impl(kv, drafter, tokens, page_tbl, swa_slot, dflash_slot, hidraft_arc, stream, false)
     }
 
-    /// Insert a pre-`< |eot|>` turn checkpoint: the resulting snapshot is
-    /// marked `turn_ckpt` so `SnapCache` evicts it last.
-    pub fn insert_prefix_turn_ckpt(
+    /// Insert a pre-`< |eot|>` turn checkpoint or the end of a system
+    /// prompt: the snapshot is marked `keep`, so `SnapCache` evicts it last.
+    pub fn insert_prefix_kept(
         &mut self,
         kv: &mut PagedKvPool,
         drafter: Option<&DFlash2Drafter>,
@@ -248,7 +248,7 @@ impl RadixKvManager {
         dflash_slot: usize,
         hidraft_arc: Option<Arc<Vec<u8>>>,
         stream: *mut c_void,
-        is_turn_ckpt: bool,
+        keep: bool,
     ) -> Result<()> {
         let aligned_len = (tokens.len() / RADIX_SUB_ALIGN) * RADIX_SUB_ALIGN;
         if aligned_len < RADIX_SUB_ALIGN {
@@ -312,8 +312,8 @@ impl RadixKvManager {
                 // taps were seeded keeps its SWA/HiDraft bytes, but a
                 // later pass with taps available fills the ring halves.
                 let upgrade = existing.needs_dflash_upgrade(drafter.is_some());
-                if is_turn_ckpt {
-                    existing.turn_ckpt = true;
+                if keep {
+                    existing.keep = true;
                 }
                 existing.last_tick = tick;
                 if upgrade {
@@ -327,7 +327,7 @@ impl RadixKvManager {
                 }
                 return Ok(());
             }
-            self.snapshot_tail(kv, drafter, cur_hash, swa_slot, dflash_slot, hidraft_arc, stream, tick, is_turn_ckpt)?;
+            self.snapshot_tail(kv, drafter, cur_hash, swa_slot, dflash_slot, hidraft_arc, stream, tick, keep)?;
         }
         Ok(())
     }
@@ -342,7 +342,7 @@ impl RadixKvManager {
         hidraft_arc: Option<Arc<Vec<u8>>>,
         stream: *mut c_void,
         tick: u64,
-        is_turn_ckpt: bool,
+        keep: bool,
     ) -> Result<()> {
         let swa_slot_bytes = 33 * kv.n_swa_layers * kv.swa_layer_bytes;
         let mut swa_bytes = vec![0u8; swa_slot_bytes];
@@ -375,7 +375,7 @@ impl RadixKvManager {
             dflash_v,
             hidraft_q8,
             last_tick: tick,
-            turn_ckpt: is_turn_ckpt,
+            keep,
         });
         Ok(())
     }
@@ -394,7 +394,7 @@ mod tests {
             dflash_v: None,
             hidraft_q8: None,
             last_tick: 1,
-            turn_ckpt: false,
+            keep: false,
         }
     }
 
@@ -445,7 +445,7 @@ mod tests {
             phys_page: 4, pin_children: 0, last_tick: 1,
         });
         let mut s = snap_for(h_tail);
-        s.turn_ckpt = true;
+        s.keep = true;
         rkv.swa_snaps.insert(s);
 
         let mut next = prompt[..ckpt].to_vec();

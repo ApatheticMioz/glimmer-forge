@@ -68,7 +68,8 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
 - `radix/` (via `src/radix/mod.rs` re-exports: `hash_span`, `InFlightPrefix`,
   `RadixKvManager`, `SNAP_MIN_TOKENS`): `blocks` (refcounted 128-token global
   Q4_1 pages and 16-token sub-page radix blocks), `snaps` (byte-budgeted LRU
-  `SnapCache` with `SNAP_MIN_TOKENS = 512` and `turn_ckpt` eviction priority),
+  `SnapCache` with `SNAP_MIN_TOKENS = 512`; snapshots marked `keep`, i.e. turn
+  checkpoints and ends of system prompts, are evicted last),
   and `restore` (`find_best_match`, CoW restore, `insert_prefix*`, and DFlash
   upgrade).
 - `cuda.rs` owns CUDA runtime/stream handling; `engine/` (`GlimmerEngine`)

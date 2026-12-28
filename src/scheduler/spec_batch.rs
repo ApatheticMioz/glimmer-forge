@@ -142,7 +142,7 @@ pub(super) fn step_batched_spec_wave(
             ensure_seq_pages(eng, rkv, seq, pf_rem.min(64) + 1, metrics.max_ctx)?;
             let pb = prefill_boundary_cap(seq, pf_rem.min(64), eot);
             if pb.save_turn_ckpt_now {
-                save_prefill_checkpoint(eng, Some(df), rkv, seq, true);
+                save_prefill_checkpoint(eng, Some(df), rkv, seq, true, false);
             }
             let raw_min = if n_spec + n_plain >= 4 { 12 } else { 16 };
             pf_min = raw_min.min(pf_rem).min(pb.cap);
@@ -542,7 +542,7 @@ pub(super) fn step_batched_spec_wave(
         }
         let is_last = seq.pos == seq.prompt_len;
         if pb.is_boundary && pf_take == pb.cap && !is_last {
-            save_prefill_checkpoint(eng, Some(df), rkv, seq, pb.is_turn_ckpt);
+            save_prefill_checkpoint(eng, Some(df), rkv, seq, pb.is_turn_ckpt, pb.is_system_end);
         }
         if is_last {
             let last_row = pf_off + pf_take - 1;
