@@ -26,7 +26,7 @@
   <a href="#verification">Verification</a>
 </p>
 
-Glimmer Forge is a native Rust + `sm_86` CUDA inference engine for Meta Muse Glimmer 1.5 30B on a single 24 GB RTX 3090 (also field-tested on 20 GB RTX A4500 and RTX 3090 Ti). One binary loads standard GGUF weights, runs 1M and 2M unified KV pools with native fused LoRA and ViT-G/14 vision, keeps Profile 1 WDDM shared GPU usage flat at `98-100 MiB` (`67-79x` lower than `QEngine v2.7.1`), and serves OpenAI and Anthropic HTTP/SSE APIs.
+Glimmer Forge is a native Rust + `sm_86` CUDA inference engine for Meta Muse Glimmer 1.5 30B on a single 24 GB RTX 3090 (also field-tested on 20 GB RTX A4500 and RTX 3090 Ti). One binary loads standard GGUF weights, runs 1M and 2M unified KV pools with native fused LoRA and ViT-G/14 vision, keeps Profile 1 WDDM shared GPU usage flat at `98-100 MiB` (`67x to 79x` lower than `QEngine v2.7.1`), and serves OpenAI and Anthropic HTTP/SSE APIs.
 
 ---
 
@@ -119,12 +119,12 @@ Auditable same-box measurements (`262.5 W` cap, Win11, 32 GB RAM, `--release --l
 | `900K` Cold / Warm Decode (`step_ms`) | **34.28 / 37.25 ms/step** (52.1 / 71.0 tok/s) | 38.51 / 38.83 ms/step (64.5 / **74.2 tok/s**) | **Forge `-4.1%` to `-11.0%` `step_ms`**; Meta-INT4 cold **`68.1 tok/s`** |
 | `N=8` Multi-Project (`8192`) Wall / E2E Combined | 113.1 s / 989.2 tok/s (`8/8` stop) | **109.95 s / 1,012.7 tok/s** | Steady `563.0` (`622.9` peak run, `830.3` peak 2s) vs QEngine **`742.1`** |
 | Controlled `B=8` (`pt=9138`) `T=0 / T=1` | **801.6 / 747.1 tok/s** (`~35.8 ms/step`) | 768.0 / 730.9 tok/s (`36.4 ms/step`) | **Forge leads both `T=0` (`+4.4%`) and `T=1` (`+2.2%`)** |
-| Free VRAM (`480K / 900K / club`) | **1,871 / 1,814 / 1,898 MiB** | 293 / 285 / 325 MiB | **Forge `5.8x-6.4x` more free VRAM** (Meta-INT4 `1,989-2,020 MiB`) |
-| WDDM `process_shared` (`480K / 900K / N=8`) | **100.0 MiB flat** (P1) | 5,124-7,748 MiB | **Forge `51x-77x` less** (P2 maps `2,570 MiB` host `token_embd`, excess `93.8 MiB`) |
+| Free VRAM (`480K / 900K / club`) | **1,871 / 1,814 / 1,898 MiB** | 293 / 285 / 325 MiB | **Forge `5.8x to 6.4x` more free VRAM** (Meta-INT4 `1,989-2,020 MiB`) |
+| WDDM `process_shared` (`480K / 900K / N=8`) | **100.0 MiB flat** (P1) | 5,124-7,748 MiB | **Forge `51x to 77x` less** (P2 maps `2,570 MiB` host `token_embd`, excess `93.8 MiB`) |
 | Host RAM WorkingSet (post-`N=8`) | **1.01 GiB** (`1,034.8 MiB`) | 7.56 GiB (`7,743.5 MiB`) | **Forge `7.48x` less WorkingSet** (`v0.3.0` receipt) |
 | Weight Format & Extras | **GGUF, 2M IQ3_XXS, F16 LoRA, ViT-G/14, MP4** | HF INT4 safetensors | Single binary, OpenAI + Anthropic, Prometheus `/metrics` |
 
-Earlier `v0.3.0` H2H and `v0.2.5` `43.6K` / `179.6K` repo prefill (`17.2 s` / `88.9 s`, `2.3-2.4x` faster than `llama.cpp b13717`) receipts remain archived in `RELEASE_NOTES.md` and `results/`.
+Earlier `v0.3.0` H2H and `v0.2.5` `43.6K` / `179.6K` repo prefill (`17.2 s` / `88.9 s`, `2.3x to 2.4x` faster than `llama.cpp b13717`) receipts remain archived in `RELEASE_NOTES.md` and `results/`.
 
 ### Community Field Reports
 
