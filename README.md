@@ -2,16 +2,16 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg">
-    <img alt="Glimmer Forge v0.3.1" src="docs/assets/banner-dark.svg" width="100%">
+    <img alt="Glimmer Forge v0.3.2" src="docs/assets/banner-dark.svg" width="100%">
   </picture>
 </p>
 
 <p align="center">
-  <a href="https://github.com/ApatheticMioz/glimmer-forge/releases/latest"><img src="https://img.shields.io/badge/release-v0.3.1-blue.svg" alt="Release v0.3.1"></a>
+  <a href="https://github.com/ApatheticMioz/glimmer-forge/releases/latest"><img src="https://img.shields.io/badge/release-v0.3.2-blue.svg" alt="Release v0.3.2"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License: MIT"></a>
   <a href="#build-from-source"><img src="https://img.shields.io/badge/CUDA-12%2F13%20sm__86-76B900.svg" alt="CUDA 12/13 sm_86"></a>
   <a href="#profiles"><img src="https://img.shields.io/badge/KV-1M%20%2F%202M-orange.svg" alt="1M / 2M KV"></a>
-  <a href="#verification"><img src="https://img.shields.io/badge/tests-109%20passed-success.svg" alt="109 passed, 5 skipped in CI"></a>
+  <a href="#verification"><img src="https://img.shields.io/badge/tests-140%2F140-success.svg" alt="140/140 tests"></a>
   <a href="#quickstart"><img src="https://img.shields.io/badge/release-CI--attested-0969DA.svg" alt="CI-attested"></a>
 </p>
 
@@ -97,7 +97,7 @@ Measured on `v0.2.5` (`cd2ba62` / `93e73f6`) with unified `uint4` `xq4`, persist
 
 `v0.2.5` (`93e73f6`) further trims P1 `M=32`/`M=64` to `23.58` / `30.15 ms` and P3 `M=64` to `31.27 ms` (all-52-layer `glimmer-forge bench`). `M=4/8/16/512/2048` on P2 and `M=4/8/16/512` on P3 are unchanged from `v0.2.4`.
 
-`spec-bench` checks Zero-Entropy exactness and measures draft speedup (`v0.2.5` baseline; `v0.3.0` 82-SM fused LoRA lifts P3 ZE to **`261.0 tok/s`**, `+59.1%`; `v0.3.1` keeps the same CUDA kernels and CLI defaults, so the benchmark numbers below still apply):
+`spec-bench` checks Zero-Entropy exactness and measures draft speedup (`v0.2.5` baseline; `v0.3.0` 82-SM fused LoRA lifts P3 ZE to **`261.0 tok/s`**, `+59.1%`; `v0.3.2` adds long-ctx, DFlash, and `N=8` kernel/scheduler updates summarized after Table 2):
 
 | Profile | ZE tok/s | Code Edit tok/s | EXACT_MATCH |
 |---|---|---|---|
@@ -125,6 +125,17 @@ Auditable same-box measurements (`262.5 W` cap, Win11, 32 GB RAM) comparing `gli
 | Weight Format & Extras | **GGUF, 2M IQ3_XXS, F16 LoRA, ViT-G/14** | HF INT4 safetensors | Single binary, OpenAI + Anthropic |
 
 Earlier `v0.2.5` `43.6K` / `179.6K` repo prefill (`17.2 s` / `88.9 s`, `2.3–2.4×` faster than `llama.cpp b13717`) remains archived in `results/`.
+
+### `v0.3.2` Verified Kernel & Scheduler Updates (RTX 3090 @ `262.5 W`, `--release --locked`)
+
+| Workload / Metric | `v0.3.2` Result | Comparison / Notes |
+|---|---|---|
+| `lc480k` Cold / Warm Decode (`step_ms`) | **`28.26 / 28.87 ms/step`** | Zero-spill `fast12`/`fast8`/`fast4x2` + `13.4×` FP16-TC HiDraft scorer; beats QEngine `v2.7.1` (`32.65 / 32.63 ms/step`) |
+| `lc900k` Cold / Warm Decode (`step_ms`) | **`34.28 / 37.25 ms/step`** | Beats QEngine `v2.7.1` (`38.51 / 38.83 ms/step`) |
+| `club_t06` | **`233.5 tok/s`** | Native `TOK=48` persistent `Q4TC_QE` tiles + exact 202K `lm_head` (`out_rows > 16`) |
+| `multiproj N=8` | **`113.1 s` wall / `989.2` e2e combined** | `M=64 → 128` unlock, `bidir_attn` wave-fill (`-1.24 ms/step`), `100 MiB` WDDM shared |
+| Alternating `59K` Reply Cache Hit | **`99.96%`** | Restored `finish_seq` reply caching + decoupled `SnapCache` / `GLIMMER_HIDRAFT_SNAP_MIB` |
+| Stability & Parity | **`6/6` `production_gate`, `16/16` exact `selftest`** | P1/P2/P3 `selftest` including `M96/M128` parity |
 
 ### Table 3: Production HTTP Serving and Quality (262.5 W, Meta sampling)
 
@@ -167,13 +178,13 @@ Author-reported figures for other custom RTX 3090 engines, measured under each p
 
 Prebuilt Windows releases are built from source on GitHub Actions (`windows-2022`, CUDA 13.1, `sm_86`) and signed with GitHub build-provenance attestations via `actions/attest-build-provenance@v4`. Releases ship as two split archives plus `SHA256SUMS.txt`:
 
-- `glimmer-forge-v0.3.1-win-x64-sm86.zip` (`~11 MB`): `glimmer-forge.exe` + `LICENSE`, `NOTICE`, `README.md` (sufficient on its own if CUDA Toolkit 13.1 is installed).
+- `glimmer-forge-v0.3.2-win-x64-sm86.zip` (`~11 MB`): `glimmer-forge.exe` + `LICENSE`, `NOTICE`, `README.md` (sufficient on its own if CUDA Toolkit 13.1 is installed).
 - `cuda131-runtime-dlls-win-x64.zip` (`~404 MB`, optional): `cublas64_13.dll`, `cublasLt64_13.dll`, and `cudart64_13.dll` for machines without a local CUDA 13.1 SDK install (download once and reuse across Forge releases).
 
-1. Download `glimmer-forge-v0.3.1-win-x64-sm86.zip` (and `cuda131-runtime-dlls-win-x64.zip` if you do not have CUDA Toolkit 13.1 installed) plus `SHA256SUMS.txt` from [releases](https://github.com/ApatheticMioz/glimmer-forge/releases/latest) and verify provenance:
+1. Download `glimmer-forge-v0.3.2-win-x64-sm86.zip` (and `cuda131-runtime-dlls-win-x64.zip` if you do not have CUDA Toolkit 13.1 installed) plus `SHA256SUMS.txt` from [releases](https://github.com/ApatheticMioz/glimmer-forge/releases/latest) and verify provenance:
 
 ```bash
-gh attestation verify glimmer-forge-v0.3.1-win-x64-sm86.zip --repo ApatheticMioz/glimmer-forge
+gh attestation verify glimmer-forge-v0.3.2-win-x64-sm86.zip --repo ApatheticMioz/glimmer-forge
 # Optional, if you downloaded the CUDA 13.1 runtime pack:
 gh attestation verify cuda131-runtime-dlls-win-x64.zip --repo ApatheticMioz/glimmer-forge
 ```
@@ -202,10 +213,14 @@ The OpenAI and Anthropic streaming APIs, ATEM tool-call parsing, and the 16-toke
 | Method and Path | Purpose |
 |---|---|
 | GET /health, GET /v1/health | Status, active model, max_ctx, max_slots, active_seqs, live VRAM used / free (GB) |
-| GET /metrics | Counters: requests, active / waiting seqs, prompt / cached / generated tokens, speculative accept rate |
-| GET /v1/models | Lists the configured --alias and max_model_len |
-| POST /v1/chat/completions | OpenAI chat completions (SSE or non-streaming, tools, base64 images, logprobs, reasoning_effort, `return_progress`) |
+| GET /metrics | Prometheus exposition (`vllm:*` + `forge_*` metrics; `/metrics.json` removed in `v0.3.2`) |
+| GET /props | Server properties and active model alias (`llama.cpp` shape) |
+| GET /slots | Active slot snapshots (`llama.cpp` shape) |
+| POST /tokenize, POST /detokenize | Tokenize and detokenize endpoints |
+| GET /v1/models | Lists the configured `--alias` with enriched model metadata |
+| POST /v1/chat/completions | OpenAI chat completions (SSE or non-streaming, tools, base64 images, MP4 video via external `ffmpeg`/`ffprobe`, logprobs, reasoning_effort, `return_progress`, `stream_options.include_usage`, `ignore_eos`, `cache_prompt`) |
 | POST /v1/messages | Anthropic Messages API (SSE or non-streaming, thinking, tool_use / tool_result, base64 image, cache_read_input_tokens) |
+| POST /v1/messages/count_tokens | Anthropic token counting endpoint |
 
 ### Prompt Progress Streaming (`return_progress`)
 
@@ -299,7 +314,7 @@ flowchart LR
 
 ## CLI and Environment
 
-Pass `--model`, `--draft`, and `--mmproj`, or set `GLIMMER_MODEL`, `GLIMMER_DRAFT`, and `GLIMMER_MMPROJ`. Compiled-in defaults point to local paths.
+Pass `--model`, `--draft`, and `--mmproj`, or set `GLIMMER_MODEL`, `GLIMMER_DRAFT`, and `GLIMMER_MMPROJ` (no hardcoded local paths).
 
 ### Subcommands
 
@@ -317,9 +332,9 @@ Pass `--model`, `--draft`, and `--mmproj`, or set `GLIMMER_MODEL`, `GLIMMER_DRAF
 
 | Flag | Default | Description |
 |---|---|---|
-| --model / GLIMMER_MODEL | local path | Target GGUF (Q4_K, UD-Q4_K_XL, or ISTA IQ3_XXS) |
-| --draft / GLIMMER_DRAFT | local path | DFlash-2 drafter GGUF |
-| --mmproj / GLIMMER_MMPROJ | local path | Vision projector GGUF |
+| --model / GLIMMER_MODEL | required | Target GGUF (Q4_K, UD-Q4_K_XL, or ISTA IQ3_XXS) |
+| --draft / GLIMMER_DRAFT | none | DFlash-2 drafter GGUF |
+| --mmproj / GLIMMER_MMPROJ | none | Vision projector GGUF |
 | --lora / GLIMMER_LORA | none | LoRA adapter GGUF (repeatable) |
 | --lora-scale | 1.0 | Shared scale for --lora flags |
 | --lora-scaled | none | Per-adapter `<path>:<scale>` (repeatable) |
@@ -329,7 +344,11 @@ Pass `--model`, `--draft`, and `--mmproj`, or set `GLIMMER_MODEL`, `GLIMMER_DRAF
 | --max-batch | 6144 | Max prefill chunk per step (2048 on P2 enables 168 MiB C_i32) |
 | --draft-min-joint-p | 0.0 | Minimum joint draft probability |
 | serve --host / --port | 127.0.0.1 / 18020 | HTTP bind address and port |
-| serve --alias | muse-glimmer-1.5-30b-int4 | Model ID returned by /v1/models |
+| serve --alias | muse-glimmer-1.5-30b | Model ID returned by /v1/models |
+| serve --api-key / GLIMMER_API_KEY | unset | Optional Bearer / `x-api-key` authentication |
+| serve --video-ffmpeg-dir / GLIMMER_VIDEO_FFMPEG_DIR | unset | Optional directory with external `ffmpeg`/`ffprobe` for MP4 extraction |
+| serve --max-video-frames | 16 | Maximum frames extracted per input video |
+| serve --video-fps | 1.0 | Frame sampling rate (fps) for input video extraction |
 | serve --draft-slots | 8 | Concurrent DFlash-2 ring slots |
 | serve --mixed-batch | 512 | Prefill token budget while other slots decode |
 | serve --mmproj-vram-swap | off | Stage vision weights in host RAM and swap during encoding |
@@ -346,6 +365,7 @@ Pass `--model`, `--draft`, and `--mmproj`, or set `GLIMMER_MODEL`, `GLIMMER_DRAF
 | GLIMMER_IQ_W8A8 | 1 | Enable (1) or disable (0) WHT-256 INT8 prefill on Profile 2 (for KLD A/B) |
 | GLIMMER_W8A8 | 0 | Force W8A8 prefill on Profile 1 (requires --max-batch >= 1024) |
 | GLIMMER_HIDRAFT | 1 | Set 0 to disable HiDraft host tap staging |
+| GLIMMER_HIDRAFT_SNAP_MIB | 1024 | Separate host-RAM budget (MiB) for cached HiDraft snapshots (LRU-stripped) |
 | GLIMMER_TREE_MODE | planner | Set ze to force Zero-Entropy trees |
 | GLIMMER_SPEC_MAXN | 16 | Max nodes for Zero-Entropy trees in spec-bench |
 | GLIMMER_ZE_BETA | 0.40 | Beta parameter for ZE tree construction (> 0) |
@@ -356,7 +376,7 @@ Pass `--model`, `--draft`, and `--mmproj`, or set `GLIMMER_MODEL`, `GLIMMER_DRAF
 
 ## Build from Source
 
-Requirements: Rust 1.80+, CUDA Toolkit 12.x or 13.x (nvcc), and MSVC Build Tools 2022 on Windows or gcc / g++ / ar on Linux.
+Requirements: Rust 1.87+, CUDA Toolkit 12.x or 13.x (nvcc), and MSVC Build Tools 2022 on Windows or gcc / g++ / ar on Linux.
 
 ```powershell
 # Windows (x64 Native Tools Command Prompt for VS 2022)
@@ -384,14 +404,15 @@ cargo test --release
 |---|---|
 | `python -I scripts/check_hygiene.py` | OK |
 | `GLIMMER_CHECK_ONLY=1 cargo clippy --all-targets -- -D warnings` | 0 warnings |
-| `cargo test --release` (`v0.3.0`) | 113/113 passed (`1.23 s`, parallel) |
-| `cargo test --release` Windows CUDA CI (`v0.3.1`) | 109 passed, 5 skipped (ISTA fixture + 4 GPU-only parity tests) |
-| `selftest` P1 / P2 / P3 (`v0.3.0`) | `PASS` on all 3 profiles; `16/16` graph parity `max_logit_diff=0.00000` |
+| `cargo test --release --locked` (`v0.3.2`) | 140/140 passed |
+| `cargo test --profile dev-release --locked` Windows CUDA CI (`v0.3.2`) | 135 passed, 5 skipped (ISTA fixture + 4 GPU-only parity tests) |
+| `selftest` P1 / P2 / P3 (`v0.3.2`) | `PASS` on all 3 profiles; `16/16` graph parity `max_logit_diff=0.00000`, `M96/M128` parity |
 
 Release history:
 
 | Version | Commit / Binary | Summary |
 |---|---|---|
+| v0.3.2 | CI-attested release | Decoupled `SnapCache` + `GLIMMER_HIDRAFT_SNAP_MIB` (1024 MiB LRU-strip), `finish_seq` reply caching (`99.96%` 59K hit), CoW/PR#8/`VisionSwap`/`VisCache`/PR#13/PR#9 fixes; Prometheus `/metrics`, `/props`, `/slots`, `/tokenize`, `/detokenize`, `/v1/messages/count_tokens`, optional auth, portable CLI, external `ffmpeg` MP4, strict `json_guard`; PR#14 core wins, zero-spill `fast12`/`fast8`/`fast4x2` + `13.4×` TC HiDraft (`lc480k` `28.26/28.87 ms/step`, `lc900k` `34.28/37.25 ms/step`), `M=64→128`, `bidir_attn` wave-fill, native `TOK=48` `Q4TC_QE` (`club_t06` `233.5 tok/s`, `multiproj N=8` `113.1 s` / `989.2` e2e / `100 MiB` WDDM shared), `6/6` `production_gate`, `16/16` exact `selftest`. Hashes published in `SHA256SUMS.txt` on the GitHub Release |
 | v0.3.1 | CI-attested patch release | Fixes issue #7 full-KV-pool admission (counts every cached page as evictable; 141 → 351 tok/s full-pool, 23.5 s → 0.3 s slowest first token), LRU vision cache eviction instead of clear-all at 16 images (#10), minimal CUDA 13.1 subpackages + Rust-cached CI, Windows CUDA test job, strict release PE import gate |
 | v0.3.0 | CI-attested release | Zero-spill `T4_B` contiguous 64-key global `Q4_1` KV + `fast12`/`48k` attention (`-21.9%`/`-26.1%` 480K/900K `step_ms`), 1-bit `bmma` draft screen head (`B=1..8`, `P1` Q4TC + `P2` `IQ4_XS`), 82-SM persistent fused `A+B` LoRA (`-67%` M=1/4 op, `+59%` P3 ZE), PR #5 turn checkpointing + unified packed-prefill + `384 MiB` `SnapCache` (`99.93%` multi-turn cache hit), Issue #6 `prompt_progress.processed` fix (all 5 sites), split slim release zip + optional CUDA 13.1 runtime DLL pack, incremental `build.rs` + parallel `113/113` tests, `6/6` `production_gate` on P1/P2/P3 |
 | v0.2.5 | `948aa35` (CI-attested release) | Unified `uint4` `xq4` + persistent `Q4TC_QE` decode (`M=17..96`), `warpsplit tn=5..8`, INT8 TC shared-KV + 0-spill `mbarrier` global `Q4_1` attention, `grow_together`, prefill piggybacking, var-SWA, `return_progress` / `prompt_progress` SSE, multibyte UTF-8 stream buffering, P3 LoRA exact parity, `96/96` tests, GitHub Actions attested release |
@@ -413,7 +434,7 @@ Full historical results, binary lineage, and compiler audits are in [RELEASE_NOT
 |---|---|
 | Model scope | Muse Glimmer 1.5 30B GGUF layouts only. |
 | Hardware | Verified on Windows 11 (RTX 3090 24 GB, `sm_86`, CUDA 13.1) and Linux/WSL2 (RTX 3090 Ti, CUDA 12.4, 131K context). |
-| Auth | serve binds 127.0.0.1 with no authentication. Put it behind an authenticating reverse proxy before use beyond localhost. |
+| Auth | serve binds 127.0.0.1 with optional Bearer / `x-api-key` authentication (`--api-key` / `GLIMMER_API_KEY`). Configure an API key or authenticating reverse proxy before exposing beyond localhost. |
 
 ## License and Attributions
 

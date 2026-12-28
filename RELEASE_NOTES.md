@@ -1,3 +1,39 @@
+# Glimmer Forge v0.3.2 Release Notes
+
+Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
+
+## Highlights
+
+- **Cache, Vision & Stability Fixes:**
+  - Decoupled `SnapCache` (`384 MiB` for SWA/DFlash) from HiDraft host snapshots with `GLIMMER_HIDRAFT_SNAP_MIB` (`1024 MiB` default, LRU-stripping `hidraft_q8` without evicting parent tail snapshots).
+  - Restored `finish_seq` reply caching (`99.96%` alternating `59K` cache hit), added CoW self-eviction pinning, and integrated PR `#8` `pin_children`.
+  - `VisionSwap` preserves `hidraft_q8`; byte-budgeted `VisCache`, aspect-ratio clamp, and alpha-to-white compositing in `src/vision.rs`.
+  - Integrated PR `#13` FP16 saturation and `>= 0` guard in DFlash and PR `#9` LRU-half graph eviction.
+- **API, Observability, CLI & Video:**
+  - Replaced JSON counters with Prometheus `/metrics` (`vllm:*` + `forge_*`; `/metrics.json` removed).
+  - Added `/props`, `/slots`, `/tokenize`, `/detokenize`, `/v1/messages/count_tokens`, and enriched `/v1/models`.
+  - Added `stream_options.include_usage`, `ignore_eos`, `cache_prompt`, and optional Bearer / `x-api-key` auth (`--api-key` / `GLIMMER_API_KEY`).
+  - Portable CLI (no hardcoded local model/draft/mmproj defaults; default `--alias muse-glimmer-1.5-30b`), external `ffmpeg`/`ffprobe` MP4 frame extraction (`--video-ffmpeg-dir` / `GLIMMER_VIDEO_FFMPEG_DIR`, `--max-video-frames`, `--video-fps`), and strict `src/chat/json_guard.rs`.
+- **Kernel & Scheduler Speedups (RTX 3090, `262.5 W`, `--release --locked`):**
+  - PR `#14` core wins: exact top-8K screen merge, host-planned `kv_groups`, vectorized planner, and `256x64` GEMM tiles.
+  - Zero-spill `fast12`/`fast8`/`fast4x2` long-context decode plus `13.4×` FP16-TC HiDraft page scorer: `lc480k` **`28.26 / 28.87 ms/step`** and `lc900k` **`34.28 / 37.25 ms/step`** (beating `QEngine v2.7.1` at `32.65 / 32.63` and `38.51 / 38.83 ms/step`).
+  - `M=64 -> 128` safety unlock with `M96/M128` `selftest` parity, DFlash `bidir_attn` wave-fill (`-1.24 ms/step`), and `M=32` `N=8` scheduler improvements.
+  - Native `TOK=48` persistent `Q4TC_QE` tiles, `NS=5` `256x64`, and exact 202K `lm_head` for `out_rows > 16`: `club_t06` **`233.5 tok/s`**, `multiproj N=8` **`113.1 s` wall / `989.2` e2e combined / `100 MiB` WDDM shared**.
+- **Build, Hygiene & CI:**
+  - MSRV raised to `1.87`, enabled `redundant_clone` and `needless_pass_by_value` clippy lints, added CI path filters and `dev-release` CUDA tests (retaining the 5 CPU-runner skips from `0480beb`), and extended `scripts/verify_release_assets.py` to scan delay-load PE imports.
+
+**Release assets:** `v0.3.2` archive SHA-256 digests and binary checksum are published in `SHA256SUMS.txt` on the GitHub Release (built and provenance-attested by `.github/workflows/release.yml` on `windows-2022` with CUDA 13.1, then recorded in `results/MANIFEST.json` after publication).
+
+## Verification (v0.3.2, Windows 11, RTX 3090 24 GB, `262.5 W`)
+
+- `python -I scripts/check_hygiene.py`: `hygiene: OK`.
+- `cargo clippy --release --locked --all-targets -- -D warnings`: 0 warnings.
+- `cargo test --release --locked`: `140/140 passed` (`1.06 s`); `135 passed, 5 filtered out` with the 5 CI CPU-runner skips.
+- `production_gate.py`: `6/6` passed.
+- `selftest` P1, P2, and P3: `16/16` exact parity (including `M96/M128` `global_i8` parity).
+
+---
+
 # Glimmer Forge v0.3.1 Release Notes
 
 Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`). Minimal patch over `v0.3.0` with two contributor bug fixes and build/CI hardening; CUDA kernels and CLI defaults are unchanged.
