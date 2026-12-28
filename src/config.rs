@@ -337,7 +337,7 @@ mod tests {
         ]
     }
 
-    fn open_kvs(kvs: Vec<(&'static str, u32, Vec<u8>)>, tensors: Vec<(&str, Vec<usize>, u32)>, load_tok: bool) -> tempfile_path_guard::Guard {
+    fn open_kvs(kvs: &[(&'static str, u32, Vec<u8>)], tensors: Vec<(&str, Vec<usize>, u32)>, load_tok: bool) -> tempfile_path_guard::Guard {
         let refs: Vec<(&str, u32, &[u8])> = kvs.iter().map(|(k, t, b)| (*k, *t, b.as_slice())).collect();
         let g = write_test_gguf(refs, tensors);
         GgufFile::open(&g.0, load_tok).unwrap();
@@ -357,7 +357,7 @@ mod tests {
     #[test]
     fn config_requires_valid_vocab_size_and_valid_metadata() {
         // 1. Complete required metadata with explicit muse-glimmer.vocab_size loads cleanly.
-        let g1 = open_kvs(base_kvs_full(), vec![], false);
+        let g1 = open_kvs(&base_kvs_full(), vec![], false);
         let f1 = GgufFile::open(&g1.0, false).unwrap();
         let c1 = ModelConfig::from_gguf(&f1).unwrap();
         assert_eq!(c1.n_vocab, 202048);
@@ -371,7 +371,7 @@ mod tests {
         let mut kvs2 = base_kvs_full();
         kvs2.retain(|(k, _, _)| *k != "muse-glimmer.vocab_size");
         kvs2.push(("tokenizer.ggml.tokens", 9, tokens_arr(202048)));
-        let g2 = open_kvs(kvs2, vec![], true);
+        let g2 = open_kvs(&kvs2, vec![], true);
         let f2 = GgufFile::open(&g2.0, true).unwrap();
         let c2 = ModelConfig::from_gguf(&f2).unwrap();
         assert_eq!(c2.n_vocab, 202048);
@@ -379,7 +379,7 @@ mod tests {
         // 3. Mismatched muse-glimmer.vocab_size vs tokenizer.ggml.tokens length fails loudly.
         let mut kvs3 = base_kvs_full();
         kvs3.push(("tokenizer.ggml.tokens", 9, tokens_arr(3)));
-        let g3 = open_kvs(kvs3, vec![], true);
+        let g3 = open_kvs(&kvs3, vec![], true);
         let f3 = GgufFile::open(&g3.0, true).unwrap();
         let err3 = ModelConfig::from_gguf(&f3).unwrap_err().to_string();
         assert!(err3.contains("mismatch"), "unexpected error: {}", err3);
@@ -387,7 +387,7 @@ mod tests {
         // 4. Missing both muse-glimmer.vocab_size and tokenizer.ggml.tokens fails loudly.
         let mut kvs4 = base_kvs_full();
         kvs4.retain(|(k, _, _)| *k != "muse-glimmer.vocab_size");
-        let g4 = open_kvs(kvs4, vec![], false);
+        let g4 = open_kvs(&kvs4, vec![], false);
         let f4 = GgufFile::open(&g4.0, false).unwrap();
         assert!(ModelConfig::from_gguf(&f4).is_err());
 
@@ -402,14 +402,14 @@ mod tests {
                 e.2 = short_pat.clone();
             }
         }
-        let g5 = open_kvs(kvs5, vec![], false);
+        let g5 = open_kvs(&kvs5, vec![], false);
         let f5 = GgufFile::open(&g5.0, false).unwrap();
         assert!(ModelConfig::from_gguf(&f5).is_err());
 
         // 6. Missing required rope metadata fails loudly.
         let mut kvs6 = base_kvs_full();
         kvs6.retain(|(k, _, _)| *k != "muse-glimmer.rope.freq_base");
-        let g6 = open_kvs(kvs6, vec![], false);
+        let g6 = open_kvs(&kvs6, vec![], false);
         let f6 = GgufFile::open(&g6.0, false).unwrap();
         assert!(ModelConfig::from_gguf(&f6).is_err());
     }

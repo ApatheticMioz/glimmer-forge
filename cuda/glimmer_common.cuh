@@ -26,12 +26,8 @@ static constexpr int GL_SWA_WINDOW  = 2048;
 //       K_dm: 128 * 4 * 4B = 2048 B  (4 groups of 32 dims x half2(d, m))
 //       V_dm: 128 * 4 * 4B = 2048 B
 //       Total per head = 20,480 B; 2 heads = 40,960 B/layer/page -> 532,480 B per 13-layer page (4,160 B/tok!)
-//       -> 1,048,576 global tokens = 8,192 pages = 4.06 GiB? Wait:
-//          13 layers * 2 heads * 80 B/head/tok = 2,080 B/tok -> 2.08 GiB per 1M tokens!
-//          Check: 2 * 20,480 = 40,960 B / 128 tok = 320 B/layer/tok! Wait:
-//          Per head per tok: 64B K_qs + 64B V_qs + 16B K_dm + 16B V_dm = 160 B/head/tok (both K & V!)
-//          2 heads * 160 B = 320 B/layer/tok * 13 layers = 4,160 B/tok -> 1M tokens = 4.06 GiB!
-//          Wait: 14.5 GB weights + 1.7 GB draft + 4.06 GB 1M global KV + 0.5 GB SWA + 0.5 GB scratch = 21.3 GiB < 24 GiB!
+//       -> 1,048,576 global tokens = 8,192 pages = 4.06 GiB (4,362,076,160 B)
+//          (160 B/head/tok K+V * 2 heads * 13 layers = 4,160 B/tok)
 //   SWA layers (39): Q8_0, 64 positions/page, planar 16B-aligned
 //     Per head per page:
 //       K_qs: 64 * 128B = 8192 B
@@ -39,7 +35,7 @@ static constexpr int GL_SWA_WINDOW  = 2048;
 //       K_d : 64 * 4 * 2B = 512 B (4 groups of 32 dims x half d)
 //       V_d : 64 * 4 * 2B = 512 B
 //       Total per head = 17,408 B; 2 heads = 34,816 B/layer/page
-//       For 2048 window (+64 headroom = 33 pages) per slot: 33 * 39 * 34,816 = 44.8 MiB/slot!
+//       For 2048 window (+64 headroom = 33 pages) per slot: 33 * 39 * 34,816 = 42.7 MiB/slot (44.8 MB)
 static constexpr int KV_GLOBAL_PAGE = 128;
 static constexpr int KV_SWA_PAGE    = 64;
 static constexpr int KV_GLOBAL_HEAD_BYTES = 20480; // 2 * 10,240 B contiguous 64-key tiles

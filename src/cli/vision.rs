@@ -8,9 +8,9 @@ use crate::tokenizer::Tokenizer;
 use crate::vision::VisionEncoder;
 use anyhow::Result;
 
-pub fn run_vision_test(eng: &mut GlimmerEngine, cfg: &ModelConfig, tok: &Tokenizer, mmproj_path: &std::path::Path, image: std::path::PathBuf, prompt: String, max_pixels: usize, max_tokens: usize) -> Result<()> {
+pub fn run_vision_test(eng: &mut GlimmerEngine, cfg: &ModelConfig, tok: &Tokenizer, mmproj_path: &std::path::Path, image: &std::path::Path, prompt: &str, max_pixels: usize, max_tokens: usize) -> Result<()> {
 let vis = VisionEncoder::load(mmproj_path)?;
-let raw = std::fs::read(&image)?;
+let raw = std::fs::read(image)?;
 let (free_before, _) = cuda::vram_info()?;
 let enc = vis.encode_image_bytes(&raw, max_pixels)?;
 // Second pass to verify warm timing & ZERO VRAM leak!

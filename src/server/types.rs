@@ -256,15 +256,15 @@ pub(crate) fn openai_error_json(
 
 pub(crate) fn openai_error_response(
     status: StatusCode,
-    message: String,
+    message: &str,
     err_type: &str,
     param: Option<&str>,
     code: Option<&str>,
 ) -> Response {
-    (status, Json(openai_error_json(&message, err_type, param, code))).into_response()
+    (status, Json(openai_error_json(message, err_type, param, code))).into_response()
 }
 
-pub(crate) fn openai_invalid_request(message: String, param: Option<&str>) -> Response {
+pub(crate) fn openai_invalid_request(message: &str, param: Option<&str>) -> Response {
     openai_error_response(
         StatusCode::BAD_REQUEST,
         message,
@@ -274,8 +274,8 @@ pub(crate) fn openai_invalid_request(message: String, param: Option<&str>) -> Re
     )
 }
 
-pub(crate) fn openai_scheduler_error(message: String) -> Response {
-    if is_context_length_error(&message) {
+pub(crate) fn openai_scheduler_error(message: &str) -> Response {
+    if is_context_length_error(message) {
         return openai_error_response(
             StatusCode::BAD_REQUEST,
             message,
@@ -296,7 +296,7 @@ pub(crate) fn openai_scheduler_error(message: String) -> Response {
 pub(crate) fn anthropic_error_response(
     status: StatusCode,
     err_type: &str,
-    message: String,
+    message: &str,
 ) -> Response {
     (
         status,
@@ -311,12 +311,12 @@ pub(crate) fn anthropic_error_response(
         .into_response()
 }
 
-pub(crate) fn anthropic_invalid_request(message: String) -> Response {
+pub(crate) fn anthropic_invalid_request(message: &str) -> Response {
     anthropic_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", message)
 }
 
-pub(crate) fn anthropic_scheduler_error(message: String) -> Response {
-    if is_context_length_error(&message) {
+pub(crate) fn anthropic_scheduler_error(message: &str) -> Response {
+    if is_context_length_error(message) {
         return anthropic_invalid_request(message);
     }
     anthropic_error_response(StatusCode::INTERNAL_SERVER_ERROR, "api_error", message)

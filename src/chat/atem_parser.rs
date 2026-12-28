@@ -252,7 +252,7 @@ pub(crate) fn split_inline_atem_blocks(
 /// (string path strips control substrings; token path dropped control
 /// tokens by ID), so ATEM extraction here never re-splits on text.
 pub(crate) fn parse_segments(
-    segments: Vec<(String, String)>,
+    segments: &[(String, String)],
     has_tools: bool,
     schema_map: &FxHashMap<(String, String), ParamSchemaKind>,
     declared: &[String],
@@ -265,7 +265,7 @@ pub(crate) fn parse_segments(
     let mut call_idx = 0usize;
     let mut self_call_idx = 0usize;
 
-    for (rec, seg) in &segments {
+    for (rec, seg) in segments {
         match rec.as_str() {
             "self" => {
                 let cleaned = split_inline_atem_blocks(
@@ -401,7 +401,7 @@ pub fn parse_assistant_output_ex(
     if seg_start <= raw.len() {
         segments.push((cur_rec.to_string(), strip_segment_control_tokens(&raw[seg_start..])));
     }
-    parse_segments(segments, has_tools, &schema_map, &declared, req_id)
+    parse_segments(&segments, has_tools, &schema_map, &declared, req_id)
 }
 
 /// Token-ID-segmented parser: segments the turn strictly on real control
@@ -457,7 +457,7 @@ pub fn parse_assistant_tokens_ex(
     if header.is_none() {
         segments.push((cur_rec, cur_body));
     }
-    parse_segments(segments, has_tools, &schema_map, &declared, req_id)
+    parse_segments(&segments, has_tools, &schema_map, &declared, req_id)
 }
 
 

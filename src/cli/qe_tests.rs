@@ -56,7 +56,7 @@ fn qe_glu_split_lora_parity() {
     let b_u: Vec<u16> = (0..n_ff * rank).map(|_| f16::from_f32(((nxt() % 1000) as f32 / 2000.0) - 0.25).to_bits()).collect();
     // Stacked group: gate slice (rank_offset 0, out_offset 0) + up slice
     // (rank_offset `rank`, out_offset n_ff) over one A projection.
-    let mut a_stacked_host = a_g.clone();
+    let mut a_stacked_host = a_g;
     a_stacked_host.extend_from_slice(&a_u);
     let a_stacked_d = DevBuf::from_slice(&a_stacked_host).unwrap();
     let b_g_d = DevBuf::from_slice(&b_g).unwrap();

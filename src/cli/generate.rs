@@ -7,8 +7,8 @@ use crate::ffi::TokenMeta;
 use crate::tokenizer::Tokenizer;
 use anyhow::Result;
 
-pub fn run_generate(eng: &mut GlimmerEngine, cfg: &ModelConfig, tok: &Tokenizer, prompt: String, max_tokens: usize, chat: bool) -> Result<()> {
-let text = if chat { format_chat(&prompt) } else { prompt.clone() };
+pub fn run_generate(eng: &mut GlimmerEngine, cfg: &ModelConfig, tok: &Tokenizer, prompt: &str, max_tokens: usize, chat: bool) -> Result<()> {
+let text = if chat { format_chat(prompt) } else { prompt.to_string() };
 let ids = tok.encode(&text, true);
 println!("Prompt ({} tokens): {:?}", ids.len(), &ids[..ids.len().min(20)]);
 

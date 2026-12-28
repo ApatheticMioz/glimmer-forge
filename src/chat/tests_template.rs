@@ -215,7 +215,7 @@ fn raw_turn_cache_replays_lossy_muse_turns_identically() {
     );
 
     // If the client edits the command, replay MUST miss and fall back to normal rendering!
-    let mut edited = msgs.clone();
+    let mut edited = msgs;
     edited[1].tool_calls = Some(vec![json!({
         "id": parsed.tool_calls[0].id,
         "type": "function",

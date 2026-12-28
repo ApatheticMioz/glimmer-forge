@@ -21,13 +21,13 @@ pub(crate) async fn anthropic_messages_handler(
 ) -> Response {
     let Json(req) = match payload {
         Ok(j) => j,
-        Err(rej) => return anthropic_invalid_request(rej.body_text()),
+        Err(rej) => return anthropic_invalid_request(&rej.body_text()),
     };
 
     let (anth_thinking, anth_strength) =
         match parse_anthropic_thinking(req.thinking.as_ref(), req.reasoning_effort.as_deref()) {
             Ok(v) => v,
-            Err(msg) => return anthropic_invalid_request(msg),
+            Err(msg) => return anthropic_invalid_request(&msg),
         };
 
     let mut msgs = Vec::with_capacity(req.messages.len() + 1);
@@ -73,7 +73,7 @@ pub(crate) async fn anthropic_messages_handler(
             st.video_cfg.as_ref(),
         ) {
             Ok(parts) => parts,
-            Err(msg) => return anthropic_invalid_request(msg),
+            Err(msg) => return anthropic_invalid_request(&msg),
         }
     };
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -95,7 +95,7 @@ pub(crate) async fn anthropic_messages_handler(
 
     if stream_mode {
         return super::stream::anthropic_sse(
-            st,
+            &st,
             rx,
             req_id,
             msg_id,
@@ -139,7 +139,7 @@ pub(crate) async fn anthropic_messages_handler(
                 break;
             }
             StreamEvent::Error(e) => {
-                return anthropic_scheduler_error(e);
+                return anthropic_scheduler_error(&e);
             }
         }
     }

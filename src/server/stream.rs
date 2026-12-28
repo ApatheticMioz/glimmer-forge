@@ -77,7 +77,7 @@ pub(crate) fn format_openai_usage_chunk(
 }
 
 pub(crate) fn openai_sse(
-    st: Arc<HttpState>,
+    st: &Arc<HttpState>,
     mut rx: mpsc::UnboundedReceiver<StreamEvent>,
     req_id: u64,
     cid: String,
@@ -388,7 +388,7 @@ pub(crate) fn openai_sse(
 }
 
 pub(crate) fn anthropic_sse(
-    st: Arc<HttpState>,
+    st: &Arc<HttpState>,
     mut rx: mpsc::UnboundedReceiver<StreamEvent>,
     req_id: u64,
     msg_id: String,

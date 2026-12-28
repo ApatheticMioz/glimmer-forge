@@ -133,7 +133,7 @@ pub(crate) fn compute_vit_dims(orig_w: u32, orig_h: u32, max_pixels: usize) -> (
 /// Composite transparent pixels onto white (`[255, 255, 255]`) before
 /// resizing so Lanczos resampling never bleeds uninitialized RGB from
 /// transparent regions into opaque edges.
-fn composite_onto_white(img: image::DynamicImage) -> image::RgbImage {
+fn composite_onto_white(img: &image::DynamicImage) -> image::RgbImage {
     if !img.color().has_alpha() {
         return img.to_rgb8();
     }
@@ -273,7 +273,7 @@ impl VisionEncoder {
         // and snap both dims to multiples of VIT_CELL = 28 px without exceeding `max_pixels`.
         let (rw, rh) = compute_vit_dims(orig_w, orig_h, max_pixels);
 
-        let rgb = composite_onto_white(img);
+        let rgb = composite_onto_white(&img);
         let resized = if rw != orig_w || rh != orig_h {
             image::imageops::resize(&rgb, rw, rh, FilterType::Lanczos3)
         } else {
@@ -575,7 +575,7 @@ mod tests {
         let mut rgba = image::RgbaImage::new(2, 1);
         rgba.put_pixel(0, 0, image::Rgba([12, 34, 56, 0])); // fully transparent garbage RGB
         rgba.put_pixel(1, 0, image::Rgba([10, 20, 30, 255])); // opaque
-        let rgb = composite_onto_white(image::DynamicImage::ImageRgba8(rgba));
+        let rgb = composite_onto_white(&image::DynamicImage::ImageRgba8(rgba));
         assert_eq!(rgb.get_pixel(0, 0).0, [255, 255, 255]);
         assert_eq!(rgb.get_pixel(1, 0).0, [10, 20, 30]);
     }

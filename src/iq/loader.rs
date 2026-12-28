@@ -85,9 +85,8 @@ pub fn q4k_bytes_is_uniform(name: &str, bytes: &[u8]) -> Result<bool> {
             Q4K_BLOCK_BYTES
         );
     }
-    let (blocks, _) = bytes.as_chunks::<Q4K_BLOCK_BYTES>();
     let mut all_uniform = true;
-    for (bi, blk) in blocks.iter().enumerate() {
+    for (bi, blk) in bytes.chunks_exact(Q4K_BLOCK_BYTES).enumerate() {
         let d_bits = u16::from_le_bytes([blk[0], blk[1]]);
         let dm_bits = u16::from_le_bytes([blk[2], blk[3]]);
         if (d_bits & 0x7C00) == 0x7C00 || (dm_bits & 0x7C00) == 0x7C00 {

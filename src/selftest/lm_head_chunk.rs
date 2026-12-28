@@ -167,9 +167,9 @@ fn check_a_bit_exact_slicing(
         assert_partition_self_bit_exact("A", M, &ids_a, &vals_a, &lse_a, &ids_a2, &vals_a2, &lse_a2, need_lse)?;
         assert_partition_self_bit_exact("A", M, &ids_b, &vals_b, &lse_b, &ids_b2, &vals_b2, &lse_b2, need_lse)?;
         if eng.backend.is_mixed() {
-            assert_partition_mixed_tolerant("A", M, ids_a, vals_a, lse_a, ids_b, vals_b, lse_b, need_lse)
+            assert_partition_mixed_tolerant("A", M, &ids_a, &vals_a, &lse_a, &ids_b, &vals_b, &lse_b, need_lse)
         } else {
-            assert_partition_bit_exact("A", M, ids_a, vals_a, lse_a, ids_b, vals_b, lse_b, need_lse)
+            assert_partition_bit_exact("A", M, &ids_a, &vals_a, &lse_a, &ids_b, &vals_b, &lse_b, need_lse)
         }
     };
     let result = run();
@@ -222,12 +222,12 @@ fn assert_partition_self_bit_exact(
 fn assert_partition_bit_exact(
     label: &str,
     m: usize,
-    ids_a: Vec<i32>,
-    vals_a: Vec<f32>,
-    lse_a: Vec<f32>,
-    ids_b: Vec<i32>,
-    vals_b: Vec<f32>,
-    lse_b: Vec<f32>,
+    ids_a: &[i32],
+    vals_a: &[f32],
+    lse_a: &[f32],
+    ids_b: &[i32],
+    vals_b: &[f32],
+    lse_b: &[f32],
     need_lse: bool,
 ) -> Result<()> {
     ensure!(
@@ -270,8 +270,8 @@ fn assert_partition_bit_exact(
             vals_b[row * MAX_TOPK]
         );
     }
-    if bits(&vals_a) != bits(&vals_b) {
-        let (row, k, max_diff) = first_val_bit_diff(&vals_a, &vals_b);
+    if bits(vals_a) != bits(vals_b) {
+        let (row, k, max_diff) = first_val_bit_diff(vals_a, vals_b);
         ensure!(
             false,
             "Check {label}: topk_vals differ bit-for-bit at row {row} rank {k}: \
@@ -282,8 +282,8 @@ fn assert_partition_bit_exact(
             vals_b[row * MAX_TOPK + k]
         );
     }
-    if need_lse && bits(&lse_a) != bits(&lse_b) {
-        let (row, max_diff) = first_lse_bit_diff(&lse_a, &lse_b);
+    if need_lse && bits(lse_a) != bits(lse_b) {
+        let (row, max_diff) = first_lse_bit_diff(lse_a, lse_b);
         ensure!(
             false,
             "Check {label}: last_topk_lse differs bit-for-bit at row {row}: \
@@ -317,12 +317,12 @@ const MIXED_TOL: f32 = 1e-2;
 fn assert_partition_mixed_tolerant(
     label: &str,
     m: usize,
-    ids_a: Vec<i32>,
-    vals_a: Vec<f32>,
-    lse_a: Vec<f32>,
-    ids_b: Vec<i32>,
-    vals_b: Vec<f32>,
-    lse_b: Vec<f32>,
+    ids_a: &[i32],
+    vals_a: &[f32],
+    lse_a: &[f32],
+    ids_b: &[i32],
+    vals_b: &[f32],
+    lse_b: &[f32],
     need_lse: bool,
 ) -> Result<()> {
     ensure!(

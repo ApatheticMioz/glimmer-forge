@@ -222,7 +222,7 @@ fn main() -> Result<()> {
             eng.run_fast_roi_bench()?;
         }
         Cmd::Generate { prompt, max_tokens, chat } => {
-            cli::run_generate(&mut eng, &cfg, &tok, prompt, max_tokens, chat)?;
+            cli::run_generate(&mut eng, &cfg, &tok, &prompt, max_tokens, chat)?;
         }
         Cmd::SpecBench { temp, seed, max_tokens } => {
             let draft_path = serve_draft.as_deref().expect("validated before model load");
@@ -233,7 +233,7 @@ fn main() -> Result<()> {
         }
         Cmd::VisionTest { image, prompt, max_pixels, max_tokens } => {
             let mmproj_path = serve_mmproj.as_deref().expect("validated before model load");
-            cli::run_vision_test(&mut eng, &cfg, &tok, mmproj_path, image, prompt, max_pixels, max_tokens)?;
+            cli::run_vision_test(&mut eng, &cfg, &tok, mmproj_path, &image, &prompt, max_pixels, max_tokens)?;
         }
         Cmd::Serve(args) => {
             cli::run_serve(

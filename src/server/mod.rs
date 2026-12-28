@@ -145,12 +145,12 @@ async fn auth_middleware(
         anthropic_error_response(
             StatusCode::UNAUTHORIZED,
             "authentication_error",
-            "Invalid or missing API key".to_string(),
+            "Invalid or missing API key",
         )
     } else {
         openai_error_response(
             StatusCode::UNAUTHORIZED,
-            "Invalid or missing API key".to_string(),
+            "Invalid or missing API key",
             "authentication_error",
             None,
             Some("invalid_api_key"),

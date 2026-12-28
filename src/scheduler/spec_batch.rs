@@ -409,24 +409,21 @@ pub(super) fn step_batched_spec_wave(
             }
         }
         let dslot = seq.dflash_slot.unwrap() as i32;
-        let is_hd = seq.hidraft_enabled && seq.hidraft_staged_len > 0;
+        let staged = seq.hidraft_enabled && seq.hidraft_staged_len > 0;
+        let base = if staged { seq.hidraft_staged_len } else { seq.pos };
         let row_start = pack_cursor;
         pack_tap_rows(eng.scratch.taps_buf.ptr, eng.stream.raw, pack_cursor, off, n_keep, tap_row_bytes)?;
         pack_cursor += n_keep;
-        if is_hd {
-            let staged_base = seq.hidraft_staged_len;
-            for j in 0..n_keep {
-                all_tap_pos.push((staged_base + j) as i32);
-                all_tap_slots.push(dslot);
-            }
+        for j in 0..n_keep {
+            all_tap_pos.push((base + j) as i32);
+            all_tap_slots.push(dslot);
+        }
+        if staged {
+            seq.hidraft_staged_len += n_keep;
+        }
+        if seq.hidraft_enabled {
             hd_pending.push((si, row_start, n_keep));
             hd_pending_k[k] = true;
-            seq.hidraft_staged_len += n_keep;
-        } else {
-            for j in 0..n_keep {
-                all_tap_pos.push((seq.pos + j) as i32);
-                all_tap_slots.push(dslot);
-            }
         }
         seq.df_taps_seeded += n_keep;
 

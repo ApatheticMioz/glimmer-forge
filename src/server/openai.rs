@@ -36,7 +36,7 @@ pub(crate) async fn chat_completions_handler(
             } else {
                 None
             };
-            return openai_invalid_request(msg, param);
+            return openai_invalid_request(&msg, param);
         }
     };
 
@@ -46,7 +46,7 @@ pub(crate) async fn chat_completions_handler(
         req.logit_bias.as_ref(),
         req.tool_choice.as_ref(),
     ) {
-        return openai_invalid_request(msg, Some(param));
+        return openai_invalid_request(&msg, Some(param));
     }
 
     let model_id = if req.model.is_empty() {
@@ -102,7 +102,7 @@ pub(crate) async fn chat_completions_handler(
             Value::String(s) => Some(s.as_str()),
             _ => {
                 return openai_invalid_request(
-                    "'chat_template_kwargs.reasoning_effort' must be a string".to_string(),
+                    "'chat_template_kwargs.reasoning_effort' must be a string",
                     Some("reasoning_effort"),
                 );
             }
@@ -113,7 +113,7 @@ pub(crate) async fn chat_completions_handler(
 
     let strength = match parse_reasoning_effort(effort_str) {
         Ok(s) => s,
-        Err(msg) => return openai_invalid_request(msg, Some("reasoning_effort")),
+        Err(msg) => return openai_invalid_request(&msg, Some("reasoning_effort")),
     };
     let eff_thinking = enable_thinking && strength > 0;
 
@@ -141,7 +141,7 @@ pub(crate) async fn chat_completions_handler(
             st.video_cfg.as_ref(),
         ) {
             Ok(parts) => parts,
-            Err(msg) => return openai_invalid_request(msg, Some("messages")),
+            Err(msg) => return openai_invalid_request(&msg, Some("messages")),
         }
     };
     let max_tokens = req.max_completion_tokens.or(req.max_tokens).unwrap_or(8192);
@@ -158,7 +158,7 @@ pub(crate) async fn chat_completions_handler(
     let logprobs_top_n =
         match parse_openai_logprobs_params(req.logprobs.as_ref(), req.top_logprobs.as_ref()) {
             Ok(v) => v,
-            Err((msg, param)) => return openai_invalid_request(msg, Some(param)),
+            Err((msg, param)) => return openai_invalid_request(&msg, Some(param)),
         };
     let want_logprobs = logprobs_top_n.is_some();
 
@@ -183,7 +183,7 @@ pub(crate) async fn chat_completions_handler(
 
     if stream_mode {
         return super::stream::openai_sse(
-            st,
+            &st,
             rx,
             req_id,
             cid,
@@ -233,7 +233,7 @@ pub(crate) async fn chat_completions_handler(
             }
             StreamEvent::Error(e) => {
                 tracing::error!("HTTP request error: {}", e);
-                return openai_scheduler_error(e);
+                return openai_scheduler_error(&e);
             }
         }
     }

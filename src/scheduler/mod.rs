@@ -318,13 +318,13 @@ pub fn spawn_scheduler(
                             .min_by_key(|&&i| active[i].prompt_len.saturating_sub(active[i].pos))
                             .unwrap();
                         let pf_pos = active[pidx].pos;
-                        let pf_pure_text_next32 = active[pidx]
+                        let pf_pure_text_next64 = active[pidx]
                             .vis_images
                             .iter()
-                            .all(|(vs, enc)| *vs >= pf_pos + 32 || *vs + enc.n_tokens <= pf_pos);
+                            .all(|(vs, enc)| *vs >= pf_pos + 64 || *vs + enc.n_tokens <= pf_pos);
                         let mut dec_spec: Vec<usize> = Vec::new();
                         let mut dec_plain: Vec<usize> = Vec::new();
-                        if any_decoding && drafter.is_some() && pf_pure_text_next32 && !active[pidx].hidraft_enabled {
+                        if any_decoding && drafter.is_some() && pf_pure_text_next64 && !active[pidx].hidraft_enabled {
                             for (i, s) in active.iter().enumerate() {
                                 if !s.prefill_done {
                                     continue;

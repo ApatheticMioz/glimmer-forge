@@ -382,7 +382,7 @@ impl GgufFile {
                 None => 0,
             };
             tensors.insert(
-                name.clone(),
+                name,
                 TensorInfo {
                     dims,
                     ggml_type,
