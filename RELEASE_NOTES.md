@@ -1,3 +1,30 @@
+# Glimmer Forge v0.3.1 Release Notes
+
+Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`). Minimal patch over `v0.3.0` with two contributor bug fixes and build/CI hardening; CUDA kernels and CLI defaults are unchanged.
+
+## Highlights
+
+- **Full KV Pool Admission Fix (#8, closes #7; thanks `@ChriZzn`!):**
+  - Admission now counts every unpinned page held by the radix cache as evictable instead of only leaf blocks, matching `alloc_pages` leaf-by-leaf eviction.
+  - RTX 3090 measurements: full-pool 4-stream throughput `141 -> 351 tok/s`, slowest first token `23.5 s -> 0.3 s` (`v0.2.5`; `332 tok/s` full-pool on `v0.3.0` with the fix).
+- **Vision Cache LRU Eviction (#10; thanks `@ChriZzn`!):**
+  - The encoded-image cache keeps up to 128 entries and evicts only the least recently used image instead of clearing the whole cache when a 17th unique image arrives.
+  - Prevents repeated re-encoding and mmproj reload stalls in long screenshot/multi-turn conversations; adds a `VisCache` unit test.
+- **CI & Release Hardening:**
+  - Release workflow now installs only the CUDA 13.1 compiler/runtime subpackages (`nvcc`, `crt`, `nvvm`, `thrust`, `cudart`, `cublas`, `cublas_dev`, `nvml_dev`), cutting CUDA install from ~10 min to ~40 s, and verifies the required headers/libraries/DLLs.
+  - Release packaging runs `scripts/verify_release_assets.py` to parse every staged PE import and fail before upload if a non-system dependency is missing.
+  - Windows CUDA CI job runs `cargo test --release` with 109 passed and 5 skipped (ISTA GGUF fixture + 4 GPU-only parity tests), with Rust build caching; shared MSVC environment composite action. Release workflow probe completed in 4m59s vs 14m46s before.
+
+**Release assets:** slim `glimmer-forge-v0.3.1-win-x64-sm86.zip` (`10,939,402 B`, SHA-256 `7cd53604f03eba657187e20f1a9be3395f6294f304388ab8cd1f0fc8eea9c05e`), optional `cuda131-runtime-dlls-win-x64.zip` (`403,887,915 B`, SHA-256 `3dd338d8beca1ab87cbe659363442623f2e56b436f0cfdee7677a18478672d33`, byte-identical to the v0.3.0 and turbo v0.8.1 runtime pack), and `SHA256SUMS.txt` (`4b268669a51ba401db1eb0f742f12767684ced165a96ebbf574cf155c05acd2e`).
+
+## Verification (v0.3.1, GitHub Actions windows-2022, CUDA 13.1, no GPU required)
+
+- `python -I scripts/check_hygiene.py`: `hygiene: OK`.
+- Windows CUDA CI (`windows-2022`, CUDA 13.1 subpackages): `109 passed; 0 failed; 5 filtered out`.
+- Release probe: `[release-verify] OK: 4 PE binaries`; split slim + CUDA runtime archives built and attested.
+
+---
+
 # Glimmer Forge v0.3.0 Release Notes
 
 Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
