@@ -410,7 +410,7 @@ static int launch_paged_attn_core(
         if (eff_kv >= 64) {
             int eff_grp;
             if (is_swa && kv_group_size == M && M >= 2 && M <= 12) {
-                eff_grp = (M == 2) ? 2 : ((M <= 4) ? 4 : 8);
+                eff_grp = (M == 2) ? 2 : ((M <= 4 || M == 12) ? 4 : 8);
             } else {
                 eff_grp = (kv_group_size == 12) ? (is_swa ? 8 : 4) : ((is_swa && kv_group_size == 16) ? 8 : kv_group_size);
             }
@@ -420,7 +420,7 @@ static int launch_paged_attn_core(
             const int occ = (eff_grp == 16) ? 1 : ((eff_grp == 8) ? 2 : ((eff_grp == 4) ? 4 : 8));
             const int target_ctas = g_attn_sms * occ;
             int n_splits = 1;
-            const int min_k_split = is_swa ? 96 : 64;
+            const int min_k_split = (is_swa && !(M == 12 && eff_grp == 4)) ? 96 : 64;
             const int base_ctas = n_qgrps * GL_N_HEAD_KV;
             if (eff_kv >= (is_swa ? 48 : 128) && base_ctas < target_ctas) {
                 // Fit exactly within one full hardware wave (floor) to avoid spilling a tiny
