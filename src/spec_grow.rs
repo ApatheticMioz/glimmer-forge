@@ -10,8 +10,8 @@ pub const GROW_TAIL_LAMBDA: f32 = 0.04;
 
 /// Maximum verify batch size for speculative waves (`GLIMMER_BATCH_MAX_M` override in
 /// `{24, 32, 40, 48, 56, 64, 80, 96, 112, 128}`). Defaults to `64` for `n_spec <= 4`
-/// (keeps `k=16` trees) and `32` for `n_spec >= 5` (stays at the HBM knee on RTX 3090
-/// and avoids the INT8-TC compute cliff at `M >= 40`).
+/// (keeps `k=16` trees) and `48` for `n_spec >= 5` (native `256x48`/`128x48` QE tiles
+/// with exact `lm_head` for `out_rows > 16`).
 pub fn batch_max_m_for(n_spec: usize) -> usize {
     static MAX_M_OVR: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let ovr = *MAX_M_OVR.get_or_init(|| {
@@ -23,7 +23,7 @@ pub fn batch_max_m_for(n_spec: usize) -> usize {
             _ => None,
         }
     });
-    ovr.unwrap_or(if n_spec >= 5 { 32 } else { 64 })
+    ovr.unwrap_or(if n_spec >= 5 { 48 } else { 64 })
 }
 
 /// Runtime override for `GROW_TAIL_LAMBDA` (`GLIMMER_GROW_TAIL_LAMBDA`).
@@ -367,7 +367,7 @@ mod tests {
         assert_eq!(choose_grow_k_draft_for(8, 128, 64), 8);
         assert_eq!(choose_grow_k_draft_for(8, 128, 32), 6);
         assert_eq!(batch_max_m_for(4), 64);
-        assert_eq!(batch_max_m_for(8), 32);
+        assert_eq!(batch_max_m_for(8), 48);
     }
 
     #[test]

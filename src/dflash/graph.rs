@@ -337,7 +337,7 @@ impl DFlash2Drafter {
             let used_screen = if out_rows <= 128 && lmhead_screen_enabled() {
                 let c_per_warp = if out_rows <= 16 { lmhead_screen_c_per_warp() } else { 1 };
                 match &eng.backend {
-                    ModelBackend::Q4Tc(w) => {
+                    ModelBackend::Q4Tc(w) if out_rows <= 16 => {
                         if let WeightMat::Qe(q) = &w.output {
                             let guard = self.lm_screen.lock().unwrap();
                             if let Some(sc) = guard.as_ref().filter(|s| s.output_ptr == q.w.ptr as usize && s.n_vocab == eng.cfg().n_vocab) {

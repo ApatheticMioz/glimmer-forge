@@ -156,6 +156,9 @@ extern "C" void glimmer_q4tcqe_init(cudaStream_t stream) {
         qe_register_persistent<4, 2, 2, 8, 7>("cudaFuncSetAttribute(prefill_128x128)");
         qe_register_persistent<4, 2, 4, 4, 7>("cudaFuncSetAttribute(prefill_256x64)");
         qe_register_persistent<4, 2, 2, 4, 8>("cudaFuncSetAttribute(decode_128x64)");
+        qe_register_persistent<4, 2, 4, 4, 5>("cudaFuncSetAttribute(decode_256x64_ns5)");
+        qe_register_persistent<4, 2, 4, 3, 5>("cudaFuncSetAttribute(decode_256x48_ns5)");
+        qe_register_persistent<4, 2, 2, 3, 8>("cudaFuncSetAttribute(decode_128x48_ns8)");
         qe_register_persistent<4, 2, 4, 2, 8>("cudaFuncSetAttribute(decode_256x32)");
         qe_register_persistent<4, 2, 4, 1, 8>("cudaFuncSetAttribute(decode_256x16)");
         g_qe_attr = true;
@@ -235,6 +238,11 @@ static void q4tcqe_matmul_impl(
     }
 
     const bool rows256 = (rows % 256) == 0;
+    if (total_nt <= 6 && (rows % 128) == 0) {
+        const int shape = (rows256 && (qe_geom == 256 || wide_gemm)) ? 48 : 348;
+        launch_gemm_q4tcqe_decode_persistent(W, OS, GRID, xq, xs, sx, Y, M, rows, cols, m_pad, total_nt, n_tiles, shape, glu, stream);
+        return;
+    }
     if (total_nt <= 8 && (rows % 128) == 0) {
         const int shape = (rows256 && (qe_geom == 256 || wide_gemm)) ? 164 : 64;
         launch_gemm_q4tcqe_decode_persistent(W, OS, GRID, xq, xs, sx, Y, M, rows, cols, m_pad, total_nt, n_tiles, shape, glu, stream);
