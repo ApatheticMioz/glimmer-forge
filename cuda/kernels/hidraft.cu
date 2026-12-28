@@ -22,7 +22,7 @@ __global__ void hidraft_tap_q_kernel(
     const TokenMeta* __restrict__ meta,
     half* __restrict__ q_ring,    // [max_slots, 8, 32, 128]
     int32_t* __restrict__ q_pos,  // [max_slots, 8]
-    half* __restrict__ q_tmp,     // [64, 32, 128] (holds full tree-verify Qs until commit!)
+    half* __restrict__ q_tmp,     // [128, 32, 128] (holds full tree-verify Qs until commit!)
     int M
 ) {
     const int t = blockIdx.x;
@@ -34,7 +34,7 @@ __global__ void hidraft_tap_q_kernel(
 
     const half2* src = reinterpret_cast<const half2*>(q_buf + ((size_t)t * GL_N_HEAD + h) * GL_HEAD_DIM);
     if (tm.tree_base_kv >= 0) {
-        if (t < 64 && q_tmp != nullptr) {
+        if (t < 128 && q_tmp != nullptr) {
             half2* dst_tmp = reinterpret_cast<half2*>(q_tmp + ((size_t)t * GL_N_HEAD + h) * GL_HEAD_DIM);
             dst_tmp[tid] = src[tid];
         }
@@ -53,7 +53,7 @@ __global__ void hidraft_tap_q_kernel(
 }
 
 __global__ void hidraft_commit_q_path_kernel(
-    const half* __restrict__ q_tmp,     // [64, 32, 128]
+    const half* __restrict__ q_tmp,     // [128, 32, 128]
     const int32_t* __restrict__ path,   // [n_keep]
     half* __restrict__ q_ring,          // [max_slots, 8, 32, 128]
     int32_t* __restrict__ q_pos,        // [max_slots, 8]
@@ -67,7 +67,7 @@ __global__ void hidraft_commit_q_path_kernel(
     // Only the last min(n_keep, 8) tokens survive in the 8-entry ring
     if (n_keep > HD_Q_RING && i < n_keep - HD_Q_RING) return;
     const int src_row = src_off + (path ? path[i] : i);
-    if (src_row < 0 || src_row >= 64) return;
+    if (src_row < 0 || src_row >= 128) return;
     const int abs_pos = base_pos + i;
     const int rslot = abs_pos & (HD_Q_RING - 1);
     const half2* src = reinterpret_cast<const half2*>(q_tmp + ((size_t)src_row * GL_N_HEAD + h) * GL_HEAD_DIM);

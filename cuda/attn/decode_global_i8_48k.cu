@@ -548,7 +548,10 @@ void launch_gqa16_global_i8_48k(
     int grid_sms, int M, int kv_group_size, int layer_idx, int n_layers, float kq_scale, cudaStream_t stream
 ) {
     const float k_mul = kq_scale * FA8_LOG2E;
-    const bool use_c8 = (M > 4 && M <= 8) || (kv_group_size == 8 && M <= 64);
+    const bool use_c8 = (M > 4 && M <= 8)
+        || (kv_group_size == 8 && M <= 64)
+        || (kv_group_size == 4 && M <= 32)
+        || (kv_group_size < 0 && -kv_group_size <= 8 && M <= 64);
     if (M <= 4) {
         using C = gi48::Cfg<8, 4, 2, 4, 4, 2>;
         const int grid = grid_sms * 2, ps = (((int)sizeof(gi48::Plan<4>) + 127) / 128) * 128;

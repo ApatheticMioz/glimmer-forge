@@ -338,8 +338,8 @@ impl DFlash2Drafter {
         let ring_k = DevBuf::alloc(ring_elems * 2)?;
         let ring_v = DevBuf::alloc(ring_elems * 2)?;
 
-        let max_m = 64usize;
-        let max_m_pad = 64usize;
+        let max_m = 128usize;
+        let max_m_pad = 128usize;
         let max_nt = max_m_pad / 8;
 
         // Allocate IQ8 activation scratch iff ANY matrix packed as StdQ4K.
@@ -404,11 +404,11 @@ impl DFlash2Drafter {
             hd_final_l: DevBuf::alloc(256 * 4)?,
             hd_scores_dev: DevBuf::alloc(HD_MAX_SCORE_PAGES * 4)?,
             // QE/Q8 activation scratch, sized for max_k=33280 (130 groups)
-            // at max_m=64: act_xq = 130 groups * max_nt tiles * 256 uint2;
-            // act_ratios is reused as the QE `xs` float[130][64] (f32 per
+            // at max_m=128: act_xq = 130 groups * max_nt tiles * 256 uint2;
+            // act_ratios is reused as the QE `xs` float[130][max_m_pad] (f32 per
             // group/token, cf. `glimmer_quant_half_to_qe`); act_scales
-            // (5 * 64 f32) covers both the legacy 5-slab Q8 scales and the
-            // QE single per-token `sx[64]`. No extra VRAM vs the Q8 path.
+            // (5 * max_m_pad f32) covers both the legacy 5-slab Q8 scales and the
+            // QE single per-token `sx[max_m_pad]`.
             act_xq: DevBuf::alloc(130 * max_nt * 256 * 8)?,
             act_ratios: DevBuf::alloc(130 * max_m_pad * 4)?,
             act_scales: DevBuf::alloc(5 * max_m_pad * 4)?,

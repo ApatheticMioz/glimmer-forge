@@ -80,7 +80,7 @@ pub struct PagedKvPool {
     pub swa_pool: DevBuf,
     pub hidraft_q_ring: DevBuf, // [max_swa_slots, 8, 32, 128] half (64 KiB/slot for HiDraft page scoring!)
     pub hidraft_q_pos: DevBuf,  // [max_swa_slots, 8] i32
-    pub hidraft_q_tmp: DevBuf,  // [64, 32, 128] half (512 KiB tree-verify Q capture until commit!)
+    pub hidraft_q_tmp: DevBuf,  // [128, 32, 128] half (1 MiB tree-verify Q capture until commit!)
     pub free_pages: Vec<i32>,
     pub layer_to_pool_idx: Vec<usize>,
 }
@@ -114,7 +114,7 @@ impl PagedKvPool {
         let global_bytes = max_global_pages * n_g * KV_GLOBAL_LAYER_BYTES;
         let swa_layer_bytes = swa_kv_type.layer_bytes();
         let swa_bytes = max_swa_slots * 33 * n_s * swa_layer_bytes;
-        let hidraft_bytes = max_swa_slots * 8 * 32 * 128 * 2 + max_swa_slots * 8 * 4 + 64 * 32 * 128 * 2;
+        let hidraft_bytes = max_swa_slots * 8 * 32 * 128 * 2 + max_swa_slots * 8 * 4 + 128 * 32 * 128 * 2;
         let total_kv_bytes = global_bytes + swa_bytes + hidraft_bytes;
         let (free_now, total_vram) = vram_info()?;
         if total_kv_bytes > free_now {
@@ -135,7 +135,7 @@ impl PagedKvPool {
         let swa_pool = DevBuf::alloc(swa_bytes)?;
         let hidraft_q_ring = DevBuf::alloc(max_swa_slots * 8 * 32 * 128 * 2)?;
         let hidraft_q_pos = DevBuf::alloc(max_swa_slots * 8 * 4)?;
-        let hidraft_q_tmp = DevBuf::alloc(64 * 32 * 128 * 2)?;
+        let hidraft_q_tmp = DevBuf::alloc(128 * 32 * 128 * 2)?;
         cuda_check(
             unsafe { cudaMemsetAsync(hidraft_q_pos.ptr, 0xFF, hidraft_q_pos.bytes, std::ptr::null_mut()) },
             "init hidraft_q_pos",

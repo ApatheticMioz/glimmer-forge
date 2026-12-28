@@ -347,7 +347,13 @@ static int launch_paged_attn_core(
         );
         return 1;
     }
-    if (!is_swa && global_i8_en && M >= 65 && M <= 256 && max_kv_len > 256 && kv_group_size != 1) {
+    // Maximum groups gi8::build_plan (A_W = 12, MAX_GRPS = 24) can create:
+    // - kv_group_size > 1: M/g equal groups, each splitting into ceil(g/12) gi8 groups.
+    // - kv_group_size < 0: -kv_group_size is the rounded-up count of <=8-row SWA groups (A_W=12 >= 8).
+    const int est_max_gi8_grps = (kv_group_size > 1)
+        ? (((M + kv_group_size - 1) / kv_group_size) * ((kv_group_size + 11) / 12))
+        : (kv_group_size < 0 ? (-kv_group_size) : 999);
+    if (!is_swa && global_i8_en && M >= 65 && M <= 256 && max_kv_len > 256 && est_max_gi8_grps <= 24) {
         ensure_attn_init(stream);
         launch_gqa16_global_i8_persistent(
             (const half*)Q, (const uint8_t*)kv_pool, page_tbl, (const TokenMeta*)meta,
@@ -380,7 +386,7 @@ static int launch_paged_attn_core(
 
     // 3A-var. Variable-group SWA Shared-KV FlashDecoding: consecutive runs sharing swa_slot, <= 8 rows per CTA.
     //         kv_group_size == -n: the KvGroupTable behind the M meta rows holds at most n groups.
-    if (is_swa && kv_group_size < 0 && M >= 12 && M <= 64) {
+    if (is_swa && kv_group_size < 0 && M >= 12 && M <= 128) {
         const int eff_kv = max_kv_len < GL_SWA_WINDOW ? max_kv_len : GL_SWA_WINDOW;
         if (eff_kv >= 64) {
             const int n_qgrps = -kv_group_size;

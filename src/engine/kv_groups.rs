@@ -5,7 +5,7 @@ use crate::ffi::TokenMeta;
 
 /// Queries per block of the variable-group SWA kernel (`gqa16_splitkv_shared_kernel<1, 8, true>`).
 const ROWS_PER_GROUP: usize = 8;
-const MAX_ROWS: usize = 64;
+const MAX_ROWS: usize = 128;
 
 /// Host-built plan of the variable-group kernel, staged right behind the batch's `TokenMeta` rows.
 /// Must stay byte-identical to `struct KvGroupTable` in `cuda/attn/kv_group_table.cuh`.
@@ -22,12 +22,12 @@ struct KvGroupTable {
 
 /// `TokenMeta`-sized rows the table occupies: the metadata buffers need this much slack.
 pub(crate) const KV_GROUP_TABLE_ROWS: usize = std::mem::size_of::<KvGroupTable>() / std::mem::size_of::<TokenMeta>();
-const _: () = assert!(std::mem::size_of::<KvGroupTable>() == 160);
+const _: () = assert!(std::mem::size_of::<KvGroupTable>() == 288);
 const _: () = assert!(std::mem::size_of::<KvGroupTable>().is_multiple_of(std::mem::size_of::<TokenMeta>()));
 const _: () = assert!(std::mem::align_of::<KvGroupTable>() <= std::mem::align_of::<TokenMeta>());
 const _: () = assert!(std::mem::offset_of!(KvGroupTable, first_dummy) == 4);
 const _: () = assert!(std::mem::offset_of!(KvGroupTable, beg) == 8);
-const _: () = assert!(std::mem::offset_of!(KvGroupTable, cnt) == 72);
+const _: () = assert!(std::mem::offset_of!(KvGroupTable, cnt) == 136);
 
 fn is_dummy(tm: &TokenMeta) -> bool {
     tm.swa_slot < 0 || tm.page_off < 0 || tm.kv_len <= 0

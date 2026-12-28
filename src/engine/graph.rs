@@ -29,11 +29,11 @@ impl GraphLruState {
     }
 }
 
-/// Most decode graphs kept at once (`GLIMMER_MAX_GRAPHS`, default 48).
+/// Most decode graphs kept at once (`GLIMMER_MAX_GRAPHS`, default 64).
 pub(super) fn max_graphs() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
-        std::env::var("GLIMMER_MAX_GRAPHS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(48).max(2)
+        std::env::var("GLIMMER_MAX_GRAPHS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64).max(2)
     })
 }
 
@@ -391,7 +391,7 @@ impl GlimmerEngine {
         }
         let grouped_meta = if kv_group_size < 0 { with_group_table(meta) } else { Vec::new() };
         let meta_rows = if kv_group_size < 0 { &grouped_meta[..] } else { meta };
-        let decode_graph_path = use_graph && m <= 64 && logit_rows == m && !is_causal_prefill && vis_ptr.is_null();
+        let decode_graph_path = use_graph && m <= 128 && logit_rows == m && !is_causal_prefill && vis_ptr.is_null();
         let eager_slot: u8;
         if decode_graph_path {
             self.scratch.set_active_slot(0);
@@ -438,7 +438,7 @@ impl GlimmerEngine {
                 16384
             };
             let key = (m, kv_bucket, capture_taps, kv_group_size, need_lse);
-            let is_canonical_m = matches!(m, 1 | 2 | 3 | 4 | 6 | 8 | 12 | 16 | 20 | 24 | 28 | 32 | 40 | 48 | 56 | 64);
+            let is_canonical_m = matches!(m, 1 | 2 | 3 | 4 | 6 | 8 | 12 | 16 | 20 | 24 | 28 | 32 | 40 | 48 | 56 | 64 | 80 | 96 | 112 | 128);
             if self.graphs.contains_key(&key) {
                 self.graphs.get(&key).unwrap().launch(self.stream.raw)?;
                 self.touch_graph_lru(key);

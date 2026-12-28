@@ -410,8 +410,20 @@ extern "C" void glimmer_dflash_bidir_attn(
     float* part_o, float* part_l, void* out,
     int M, int block_len, int il, float kq_scale, cudaStream_t stream
 ) {
+    static int df_sms = 0;
+    if (df_sms == 0) {
+        int dev = 0, sms = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms > 0) {
+            df_sms = sms;
+        } else {
+            df_sms = 82;
+        }
+    }
     const int batch_size = M / block_len;
-    int n_parts = (batch_size == 1) ? 8 : ((8 + batch_size - 1) / batch_size);
+    // Fill one 4-CTA/SM wave without spilling into a second wave (at B=8 on 82 SMs: n_parts=5 -> 320/328 CTAs).
+    const int target_pairs = (df_sms * 4) / DF_N_HEAD_KV;
+    int n_parts = (batch_size == 1) ? 8 : (target_pairs / batch_size);
     if (n_parts < 1) n_parts = 1;
     if (n_parts > 8) n_parts = 8;
     dim3 grid(batch_size * n_parts, DF_N_HEAD_KV);

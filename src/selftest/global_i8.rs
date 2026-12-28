@@ -162,7 +162,7 @@ pub(crate) fn run_global_i8_section(
     eng.scratch.page_tbl_dev.copy_from_host(bytemuck::cast_slice(&ptbl))?;
 
     // Helper: run dispatch (hits global_i8) vs exact M=1 tc kernel per row.
-    let run_case = |label: &str, q_h: &[u16], metas: &[TokenMeta], max_kv: usize, skip: &[bool]| -> Result<()> {
+    let run_case = |label: &str, q_h: &[u16], metas: &[TokenMeta], max_kv: usize, kv_group_size: i32, skip: &[bool]| -> Result<()> {
         let m = metas.len();
         let q_dev = DevBuf::from_slice(q_h)?;
         let meta_dev = DevBuf::from_slice(metas)?;
@@ -178,7 +178,7 @@ pub(crate) fn run_global_i8_section(
                 eng.scratch.fa8_scratch.ptr,
                 0,
                 0,
-                -1,
+                kv_group_size,
                 out_i8.ptr,
                 m as i32,
                 max_kv as i32,
@@ -268,6 +268,7 @@ pub(crate) fn run_global_i8_section(
             &q_a[base_kv * 4096..kv_a * 4096],
             &metas,
             kv_a,
+            16,
             &[false; 16],
         )?;
     }
@@ -291,6 +292,7 @@ pub(crate) fn run_global_i8_section(
             &q_a[start * 4096..kv_a * 4096],
             &metas,
             kv_a,
+            -1,
             &[false; 24],
         )?;
     }
@@ -337,7 +339,109 @@ pub(crate) fn run_global_i8_section(
                 skip.push(false);
             }
         }
-        run_case("GLOBAL_I8_HETERO_M40+DUMMY (kv=2100)", &q_h, &metas, kv_a, &skip)?;
+        run_case("GLOBAL_I8_HETERO_M40+DUMMY (kv=2100)", &q_h, &metas, kv_a, -1, &skip)?;
+    }
+
+    // Case 4: GLOBAL_I8_PERSIST_M96_TREE — 8 streams x 12 tree rows (mixed page_off, non-monotonic tree_mask) + 1 dummy tail row.
+    {
+        let depths12: [usize; 12] = [0, 1, 2, 3, 2, 3, 1, 2, 3, 1, 2, 2];
+        let n_streams = 8usize;
+        let rows_per = 12usize;
+        let total = n_streams * rows_per + 1;
+        let mut q_h = Vec::with_capacity(total * 4096);
+        let mut metas = Vec::with_capacity(total);
+        let mut skip = Vec::with_capacity(total);
+        for s in 0..n_streams {
+            let (poff, k_end, src_q) = if s % 2 == 0 {
+                (0, kv_a - (s / 2) * 16, &q_a)
+            } else {
+                (poff_b, kv_b - (s / 2) * 16, &q_b)
+            };
+            let base_kv = k_end - rows_per;
+            q_h.extend_from_slice(&src_q[base_kv * 4096..k_end * 4096]);
+            for i in 0..rows_per {
+                let mask = match depths12[i] {
+                    0 => 1u64 << 0,
+                    1 => (1u64 << 0) | (1u64 << i),
+                    2 => (1u64 << 0) | (1u64 << 1) | (1u64 << i),
+                    _ => (1u64 << 0) | (1u64 << 1) | (1u64 << 2) | (1u64 << i),
+                };
+                metas.push(TokenMeta {
+                    pos: (base_kv + depths12[i]) as i32,
+                    kv_pos: (base_kv + i) as i32,
+                    kv_len: k_end as i32,
+                    page_off: poff,
+                    swa_slot: s as i32,
+                    tree_base_kv: base_kv as i32,
+                    tree_mask: mask,
+                });
+                skip.push(false);
+            }
+        }
+        q_h.extend(std::iter::repeat_n(0u16, 4096));
+        metas.push(TokenMeta {
+            pos: 0,
+            kv_pos: -1,
+            kv_len: 0,
+            page_off: -1,
+            swa_slot: -1,
+            tree_base_kv: -1,
+            tree_mask: 0,
+        });
+        skip.push(true);
+        // -8 tells dispatch.cu there are <= 8 gi8 groups (<= MAX_GRPS=24).
+        run_case("GLOBAL_I8_PERSIST_M96_TREE (kv=2100)", &q_h, &metas, kv_a, -8, &skip)?;
+    }
+
+    // Case 5: GLOBAL_I8_PERSIST_M128_TREE — 8 streams x 16 tree rows (mixed page_off, non-monotonic tree_mask) + 1 dummy tail row.
+    {
+        let depths16: [usize; 16] = [0, 1, 2, 3, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 2, 3];
+        let n_streams = 8usize;
+        let rows_per = 16usize;
+        let total = n_streams * rows_per + 1;
+        let mut q_h = Vec::with_capacity(total * 4096);
+        let mut metas = Vec::with_capacity(total);
+        let mut skip = Vec::with_capacity(total);
+        for s in 0..n_streams {
+            let (poff, k_end, src_q) = if s % 2 == 0 {
+                (0, kv_a - (s / 2) * 16, &q_a)
+            } else {
+                (poff_b, kv_b - (s / 2) * 16, &q_b)
+            };
+            let base_kv = k_end - rows_per;
+            q_h.extend_from_slice(&src_q[base_kv * 4096..k_end * 4096]);
+            for i in 0..rows_per {
+                let mask = match depths16[i] {
+                    0 => 1u64 << 0,
+                    1 => (1u64 << 0) | (1u64 << i),
+                    2 => (1u64 << 0) | (1u64 << 1) | (1u64 << i),
+                    _ => (1u64 << 0) | (1u64 << 1) | (1u64 << 2) | (1u64 << i),
+                };
+                metas.push(TokenMeta {
+                    pos: (base_kv + depths16[i]) as i32,
+                    kv_pos: (base_kv + i) as i32,
+                    kv_len: k_end as i32,
+                    page_off: poff,
+                    swa_slot: s as i32,
+                    tree_base_kv: base_kv as i32,
+                    tree_mask: mask,
+                });
+                skip.push(false);
+            }
+        }
+        q_h.extend(std::iter::repeat_n(0u16, 4096));
+        metas.push(TokenMeta {
+            pos: 0,
+            kv_pos: -1,
+            kv_len: 0,
+            page_off: -1,
+            swa_slot: -1,
+            tree_base_kv: -1,
+            tree_mask: 0,
+        });
+        skip.push(true);
+        // 8 trees of 16 rows split into 16 gi8 groups (A_W=12 -> 12+4 per stream, <= MAX_GRPS=24).
+        run_case("GLOBAL_I8_PERSIST_M128_TREE (kv=2100)", &q_h, &metas, kv_a, -16, &skip)?;
     }
 
     eng.kv.free_page_list(&pages_a);

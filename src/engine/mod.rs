@@ -159,7 +159,7 @@ impl GlimmerEngine {
         }
         let kv = PagedKvPool::new(backend.cfg(), max_global_tokens, max_swa_slots, swa_kv_type)?;
         let ptbl_cap = max_swa_slots.saturating_mul(kv.max_global_pages).max(131072);
-        let scratch = ScratchArena::new(max_batch, 64, ptbl_cap, backend.is_mixed())?;
+        let scratch = ScratchArena::new(max_batch, 128, ptbl_cap, backend.is_mixed())?;
         // WDDM zero-spillover fail-loud guard: never leave < 1.5 GiB free dedicated VRAM after all allocations.
         let (free_after, total_after) = vram_info()?;
         const MIN_FREE_WDDM_HEADROOM: usize = 1536 * 1024 * 1024;

@@ -277,8 +277,10 @@ gqa16_global_i8_persistent_kernel(
                                 }
                                 l0 = __hadd2(l0, p0);
                                 l1 = __hadd2(l1, p1);
-                                const uint32_t b0 = fa8_hu(__hadd2(__hfma2(p0, w, d), fa8_dup(1024.0f)));
-                                const uint32_t b1 = fa8_hu(__hadd2(__hfma2(p1, w, d), fa8_dup(1024.0f)));
+                                const uint32_t rb0 = fa8_hu(__hadd2(__hfma2(p0, w, d), fa8_dup(1024.0f)));
+                                const uint32_t rb1 = fa8_hu(__hadd2(__hfma2(p1, w, d), fa8_dup(1024.0f)));
+                                const uint32_t b0 = full_vis ? rb0 : (rb0 & sm_j);
+                                const uint32_t b1 = full_vis ? rb1 : (rb1 & sm_j);
                                 if (j & 1) {
                                     P[j >> 2][(j & 2) + 0] = __byte_perm(lo0, b0, 0x6420u);
                                     P[j >> 2][(j & 2) + 1] = __byte_perm(lo1, b1, 0x6420u);

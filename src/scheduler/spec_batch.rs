@@ -7,7 +7,7 @@ use super::prefill::{
     ensure_seq_pages, finish_prefill_seq, prefill_boundary_cap, sample_with_guard,
     save_prefill_checkpoint, PrefillBoundary,
 };
-use super::spec_kblk::choose_batched_k_blk;
+use super::spec_kblk::choose_batched_k_blk_with_cap;
 use super::spec_mixed::{flush_all_hidraft_pending, pack_tap_rows, prepare_hidraft_ctx, try_suffix_for_limit};
 use super::state::{ActiveSeq, ServerMetrics, StreamEvent};
 use crate::dflash::{DFlash2Drafter, DF_RING_CAP, HD_TOK_Q8_BYTES};
@@ -16,12 +16,108 @@ use crate::ffi::{glimmer_compact_tree, glimmer_hidraft_commit_q_path, TokenMeta}
 use crate::radix::RadixKvManager;
 use crate::spec::{build_ze_tree, verify_ze_tree, DraftTree};
 use crate::spec_grow::{
-    canonical_pad_m, choose_grow_k_draft, dummy_token_meta, fill_bucket_free_slots, grow_together,
-    DraftGrowthCursor, GROW_TAIL_LAMBDA,
+    batch_max_m_for, canonical_pad_m_cap, choose_grow_k_draft_for, dummy_token_meta,
+    fill_bucket_free_slots, grow_tail_lambda_for, grow_together, DraftGrowthCursor,
 };
 use crate::tokenizer::Tokenizer;
 use anyhow::Result;
 use std::sync::atomic::Ordering;
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+
+struct SpecWaveProf {
+    steps: u64,
+    committed: u64,
+    draft_ms: f64,
+    hd_ms: f64,
+    plan_ms: f64,
+    verify_ms: f64,
+    commit_ms: f64,
+    host_ms: f64,
+    m_sum: u64,
+    m_hist: [u64; 17], // bucket m/8 capped at 16
+}
+
+impl SpecWaveProf {
+    const fn new() -> Self {
+        Self {
+            steps: 0,
+            committed: 0,
+            draft_ms: 0.0,
+            hd_ms: 0.0,
+            plan_ms: 0.0,
+            verify_ms: 0.0,
+            commit_ms: 0.0,
+            host_ms: 0.0,
+            m_sum: 0,
+            m_hist: [0; 17],
+        }
+    }
+
+    fn record(
+        &mut self,
+        n_spec: usize,
+        k_blk: usize,
+        total_m: usize,
+        committed: usize,
+        hd_ms: f64,
+        draft_ms: f64,
+        plan_ms: f64,
+        verify_ms: f64,
+        commit_ms: f64,
+        total_ms: f64,
+    ) {
+        self.steps += 1;
+        self.committed += committed as u64;
+        self.hd_ms += hd_ms;
+        self.draft_ms += draft_ms;
+        self.plan_ms += plan_ms;
+        self.verify_ms += verify_ms;
+        self.commit_ms += commit_ms;
+        self.host_ms += (total_ms - hd_ms - draft_ms - verify_ms).max(0.0);
+        self.m_sum += total_m as u64;
+        self.m_hist[(total_m / 8).min(16)] += 1;
+        if self.steps.is_multiple_of(100) {
+            let s = self.steps as f64;
+            let tot = self.hd_ms + self.draft_ms + self.plan_ms + self.verify_ms + self.commit_ms;
+            let agg = if tot > 0.0 { (self.committed as f64) * 1000.0 / tot } else { 0.0 };
+            let hist: Vec<String> = self
+                .m_hist
+                .iter()
+                .enumerate()
+                .filter(|&(_, &c)| c > 0)
+                .map(|(b, &c)| format!("{}:{}", b * 8, c))
+                .collect();
+            eprintln!(
+                "PROF_WAVE steps={} n_spec={} k_blk={} avg_m={:.1} acc_step={:.2} eff_tps={:.1} hd={:.2}ms draft={:.2}ms plan={:.2}ms verify={:.2}ms commit={:.2}ms host={:.2}ms hist=[{}]",
+                self.steps,
+                n_spec,
+                k_blk,
+                self.m_sum as f64 / s,
+                self.committed as f64 / s,
+                agg,
+                self.hd_ms / s,
+                self.draft_ms / s,
+                self.plan_ms / s,
+                self.verify_ms / s,
+                self.commit_ms / s,
+                self.host_ms / s,
+                hist.join(","),
+            );
+            *self = Self::new();
+        }
+    }
+}
+
+fn spec_wave_prof_enabled() -> bool {
+    static EN: OnceLock<bool> = OnceLock::new();
+    *EN.get_or_init(|| std::env::var_os("GLIMMER_PROFILE").is_some())
+}
+
+fn spec_wave_prof() -> &'static Mutex<SpecWaveProf> {
+    static P: OnceLock<Mutex<SpecWaveProf>> = OnceLock::new();
+    P.get_or_init(|| Mutex::new(SpecWaveProf::new()))
+}
 
 pub(super) fn step_batched_spec(
     eng: &mut GlimmerEngine,
@@ -63,11 +159,12 @@ pub(super) fn step_batched_spec(
     }
     let mut plain_cursor = 0usize;
     for chunk in spec_idx.chunks(16) {
+        let max_verify_m = batch_max_m_for(chunk.len());
         let chunk_max_pos = chunk.iter().map(|&i| active[i].pos).max().unwrap_or(0);
         let remaining_plain = plain_idx.len().saturating_sub(plain_cursor);
-        let k_blk = choose_batched_k_blk(eng.backend.is_mixed(), chunk.len(), remaining_plain, chunk_max_pos, df.max_m);
+        let k_blk = choose_batched_k_blk_with_cap(eng.backend.is_mixed(), chunk.len(), remaining_plain, chunk_max_pos, df.max_m, max_verify_m);
         let k_for_take = if k_blk == 0 { 4 } else { k_blk };
-        let take = remaining_plain.min(64usize.saturating_sub(chunk.len() * k_for_take));
+        let take = remaining_plain.min(max_verify_m.saturating_sub(chunk.len() * k_for_take));
         let piggy = &plain_idx[plain_cursor..plain_cursor + take];
         step_batched_spec_wave(eng, df, rkv, active, chunk, piggy, None, tok, eos, eot, eom, metrics)?;
         plain_cursor += take;
@@ -98,6 +195,9 @@ pub(super) fn step_batched_spec_wave(
     if n_spec == 0 {
         return Ok(());
     }
+    let prof_wave = spec_wave_prof_enabled();
+    let t_wave0 = if prof_wave { Some(Instant::now()) } else { None };
+    let max_verify_m = batch_max_m_for(n_spec);
 
     static USE_ZE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let use_ze = *USE_ZE.get_or_init(|| std::env::var("GLIMMER_TREE_MODE").ok().as_deref() == Some("ze"));
@@ -119,13 +219,15 @@ pub(super) fn step_batched_spec_wave(
         wave_idx.extend_from_slice(plain_idx);
         return step_batched_decode_plain(eng, Some(df), rkv, active, &wave_idx, tok, eos, eot, eom, metrics, df.max_slots);
     }
-    let use_grow = piggy_pf.is_some() || (!use_ze && !eng.backend.is_mixed() && n_spec >= 2);
+    static FORCE_NO_GROW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let force_no_grow = *FORCE_NO_GROW.get_or_init(|| std::env::var("GLIMMER_BATCH_USE_GROW").ok().as_deref() == Some("0"));
+    let use_grow = piggy_pf.is_some() || (!force_no_grow && !use_ze && !eng.backend.is_mixed() && n_spec >= 2);
     let max_spec_pos = spec_idx.iter().map(|&i| active[i].pos).max().unwrap_or(0);
 
     let k_blk = if use_grow {
-        choose_grow_k_draft(n_spec, df.max_m)
+        choose_grow_k_draft_for(n_spec, df.max_m, max_verify_m)
     } else {
-        choose_batched_k_blk(eng.backend.is_mixed(), n_spec, n_plain, max_spec_pos, df.max_m)
+        choose_batched_k_blk_with_cap(eng.backend.is_mixed(), n_spec, n_plain, max_spec_pos, df.max_m, max_verify_m)
     };
     if k_blk == 0 {
         let mut wave_idx = spec_idx.to_vec();
@@ -151,7 +253,7 @@ pub(super) fn step_batched_spec_wave(
             pf_boundary = Some(pb);
         }
     }
-    let spec_budget = 64usize.saturating_sub(n_plain + pf_min);
+    let spec_budget = max_verify_m.saturating_sub(n_plain + pf_min);
 
     let mut suf_drafts: Vec<Option<Vec<u32>>> = Vec::with_capacity(n_spec);
     let mut used_suf: Vec<bool> = Vec::with_capacity(n_spec);
@@ -162,17 +264,19 @@ pub(super) fn step_batched_spec_wave(
     let mut ctx_lens = Vec::with_capacity(n_spec);
     let mut ctx_begs = Vec::with_capacity(n_spec);
 
+    let mut hd_ms = 0.0f64;
     for &si in spec_idx {
         let seq = &mut active[si];
         let rem_ctx = metrics.max_ctx.saturating_sub(seq.pos + 1);
         let rem_tok = seq.max_tokens.saturating_sub(seq.gen_tokens.len()).max(1);
         let max_nodes = if use_grow {
+            let suf_cap = if max_verify_m <= 32 { 10 } else if max_verify_m <= 48 { 14 } else { 24 };
             let cap = if seq.suffix.is_some() {
-                24
-            } else if max_spec_pos >= 16384 {
-                12
+                suf_cap
+            } else if seq.pos >= 32768 {
+                12.min(max_verify_m)
             } else {
-                16
+                k_blk.min(16)
             };
             cap.min(rem_ctx).min(rem_tok).max(1)
         } else {
@@ -192,7 +296,11 @@ pub(super) fn step_batched_spec_wave(
             suf_drafts.push(None);
             used_suf.push(false);
             let hd_room = if use_grow { max_nodes.min(16) } else { k_blk };
+            let t_hd0 = if prof_wave { Some(Instant::now()) } else { None };
             let (df_pos0, df_ctx_len, df_ctx_beg) = prepare_hidraft_ctx(eng, df, seq, hd_room)?;
+            if let Some(t0) = t_hd0 {
+                hd_ms += t0.elapsed().as_secs_f64() * 1000.0;
+            }
             anchors.push(seq.anchor);
             pos0s.push(df_pos0);
             dslots.push(seq.dflash_slot.unwrap());
@@ -204,13 +312,16 @@ pub(super) fn step_batched_spec_wave(
         ensure_seq_pages(eng, rkv, &mut active[pi], 2, metrics.max_ctx)?;
     }
 
+    let t_dr0 = if prof_wave { Some(Instant::now()) } else { None };
     let lattices = if !anchors.is_empty() {
         df.draft_block_batch_with_beg(eng, &anchors, &pos0s, &dslots, &ctx_lens, &ctx_begs, k_blk)?
     } else {
         Vec::new()
     };
+    let draft_ms = t_dr0.map(|t| t.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0);
 
     // Build per-sequence trees (cross-stream grow_together or fixed k_blk).
+    let t_pl0 = if prof_wave { Some(Instant::now()) } else { None };
     let mut used_planner: Vec<bool> = Vec::with_capacity(n_spec);
     let mut trees: Vec<DraftTree> = Vec::with_capacity(n_spec);
     let mut df_cursor = 0usize;
@@ -224,7 +335,7 @@ pub(super) fn step_batched_spec_wave(
             } else {
                 let lat = &lattices[df_cursor];
                 df_cursor += 1;
-                let df_max = seq_max_nodes[k].clamp(1, 16);
+                let df_max = seq_max_nodes[k].clamp(1, k_blk.min(16));
                 if use_ze {
                     used_planner.push(false);
                     let zt = build_ze_tree(seq.anchor, lat, seq.pos + 1, &seq.params, k_blk, seq.pos);
@@ -239,7 +350,7 @@ pub(super) fn step_batched_spec_wave(
                 }
             }
         }
-        let used = grow_together(&mut cursors, spec_budget, GROW_TAIL_LAMBDA);
+        let used = grow_together(&mut cursors, spec_budget, grow_tail_lambda_for(n_spec));
         if piggy_pf.is_none() {
             fill_bucket_free_slots(&mut cursors, spec_budget, n_plain, used);
         }
@@ -271,8 +382,9 @@ pub(super) fn step_batched_spec_wave(
         }
     }
 
-    let mut all_toks: Vec<i32> = Vec::with_capacity(64);
-    let mut all_meta: Vec<TokenMeta> = Vec::with_capacity(64);
+    let plan_ms = t_pl0.map(|t| t.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0);
+    let mut all_toks: Vec<i32> = Vec::with_capacity(max_verify_m);
+    let mut all_meta: Vec<TokenMeta> = Vec::with_capacity(max_verify_m);
     let mut flat_ptbl: Vec<i32> = Vec::new();
     let mut tree_offs = Vec::with_capacity(n_spec);
     let mut page_offs = Vec::with_capacity(n_spec);
@@ -324,8 +436,8 @@ pub(super) fn step_batched_spec_wave(
     let mut pf_off = 0usize;
     let mut pf_take = 0usize;
     if let (Some(pidx), Some(pb)) = (piggy_pf, pf_boundary) {
-        let avail = 64usize.saturating_sub(all_toks.len());
-        pf_take = avail.min(pf_rem).min(pb.cap);
+        let avail = max_verify_m.saturating_sub(all_toks.len());
+        pf_take = avail.min(64).min(pf_rem).min(pb.cap);
         if pf_take > 0 {
             let seq = &active[pidx];
             let p_off = flat_ptbl.len() as i32;
@@ -348,8 +460,8 @@ pub(super) fn step_batched_spec_wave(
         }
     }
 
-    // Pad variable-size grow_together / piggyback waves to the 7 canonical shapes.
-    let total_m = if use_grow { canonical_pad_m(all_toks.len()) } else { all_toks.len() };
+    // Pad variable-size grow_together / piggyback waves to the canonical shapes.
+    let total_m = if use_grow { canonical_pad_m_cap(all_toks.len(), max_verify_m) } else { all_toks.len() };
     while all_toks.len() < total_m {
         all_toks.push(0);
         all_meta.push(dummy_token_meta());
@@ -360,10 +472,15 @@ pub(super) fn step_batched_spec_wave(
         .chain(plain_idx.iter())
         .chain(piggy_pf.iter())
         .any(|&idx| active[idx].logprobs_top_n.is_some());
+    let t_vf0 = if prof_wave { Some(Instant::now()) } else { None };
     let (ti, tv) = eng.forward_step_ex_with_lse(&all_toks, &all_meta, &flat_ptbl, max_kv, total_m, true, true, need_lse)?;
+    let verify_ms = t_vf0.map(|t| t.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0);
     // `forward_step_ex_with_lse` already synced `eng.stream`; flush deferred HiDraft D2H copies
     // here (before `inject_taps_deferred` reuses `hd_cap_host`) with zero extra stream sync.
     flush_all_hidraft_pending(eng, Some(df), active, false)?;
+
+    let t_cm0 = if prof_wave { Some(Instant::now()) } else { None };
+    let mut wave_committed = 0usize;
 
     let tap_row_bytes = 33280 * 2;
     let mut pack_cursor = 0usize;
@@ -446,6 +563,7 @@ pub(super) fn step_batched_spec_wave(
         }
         seq.pos += n_keep;
         seq.decode_steps += 1;
+        wave_committed += n_keep;
         metrics.spec_steps_total.fetch_add(1, Ordering::Relaxed);
         metrics.spec_accepted_total.fetch_add(n_keep as u64, Ordering::Relaxed);
         metrics.gen_tokens_total.fetch_add(n_keep as u64, Ordering::Relaxed);
@@ -556,6 +674,13 @@ pub(super) fn step_batched_spec_wave(
             let lse_val = if seq.logprobs_top_n.is_some() { Some(eng.last_topk_lse[last_row]) } else { None };
             finish_prefill_seq(eng, Some(df), rkv, seq, row_ids, row_vals, lse_val, tok, eos, eot, eom)?;
         }
+    }
+    if let (Some(t0), Some(tc0)) = (t_wave0, t_cm0) {
+        let commit_ms = tc0.elapsed().as_secs_f64() * 1000.0;
+        let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        spec_wave_prof().lock().unwrap().record(
+            n_spec, k_blk, total_m, wave_committed, hd_ms, draft_ms, plan_ms, verify_ms, commit_ms, total_ms,
+        );
     }
     Ok(())
 }

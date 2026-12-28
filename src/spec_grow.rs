@@ -5,19 +5,60 @@ use crate::ffi::TokenMeta;
 use crate::spec::DraftTree;
 
 /// Soft marginal-gain floor applied once total allocated rows reach `n_spec * 4`,
-/// avoiding low-value tail nodes that bloat `M` past `32 -> 40 -> 48 -> 64`.
+/// avoiding low-value tail nodes that bloat `M`.
 pub const GROW_TAIL_LAMBDA: f32 = 0.04;
 
+/// Maximum verify batch size for speculative waves (`GLIMMER_BATCH_MAX_M` override in
+/// `{24, 32, 40, 48, 56, 64, 80, 96, 112, 128}`). Defaults to `64` for `n_spec <= 4`
+/// (keeps `k=16` trees) and `32` for `n_spec >= 5` (stays at the HBM knee on RTX 3090
+/// and avoids the INT8-TC compute cliff at `M >= 40`).
+pub fn batch_max_m_for(n_spec: usize) -> usize {
+    static MAX_M_OVR: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let ovr = *MAX_M_OVR.get_or_init(|| {
+        match std::env::var("GLIMMER_BATCH_MAX_M")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+        {
+            Some(m @ (24 | 32 | 40 | 48 | 56 | 64 | 80 | 96 | 112 | 128)) => Some(m),
+            _ => None,
+        }
+    });
+    ovr.unwrap_or(if n_spec >= 5 { 32 } else { 64 })
+}
+
+/// Runtime override for `GROW_TAIL_LAMBDA` (`GLIMMER_GROW_TAIL_LAMBDA`).
+/// Defaults to `0.0` for `n_spec >= 5` (fill the compact `M=32` verify wave)
+/// and `GROW_TAIL_LAMBDA` (`0.04`) for `n_spec <= 4`.
+pub fn grow_tail_lambda_for(n_spec: usize) -> f32 {
+    static LAM_OVR: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    let ovr = *LAM_OVR.get_or_init(|| {
+        std::env::var("GLIMMER_GROW_TAIL_LAMBDA")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+    });
+    ovr.unwrap_or(if n_spec >= 5 { 0.0 } else { GROW_TAIL_LAMBDA })
+}
+
 /// Canonical padded batch size for `grow_together` / piggybacked prefill waves.
-/// Maps every wave into the 7 shapes `{16, 24, 32, 40, 48, 56, 64}` so CUDA Graph
-/// caches stay bounded at `<= 7` entries per `(kv_bucket, capture_taps, grp, lse)`.
+/// Maps every wave into `{16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128}` so CUDA Graph
+/// caches stay bounded at `<= 11` entries per `(kv_bucket, capture_taps, grp, lse)`.
 #[inline]
 pub fn canonical_pad_m(used: usize) -> usize {
-    if used <= 16 {
+    canonical_pad_m_cap(used, 128)
+}
+
+#[inline]
+pub fn canonical_pad_m_cap(used: usize, max_m: usize) -> usize {
+    let cap = max_m.min(128);
+    let p = if used <= 16 {
         16
+    } else if used <= 64 {
+        used.div_ceil(8).saturating_mul(8)
     } else {
-        used.div_ceil(8).saturating_mul(8).min(64)
-    }
+        used.div_ceil(16).saturating_mul(16)
+    };
+    p.min(cap)
 }
 
 /// Sentinel metadata for padded dummy rows. All KV stores and attention kernels
@@ -36,21 +77,40 @@ pub fn dummy_token_meta() -> TokenMeta {
 }
 
 /// Draft-lattice block length for `grow_together` waves.
-/// `N = 1..4` drafts `16`, `N = 5..8` drafts `8`, `N = 9..16` drafts `4`
-/// (always bounded by `n_spec * k_draft <= df_max_m`).
-pub fn choose_grow_k_draft(n_spec: usize, df_max_m: usize) -> usize {
+/// Uses `16` when `n_spec <= 8` and `n_spec * 16` fits inside `df_max_m` and `max_verify_m`,
+/// else `8` for `n_spec <= 8`, else `4` for `n_spec <= 16`.
+pub fn choose_grow_k_draft_for(n_spec: usize, df_max_m: usize, max_verify_m: usize) -> usize {
     if n_spec == 0 || n_spec > 16 {
         return 0;
     }
-    if n_spec <= 4 && n_spec * 16 <= df_max_m {
+    static K_OVERRIDE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let k_ovr = *K_OVERRIDE.get_or_init(|| {
+        std::env::var("GLIMMER_BATCH_K_DRAFT")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&k| matches!(k, 2 | 3 | 4 | 5 | 6 | 8 | 12 | 16))
+    });
+    if let Some(k) = k_ovr {
+        if n_spec * k <= df_max_m {
+            return k;
+        }
+    }
+    if n_spec <= 8 && n_spec * 16 <= df_max_m && (n_spec <= 4 || max_verify_m >= 96) {
         16
-    } else if n_spec <= 8 && n_spec * 8 <= df_max_m {
+    } else if n_spec <= 8 && n_spec * 8 <= df_max_m && (n_spec <= 4 || max_verify_m >= 48) {
         8
+    } else if n_spec <= 8 && n_spec * 6 <= df_max_m && max_verify_m >= 24 {
+        6
     } else if n_spec * 4 <= df_max_m {
         4
     } else {
         0
     }
+}
+
+#[cfg(test)]
+pub fn choose_grow_k_draft(n_spec: usize, df_max_m: usize) -> usize {
+    choose_grow_k_draft_for(n_spec, df_max_m, 64)
 }
 
 /// Incremental best-first growth cursor over one stream's candidate draft tree.
@@ -272,7 +332,7 @@ mod tests {
     }
 
     #[test]
-    fn canonical_pad_m_maps_to_seven_buckets() {
+    fn canonical_pad_m_maps_to_eleven_buckets() {
         assert_eq!(canonical_pad_m(1), 16);
         assert_eq!(canonical_pad_m(16), 16);
         assert_eq!(canonical_pad_m(17), 24);
@@ -283,6 +343,13 @@ mod tests {
         assert_eq!(canonical_pad_m(49), 56);
         assert_eq!(canonical_pad_m(57), 64);
         assert_eq!(canonical_pad_m(64), 64);
+        assert_eq!(canonical_pad_m(65), 80);
+        assert_eq!(canonical_pad_m(80), 80);
+        assert_eq!(canonical_pad_m(81), 96);
+        assert_eq!(canonical_pad_m(97), 112);
+        assert_eq!(canonical_pad_m(113), 128);
+        assert_eq!(canonical_pad_m(140), 128);
+        assert_eq!(canonical_pad_m_cap(97, 96), 96);
     }
 
     #[test]
@@ -295,6 +362,12 @@ mod tests {
         assert_eq!(choose_grow_k_draft(16, 64), 4);
         assert_eq!(choose_grow_k_draft(17, 64), 0);
         assert_eq!(choose_grow_k_draft(0, 64), 0);
+        assert_eq!(choose_grow_k_draft_for(8, 128, 128), 16);
+        assert_eq!(choose_grow_k_draft_for(8, 128, 96), 16);
+        assert_eq!(choose_grow_k_draft_for(8, 128, 64), 8);
+        assert_eq!(choose_grow_k_draft_for(8, 128, 32), 6);
+        assert_eq!(batch_max_m_for(4), 64);
+        assert_eq!(batch_max_m_for(8), 32);
     }
 
     #[test]
