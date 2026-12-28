@@ -195,7 +195,7 @@ impl Tokenizer {
         }
     }
 
-    fn encode_plain(&self, text: &str, out: &mut Vec<u32>) {
+    pub fn encode_plain(&self, text: &str, out: &mut Vec<u32>) {
         let mut pos = 0;
         let bytes = text.as_bytes();
         while pos < bytes.len() {

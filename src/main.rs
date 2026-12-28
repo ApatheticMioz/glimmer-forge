@@ -17,6 +17,7 @@ mod server;
 mod spec;
 mod spec_grow;
 mod tokenizer;
+mod video;
 mod vision;
 mod weights;
 
@@ -32,14 +33,14 @@ use weights::{LoraSpec, TargetLora};
 #[derive(Parser)]
 #[command(name = "glimmer-forge", about = "Glimmer Forge — High-throughput native Rust + CUDA inference engine for Muse Glimmer 1.5 30B")]
 struct Cli {
-    #[arg(long, env = "GLIMMER_MODEL", default_value = r"D:\LLM\models\muse-glimmer-1.5\meta-int4\Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf")]
-    model: PathBuf,
+    #[arg(long, env = "GLIMMER_MODEL")]
+    model: Option<PathBuf>,
 
-    #[arg(long, env = "GLIMMER_DRAFT", default_value = r"D:\LLM\models\muse-glimmer-1.5\meta-int4\dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf")]
-    draft: PathBuf,
+    #[arg(long, env = "GLIMMER_DRAFT")]
+    draft: Option<PathBuf>,
 
-    #[arg(long, env = "GLIMMER_MMPROJ", default_value = r"D:\LLM\models\muse-glimmer-1.5\meta-int4\mmproj-Muse-Glimmer-1.5-30B-INT4.gguf")]
-    mmproj: PathBuf,
+    #[arg(long, env = "GLIMMER_MMPROJ")]
+    mmproj: Option<PathBuf>,
 
     #[arg(long, env = "GLIMMER_LORA")]
     lora: Vec<PathBuf>,
@@ -133,24 +134,7 @@ enum Cmd {
         max_tokens: usize,
     },
     /// Run production zero-stall OpenAI + Anthropic HTTP/SSE inference server
-    Serve {
-        #[arg(long, default_value = "127.0.0.1")]
-        host: String,
-        #[arg(long, default_value_t = 18020)]
-        port: u16,
-        #[arg(long, default_value = "muse-glimmer-1.5-30b-int4")]
-        alias: String,
-        #[arg(long, default_value_t = false)]
-        no_draft: bool,
-        #[arg(long, default_value_t = false)]
-        no_vision: bool,
-        #[arg(long, default_value_t = false)]
-        mmproj_vram_swap: bool,
-        #[arg(long, default_value_t = 8)]
-        draft_slots: usize,
-        #[arg(long, default_value_t = 512)]
-        mixed_batch: usize,
-    },
+    Serve(cli::ServeArgs),
 }
 
 
@@ -165,12 +149,41 @@ fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    let model_path = cli.model.clone().ok_or_else(|| {
+        anyhow::anyhow!("missing required model path: pass --model <PATH> or set GLIMMER_MODEL")
+    })?;
+    if !model_path.exists() {
+        bail!("model GGUF not found at {}", model_path.display());
+    }
+    match &cli.cmd {
+        Cmd::Serve(args) => {
+            cli::validate_serve_args(args, cli.draft.as_deref(), cli.mmproj.as_deref())?;
+        }
+        Cmd::SpecBench { .. } => {
+            let Some(ref p) = cli.draft else {
+                bail!("missing required drafter path: pass --draft <PATH> or set GLIMMER_DRAFT");
+            };
+            if !p.exists() {
+                bail!("DFlash-2 drafter GGUF not found at {}", p.display());
+            }
+        }
+        Cmd::VisionTest { .. } => {
+            let Some(ref p) = cli.mmproj else {
+                bail!("missing required mmproj path: pass --mmproj <PATH> or set GLIMMER_MMPROJ");
+            };
+            if !p.exists() {
+                bail!("mmproj GGUF not found at {}", p.display());
+            }
+        }
+        Cmd::Selftest | Cmd::Bench | Cmd::Generate { .. } | Cmd::LongCtxBench { .. } => {}
+    }
+
     spec::init_draft_min_joint_p(cli.draft_min_joint_p)?;
     spec::init_ze_beta()?;
     cuda::init_blocking_sync();
-    tracing::info!("Opening GGUF: {}", cli.model.display());
+    tracing::info!("Opening GGUF: {}", model_path.display());
     let (cfg, tok, backend) = {
-        let gguf = GgufFile::open(&cli.model, true)?;
+        let gguf = GgufFile::open(&model_path, true)?;
         let cfg = ModelConfig::from_gguf(&gguf)?;
         let tok = Tokenizer::from_gguf(&gguf)?;
         tracing::info!(
@@ -212,29 +225,24 @@ fn main() -> Result<()> {
             cli::run_generate(&mut eng, &cfg, &tok, prompt, max_tokens, chat)?;
         }
         Cmd::SpecBench { temp, seed, max_tokens } => {
-            cli::run_spec_bench(&mut eng, &tok, &serve_draft, temp, seed, max_tokens)?;
+            let draft_path = serve_draft.as_deref().expect("validated before model load");
+            cli::run_spec_bench(&mut eng, &tok, draft_path, temp, seed, max_tokens)?;
         }
         Cmd::LongCtxBench { ctx_len, test_radix } => {
             cli::run_long_ctx_bench(&mut eng, &cfg, &tok, ctx_len, test_radix)?;
         }
         Cmd::VisionTest { image, prompt, max_pixels, max_tokens } => {
-            cli::run_vision_test(&mut eng, &cfg, &tok, &serve_mmproj, image, prompt, max_pixels, max_tokens)?;
+            let mmproj_path = serve_mmproj.as_deref().expect("validated before model load");
+            cli::run_vision_test(&mut eng, &cfg, &tok, mmproj_path, image, prompt, max_pixels, max_tokens)?;
         }
-        Cmd::Serve { host, port, alias, no_draft, no_vision, mmproj_vram_swap, draft_slots, mixed_batch } => {
+        Cmd::Serve(args) => {
             cli::run_serve(
                 eng,
                 tok,
                 serve_draft,
                 serve_mmproj,
                 serve_max_slots,
-                host,
-                port,
-                alias,
-                no_draft,
-                no_vision,
-                mmproj_vram_swap,
-                draft_slots,
-                mixed_batch,
+                args,
             )?;
         }
     }

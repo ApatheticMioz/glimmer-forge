@@ -9,7 +9,8 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   structs, `parse_lora_scaled`, and `main()` subcommand dispatch) declares
   every top-level module (`main.rs:3-19`: `chat`, `cli`, `config`, `cuda`,
   `dflash`, `engine`, `ffi`, `gguf`, `iq`, `planner`, `radix`, `scheduler`,
-  `selftest`, `server`, `spec`, `tokenizer`, `vision`, `weights`).
+  `selftest`, `server`, `spec`, `tokenizer`, `video` (+ `video_tests`),
+  `vision`, `weights`).
   Submodules live under `src/iq/`, `src/radix/`, `src/scheduler/`, `src/dflash/`,
   `src/weights/`, `src/cli/`, `src/selftest/`, `src/chat/`, `src/server/`,
   `src/engine/`, and `src/ffi/`.
@@ -17,9 +18,13 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   unchanged): `control` (control IDs, channel segmentation), `template`
   (ATEM rendering), `render_tools` (tool-block rendering), `raw_turn_cache`,
   `schema`, `atem_parser`, `stream`, `json_guard`, plus `tests*` test suites.
-- `server/` (via `src/server/mod.rs`): `types` (DTOs + logprobs validation),
-  `openai`, `anthropic`, `stream` (SSE adapters), `health`; the router,
-  `run_http_server`, and `AppState` live in `mod.rs`.
+- `server/` (via `src/server/mod.rs`): `types` (DTOs, strict validation,
+  typed errors), `openai`, `anthropic`, `stream` (SSE adapters), `health`
+  (Prometheus `/metrics`, `/health`, `/v1/models`), `discovery` (`/props`,
+  `/slots`, `/tokenize`, `/detokenize`, `/v1/messages/count_tokens`),
+  `telemetry` (lock-free `PromHistogram`, `PromTelemetry`, `SlotSnapshot`),
+  plus `tests`; the router, `auth_middleware`, `run_http_server_with_options`,
+  `ServerOptions`, and `AppState` live in `mod.rs`.
 - `ffi/` (via `src/ffi/mod.rs` re-exports, so `crate::ffi::*` is unchanged)
   is the sole Rust/CUDA bridge: `extern "C"` declarations whose `TokenMeta`
   layout (`ffi/mod.rs:15-16`) is compile-time asserted to 32 bytes and must
@@ -67,8 +72,10 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   `attn_logprobs`.
 - `radix/` (via `src/radix/mod.rs` re-exports: `hash_span`, `InFlightPrefix`,
   `RadixKvManager`, `SNAP_MIN_TOKENS`): `blocks` (refcounted 128-token global
-  Q4_1 pages and 16-token sub-page radix blocks), `snaps` (byte-budgeted LRU
-  `SnapCache` with `SNAP_MIN_TOKENS = 512` and `turn_ckpt` eviction priority),
+  Q4_1 pages and 16-token sub-page radix blocks), `snaps` (decoupled
+  byte-budgeted LRU `SnapCache`: `SNAP_BUDGET_BYTES` SWA+DFlash separate from
+  `GLIMMER_HIDRAFT_SNAP_MIB` HiDraft LRU-strip, `SNAP_MIN_TOKENS = 512`, turn
+  fairness),
   and `restore` (`find_best_match`, CoW restore, `insert_prefix*`, and DFlash
   upgrade).
 - `cuda.rs` owns CUDA runtime/stream handling; `engine/` (`GlimmerEngine`)
@@ -82,6 +89,11 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   No silent CPU fallback or wrong-format acceptance.
 - No dead code / bloat. `cargo clippy --release --all-targets -- -D warnings`
   is a gate.
+- Comments cannot rot: never hardcode derived byte sizes, capacities, or counts
+  in prose comments without backing them with a named `const` and a compile-time
+  or unit-test assertion; point to the defining symbol instead.
+- Single canonical flag/route/metric name per concept — no unrequested aliases
+  or silent compat fallbacks.
 - `GLIMMER_CHECK_ONLY=1` must type-check without a CUDA toolkit; real builds
   go through `build.rs` (parallel `nvcc`, see `cuda/CONTEXT.md`).
 

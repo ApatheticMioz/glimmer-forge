@@ -1,15 +1,17 @@
 //! SSE streaming adapters for OpenAI and Anthropic handlers.
 
-use crate::chat::{parse_assistant_tokens_ex, MuseStreamParser};
+use super::types::{is_context_length_error, openai_error_json};
+use super::{joined_token_text, record_raw_turn, HttpState};
+use crate::chat::{parse_assistant_tokens_ex, MuseStreamParser, StreamDelta};
+use crate::scheduler::StreamEvent;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
 use serde_json::{json, Value};
 use std::convert::Infallible;
+use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::mpsc;
-use super::{joined_token_text, record_raw_turn};
 
-use crate::chat::StreamDelta;
-use crate::scheduler::StreamEvent;
 pub(crate) fn format_prompt_progress_chunk(
     cid: &str,
     created: u64,
@@ -35,57 +37,99 @@ pub(crate) fn format_prompt_progress_chunk(
     .to_string()
 }
 
+pub(crate) fn format_openai_usage_chunk(
+    cid: &str,
+    created: u64,
+    model_id: &str,
+    prompt_tokens: usize,
+    cached_tokens: usize,
+    completion_tokens: usize,
+    reasoning_tokens: usize,
+    ttft_ms: f64,
+    gen_ms: f64,
+    draft_n_accepted: usize,
+) -> Value {
+    json!({
+        "id": cid,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model_id,
+        "choices": [],
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+            "prompt_tokens_details": { "cached_tokens": cached_tokens },
+            "completion_tokens_details": { "reasoning_tokens": reasoning_tokens }
+        },
+        "timings": {
+            "prompt_n": prompt_tokens.saturating_sub(cached_tokens),
+            "cache_n": cached_tokens,
+            "prompt_ms": (ttft_ms * 10.0).round() / 10.0,
+            "predicted_n": completion_tokens,
+            "draft_n_accepted": draft_n_accepted,
+            "predicted_ms": (gen_ms * 10.0).round() / 10.0,
+            "ttft_ms": (ttft_ms * 10.0).round() / 10.0,
+            "gen_ms": (gen_ms * 10.0).round() / 10.0,
+            "predicted_per_second": if gen_ms > 0.1 { ((completion_tokens as f64 * 1000.0 / gen_ms) * 10.0).round() / 10.0 } else { 0.0 }
+        }
+    })
+}
+
 pub(crate) fn openai_sse(
-    st: std::sync::Arc<super::AppState>,
-    mut rx: tokio::sync::mpsc::UnboundedReceiver<crate::scheduler::StreamEvent>,
+    st: Arc<HttpState>,
+    mut rx: mpsc::UnboundedReceiver<StreamEvent>,
     req_id: u64,
     cid: String,
+    created: u64,
     model_id: String,
     start_thinking: bool,
     has_tools: bool,
     want_logprobs: bool,
-    tools_owned: Option<Vec<serde_json::Value>>,
+    include_usage: bool,
+    tools_owned: Option<Vec<Value>>,
 ) -> axum::response::Response {
-
     let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
-    let st_replay = st.clone();
-    let created = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let st_bg = st.clone();
     let sse_prefix = format!(
-        "{{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{",
-        cid, model_id
+        "{{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{",
+        cid, created, model_id
     );
-    let ctrl_ids = st.control_ids;
+    let ctrl_ids = st.app.control_ids;
     tokio::spawn(async move {
         let mut tokens: Vec<(u32, String)> = Vec::new();
         let mut streamed_rc = String::new();
         let mut streamed_content = String::new();
-        let mut parser = MuseStreamParser::new_with_control_ids(start_thinking, has_tools, ctrl_ids);
+        let mut parser =
+            MuseStreamParser::new_with_control_ids(start_thinking, has_tools, ctrl_ids);
         let mut pending_lps: Vec<crate::scheduler::TokenLogprob> = Vec::new();
-        let send_delta = |key: &str, val: &str, lps: Option<Vec<crate::scheduler::TokenLogprob>>| -> bool {
-            if let Ok(esc) = serde_json::to_string(val) {
-                let lp_str = match lps {
-                    Some(items) => match serde_json::to_string(&items) {
-                        Ok(j) => format!(",\"logprobs\":{{\"content\":{}}}", j),
-                        Err(_) => ",\"logprobs\":null".to_string(),
-                    },
-                    None => ",\"logprobs\":null".to_string(),
-                };
-                let mut s = String::with_capacity(sse_prefix.len() + key.len() + esc.len() + lp_str.len() + 32);
-                s.push_str(&sse_prefix);
-                s.push('"');
-                s.push_str(key);
-                s.push_str("\":");
-                s.push_str(&esc);
-                s.push('}');
-                s.push_str(&lp_str);
-                s.push_str(",\"finish_reason\":null}]}");
-                return sse_tx.send(Ok(Event::default().data(s))).is_ok();
-            }
-            true
-        };
+        let mut last_tok_at: Option<Instant> = None;
+
+        let send_delta =
+            |key: &str, val: &str, lps: Option<Vec<crate::scheduler::TokenLogprob>>| -> bool {
+                if let Ok(esc) = serde_json::to_string(val) {
+                    let lp_str = match lps {
+                        Some(items) => match serde_json::to_string(&items) {
+                            Ok(j) => format!(",\"logprobs\":{{\"content\":{}}}", j),
+                            Err(_) => ",\"logprobs\":null".to_string(),
+                        },
+                        None => ",\"logprobs\":null".to_string(),
+                    };
+                    let mut s = String::with_capacity(
+                        sse_prefix.len() + key.len() + esc.len() + lp_str.len() + 32,
+                    );
+                    s.push_str(&sse_prefix);
+                    s.push('"');
+                    s.push_str(key);
+                    s.push_str("\":");
+                    s.push_str(&esc);
+                    s.push('}');
+                    s.push_str(&lp_str);
+                    s.push_str(",\"finish_reason\":null}]}");
+                    return sse_tx.send(Ok(Event::default().data(s))).is_ok();
+                }
+                true
+            };
 
         loop {
             let ev = tokio::select! {
@@ -94,11 +138,8 @@ pub(crate) fn openai_sse(
                 maybe_ev = rx.recv() => match maybe_ev {
                     Some(ev) => ev,
                     None => {
-                        // Scheduler dropped the request sender without a terminal Done/Error.
-                        // Emit an explicit error + [DONE] so clients never observe a truncated
-                        // chunked SSE body instead of a clean terminal frame.
                         tracing::error!("SSE request stream closed without a terminal event (req {})", req_id);
-                        let err = json!({"error": {"message": "request stream closed unexpectedly"}});
+                        let err = openai_error_json("request stream closed unexpectedly", "server_error", None, None);
                         let _ = sse_tx.send(Ok(Event::default().data(err.to_string())));
                         let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
                         break;
@@ -120,6 +161,14 @@ pub(crate) fn openai_sse(
                     }
                 }
                 StreamEvent::Token { id, text, logprob } => {
+                    let now = Instant::now();
+                    if let Some(prev) = last_tok_at {
+                        st_bg
+                            .telemetry
+                            .itl_seconds
+                            .observe_seconds(now.duration_since(prev).as_secs_f64());
+                    }
+                    last_tok_at = Some(now);
                     tokens.push((id, text.clone()));
                     if let Some(lp) = logprob {
                         pending_lps.push(lp);
@@ -156,6 +205,19 @@ pub(crate) fn openai_sse(
                     finish_reason,
                     logprobs: _,
                 } => {
+                    st_bg
+                        .telemetry
+                        .ttft_seconds
+                        .observe_seconds(ttft_ms / 1000.0);
+                    st_bg
+                        .telemetry
+                        .request_prefill_time_seconds
+                        .observe_seconds(ttft_ms / 1000.0);
+                    st_bg
+                        .telemetry
+                        .request_decode_time_seconds
+                        .observe_seconds(gen_ms / 1000.0);
+
                     for d in parser.finish() {
                         let lps = if want_logprobs {
                             Some(std::mem::take(&mut pending_lps))
@@ -186,7 +248,7 @@ pub(crate) fn openai_sse(
                     );
                     if finish_reason != "length" {
                         record_raw_turn(
-                            &st_replay.raw_turn_cache,
+                            &st_bg.app.raw_turn_cache,
                             start_thinking,
                             &raw_buf,
                             Some(&streamed_rc),
@@ -207,6 +269,7 @@ pub(crate) fn openai_sse(
                             let tc_chunk = json!({
                                 "id": cid,
                                 "object": "chat.completion.chunk",
+                                "created": created,
                                 "model": model_id,
                                 "choices": [{
                                     "index": 0,
@@ -222,7 +285,10 @@ pub(crate) fn openai_sse(
                                     "finish_reason": null
                                 }]
                             });
-                            if sse_tx.send(Ok(Event::default().data(tc_chunk.to_string()))).is_err() {
+                            if sse_tx
+                                .send(Ok(Event::default().data(tc_chunk.to_string())))
+                                .is_err()
+                            {
                                 return;
                             }
                         }
@@ -231,6 +297,7 @@ pub(crate) fn openai_sse(
                         let flush_chunk = json!({
                             "id": cid,
                             "object": "chat.completion.chunk",
+                            "created": created,
                             "model": model_id,
                             "choices": [{
                                 "index": 0,
@@ -239,41 +306,74 @@ pub(crate) fn openai_sse(
                                 "finish_reason": null
                             }]
                         });
-                        if sse_tx.send(Ok(Event::default().data(flush_chunk.to_string()))).is_err() {
+                        if sse_tx
+                            .send(Ok(Event::default().data(flush_chunk.to_string())))
+                            .is_err()
+                        {
                             return;
                         }
                     }
                     let reasoning_toks = parser.reasoning_tokens.min(completion_tokens);
                     let choice0 = json!({"index": 0, "delta": {}, "logprobs": Value::Null, "finish_reason": fin});
-                    let final_chunk = json!({
-                        "id": cid, "object": "chat.completion.chunk", "model": model_id,
-                        "choices": [choice0],
-                        "usage": {
-                            "prompt_tokens": prompt_tokens,
-                            "completion_tokens": completion_tokens,
-                            "total_tokens": prompt_tokens + completion_tokens,
-                            "prompt_tokens_details": { "cached_tokens": cached_tokens },
-                            "completion_tokens_details": { "reasoning_tokens": reasoning_toks }
-                        },
-                        "timings": {
-                            "prompt_n": prompt_tokens.saturating_sub(cached_tokens),
-                            "cache_n": cached_tokens,
-                            "prompt_ms": (ttft_ms * 10.0).round() / 10.0,
-                            "predicted_n": completion_tokens,
-                            "draft_n_accepted": draft_n_accepted,
-                            "predicted_ms": (gen_ms * 10.0).round() / 10.0,
-                            "ttft_ms": (ttft_ms * 10.0).round() / 10.0,
-                            "gen_ms": (gen_ms * 10.0).round() / 10.0,
-                            "predicted_per_second": if gen_ms > 0.1 { ((completion_tokens as f64 * 1000.0 / gen_ms) * 10.0).round() / 10.0 } else { 0.0 }
+                    if include_usage {
+                        let fin_choice_chunk = json!({
+                            "id": cid,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_id,
+                            "choices": [choice0],
+                            "usage": Value::Null,
+                        });
+                        if sse_tx
+                            .send(Ok(Event::default().data(fin_choice_chunk.to_string())))
+                            .is_err()
+                        {
+                            return;
                         }
-                    });
-                    let _ = sse_tx.send(Ok(Event::default().data(final_chunk.to_string())));
+                        let usage_chunk = format_openai_usage_chunk(
+                            &cid,
+                            created,
+                            &model_id,
+                            prompt_tokens,
+                            cached_tokens,
+                            completion_tokens,
+                            reasoning_toks,
+                            ttft_ms,
+                            gen_ms,
+                            draft_n_accepted,
+                        );
+                        let _ = sse_tx.send(Ok(Event::default().data(usage_chunk.to_string())));
+                    } else {
+                        let mut final_chunk = format_openai_usage_chunk(
+                            &cid,
+                            created,
+                            &model_id,
+                            prompt_tokens,
+                            cached_tokens,
+                            completion_tokens,
+                            reasoning_toks,
+                            ttft_ms,
+                            gen_ms,
+                            draft_n_accepted,
+                        );
+                        final_chunk["choices"] = json!([choice0]);
+                        let _ = sse_tx.send(Ok(Event::default().data(final_chunk.to_string())));
+                    }
                     let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
                     break;
                 }
                 StreamEvent::Error(e) => {
                     tracing::error!("SSE request error: {}", e);
-                    let err = json!({"error": {"message": e}});
+                    let err = if is_context_length_error(&e) {
+                        openai_error_json(
+                            &e,
+                            "invalid_request_error",
+                            Some("messages"),
+                            Some("context_length_exceeded"),
+                        )
+                    } else {
+                        openai_error_json(&e, "server_error", None, None)
+                    };
                     let _ = sse_tx.send(Ok(Event::default().data(err.to_string())));
                     let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
                     break;
@@ -285,45 +385,47 @@ pub(crate) fn openai_sse(
     Sse::new(stream)
         .keep_alive(KeepAlive::default())
         .into_response()
-
 }
 
 pub(crate) fn anthropic_sse(
-    st: std::sync::Arc<super::AppState>,
-    mut rx: tokio::sync::mpsc::UnboundedReceiver<crate::scheduler::StreamEvent>,
+    st: Arc<HttpState>,
+    mut rx: mpsc::UnboundedReceiver<StreamEvent>,
     req_id: u64,
     msg_id: String,
     model_id: String,
     anth_thinking: bool,
     has_tools: bool,
-    tools_owned: Option<Vec<serde_json::Value>>,
+    tools_owned: Option<Vec<Value>>,
 ) -> axum::response::Response {
-
     let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
-    let st_replay = st.clone();
-    let ctrl_ids = st.control_ids;
+    let st_bg = st.clone();
+    let ctrl_ids = st.app.control_ids;
     tokio::spawn(async move {
         let start_ev = json!({
             "type": "message_start",
             "message": {
                 "id": msg_id, "type": "message", "role": "assistant", "model": model_id,
                 "content": [], "stop_reason": null, "stop_sequence": null,
-                "usage": {"input_tokens": 0, "output_tokens": 0}
+                "usage": {"input_tokens": 0, "cache_creation_input_tokens": 0, "output_tokens": 0}
             }
         });
         if sse_tx
-            .send(Ok(Event::default().event("message_start").data(start_ev.to_string())))
+            .send(Ok(Event::default()
+                .event("message_start")
+                .data(start_ev.to_string())))
             .is_err()
         {
             return;
         }
 
         let mut tokens: Vec<(u32, String)> = Vec::new();
-        let mut parser = MuseStreamParser::new_with_control_ids(anth_thinking, has_tools, ctrl_ids);
+        let mut parser =
+            MuseStreamParser::new_with_control_ids(anth_thinking, has_tools, ctrl_ids);
         let mut streamed_rc = String::new();
         let mut streamed_content = String::new();
         let mut block_idx: usize = 0;
-        let mut open_block: Option<&'static str> = None; // Some("thinking") | Some("text")
+        let mut open_block: Option<&'static str> = None;
+        let mut last_tok_at: Option<Instant> = None;
 
         let emit_deltas = |deltas: Vec<StreamDelta>,
                            open_block: &mut Option<&'static str>,
@@ -339,7 +441,9 @@ pub(crate) fn anthropic_sse(
                             if open_block.is_some() {
                                 let bstop = json!({"type":"content_block_stop","index":*block_idx});
                                 if sse_tx
-                                    .send(Ok(Event::default().event("content_block_stop").data(bstop.to_string())))
+                                    .send(Ok(Event::default()
+                                        .event("content_block_stop")
+                                        .data(bstop.to_string())))
                                     .is_err()
                                 {
                                     return false;
@@ -349,7 +453,9 @@ pub(crate) fn anthropic_sse(
                             *open_block = Some("thinking");
                             let bstart = json!({"type":"content_block_start","index":*block_idx,"content_block":{"type":"thinking","thinking":""}});
                             if sse_tx
-                                .send(Ok(Event::default().event("content_block_start").data(bstart.to_string())))
+                                .send(Ok(Event::default()
+                                    .event("content_block_start")
+                                    .data(bstart.to_string())))
                                 .is_err()
                             {
                                 return false;
@@ -357,7 +463,9 @@ pub(crate) fn anthropic_sse(
                         }
                         let delta = json!({"type":"content_block_delta","index":*block_idx,"delta":{"type":"thinking_delta","thinking":s}});
                         if sse_tx
-                            .send(Ok(Event::default().event("content_block_delta").data(delta.to_string())))
+                            .send(Ok(Event::default()
+                                .event("content_block_delta")
+                                .data(delta.to_string())))
                             .is_err()
                         {
                             return false;
@@ -369,7 +477,9 @@ pub(crate) fn anthropic_sse(
                             if open_block.is_some() {
                                 let bstop = json!({"type":"content_block_stop","index":*block_idx});
                                 if sse_tx
-                                    .send(Ok(Event::default().event("content_block_stop").data(bstop.to_string())))
+                                    .send(Ok(Event::default()
+                                        .event("content_block_stop")
+                                        .data(bstop.to_string())))
                                     .is_err()
                                 {
                                     return false;
@@ -379,7 +489,9 @@ pub(crate) fn anthropic_sse(
                             *open_block = Some("text");
                             let bstart = json!({"type":"content_block_start","index":*block_idx,"content_block":{"type":"text","text":""}});
                             if sse_tx
-                                .send(Ok(Event::default().event("content_block_start").data(bstart.to_string())))
+                                .send(Ok(Event::default()
+                                    .event("content_block_start")
+                                    .data(bstart.to_string())))
                                 .is_err()
                             {
                                 return false;
@@ -387,7 +499,9 @@ pub(crate) fn anthropic_sse(
                         }
                         let delta = json!({"type":"content_block_delta","index":*block_idx,"delta":{"type":"text_delta","text":s}});
                         if sse_tx
-                            .send(Ok(Event::default().event("content_block_delta").data(delta.to_string())))
+                            .send(Ok(Event::default()
+                                .event("content_block_delta")
+                                .data(delta.to_string())))
                             .is_err()
                         {
                             return false;
@@ -405,8 +519,6 @@ pub(crate) fn anthropic_sse(
                 maybe_ev = rx.recv() => match maybe_ev {
                     Some(ev) => ev,
                     None => {
-                        // Scheduler dropped the sender without a terminal event: send an explicit
-                        // Anthropic error frame instead of closing the SSE stream silently.
                         tracing::error!("Anthropic SSE stream closed without a terminal event (req {})", req_id);
                         let err = json!({"type":"error","error":{"type":"api_error","message":"request stream closed unexpectedly"}});
                         let _ = sse_tx.send(Ok(Event::default().event("error").data(err.to_string())));
@@ -417,6 +529,14 @@ pub(crate) fn anthropic_sse(
             match ev {
                 StreamEvent::PromptProgress { .. } => {}
                 StreamEvent::Token { id, text, .. } => {
+                    let now = Instant::now();
+                    if let Some(prev) = last_tok_at {
+                        st_bg
+                            .telemetry
+                            .itl_seconds
+                            .observe_seconds(now.duration_since(prev).as_secs_f64());
+                    }
+                    last_tok_at = Some(now);
                     tokens.push((id, text.clone()));
                     if !emit_deltas(
                         parser.push_token(id, &text),
@@ -432,9 +552,24 @@ pub(crate) fn anthropic_sse(
                     prompt_tokens,
                     cached_tokens,
                     completion_tokens,
+                    ttft_ms,
+                    gen_ms,
                     finish_reason,
                     ..
                 } => {
+                    st_bg
+                        .telemetry
+                        .ttft_seconds
+                        .observe_seconds(ttft_ms / 1000.0);
+                    st_bg
+                        .telemetry
+                        .request_prefill_time_seconds
+                        .observe_seconds(ttft_ms / 1000.0);
+                    st_bg
+                        .telemetry
+                        .request_decode_time_seconds
+                        .observe_seconds(gen_ms / 1000.0);
+
                     if !emit_deltas(
                         parser.finish(),
                         &mut open_block,
@@ -446,7 +581,9 @@ pub(crate) fn anthropic_sse(
                     }
                     if open_block.is_some() {
                         let bstop = json!({"type":"content_block_stop","index":block_idx});
-                        let _ = sse_tx.send(Ok(Event::default().event("content_block_stop").data(bstop.to_string())));
+                        let _ = sse_tx.send(Ok(Event::default()
+                            .event("content_block_stop")
+                            .data(bstop.to_string())));
                         block_idx += 1;
                     }
                     let raw = joined_token_text(&tokens);
@@ -459,7 +596,7 @@ pub(crate) fn anthropic_sse(
                     );
                     if finish_reason != "length" {
                         record_raw_turn(
-                            &st_replay.raw_turn_cache,
+                            &st_bg.app.raw_turn_cache,
                             anth_thinking,
                             &raw,
                             Some(&streamed_rc),
@@ -468,16 +605,26 @@ pub(crate) fn anthropic_sse(
                             tools_owned.as_deref(),
                         );
                     }
-                    let mut stop_reason = if finish_reason == "length" { "max_tokens" } else { "end_turn" };
+                    let mut stop_reason = if finish_reason == "length" {
+                        "max_tokens"
+                    } else {
+                        "end_turn"
+                    };
                     if !parsed.tool_calls.is_empty() {
                         stop_reason = "tool_use";
                         for tc in parsed.tool_calls {
                             let bstart = json!({"type":"content_block_start","index":block_idx,"content_block":{"type":"tool_use","id":tc.id,"name":tc.name,"input":{}}});
-                            let _ = sse_tx.send(Ok(Event::default().event("content_block_start").data(bstart.to_string())));
+                            let _ = sse_tx.send(Ok(Event::default()
+                                .event("content_block_start")
+                                .data(bstart.to_string())));
                             let d = json!({"type":"content_block_delta","index":block_idx,"delta":{"type":"input_json_delta","partial_json":tc.arguments}});
-                            let _ = sse_tx.send(Ok(Event::default().event("content_block_delta").data(d.to_string())));
+                            let _ = sse_tx.send(Ok(Event::default()
+                                .event("content_block_delta")
+                                .data(d.to_string())));
                             let bstop = json!({"type":"content_block_stop","index":block_idx});
-                            let _ = sse_tx.send(Ok(Event::default().event("content_block_stop").data(bstop.to_string())));
+                            let _ = sse_tx.send(Ok(Event::default()
+                                .event("content_block_stop")
+                                .data(bstop.to_string())));
                             block_idx += 1;
                         }
                     }
@@ -486,16 +633,26 @@ pub(crate) fn anthropic_sse(
                         "delta": {"stop_reason": stop_reason, "stop_sequence": null},
                         "usage": {
                             "input_tokens": prompt_tokens.saturating_sub(cached_tokens),
+                            "cache_creation_input_tokens": 0,
                             "cache_read_input_tokens": cached_tokens,
                             "output_tokens": completion_tokens
                         }
                     });
-                    let _ = sse_tx.send(Ok(Event::default().event("message_delta").data(mdelta.to_string())));
-                    let _ = sse_tx.send(Ok(Event::default().event("message_stop").data(json!({"type":"message_stop"}).to_string())));
+                    let _ = sse_tx.send(Ok(Event::default()
+                        .event("message_delta")
+                        .data(mdelta.to_string())));
+                    let _ = sse_tx.send(Ok(Event::default()
+                        .event("message_stop")
+                        .data(json!({"type":"message_stop"}).to_string())));
                     break;
                 }
                 StreamEvent::Error(e) => {
-                    let err = json!({"type":"error","error":{"type":"api_error","message":e}});
+                    let etype = if is_context_length_error(&e) {
+                        "invalid_request_error"
+                    } else {
+                        "api_error"
+                    };
+                    let err = json!({"type":"error","error":{"type":etype,"message":e}});
                     let _ = sse_tx.send(Ok(Event::default().event("error").data(err.to_string())));
                     break;
                 }
@@ -506,80 +663,4 @@ pub(crate) fn anthropic_sse(
     Sse::new(stream)
         .keep_alive(KeepAlive::default())
         .into_response()
-
-}
-
-#[cfg(test)]
-mod tests {
-    use super::format_prompt_progress_chunk;
-    use crate::server::types::ChatCompletionReq;
-
-    #[test]
-    fn return_progress_req_and_sse_chunk_match_llama_cpp_shape() {
-        let req_default: ChatCompletionReq =
-            serde_json::from_str(r#"{"messages":[{"role":"user","content":"hi"}]}"#).unwrap();
-        assert_eq!(req_default.return_progress, None);
-
-        let req_on: ChatCompletionReq = serde_json::from_str(
-            r#"{"messages":[{"role":"user","content":"hi"}],"return_progress":true}"#,
-        )
-        .unwrap();
-        assert_eq!(req_on.return_progress, Some(true));
-
-        let raw = format_prompt_progress_chunk("chatcmpl-7", 1700000000, "muse", 512, 128, 256, 42);
-        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(v["id"], "chatcmpl-7");
-        assert_eq!(v["object"], "chat.completion.chunk");
-        assert_eq!(v["created"], 1700000000);
-        assert_eq!(v["model"], "muse");
-        assert_eq!(v["choices"][0]["index"], 0);
-        assert_eq!(v["choices"][0]["delta"], serde_json::json!({}));
-        assert!(v["choices"][0]["finish_reason"].is_null());
-        assert_eq!(
-            v["prompt_progress"],
-            serde_json::json!({
-                "total": 512,
-                "cache": 128,
-                "processed": 256,
-                "time_ms": 42
-            })
-        );
-    }
-
-    #[test]
-    fn prompt_progress_warm_cache_includes_cached_tokens() {
-        let hit_raw =
-            format_prompt_progress_chunk("chatcmpl-8", 1700000001, "muse", 25801, 25760, 25760, 0);
-        let hit: serde_json::Value = serde_json::from_str(&hit_raw).unwrap();
-        assert_eq!(
-            hit["prompt_progress"],
-            serde_json::json!({
-                "total": 25801,
-                "cache": 25760,
-                "processed": 25760,
-                "time_ms": 0
-            })
-        );
-        assert!(
-            hit["prompt_progress"]["processed"].as_u64().unwrap()
-                >= hit["prompt_progress"]["cache"].as_u64().unwrap()
-        );
-
-        let done_raw =
-            format_prompt_progress_chunk("chatcmpl-8", 1700000001, "muse", 25801, 25760, 25801, 95);
-        let done: serde_json::Value = serde_json::from_str(&done_raw).unwrap();
-        assert_eq!(
-            done["prompt_progress"],
-            serde_json::json!({
-                "total": 25801,
-                "cache": 25760,
-                "processed": 25801,
-                "time_ms": 95
-            })
-        );
-        assert!(
-            done["prompt_progress"]["processed"].as_u64().unwrap()
-                >= done["prompt_progress"]["cache"].as_u64().unwrap()
-        );
-    }
 }

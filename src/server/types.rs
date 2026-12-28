@@ -1,11 +1,17 @@
-//! OpenAI and Anthropic request DTOs plus logprobs validation.
+//! OpenAI, Anthropic, and discovery request DTOs plus strict validation helpers.
 
-use crate::chat::ChatMessage;
+use crate::chat::{ChatMessage, MuseControlIds, MuseStreamParser};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
+
+#[derive(Debug, Deserialize)]
+pub struct StreamOptions {
+    #[serde(default)]
+    pub include_usage: bool,
+}
 
 #[derive(Debug, Deserialize)]
 pub struct ChatCompletionReq {
@@ -29,11 +35,19 @@ pub struct ChatCompletionReq {
     #[serde(default)]
     pub stream: Option<bool>,
     #[serde(default)]
+    pub stream_options: Option<StreamOptions>,
+    #[serde(default)]
     pub return_progress: Option<bool>,
+    #[serde(default)]
+    pub ignore_eos: Option<bool>,
+    #[serde(default)]
+    pub cache_prompt: Option<bool>,
     #[serde(default)]
     pub stop: Option<Value>,
     #[serde(default)]
     pub tools: Option<Vec<Value>>,
+    #[serde(default)]
+    pub tool_choice: Option<Value>,
     #[serde(default)]
     pub response_format: Option<Value>,
     #[serde(default)]
@@ -43,9 +57,137 @@ pub struct ChatCompletionReq {
     #[serde(default)]
     pub reasoning_effort: Option<String>,
     #[serde(default)]
+    pub presence_penalty: Option<f32>,
+    #[serde(default)]
+    pub frequency_penalty: Option<f32>,
+    #[serde(default)]
+    pub logit_bias: Option<Value>,
+    #[serde(default)]
     pub logprobs: Option<Value>,
     #[serde(default)]
     pub top_logprobs: Option<Value>,
+}
+
+/// Strictly map `reasoning_effort` to Meta Muse Glimmer 1.5 chat-template strength.
+/// Returns `Err` for any unknown string instead of silently defaulting to `xhigh`.
+pub fn parse_reasoning_effort(effort: Option<&str>) -> Result<u32, String> {
+    match effort {
+        Some("none") | Some("off") | Some("minimal") | Some("disabled") | Some("0") => Ok(0),
+        Some("low") => Ok(8),
+        Some("medium") => Ok(32),
+        Some("high") => Ok(256),
+        Some("xhigh") | None => Ok(512),
+        Some(other) => Err(format!(
+            "invalid 'reasoning_effort' value '{}': expected one of none, off, minimal, disabled, 0, low, medium, high, xhigh",
+            other
+        )),
+    }
+}
+
+/// Reject unsupported OpenAI sampling/tool-choice controls with an explicit HTTP 400
+/// rather than silently ignoring them. Exact no-op values (`0.0`, `{}`, `"auto"`, `null`)
+/// are accepted.
+pub fn validate_unsupported_openai_params(
+    presence_penalty: Option<f32>,
+    frequency_penalty: Option<f32>,
+    logit_bias: Option<&Value>,
+    tool_choice: Option<&Value>,
+) -> Result<(), (String, &'static str)> {
+    if let Some(pp) = presence_penalty {
+        if !pp.is_finite() || pp != 0.0 {
+            return Err((
+                format!(
+                    "'presence_penalty' ({}) is not supported (only 0.0 or omitted is allowed)",
+                    pp
+                ),
+                "presence_penalty",
+            ));
+        }
+    }
+    if let Some(fp) = frequency_penalty {
+        if !fp.is_finite() || fp != 0.0 {
+            return Err((
+                format!(
+                    "'frequency_penalty' ({}) is not supported (only 0.0 or omitted is allowed)",
+                    fp
+                ),
+                "frequency_penalty",
+            ));
+        }
+    }
+    match logit_bias {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(map)) if map.is_empty() => {}
+        Some(_) => {
+            return Err((
+                "'logit_bias' is not supported".to_string(),
+                "logit_bias",
+            ));
+        }
+    }
+    match tool_choice {
+        None | Some(Value::Null) => {}
+        Some(Value::String(s)) if s == "auto" => {}
+        Some(_) => {
+            return Err((
+                "'tool_choice' only supports 'auto' or omitted".to_string(),
+                "tool_choice",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Strictly validate Anthropic `thinking` object + `reasoning_effort`.
+/// Returns `(thinking_enabled, strength)`.
+pub fn parse_anthropic_thinking(
+    thinking: Option<&Value>,
+    reasoning_effort: Option<&str>,
+) -> Result<(bool, u32), String> {
+    let disabled = match thinking {
+        None | Some(Value::Null) => false,
+        Some(Value::Object(map)) => match map.get("type").and_then(|v| v.as_str()) {
+            Some("disabled") => true,
+            Some("enabled") => {
+                if let Some(bt) = map.get("budget_tokens") {
+                    match bt.as_u64() {
+                        Some(n) if n >= 1 => {}
+                        _ => {
+                            return Err(
+                                "'thinking.budget_tokens' must be a positive integer".to_string(),
+                            );
+                        }
+                    }
+                }
+                false
+            }
+            Some("adaptive") => false,
+            Some(other) => {
+                return Err(format!(
+                    "invalid 'thinking.type' value '{}': expected 'enabled', 'disabled', or 'adaptive'",
+                    other
+                ));
+            }
+            None => {
+                return Err(
+                    "'thinking' object must contain a string 'type' field ('enabled', 'disabled', or 'adaptive')"
+                        .to_string(),
+                );
+            }
+        },
+        Some(_) => {
+            return Err(
+                "'thinking' must be an object with 'type': 'enabled' | 'disabled' | 'adaptive'"
+                    .to_string(),
+            );
+        }
+    };
+    let strength = parse_reasoning_effort(reasoning_effort)?;
+    if disabled {
+        Ok((false, 0))
+    } else {
+        Ok((strength > 0, strength))
+    }
 }
 
 pub fn parse_openai_logprobs_params(
@@ -96,19 +238,107 @@ pub fn parse_openai_logprobs_params(
     })
 }
 
+pub(crate) fn openai_error_json(
+    message: &str,
+    err_type: &str,
+    param: Option<&str>,
+    code: Option<&str>,
+) -> Value {
+    json!({
+        "error": {
+            "message": message,
+            "type": err_type,
+            "param": param,
+            "code": code,
+        }
+    })
+}
+
+pub(crate) fn openai_error_response(
+    status: StatusCode,
+    message: String,
+    err_type: &str,
+    param: Option<&str>,
+    code: Option<&str>,
+) -> Response {
+    (status, Json(openai_error_json(&message, err_type, param, code))).into_response()
+}
+
 pub(crate) fn openai_invalid_request(message: String, param: Option<&str>) -> Response {
-    (
+    openai_error_response(
         StatusCode::BAD_REQUEST,
+        message,
+        "invalid_request_error",
+        param,
+        None,
+    )
+}
+
+pub(crate) fn openai_scheduler_error(message: String) -> Response {
+    if is_context_length_error(&message) {
+        return openai_error_response(
+            StatusCode::BAD_REQUEST,
+            message,
+            "invalid_request_error",
+            Some("messages"),
+            Some("context_length_exceeded"),
+        );
+    }
+    openai_error_response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        message,
+        "server_error",
+        None,
+        None,
+    )
+}
+
+pub(crate) fn anthropic_error_response(
+    status: StatusCode,
+    err_type: &str,
+    message: String,
+) -> Response {
+    (
+        status,
         Json(json!({
+            "type": "error",
             "error": {
+                "type": err_type,
                 "message": message,
-                "type": "invalid_request_error",
-                "param": param,
-                "code": Value::Null
             }
         })),
     )
         .into_response()
+}
+
+pub(crate) fn anthropic_invalid_request(message: String) -> Response {
+    anthropic_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", message)
+}
+
+pub(crate) fn anthropic_scheduler_error(message: String) -> Response {
+    if is_context_length_error(&message) {
+        return anthropic_invalid_request(message);
+    }
+    anthropic_error_response(StatusCode::INTERNAL_SERVER_ERROR, "api_error", message)
+}
+
+pub(crate) fn is_context_length_error(message: &str) -> bool {
+    message.contains("exceeds max_ctx")
+}
+
+/// Count reasoning tokens identically to the streaming SSE parser.
+pub(crate) fn count_reasoning_tokens(
+    tokens: &[(u32, String)],
+    control_ids: MuseControlIds,
+    start_thinking: bool,
+    has_tools: bool,
+) -> usize {
+    let mut parser = MuseStreamParser::new_with_control_ids(start_thinking, has_tools, control_ids);
+    for (id, text) in tokens {
+        let _ = parser.push_token(*id, text);
+    }
+    let _ = parser.finish();
+    parser.reasoning_tokens
 }
 
 #[derive(Debug, Deserialize)]
@@ -136,6 +366,38 @@ pub struct AnthropicReq {
     pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub thinking: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AnthropicCountTokensReq {
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub model: String,
+    #[serde(default)]
+    pub system: Option<Value>,
+    pub messages: Vec<ChatMessage>,
+    #[serde(default)]
+    pub tools: Option<Vec<Value>>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub thinking: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TokenizeReq {
+    pub content: String,
+    #[serde(default)]
+    pub add_special: Option<bool>,
+    #[serde(default)]
+    pub parse_special: Option<bool>,
+    #[serde(default)]
+    pub with_pieces: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DetokenizeReq {
+    pub tokens: Vec<u32>,
 }
 
 pub(crate) fn default_anth_max() -> usize {

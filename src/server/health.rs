@@ -1,60 +1,376 @@
-//! `/health`, `/v1/health`, `/metrics`, and `/v1/models` handlers.
+//! `/health`, `/v1/health`, `/metrics` (Prometheus exposition), and `/v1/models` handlers.
 
+use super::telemetry::PromHistogram;
+use super::HttpState;
 use crate::cuda::vram_info;
 use axum::extract::State;
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
+use std::fmt::Write as _;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use super::AppState;
 
-pub(crate) async fn health_handler(State(st): State<Arc<AppState>>) -> Json<Value> {
+pub(crate) const PROM_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
+
+pub(crate) async fn health_handler(State(st): State<Arc<HttpState>>) -> Json<Value> {
+    let m = &st.app.sched.metrics;
     let (free, total) = vram_info().unwrap_or((0, 0));
     let used_gb = (total.saturating_sub(free)) as f64 / (1024.0 * 1024.0 * 1024.0);
     let free_gb = free as f64 / (1024.0 * 1024.0 * 1024.0);
     Json(json!({
         "status": "ok",
         "engine": "glimmer-forge",
-        "model": st.sched.metrics.model_name,
-        "max_ctx": st.sched.metrics.max_ctx,
-        "max_slots": st.sched.metrics.max_slots,
-        "active_seqs": st.sched.metrics.active_seqs.load(Ordering::Relaxed),
+        "model": m.model_name,
+        "max_ctx": m.max_ctx,
+        "max_slots": m.max_slots,
+        "active_seqs": m.active_seqs.load(Ordering::Relaxed),
+        "waiting_seqs": m.waiting_seqs.load(Ordering::Relaxed),
+        "kv_pool_tokens": st.telemetry.kv_pool_tokens(m.max_ctx),
         "vram_used_gb": (used_gb * 100.0).round() / 100.0,
         "vram_free_gb": (free_gb * 100.0).round() / 100.0,
     }))
 }
 
-pub(crate) async fn models_handler(State(st): State<Arc<AppState>>) -> Json<Value> {
-    let mut data = Vec::with_capacity(st.aliases.len());
-    for id in &st.aliases {
+pub(crate) async fn models_handler(State(st): State<Arc<HttpState>>) -> Json<Value> {
+    let m = &st.app.sched.metrics;
+    let kv_pool_tokens = st.telemetry.kv_pool_tokens(m.max_ctx);
+    let modalities = if st.vision_enabled {
+        json!(["text", "image"])
+    } else {
+        json!(["text"])
+    };
+    let mut data = Vec::with_capacity(st.app.aliases.len());
+    for id in &st.app.aliases {
         data.push(json!({
             "id": id,
             "object": "model",
-            "created": 1766400000,
+            "created": st.started_unix,
             "owned_by": "glimmer-forge",
-            "max_model_len": st.sched.metrics.max_ctx,
+            "max_model_len": m.max_ctx,
+            "max_num_seqs": m.max_slots,
+            "input_modalities": modalities,
+            "kv_pool_tokens": kv_pool_tokens,
         }));
     }
     Json(json!({ "object": "list", "data": data }))
 }
 
-pub(crate) async fn metrics_handler(State(st): State<Arc<AppState>>) -> Json<Value> {
-    let m = &st.sched.metrics;
-    let (free, total) = vram_info().unwrap_or((0, 0));
+fn escape_label_value(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn fmt_le(v: f64) -> String {
+    if v.fract() == 0.0 && v >= 1.0 {
+        format!("{:.1}", v)
+    } else {
+        format!("{}", v)
+    }
+}
+
+fn write_histogram(out: &mut String, name: &str, help: &str, model_label: &str, hist: &PromHistogram) {
+    let _ = writeln!(out, "# HELP {} {}", name, help);
+    let _ = writeln!(out, "# TYPE {} histogram", name);
+    let (buckets, sum_secs, count) = hist.snapshot();
+    for (le, c) in buckets {
+        let _ = writeln!(
+            out,
+            "{}_bucket{{model_name=\"{}\",le=\"{}\"}} {}",
+            name,
+            model_label,
+            fmt_le(le),
+            c
+        );
+    }
+    let _ = writeln!(
+        out,
+        "{}_bucket{{model_name=\"{}\",le=\"+Inf\"}} {}",
+        name, model_label, count
+    );
+    let _ = writeln!(
+        out,
+        "{}_sum{{model_name=\"{}\"}} {:.6}",
+        name, model_label, sum_secs
+    );
+    let _ = writeln!(
+        out,
+        "{}_count{{model_name=\"{}\"}} {}",
+        name, model_label, count
+    );
+}
+
+fn write_sample(out: &mut String, name: &str, mtype: &str, help: &str, label: Option<&str>, val: impl std::fmt::Display) {
+    let _ = writeln!(out, "# HELP {} {}", name, help);
+    let _ = writeln!(out, "# TYPE {} {}", name, mtype);
+    match label {
+        Some(lbl) => {
+            let _ = writeln!(out, "{}{{model_name=\"{}\"}} {}", name, lbl, val);
+        }
+        None => {
+            let _ = writeln!(out, "{} {}", name, val);
+        }
+    }
+}
+
+pub(crate) fn render_prometheus(st: &HttpState, vram_free: usize, vram_total: usize) -> String {
+    let m = &st.app.sched.metrics;
+    let tel = &st.telemetry;
+    let model_lbl = escape_label_value(&m.model_name);
+
+    let running = m.active_seqs.load(Ordering::Relaxed);
+    let waiting = m.waiting_seqs.load(Ordering::Relaxed);
+    let kv_usage = tel.kv_cache_usage_frac();
+    let prompt_toks = m.prompt_tokens_total.load(Ordering::Relaxed);
+    let cached_toks = m.cached_tokens_total.load(Ordering::Relaxed);
+    let gen_toks = m.gen_tokens_total.load(Ordering::Relaxed);
+    let preemptions = tel.preemptions_total.load(Ordering::Relaxed);
+
     let steps = m.spec_steps_total.load(Ordering::Relaxed);
     let acc = m.spec_accepted_total.load(Ordering::Relaxed);
     let avg_acc = if steps > 0 { acc as f64 / steps as f64 } else { 0.0 };
-    Json(json!({
-        "requests_total": m.requests_total.load(Ordering::Relaxed),
-        "active_seqs": m.active_seqs.load(Ordering::Relaxed),
-        "waiting_seqs": m.waiting_seqs.load(Ordering::Relaxed),
-        "prompt_tokens_total": m.prompt_tokens_total.load(Ordering::Relaxed),
-        "cached_tokens_total": m.cached_tokens_total.load(Ordering::Relaxed),
-        "gen_tokens_total": m.gen_tokens_total.load(Ordering::Relaxed),
-        "spec_avg_tok_per_step": (avg_acc * 100.0).round() / 100.0,
-        "spec_steps_total": steps,
-        "spec_accepted_total": acc,
-        "vram_used_mib": total.saturating_sub(free) / (1024 * 1024),
-        "vram_free_mib": free / (1024 * 1024),
-    }))
+    let vram_used = vram_total.saturating_sub(vram_free);
+
+    let mut out = String::with_capacity(4096);
+
+    // Canonical vLLM gauges (no deprecated gpu_cache_usage_perc).
+    write_sample(
+        &mut out,
+        "vllm:num_requests_running",
+        "gauge",
+        "Number of requests currently running on GPU.",
+        Some(&model_lbl),
+        running,
+    );
+    write_sample(
+        &mut out,
+        "vllm:num_requests_waiting",
+        "gauge",
+        "Number of requests waiting to be processed.",
+        Some(&model_lbl),
+        waiting,
+    );
+    write_sample(
+        &mut out,
+        "vllm:kv_cache_usage_perc",
+        "gauge",
+        "KV-cache usage fraction in [0, 1].",
+        Some(&model_lbl),
+        format!("{:.6}", kv_usage),
+    );
+
+    // Canonical vLLM counters.
+    write_sample(
+        &mut out,
+        "vllm:prefix_cache_queries_total",
+        "counter",
+        "Prefix cache queries, in terms of number of queried tokens.",
+        Some(&model_lbl),
+        prompt_toks,
+    );
+    write_sample(
+        &mut out,
+        "vllm:prefix_cache_hits_total",
+        "counter",
+        "Prefix cache hits, in terms of number of cached tokens.",
+        Some(&model_lbl),
+        cached_toks,
+    );
+    write_sample(
+        &mut out,
+        "vllm:prompt_tokens_total",
+        "counter",
+        "Number of prefill tokens processed.",
+        Some(&model_lbl),
+        prompt_toks,
+    );
+    write_sample(
+        &mut out,
+        "vllm:generation_tokens_total",
+        "counter",
+        "Number of generation tokens processed.",
+        Some(&model_lbl),
+        gen_toks,
+    );
+    write_sample(
+        &mut out,
+        "vllm:num_preemptions_total",
+        "counter",
+        "Cumulative number of request preemptions.",
+        Some(&model_lbl),
+        preemptions,
+    );
+
+    // Canonical vLLM histograms.
+    write_histogram(
+        &mut out,
+        "vllm:time_to_first_token_seconds",
+        "Histogram of time to first token in seconds.",
+        &model_lbl,
+        &tel.ttft_seconds,
+    );
+    write_histogram(
+        &mut out,
+        "vllm:inter_token_latency_seconds",
+        "Histogram of inter-token latency in seconds.",
+        &model_lbl,
+        &tel.itl_seconds,
+    );
+    write_histogram(
+        &mut out,
+        "vllm:request_queue_time_seconds",
+        "Histogram of time spent in waiting phase for request.",
+        &model_lbl,
+        &tel.request_queue_time_seconds,
+    );
+    write_histogram(
+        &mut out,
+        "vllm:request_prefill_time_seconds",
+        "Histogram of time spent in prefill phase for request.",
+        &model_lbl,
+        &tel.request_prefill_time_seconds,
+    );
+    write_histogram(
+        &mut out,
+        "vllm:request_decode_time_seconds",
+        "Histogram of time spent in decode phase for request.",
+        &model_lbl,
+        &tel.request_decode_time_seconds,
+    );
+
+    // Forge-specific operational metrics.
+    write_sample(
+        &mut out,
+        "forge_radix_evictions_total",
+        "counter",
+        "Total radix KV cache evictions.",
+        None,
+        m.radix_evictions_total.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
+        "forge_snap_evictions_total",
+        "counter",
+        "Total SWA snapshot evictions.",
+        None,
+        m.snap_evictions_total.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
+        "forge_hidraft_strips_total",
+        "counter",
+        "Total HiDraft snapshot strips.",
+        None,
+        m.hidraft_strips_total.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
+        "forge_radix_miss_no_snap_total",
+        "counter",
+        "Total radix prefix misses without a matching SWA snapshot.",
+        None,
+        m.radix_miss_no_snap_total.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
+        "forge_swa_snaps_count",
+        "gauge",
+        "Current count of stored SWA snapshots.",
+        None,
+        m.swa_snaps_count.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
+        "forge_swa_dflash_bytes",
+        "gauge",
+        "Total bytes held in SWA and DFlash snapshots.",
+        None,
+        m.swa_dflash_bytes.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
+        "forge_hidraft_snap_bytes",
+        "gauge",
+        "Total bytes held in HiDraft snapshots.",
+        None,
+        m.hidraft_snap_bytes.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
+        "forge_vis_cache_bytes",
+        "gauge",
+        "Total bytes held in the vision embedding cache.",
+        None,
+        m.vis_cache_bytes.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
+        "forge_spec_steps_total",
+        "counter",
+        "Total speculative decoding verification steps.",
+        None,
+        steps,
+    );
+    write_sample(
+        &mut out,
+        "forge_spec_accepted_total",
+        "counter",
+        "Total speculative tokens accepted.",
+        None,
+        acc,
+    );
+    write_sample(
+        &mut out,
+        "forge_spec_avg_tok_per_step",
+        "gauge",
+        "Average accepted speculative tokens per verification step.",
+        None,
+        format!("{:.4}", avg_acc),
+    );
+    write_sample(
+        &mut out,
+        "forge_vram_used_bytes",
+        "gauge",
+        "GPU VRAM used in bytes.",
+        None,
+        vram_used,
+    );
+    write_sample(
+        &mut out,
+        "forge_vram_free_bytes",
+        "gauge",
+        "GPU VRAM free in bytes.",
+        None,
+        vram_free,
+    );
+    write_sample(
+        &mut out,
+        "forge_queue_wait_ms_last",
+        "gauge",
+        "Queue wait duration in milliseconds for the most recently admitted request.",
+        None,
+        m.queue_wait_ms_last.load(Ordering::Relaxed),
+    );
+
+    out
+}
+
+pub(crate) async fn metrics_handler(State(st): State<Arc<HttpState>>) -> Response {
+    let (free, total) = vram_info().unwrap_or((0, 0));
+    let body = render_prometheus(&st, free, total);
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, PROM_CONTENT_TYPE)],
+        body,
+    )
+        .into_response()
 }

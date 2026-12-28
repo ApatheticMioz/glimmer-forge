@@ -1,4 +1,4 @@
-//! `Serve` subcommand: drafter/vision setup, scheduler spawn, and HTTP server.
+//! `Serve` subcommand: CLI args, validation, drafter/vision setup, scheduler spawn, and HTTP server.
 
 use crate::chat;
 use crate::cuda;
@@ -7,81 +7,201 @@ use crate::engine::GlimmerEngine;
 use crate::scheduler;
 use crate::server;
 use crate::tokenizer::Tokenizer;
+use crate::video::{self, VideoConfig};
 use crate::vision;
 use anyhow::{bail, Result};
+use std::path::{Path, PathBuf};
 
-pub fn run_serve(eng: GlimmerEngine, tok: Tokenizer, draft_path: std::path::PathBuf, mmproj_path: std::path::PathBuf, max_slots: usize, host: String, port: u16, alias: String, no_draft: bool, no_vision: bool, mmproj_vram_swap: bool, draft_slots: usize, mixed_batch: usize) -> Result<()> {
-if !no_draft && !draft_path.exists() {
-    bail!(
-        "DFlash-2 drafter GGUF not found at {} (pass --no-draft to run without speculation)",
-        draft_path.display()
-    );
+#[derive(clap::Args, Debug, Clone)]
+pub struct ServeArgs {
+    #[arg(long, default_value = "127.0.0.1")]
+    pub host: String,
+    #[arg(long, default_value_t = 18020)]
+    pub port: u16,
+    #[arg(long, default_value = "muse-glimmer-1.5-30b")]
+    pub alias: String,
+    #[arg(long, default_value_t = false)]
+    pub no_draft: bool,
+    #[arg(long, default_value_t = false)]
+    pub no_vision: bool,
+    #[arg(long, default_value_t = false)]
+    pub mmproj_vram_swap: bool,
+    #[arg(long, default_value_t = 8)]
+    pub draft_slots: usize,
+    #[arg(long, default_value_t = 512)]
+    pub mixed_batch: usize,
+    /// Optional API key for HTTP authentication (wired into `server::build_router_with_key`).
+    #[arg(long, env = "GLIMMER_API_KEY")]
+    pub api_key: Option<String>,
+    /// Optional directory containing external `ffmpeg` and `ffprobe` binaries for MP4 frame extraction.
+    #[arg(long, env = "GLIMMER_VIDEO_FFMPEG_DIR")]
+    pub video_ffmpeg_dir: Option<PathBuf>,
+    /// Maximum number of frames extracted per input video.
+    #[arg(long, default_value_t = video::DEFAULT_MAX_VIDEO_FRAMES)]
+    pub max_video_frames: usize,
+    /// Target frame sampling rate (fps) for input video frame extraction.
+    #[arg(long, default_value_t = video::DEFAULT_VIDEO_FPS)]
+    pub video_fps: f64,
 }
-if !no_vision && !mmproj_path.exists() {
-    bail!(
-        "mmproj GGUF not found at {} (pass --no-vision to disable vision)",
-        mmproj_path.display()
-    );
-}
-let draft_swap_cfg = if !no_draft {
-    let ds = draft_slots.min(max_slots).max(1);
-    Some((draft_path.clone(), ds))
-} else {
-    None
-};
-let drafter = match draft_swap_cfg.as_ref() {
-    Some((path, ds)) => Some(DFlash2Drafter::load(path, *ds)?),
-    None => None,
-};
 
-let vision = if !no_vision && !mmproj_vram_swap {
-    let (free, _) = cuda::vram_info()?;
-    if free >= 3_000 * 1024 * 1024 {
-        Some(vision::VisionEncoder::load(&mmproj_path)?)
-    } else {
-        tracing::info!(
-            "Auto-selecting On-Demand Vision VRAM-Swap ({:.2} GiB free < 2.93 GiB resident threshold; preserves >= 2 GiB headroom)",
-            free as f64 / (1024.0 * 1024.0 * 1024.0)
-        );
-        None
+impl ServeArgs {
+    pub fn build_video_config(&self) -> Result<VideoConfig> {
+        let cfg = VideoConfig {
+            ffmpeg_dir: self.video_ffmpeg_dir.clone(),
+            max_frames: self.max_video_frames,
+            fps: self.video_fps,
+            max_pixels: video::DEFAULT_VIDEO_MAX_PIXELS,
+        };
+        cfg.validate().map_err(|e| anyhow::anyhow!(e))?;
+        if let Some(ref dir) = cfg.ffmpeg_dir {
+            video::resolve_tool("ffmpeg", Some(dir)).map_err(|e| anyhow::anyhow!(e))?;
+            video::resolve_tool("ffprobe", Some(dir)).map_err(|e| anyhow::anyhow!(e))?;
+        }
+        Ok(cfg)
     }
-} else {
-    None
-};
+}
 
-let mmproj_swap_path = if vision.is_none() && !no_vision {
-    tracing::info!("1M/Tight-VRAM Vision Swap ENABLED (on-demand load/drop from {})", mmproj_path.display());
-    Some(mmproj_path.clone())
-} else {
-    None
-};
+/// Validate `serve` CLI paths and media/auth flags before loading the model GGUF.
+pub fn validate_serve_args(
+    args: &ServeArgs,
+    draft_path: Option<&Path>,
+    mmproj_path: Option<&Path>,
+) -> Result<()> {
+    if !args.no_draft {
+        let Some(p) = draft_path else {
+            bail!(
+                "missing required drafter path: pass --draft <PATH>, set GLIMMER_DRAFT, or pass --no-draft"
+            );
+        };
+        if !p.exists() {
+            bail!(
+                "DFlash-2 drafter GGUF not found at {} (pass --no-draft to run without speculation)",
+                p.display()
+            );
+        }
+    }
+    if !args.no_vision {
+        let Some(p) = mmproj_path else {
+            bail!(
+                "missing required mmproj path: pass --mmproj <PATH>, set GLIMMER_MMPROJ, or pass --no-vision"
+            );
+        };
+        if !p.exists() {
+            bail!(
+                "mmproj GGUF not found at {} (pass --no-vision to disable vision)",
+                p.display()
+            );
+        }
+    }
+    if let Some(ref key) = args.api_key {
+        if key.trim().is_empty() {
+            bail!("--api-key / GLIMMER_API_KEY must not be empty or whitespace-only");
+        }
+    }
+    let _ = args.build_video_config()?;
+    Ok(())
+}
 
-// Advertise ONLY the single `--alias` on `GET /v1/models` (matches llama-server & enables
-// zero-config auto-binding in Castor and other OpenAI clients; `/v1/chat/completions` &
-// `/v1/messages` continue accepting any requested `model` string such as `qwen4-35b-a3b`).
-let aliases = vec![alias.clone()];
-let control_ids = chat::MuseControlIds::from_tokenizer(&tok);
-let sched = scheduler::spawn_scheduler(
-    eng,
-    drafter,
-    vision,
-    mmproj_swap_path,
-    draft_swap_cfg,
-    std::sync::Arc::new(tok),
-    alias,
-    mixed_batch,
-);
-let state = std::sync::Arc::new(server::AppState {
-    sched,
-    aliases,
-    raw_turn_cache: std::sync::RwLock::new(chat::RawTurnCache::default()),
-    control_ids,
-});
-let addr: std::net::SocketAddr = format!("{}:{}", host, port).parse()?;
-let rt = tokio::runtime::Builder::new_multi_thread()
-    .worker_threads(2)
-    .enable_all()
-    .build()?;
-rt.block_on(server::run_http_server(addr, state))?;
+pub fn run_serve(
+    eng: GlimmerEngine,
+    tok: Tokenizer,
+    draft_path: Option<PathBuf>,
+    mmproj_path: Option<PathBuf>,
+    max_slots: usize,
+    args: ServeArgs,
+) -> Result<()> {
+    validate_serve_args(&args, draft_path.as_deref(), mmproj_path.as_deref())?;
+    let video_cfg = args.build_video_config()?;
+    tracing::info!(
+        "Video frame extraction config: max_frames={} fps={:.2} max_pixels={} ffmpeg_dir={}",
+        video_cfg.max_frames,
+        video_cfg.fps,
+        video_cfg.max_pixels,
+        video_cfg
+            .ffmpeg_dir
+            .as_deref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "<PATH>".to_string())
+    );
+
+    let draft_swap_cfg = if !args.no_draft {
+        let path = draft_path.expect("validated by validate_serve_args");
+        let ds = args.draft_slots.min(max_slots).max(1);
+        Some((path, ds))
+    } else {
+        None
+    };
+    let drafter = match draft_swap_cfg.as_ref() {
+        Some((path, ds)) => Some(DFlash2Drafter::load(path, *ds)?),
+        None => None,
+    };
+
+    let vision = if !args.no_vision && !args.mmproj_vram_swap {
+        let mm_path = mmproj_path
+            .as_ref()
+            .expect("validated by validate_serve_args");
+        let (free, _) = cuda::vram_info()?;
+        if free >= 3_000 * 1024 * 1024 {
+            Some(vision::VisionEncoder::load(mm_path)?)
+        } else {
+            tracing::info!(
+                "Auto-selecting On-Demand Vision VRAM-Swap ({:.2} GiB free < 2.93 GiB resident threshold; preserves >= 2 GiB headroom)",
+                free as f64 / (1024.0 * 1024.0 * 1024.0)
+            );
+            None
+        }
+    } else {
+        None
+    };
+
+    let mmproj_swap_path = if vision.is_none() && !args.no_vision {
+        let mm_path = mmproj_path.expect("validated by validate_serve_args");
+        tracing::info!(
+            "1M/Tight-VRAM Vision Swap ENABLED (on-demand load/drop from {})",
+            mm_path.display()
+        );
+        Some(mm_path)
+    } else {
+        None
+    };
+
+    // Advertise ONLY the single `--alias` on `GET /v1/models` (matches llama-server & enables
+    // zero-config auto-binding in Castor and other OpenAI clients; `/v1/chat/completions` &
+    // `/v1/messages` continue accepting any requested `model` string such as `qwen4-35b-a3b`).
+    let aliases = vec![args.alias.clone()];
+    let control_ids = chat::MuseControlIds::from_tokenizer(&tok);
+    let tok_arc = std::sync::Arc::new(tok);
+    let telemetry = std::sync::Arc::new(server::PromTelemetry::default());
+    let sched = scheduler::spawn_scheduler(
+        eng,
+        drafter,
+        vision,
+        mmproj_swap_path,
+        draft_swap_cfg,
+        tok_arc.clone(),
+        args.alias,
+        args.mixed_batch,
+        telemetry.clone(),
+    );
+    let state = std::sync::Arc::new(server::AppState {
+        sched,
+        aliases,
+        raw_turn_cache: std::sync::RwLock::new(chat::RawTurnCache::default()),
+        control_ids,
+    });
+    let opts = server::ServerOptions {
+        api_key: args.api_key,
+        tok: Some(tok_arc),
+        vision_enabled: !args.no_vision,
+        telemetry,
+        video_cfg: Some(video_cfg),
+        ..server::ServerOptions::default()
+    };
+    let addr: std::net::SocketAddr = format!("{}:{}", args.host, args.port).parse()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    rt.block_on(server::run_http_server_with_options(addr, state, opts))?;
     Ok(())
 }

@@ -509,7 +509,7 @@ pub(super) fn step_packed_prefill(
     // generation-header snapshot.
     for &idx in &finishing {
         let seq = &active[idx];
-        if seq.prompt_len >= SNAP_MIN_TOKENS && !seq.turn_ckpt_saved {
+        if seq.cache_prompt && seq.prompt_len >= SNAP_MIN_TOKENS && !seq.turn_ckpt_saved {
             let _ = rkv.insert_prefix(
                 &mut eng.kv,
                 if seq.dflash_slot.is_some() && seq.df_taps_seeded > 0 {
@@ -679,7 +679,7 @@ mod tests {
             stop_strings: Vec::new(), json_guard: FastJsonGuard::new(false), suffix: None,
             planner: HybridDraftPlanner::new(1), gov: SpecGovernor::default(), tx,
             t_submit: Instant::now(), prefill_start: Instant::now(), return_progress: false,
-            t_first_tok: None, seen_thinking_switch: false, started_in_thinking: true,
+            ignore_eos: false, cache_prompt: true, t_first_tok: None, seen_thinking_switch: false, started_in_thinking: true,
             stopped_by_emit: false, errored: false, first_emitted: false,
         };
         note_packed_taps(&mut seq, None, 0);

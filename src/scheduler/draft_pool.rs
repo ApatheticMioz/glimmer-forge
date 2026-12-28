@@ -238,6 +238,8 @@ mod tests {
             t_submit: Instant::now(),
             prefill_start: Instant::now(),
             return_progress: false,
+            ignore_eos: false,
+            cache_prompt: true,
             t_first_tok: None,
             seen_thinking_switch: false,
             started_in_thinking: false,

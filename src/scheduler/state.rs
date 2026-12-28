@@ -26,6 +26,8 @@ pub struct GenRequest {
     pub started_in_thinking: bool,
     pub logprobs_top_n: Option<usize>,
     pub return_progress: bool,
+    pub ignore_eos: bool,
+    pub cache_prompt: bool,
     pub tx: mpsc::UnboundedSender<StreamEvent>,
 }
 
@@ -142,6 +144,8 @@ pub(super) struct ActiveSeq {
     pub(super) t_submit: Instant,
     pub(super) prefill_start: Instant,
     pub(super) return_progress: bool,
+    pub(super) ignore_eos: bool,
+    pub(super) cache_prompt: bool,
     pub(super) t_first_tok: Option<Instant>,
     pub(super) seen_thinking_switch: bool,
     pub(super) started_in_thinking: bool,

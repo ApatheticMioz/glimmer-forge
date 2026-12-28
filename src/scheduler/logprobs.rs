@@ -163,7 +163,7 @@ impl ActiveSeq {
         if self.t_first_tok.is_none() {
             self.t_first_tok = Some(Instant::now());
         }
-        if id == eos || self.max_tokens == 0 {
+        if (id == eos && !self.ignore_eos) || self.max_tokens == 0 {
             self.emit_utf8_tail();
             self.stopped_by_emit = true;
             return Ok(true);
@@ -196,9 +196,11 @@ impl ActiveSeq {
                 });
                 return Ok(false);
             }
-            self.emit_utf8_tail();
-            self.stopped_by_emit = true;
-            return Ok(true);
+            if !self.ignore_eos {
+                self.emit_utf8_tail();
+                self.stopped_by_emit = true;
+                return Ok(true);
+            }
         }
         let lp_opt = if let Some(top_n) = self.logprobs_top_n {
             let (rids, rvals, row_lse) = logit_row.ok_or_else(|| {

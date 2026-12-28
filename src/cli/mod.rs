@@ -14,7 +14,7 @@ mod tests;
 
 pub use generate::run_generate;
 pub use long_ctx::run_long_ctx_bench;
-pub use serve::run_serve;
+pub use serve::{run_serve, validate_serve_args, ServeArgs};
 pub use spec_bench::run_spec_bench;
 pub use vision::run_vision_test;
 

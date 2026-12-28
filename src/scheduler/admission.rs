@@ -315,7 +315,7 @@ pub(super) fn finish_seq(
     // Cache full multi-turn history (including the generated assistant reply)
     // >= SNAP_MIN_TOKENS as a non-turn snapshot so it sits alongside any
     // pre-`<|eot|>` turn checkpoint without clearing `turn_ckpt`.
-    if seq.prefill_done && !seq.errored && seq.history.len() >= SNAP_MIN_TOKENS {
+    if seq.cache_prompt && seq.prefill_done && !seq.errored && seq.history.len() >= SNAP_MIN_TOKENS {
         let _ = rkv.insert_prefix(
             &mut eng.kv,
             if seq.dflash_slot.is_some() && seq.df_taps_seeded > 0 && seq.hidraft_staged_len == 0 { drafter } else { None },
@@ -388,6 +388,7 @@ pub(super) fn admit_waiting(
     img_start_id: u32,
     img_end_id: u32,
     metrics: &ServerMetrics,
+    telemetry: &crate::server::PromTelemetry,
 ) -> bool {
     // 1. Drain newly arrived requests (block when completely idle -> 0.000 CPU cores!)
     if active.is_empty() && waiting.is_empty() {
@@ -437,22 +438,26 @@ pub(super) fn admit_waiting(
         let swa_slot = free_swa.pop().unwrap();
         let df_slot = free_df.pop();
 
-        // Try 16-token sub-page CoW Radix prefix match!
-        let (matched, mut page_tbl, df_restored, hd_restored) = match rkv.match_and_restore(
-            &mut eng.kv,
-            if df_slot.is_some() { drafter.as_ref() } else { None },
-            &ptoks,
-            swa_slot,
-            df_slot.unwrap_or(0),
-            eng.stream.raw,
-        ) {
-            Ok(res) => res,
-            Err(e) => {
-                free_swa.push(swa_slot);
-                if let Some(d) = df_slot { free_df.push(d); }
-                let _ = req.tx.send(StreamEvent::Error(format!("radix error: {}", e)));
-                continue;
+        // Try 16-token sub-page CoW Radix prefix match (skipped when cache_prompt is false).
+        let (matched, mut page_tbl, df_restored, hd_restored) = if req.cache_prompt {
+            match rkv.match_and_restore(
+                &mut eng.kv,
+                if df_slot.is_some() { drafter.as_ref() } else { None },
+                &ptoks,
+                swa_slot,
+                df_slot.unwrap_or(0),
+                eng.stream.raw,
+            ) {
+                Ok(res) => res,
+                Err(e) => {
+                    free_swa.push(swa_slot);
+                    if let Some(d) = df_slot { free_df.push(d); }
+                    let _ = req.tx.send(StreamEvent::Error(format!("radix error: {}", e)));
+                    continue;
+                }
             }
+        } else {
+            (0, Vec::new(), false, None)
         };
 
         // In-flight prefix deduplication: if another active request is prefilling a longer shared prefix, wait!
@@ -498,7 +503,7 @@ pub(super) fn admit_waiting(
         }
 
         // Register in-flight prefix checkpoints (every 1024 tok + final EOT boundary) for concurrent swarm dedup!
-        if ptoks.len() - matched >= 256 {
+        if req.cache_prompt && ptoks.len() - matched >= 256 {
             let mut cps = Vec::new();
             let mut cur = 0u64;
             let mut off = 0usize;
@@ -533,7 +538,7 @@ pub(super) fn admit_waiting(
         let cur_hd_bytes: usize = active.iter().map(|s| s.hidraft_tail.capacity()).sum();
         let need_hd_bytes = prompt_len.saturating_add(1024).saturating_mul(HD_TOK_Q8_BYTES);
         let (hidraft_enabled, hidraft_base, hidraft_tail) = if let Some(hd_arc) = hd_restored {
-            if hidraft_allow && drafter.is_some() && df_slot.is_some() && hd_arc.len() == matched * HD_TOK_Q8_BYTES && prompt_len > 2048 {
+            if hidraft_allow && drafter.is_some() && df_slot.is_some() && hd_arc.len() == matched * HD_TOK_Q8_BYTES && prompt_len > DF_RING_CAP {
                 let tail_cap = (prompt_len.saturating_sub(matched) + 512) * HD_TOK_Q8_BYTES;
                 (true, Some(hd_arc), Vec::with_capacity(tail_cap))
             } else {
@@ -543,7 +548,7 @@ pub(super) fn admit_waiting(
             && drafter.is_some()
             && df_slot.is_some()
             && matched == 0
-            && prompt_len > 2048
+            && prompt_len > DF_RING_CAP
             && cur_hd_bytes.saturating_add(need_hd_bytes) <= 12usize * 1024 * 1024 * 1024
         {
             (true, None, Vec::with_capacity(need_hd_bytes))
@@ -556,6 +561,9 @@ pub(super) fn admit_waiting(
         let queue_wait_ms = prefill_start.saturating_duration_since(t_sub).as_millis() as u64;
         metrics.queue_wait_ms_total.fetch_add(queue_wait_ms, Ordering::Relaxed);
         metrics.queue_wait_ms_last.store(queue_wait_ms, Ordering::Relaxed);
+        telemetry
+            .request_queue_time_seconds
+            .observe_seconds(queue_wait_ms as f64 / 1000.0);
         if req.return_progress && matched > 0 {
             let _ = req.tx.send(StreamEvent::PromptProgress {
                 total: prompt_len,
@@ -612,6 +620,8 @@ pub(super) fn admit_waiting(
             t_submit: t_sub,
             prefill_start,
             return_progress: req.return_progress,
+            ignore_eos: req.ignore_eos,
+            cache_prompt: req.cache_prompt,
             t_first_tok: None,
             seen_thinking_switch: false,
             started_in_thinking: req.started_in_thinking,

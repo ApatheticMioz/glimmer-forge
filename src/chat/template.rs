@@ -21,6 +21,7 @@ pub(crate) fn extract_content_parts(
     content: &Value,
     out: &mut Vec<PromptPart>,
     cur_text: &mut String,
+    video_cfg: Option<&crate::video::VideoConfig>,
 ) -> Result<(), String> {
     match content {
         Value::String(s) => cur_text.push_str(&esc_text(s)),
@@ -74,7 +75,20 @@ pub(crate) fn extract_content_parts(
                         out.push(PromptPart::ImageBytes(bytes));
                     }
                     "video_url" | "input_video" | "video" => {
-                        return Err(format!("{} content parts are not yet supported", typ));
+                        let Some(cfg) = video_cfg else {
+                            return Err(format!(
+                                "{} content parts are not enabled on this endpoint",
+                                typ
+                            ));
+                        };
+                        let raw = extract_video_bytes(item, typ)?;
+                        let (_probe, frames) = crate::video::extract_video_frames_png(&raw, cfg)?;
+                        if !cur_text.is_empty() {
+                            out.push(PromptPart::TextChunk(std::mem::take(cur_text)));
+                        }
+                        for frame in frames {
+                            out.push(PromptPart::ImageBytes(frame));
+                        }
                     }
                     "audio_url" | "input_audio" | "audio" => {
                         return Err(format!("{} content parts are not yet supported", typ));
@@ -117,6 +131,59 @@ fn decode_data_uri_base64_checked(url: &str) -> Result<Vec<u8>, String> {
     Err("only data: image URIs are supported".to_string())
 }
 
+fn decode_video_data_uri_base64_checked(url: &str) -> Result<Vec<u8>, String> {
+    let trimmed = url.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return Err(
+            "only data: video URIs are supported (remote http/https video URLs are rejected)"
+                .to_string(),
+        );
+    }
+    if !trimmed.starts_with("data:") {
+        return Err("only base64-encoded data: video URIs are supported".to_string());
+    }
+    let Some(idx) = trimmed.find("base64,") else {
+        return Err("only base64-encoded data: video URIs are supported".to_string());
+    };
+    let raw = &trimmed[idx + 7..];
+    base64::engine::general_purpose::STANDARD
+        .decode(raw.trim())
+        .map_err(|e| format!("invalid base64 in data: video URI: {}", e))
+}
+
+fn extract_video_bytes(item: &Value, typ: &str) -> Result<Vec<u8>, String> {
+    if typ == "video" {
+        if let Some(src) = item.get("source") {
+            let src_type = src
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("base64");
+            if src_type != "base64" {
+                return Err(format!(
+                    "only base64 video sources are supported (got '{}')",
+                    src_type
+                ));
+            }
+            let data = src
+                .get("data")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "video content part is missing source.data".to_string())?;
+            return base64::engine::general_purpose::STANDARD
+                .decode(data.trim())
+                .map_err(|e| format!("invalid base64 video data: {}", e));
+        }
+    }
+    let url = item
+        .get(typ)
+        .and_then(|u| u.get("url").or(Some(u)))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if url.is_empty() {
+        return Err(format!("{} content part is missing a URL", typ));
+    }
+    decode_video_data_uri_base64_checked(url)
+}
+
 pub(crate) fn render_atem_call(name: &str, args: &Value, buf: &mut String) {
     buf.push_str("<atem:function_calls>\n<atem:invoke name=\"");
     buf.push_str(&esc_attr(name));
@@ -153,8 +220,15 @@ pub fn render_muse_chat_chunks(
     enable_thinking: bool,
     reasoning_strength: u32,
 ) -> Vec<PromptPart> {
-    render_muse_chat_chunks_with_replay(messages, tools, enable_thinking, reasoning_strength, None)
-        .expect("test prompt rendering failed")
+    render_muse_chat_chunks_with_replay(
+        messages,
+        tools,
+        enable_thinking,
+        reasoning_strength,
+        None,
+        None,
+    )
+    .expect("test prompt rendering failed")
 }
 
 /// Same as `render_muse_chat_chunks`, but optionally replays exact raw Muse assistant outputs
@@ -166,6 +240,7 @@ pub fn render_muse_chat_chunks_with_replay(
     enable_thinking: bool,
     reasoning_strength: u32,
     raw_cache: Option<&RawTurnCache>,
+    video_cfg: Option<&crate::video::VideoConfig>,
 ) -> Result<Vec<PromptPart>, String> {
     let mut parts: Vec<PromptPart> = Vec::with_capacity(messages.len() + 2);
     let tool_id_map = build_tool_id_map(messages);
@@ -268,7 +343,7 @@ pub fn render_muse_chat_chunks_with_replay(
                                     esc_attr(tname)
                                 ));
                                 if let Some(c) = item.get("content") {
-                                    extract_content_parts(c, &mut parts, &mut buf)?;
+                                    extract_content_parts(c, &mut parts, &mut buf, video_cfg)?;
                                 }
                                 buf.push_str("\n</tool_output><|eot|>");
                             } else {
@@ -277,7 +352,12 @@ pub fn render_muse_chat_chunks_with_replay(
                         }
                         if !non_tool_items.is_empty() {
                             buf.push_str("<|start|>user<|message|>");
-                            extract_content_parts(&Value::Array(non_tool_items), &mut parts, &mut buf)?;
+                            extract_content_parts(
+                                &Value::Array(non_tool_items),
+                                &mut parts,
+                                &mut buf,
+                                video_cfg,
+                            )?;
                             buf.push_str("<|eot|>");
                         }
                     }
@@ -286,7 +366,7 @@ pub fn render_muse_chat_chunks_with_replay(
                     }
                 } else {
                     buf.push_str("<|start|>user<|message|>");
-                    extract_content_parts(&m.content, &mut parts, &mut buf)?;
+                    extract_content_parts(&m.content, &mut parts, &mut buf, video_cfg)?;
                     buf.push_str("<|eot|>");
                     parts.push(PromptPart::TextChunk(buf));
                 }
@@ -344,7 +424,7 @@ pub fn render_muse_chat_chunks_with_replay(
                                             plain_body.push_str(t);
                                         }
                                     }
-                                    "image_url" | "input_image" | "image" => has_image = true,
+                                    "image_url" | "input_image" | "image" | "video_url" | "input_video" | "video" => has_image = true,
                                     _ => {}
                                 }
                             }
@@ -418,7 +498,7 @@ pub fn render_muse_chat_chunks_with_replay(
 
                 // 2) Extract plain body text
                 let mut body_text = String::new();
-                extract_content_parts(&m.content, &mut parts, &mut body_text)?;
+                extract_content_parts(&m.content, &mut parts, &mut body_text, video_cfg)?;
 
                 // 3) Collect OpenAI or Anthropic tool calls
                 let mut calls: Vec<(String, Value)> = Vec::new();
@@ -478,13 +558,13 @@ pub fn render_muse_chat_chunks_with_replay(
                     esc_header(tname),
                     esc_attr(tname)
                 ));
-                extract_content_parts(&m.content, &mut parts, &mut buf)?;
+                extract_content_parts(&m.content, &mut parts, &mut buf, video_cfg)?;
                 buf.push_str("\n</tool_output><|eot|>");
                 parts.push(PromptPart::TextChunk(buf));
             }
             other => {
                 buf.push_str(&format!("<|start|>{}<|message|>", esc_header(other)));
-                extract_content_parts(&m.content, &mut parts, &mut buf)?;
+                extract_content_parts(&m.content, &mut parts, &mut buf, video_cfg)?;
                 buf.push_str("<|eot|>");
                 parts.push(PromptPart::TextChunk(buf));
             }

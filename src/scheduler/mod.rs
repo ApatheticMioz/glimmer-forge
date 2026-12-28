@@ -31,6 +31,7 @@ pub use crate::chat::MuseControlIds;
 use crate::dflash::DFlash2Drafter;
 use crate::engine::{GlimmerEngine, KV_GLOBAL_PAGE};
 use crate::radix::RadixKvManager;
+use crate::server::{PromTelemetry, SlotSnapshot};
 use crate::tokenizer::Tokenizer;
 use crate::vision::VisionEncoder;
 use std::collections::VecDeque;
@@ -75,6 +76,56 @@ fn asymmetric_interleave_plan(
 }
 
 
+fn sync_telemetry(
+    telemetry: &PromTelemetry,
+    eng: &GlimmerEngine,
+    active: &[ActiveSeq],
+    metrics: &ServerMetrics,
+    slots_had_active: &mut bool,
+) {
+    let pool = eng.kv.max_global_pages as u64;
+    let used = eng.kv.max_global_pages.saturating_sub(eng.kv.free_pages.len()) as u64;
+    telemetry.set_kv_pages(used, pool, KV_GLOBAL_PAGE as u64);
+    if active.is_empty() && !*slots_had_active {
+        return;
+    }
+    *slots_had_active = !active.is_empty();
+    let mut snaps = Vec::with_capacity(metrics.max_slots);
+    for id in 0..metrics.max_slots {
+        if let Some(s) = active.iter().find(|s| s.swa_slot == id) {
+            let decoded = s.gen_tokens.len();
+            snaps.push(SlotSnapshot {
+                id,
+                n_ctx: metrics.max_ctx,
+                is_processing: true,
+                id_task: s.req_id,
+                n_prompt_tokens: s.prompt_len,
+                n_prompt_tokens_processed: s.pos.min(s.prompt_len),
+                n_prompt_tokens_cache: s.cached_len,
+                n_decoded: decoded,
+                n_remaining: s.max_tokens.saturating_sub(decoded),
+                spec_accepted: decoded.saturating_sub(s.decode_steps.max(1)),
+                state: 1,
+            });
+        } else {
+            snaps.push(SlotSnapshot {
+                id,
+                n_ctx: metrics.max_ctx,
+                is_processing: false,
+                id_task: 0,
+                n_prompt_tokens: 0,
+                n_prompt_tokens_processed: 0,
+                n_prompt_tokens_cache: 0,
+                n_decoded: 0,
+                n_remaining: 0,
+                spec_accepted: 0,
+                state: 0,
+            });
+        }
+    }
+    telemetry.set_slots(snaps);
+}
+
 pub fn spawn_scheduler(
     mut eng: GlimmerEngine,
     mut drafter: Option<DFlash2Drafter>,
@@ -84,6 +135,7 @@ pub fn spawn_scheduler(
     tok: Arc<Tokenizer>,
     model_name: String,
     mixed_batch_budget: usize,
+    telemetry: Arc<PromTelemetry>,
 ) -> EngineSchedulerHandle {
     let (req_tx, mut req_rx) = mpsc::unbounded_channel::<GenRequest>();
     let metrics = Arc::new(ServerMetrics {
@@ -124,6 +176,8 @@ pub fn spawn_scheduler(
                 .min(eng.scratch.taps_rows);
             let mut free_df: Vec<usize> = (0..max_df_slots).rev().collect();
             let mut vis_cache = admission::VisCache::default();
+            let mut slots_had_active = false;
+            telemetry.set_kv_pages(0, eng.kv.max_global_pages as u64, KV_GLOBAL_PAGE as u64);
 
             let eos = eng.cfg().eos_token_id;
             let eot = eng.cfg().eot_token_id;
@@ -165,9 +219,11 @@ pub fn spawn_scheduler(
                     img_start_id,
                     img_end_id,
                     &m_bg,
+                    &telemetry,
                 ) {
                     break;
                 }
+                sync_telemetry(&telemetry, &eng, &active, &m_bg, &mut slots_had_active);
                 // Deferred suffix spawns (active.len() > 32 at admission)
                 // fire only once prefill_done, before the decode step.
                 spawn_deferred_suffixes(&mut active, &tok);
@@ -436,6 +492,7 @@ pub fn spawn_scheduler(
                 //    draft slots (admission::admit_waiting rebalances too).
                 reap_finished(&mut eng, drafter.as_ref(), &mut rkv, &mut active, &mut free_swa, &mut free_df, &m_bg);
                 m_bg.sync_cache_stats(&rkv, vis_cache.total_bytes());
+                sync_telemetry(&telemetry, &eng, &active, &m_bg, &mut slots_had_active);
                 age_draft_fairness(&mut active);
                 rebalance_draft_slots(&mut active, &mut free_df, max_df_slots);
 

@@ -61,6 +61,8 @@ fn test_seq(prompt_tokens: Vec<u32>, pos: usize) -> (ActiveSeq, mpsc::UnboundedR
         t_submit: Instant::now(),
         prefill_start: Instant::now(),
         return_progress: false,
+        ignore_eos: false,
+        cache_prompt: true,
         t_first_tok: None,
         seen_thinking_switch: false,
         started_in_thinking: true,

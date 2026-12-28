@@ -1,16 +1,12 @@
 //! Byte-budgeted LRU cache of SWA/DFlash/HiDraft tail snapshots.
 //!
-//! Each full Q8_0 SWA + DFlash-2 snapshot is ~93.4 MiB of host RAM:
-//! - SWA ring (33 pages * 39 layers * 34,816 B Q8_0): ~42.7 MiB (or ~25.1 MiB Q4_1)
-//! - DFlash-2 K ring (5 * 2,592 * 1,024 * 2 B FP16): ~25.3 MiB
-//! - DFlash-2 V ring (5 * 2,592 * 1,024 * 2 B FP16): ~25.3 MiB (~50.6 MiB K+V)
-//!
-//! `SNAP_BUDGET_BYTES` (384 MiB) tracks ONLY `swa_bytes + dflash_k + dflash_v`
-//! (holding 4 full Q8_0 SWA+DFlash snapshots inside the 512 MiB RSS soak budget).
-//! `hidraft_q8` host Q8 pages are budgeted separately under
-//! `MAX_HIDRAFT_SNAP_BYTES` (default 1,024 MiB, override via
-//! `GLIMMER_HIDRAFT_SNAP_MIB`) and are evicted strictly by LRU-stripping
-//! `hidraft_q8 = None`, never evicting the parent `SwaTailSnap`.
+//! Host-RAM sizes are derived at runtime from tensor lengths (`swa_bytes`,
+//! `dflash_k`/`dflash_v` via `restore::dflash_slot_bytes`, and `hidraft_q8`).
+//! Do not duplicate derived MiB totals here; read the defining constants:
+//! - `SNAP_BUDGET_BYTES` tracks ONLY `swa_bytes + dflash_k + dflash_v`.
+//! - `MAX_HIDRAFT_SNAP_BYTES` (overridable via `GLIMMER_HIDRAFT_SNAP_MIB`)
+//!   tracks ONLY `hidraft_q8` and evicts strictly by LRU-stripping
+//!   `hidraft_q8 = None`, never evicting the parent `SwaTailSnap`.
 //!
 //! Eviction fairness: non-turn snapshots are evicted LRU-first, except that
 //! when multiple turn checkpoints exist and only one non-turn snapshot remains

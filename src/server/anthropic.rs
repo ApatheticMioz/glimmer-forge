@@ -1,23 +1,35 @@
 //! `/v1/messages` handler and its non-streaming response.
 
+use super::types::{
+    anthropic_invalid_request, anthropic_scheduler_error, parse_anthropic_thinking, AnthropicReq,
+};
+use super::{joined_token_text, record_raw_turn, HttpState};
 use crate::chat::{parse_assistant_tokens_ex, render_muse_chat_chunks_with_replay, ChatMessage};
 use crate::scheduler::{GenRequest, StreamEvent};
 use crate::spec::SampleParams;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::State;
-use axum::Json;
 use axum::response::{IntoResponse, Response};
+use axum::Json;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::sync::mpsc;
-use super::types::AnthropicReq;
-use super::{record_raw_turn, AppState};
 
-use axum::http::StatusCode;
-use super::joined_token_text;
 pub(crate) async fn anthropic_messages_handler(
-    State(st): State<Arc<AppState>>,
-    Json(req): Json<AnthropicReq>,
+    State(st): State<Arc<HttpState>>,
+    payload: Result<Json<AnthropicReq>, JsonRejection>,
 ) -> Response {
+    let Json(req) = match payload {
+        Ok(j) => j,
+        Err(rej) => return anthropic_invalid_request(rej.body_text()),
+    };
+
+    let (anth_thinking, anth_strength) =
+        match parse_anthropic_thinking(req.thinking.as_ref(), req.reasoning_effort.as_deref()) {
+            Ok(v) => v,
+            Err(msg) => return anthropic_invalid_request(msg),
+        };
+
     let mut msgs = Vec::with_capacity(req.messages.len() + 1);
     if let Some(sys) = req.system {
         msgs.push(ChatMessage {
@@ -42,61 +54,30 @@ pub(crate) async fn anthropic_messages_handler(
             .unwrap_or(42),
     };
     let model_id = if req.model.is_empty() {
-        st.sched.metrics.model_name.clone()
+        st.app.sched.metrics.model_name.clone()
     } else {
         req.model.clone()
     };
     let stream_mode = req.stream.unwrap_or(false);
-    let thinking_disabled = req
-        .thinking
-        .as_ref()
-        .and_then(|v| v.get("type"))
-        .and_then(|v| v.as_str())
-        .map(|t| t == "disabled")
-        .unwrap_or(false);
-    let anth_strength = if thinking_disabled {
-        0
-    } else {
-        match req.reasoning_effort.as_deref() {
-            Some("none") | Some("off") | Some("minimal") | Some("disabled") | Some("0") => 0,
-            Some("low") => 8,
-            Some("medium") => 32,
-            Some("high") => 256,
-            Some("xhigh") | None => 512,
-            _ => 512,
-        }
-    };
-    let anth_thinking = anth_strength > 0;
     let tools_owned = req.tools;
     let has_tools = tools_owned.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
 
     let prompt_parts = {
-        let rc_guard = st.raw_turn_cache.read().ok();
+        let rc_guard = st.app.raw_turn_cache.read().ok();
         match render_muse_chat_chunks_with_replay(
             &msgs,
             tools_owned.as_deref(),
             anth_thinking,
             anth_strength,
             rc_guard.as_deref(),
+            st.video_cfg.as_ref(),
         ) {
             Ok(parts) => parts,
-            Err(msg) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({
-                        "type": "error",
-                        "error": {
-                            "type": "invalid_request_error",
-                            "message": msg
-                        }
-                    })),
-                )
-                    .into_response();
-            }
+            Err(msg) => return anthropic_invalid_request(msg),
         }
     };
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let req_id = st.sched.submit(GenRequest {
+    let req_id = st.app.sched.submit(GenRequest {
         id: 0,
         prompt_parts,
         max_tokens: req.max_tokens,
@@ -106,23 +87,33 @@ pub(crate) async fn anthropic_messages_handler(
         started_in_thinking: anth_thinking,
         logprobs_top_n: None,
         return_progress: false,
+        ignore_eos: false,
+        cache_prompt: true,
         tx,
     });
     let msg_id = format!("msg_{}", req_id);
 
     if stream_mode {
         return super::stream::anthropic_sse(
-            st, rx, req_id, msg_id, model_id, anth_thinking, has_tools,
+            st,
+            rx,
+            req_id,
+            msg_id,
+            model_id,
+            anth_thinking,
+            has_tools,
             tools_owned,
         );
     }
-
 
     let mut tokens: Vec<(u32, String)> = Vec::new();
     let mut prompt_tokens = 0;
     let mut cached_tokens = 0;
     let mut completion_tokens = 0;
+    let mut ttft_ms = 0.0;
+    let mut gen_ms = 0.0;
     let mut stop_reason = "end_turn".to_string();
+    let stop_sequence: Option<String> = None;
 
     while let Some(ev) = rx.recv().await {
         match ev {
@@ -132,32 +123,46 @@ pub(crate) async fn anthropic_messages_handler(
                 prompt_tokens: pt,
                 cached_tokens: ct,
                 completion_tokens: gt,
+                ttft_ms: tm,
+                gen_ms: gm,
                 finish_reason,
                 ..
             } => {
                 prompt_tokens = pt;
                 cached_tokens = ct;
                 completion_tokens = gt;
+                ttft_ms = tm;
+                gen_ms = gm;
                 if finish_reason == "length" {
                     stop_reason = "max_tokens".to_string();
                 }
                 break;
             }
             StreamEvent::Error(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({"type": "error", "error": {"message": e}})),
-                )
-                    .into_response();
+                return anthropic_scheduler_error(e);
             }
         }
     }
 
+    st.telemetry.ttft_seconds.observe_seconds(ttft_ms / 1000.0);
+    st.telemetry
+        .request_prefill_time_seconds
+        .observe_seconds(ttft_ms / 1000.0);
+    st.telemetry
+        .request_decode_time_seconds
+        .observe_seconds(gen_ms / 1000.0);
+
     let raw = joined_token_text(&tokens);
-    let parsed = parse_assistant_tokens_ex(&tokens, st.control_ids, anth_thinking, tools_owned.as_deref(), req_id);
+    let parsed = parse_assistant_tokens_ex(
+        &tokens,
+        st.app.control_ids,
+        anth_thinking,
+        tools_owned.as_deref(),
+        req_id,
+    );
     if stop_reason != "max_tokens" {
         record_raw_turn(
-            &st.raw_turn_cache,
+            &st.app.raw_turn_cache,
             anth_thinking,
             &raw,
             None,
@@ -190,8 +195,10 @@ pub(crate) async fn anthropic_messages_handler(
         "model": model_id,
         "content": content,
         "stop_reason": stop_reason,
+        "stop_sequence": stop_sequence,
         "usage": {
             "input_tokens": prompt_tokens.saturating_sub(cached_tokens),
+            "cache_creation_input_tokens": 0,
             "cache_read_input_tokens": cached_tokens,
             "output_tokens": completion_tokens
         }

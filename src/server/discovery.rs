@@ -1,0 +1,174 @@
+//! Discovery and token utility handlers:
+//! `GET /props`, `GET /slots`, `POST /tokenize`, `POST /detokenize`,
+//! and `POST /v1/messages/count_tokens`.
+
+use super::types::{
+    anthropic_error_response, anthropic_invalid_request, openai_error_response,
+    openai_invalid_request, parse_anthropic_thinking, AnthropicCountTokensReq, DetokenizeReq,
+    TokenizeReq,
+};
+use super::HttpState;
+use crate::chat::{render_muse_chat_chunks_with_replay, ChatMessage, PromptPart};
+use axum::extract::rejection::JsonRejection;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde_json::{json, Value};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+pub(crate) async fn props_handler(State(st): State<Arc<HttpState>>) -> Json<Value> {
+    let m = &st.app.sched.metrics;
+    let alias = st
+        .app
+        .aliases
+        .first()
+        .cloned()
+        .unwrap_or_else(|| m.model_name.clone());
+    Json(json!({
+        "total_slots": m.max_slots,
+        "model_alias": alias,
+        "modalities": {
+            "vision": st.vision_enabled,
+        },
+        "default_generation_settings": {
+            "n_ctx": m.max_ctx,
+        },
+        "build_info": format!("glimmer-forge {}", env!("CARGO_PKG_VERSION")),
+    }))
+}
+
+pub(crate) async fn slots_handler(State(st): State<Arc<HttpState>>) -> Json<Value> {
+    let m = &st.app.sched.metrics;
+    let active = m.active_seqs.load(Ordering::Relaxed);
+    let snaps = st.telemetry.slots_snapshot(m.max_slots, m.max_ctx, active);
+    Json(serde_json::to_value(snaps).unwrap_or_else(|_| json!([])))
+}
+
+pub(crate) async fn tokenize_handler(
+    State(st): State<Arc<HttpState>>,
+    payload: Result<Json<TokenizeReq>, JsonRejection>,
+) -> Response {
+    let Json(req) = match payload {
+        Ok(j) => j,
+        Err(rej) => return openai_invalid_request(rej.body_text(), None),
+    };
+    let Some(tok) = st.tok.as_ref() else {
+        return openai_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "tokenizer is not attached to HTTP server state".to_string(),
+            "server_error",
+            None,
+            None,
+        );
+    };
+    let add_special = req.add_special.unwrap_or(false);
+    let parse_special = req.parse_special.unwrap_or(true);
+    let with_pieces = req.with_pieces.unwrap_or(false);
+    let ids = if parse_special {
+        tok.encode(&req.content, add_special)
+    } else {
+        let mut out = Vec::with_capacity(req.content.len() / 3 + 4);
+        if add_special {
+            out.push(tok.bos_id);
+        }
+        tok.encode_plain(&req.content, &mut out);
+        out
+    };
+    if with_pieces {
+        let tokens: Vec<Value> = ids
+            .into_iter()
+            .map(|id| json!({ "id": id, "piece": tok.decode_one(id) }))
+            .collect();
+        Json(json!({ "tokens": tokens })).into_response()
+    } else {
+        Json(json!({ "tokens": ids })).into_response()
+    }
+}
+
+pub(crate) async fn detokenize_handler(
+    State(st): State<Arc<HttpState>>,
+    payload: Result<Json<DetokenizeReq>, JsonRejection>,
+) -> Response {
+    let Json(req) = match payload {
+        Ok(j) => j,
+        Err(rej) => return openai_invalid_request(rej.body_text(), None),
+    };
+    let Some(tok) = st.tok.as_ref() else {
+        return openai_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "tokenizer is not attached to HTTP server state".to_string(),
+            "server_error",
+            None,
+            None,
+        );
+    };
+    let content = tok.decode(&req.tokens, false);
+    Json(json!({ "content": content })).into_response()
+}
+
+pub(crate) async fn anthropic_count_tokens_handler(
+    State(st): State<Arc<HttpState>>,
+    payload: Result<Json<AnthropicCountTokensReq>, JsonRejection>,
+) -> Response {
+    let Json(req) = match payload {
+        Ok(j) => j,
+        Err(rej) => return anthropic_invalid_request(rej.body_text()),
+    };
+    let (anth_thinking, anth_strength) =
+        match parse_anthropic_thinking(req.thinking.as_ref(), req.reasoning_effort.as_deref()) {
+            Ok(v) => v,
+            Err(msg) => return anthropic_invalid_request(msg),
+        };
+    let Some(tok) = st.tok.as_ref() else {
+        return anthropic_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "api_error",
+            "tokenizer is not attached to HTTP server state".to_string(),
+        );
+    };
+
+    let mut msgs = Vec::with_capacity(req.messages.len() + 1);
+    if let Some(sys) = req.system {
+        msgs.push(ChatMessage {
+            role: "system".to_string(),
+            content: sys,
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        });
+    }
+    msgs.extend(req.messages);
+
+    let prompt_parts = {
+        let rc_guard = st.app.raw_turn_cache.read().ok();
+        match render_muse_chat_chunks_with_replay(
+            &msgs,
+            req.tools.as_deref(),
+            anth_thinking,
+            anth_strength,
+            rc_guard.as_deref(),
+            None,
+        ) {
+            Ok(parts) => parts,
+            Err(msg) => return anthropic_invalid_request(msg),
+        }
+    };
+
+    let mut text_chunks = Vec::new();
+    for part in prompt_parts {
+        match part {
+            PromptPart::TextChunk(s) => text_chunks.push(s),
+            PromptPart::ImageBytes(_) => {
+                return anthropic_invalid_request(
+                    "image token counting is not supported on /v1/messages/count_tokens"
+                        .to_string(),
+                );
+            }
+        }
+    }
+    let ids = tok.encode_chunks_cached(&text_chunks, true);
+    Json(json!({ "input_tokens": ids.len() })).into_response()
+}

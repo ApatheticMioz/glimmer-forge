@@ -162,6 +162,10 @@ pub(super) fn save_prefill_checkpoint(
     seq: &mut ActiveSeq,
     is_turn_ckpt: bool,
 ) {
+    if !seq.cache_prompt {
+        rkv.in_flight.retain(|inf| inf.req_id != seq.req_id);
+        return;
+    }
     let aligned = (seq.pos / 16) * 16;
     // Zero-copy Arc wrap ONLY at final turn checkpoint (never consume hidraft_tail early at a system <|eot|>!)
     let hd_snap = if is_turn_ckpt
@@ -229,7 +233,7 @@ pub(super) fn finish_prefill_seq(
     // Full-prompt insert only when no turn checkpoint was saved: a
     // generation-header snapshot here would be redundant (and pollute
     // the SnapCache) once the pre-`< |eot|>` checkpoint exists.
-    if seq.prompt_len >= SNAP_MIN_TOKENS && !seq.turn_ckpt_saved {
+    if seq.cache_prompt && seq.prompt_len >= SNAP_MIN_TOKENS && !seq.turn_ckpt_saved {
         let _ = rkv.insert_prefix(
             &mut eng.kv,
             if seq.dflash_slot.is_some() && seq.df_taps_seeded > 0 { drafter } else { None },
