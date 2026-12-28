@@ -6,8 +6,9 @@ Present-state contract for `cuda/` only. See `AGENTS.md` for global rules and
 ## Shape
 
 - `build.rs` recursively discovers every `cuda/**/*.cu` (sorted
-  deterministically) and compiles them in parallel batches of 4 nvcc
-  invocations via `std::thread::scope`;
+  deterministically) and compiles stale units using a dynamic work-stealing
+  `AtomicUsize` `nvcc` pool via `std::thread::scope` (default `4..=12` workers
+  from `available_parallelism`, override via `GLIMMER_NVCC_JOBS`);
   it emits `cargo:rerun-if-changed` for every `.cu` and `.cuh` under `cuda/`.
   Adding a `.cu` under a new subdirectory needs no `build.rs` edit.
 - All `.cu` translation units include `glimmer_common.cuh` (architectural
@@ -29,7 +30,10 @@ Present-state contract for `cuda/` only. See `AGENTS.md` for global rules and
   FA8 constants, `extern` state, kernel declarations; state defined once in
   `attn/dispatch.cu`): `decode_gqa16.cu` (split-KV decode + FP16-accum
   prefill fallback), `decode_shared_kv.cu` (shared-KV `M=2/4/8/16`),
-  `decode_shared_kv_i8.cu` (101 KB persistent INT8 TC global `M=65..256`),
+  `decode_shared_kv_i8.cuh` + `decode_shared_kv_i8.cu` (101 KB persistent INT8
+  TC global `M=65..256`), `decode_global_i8_fast12.cu` (zero-spill 1-launch
+  `TILE=64` INT8 TC global `Q4_1` decode for `M=1..12`), `kv_group_table.cuh`
+  (host-built variable-group shared-KV plan staged after `TokenMeta`),
   `decode_global_i8_48k.cuh` + `decode_global_i8_48k.cu` (INT8 TC global `M=1..64`: `M=1..4` HEAD_MODE 47,104 B 2-CTA/SM, `M=5..8` 8-row 47,488 B 2-CTA/SM `lmem==0`, `M=9..64` 16-row 95,616 B 1-CTA/SM `lmem==0`),
   `prefill_fa8.cu` (`fa8_v2` chunk), `prefill_fa8_stage.cu` (K8/V8 prepare),
   `combine_ref.cu` (combine, gate-to-Q8/QE, FP32 reference), and `dispatch.cu` (`extern "C"` entry
@@ -39,10 +43,12 @@ Present-state contract for `cuda/` only. See `AGENTS.md` for global rules and
   constants, `extern` state, non-templated `launch_*` declarations; state
   defined once in `gemm/dispatch.cu`): `q4tc_legacy.cu` (GEMV/small-M),
   `q4tc_legacy_fast.cu` (fast/warpsplit), `q4tc_legacy_chunk.cu` (chunk
-  prefill), `q4tc_qe_decode.cu` (QE decode/fast-TC), `q4tc_qe_glu.cu`
-  (M==1 QE GEMV GLU epilogue), `q4tc_qe_prefill.cu` (QE persistent
-  prefill), and `dispatch.cu` (`extern "C"` entry points). The former
-  `q4tc_legacy_gemm.cu` (`gemm_q4g256_tc_prefill_kernel`) had zero call
+  prefill), `q4tc_qe_decode.cu` (QE decode/fast-TC),
+  `q4tc_qe_persistent.cuh` + `q4tc_qe_decode_persistent.cu` (shared
+  persistent `cp.async.cg` + `mbarrier` template and `M=9..64` decode
+  specializations), `q4tc_qe_glu.cu` (M==1 QE GEMV GLU epilogue),
+  `q4tc_qe_prefill.cu` (QE persistent prefill), and `dispatch.cu` (`extern "C"`
+  entry points). The former `q4tc_legacy_gemm` prefill kernel had zero call
   sites and was deleted; do not resurrect it without a launch site.
 - `cuda/kernels/` holds the general kernels (each including
   `glimmer_common.cuh` only; no shared helper header is needed, as device
@@ -51,24 +57,26 @@ Present-state contract for `cuda/` only. See `AGENTS.md` for global rules and
   Q8G256 + QE), `gate_swiglu.cu` (attn gate + SwiGLU, Q8G256 + QE),
   `rope_kv.cu` (QK-norm/RoPE + paged KV store, RoPE precompute, SWA commit),
   `sampling_topk.cu` (logit softcap + top-K + LSE), `hidraft.cu` (HiDraft
-  Q-tap, commit Q path, page scoring; source segment moved from
-  `glimmer_dflash.cu`, including `dflash/common.cuh` for the `DF_*`
-  constants), and `lora.cu` (LoRA RMSNorm/gate/SwiGLU F16 + stacked-group
+  Q-tap, commit Q path, page scoring; includes `dflash/common.cuh` for the
+  `DF_*` constants), and `lora.cu` (LoRA RMSNorm/gate/SwiGLU F16 + stacked-group
   LoRA: cuBLAS tensor-core A/B for `M >= 16` a multiple of 16,
   `uint4`/`half2` tiled `lora_a_proj_tiled_kernel` /
   `lora_b_add_tiled_kernel` for all other `M` (incl. `M = 72`);
   `glimmer_lora_init()` must be called eagerly at load, never in capture).
 - `cuda/dflash/` holds the DFlash-2 drafter units, each including
-  `dflash/common.cuh` (`DF_*` architecture constants): `conv_norm.cu`
-  (embedding, RMSNorm, FP16 GEMM, grouped conv, all-5-layer context KV
-  store), `bidir_attn.cu` (noise QK-norm/RoPE, bidirectional attention +
-  combine, selector lattice), `tree_compact.cu` (tree KV/tap compaction),
-  and `dispatch.cu` (the remaining BF16 embedding entry point; all other
-  `extern "C"` entry points live beside their kernels).
+  `dflash/common.cuh` (`DF_*` architecture constants): `embd_norm.cu`
+  (Q4/BF16 UVA embedding lookup + RMSNorm), `gemm_f16.cu` (double-buffered
+  `cp.async` FP16 Tensor-Core GEMM for `conv_proj` / `selector_hidden`),
+  `conv.cu` (fused dynamic grouped conv kernels), `ctx_kv.cu` (all-5-layer
+  context KV injection store), `bidir_attn.cu` (noise QK-norm/RoPE,
+  bidirectional attention + combine, selector lattice), `screen_head.cu`
+  (two-stage 1-bit `bmma` vocabulary screen head), and `tree_compact.cu`
+  (tree KV/tap compaction). All `extern "C"` entry points live beside their
+  kernels.
 - `cuda/w8a8/w8a8_gemm.cu` is the WHT-256 INT8 Tensor Core prefill unit
   and `cuda/vision/vit_g14.cu` is the 50-layer ViT-G/14 encoder unit;
   both include `glimmer_common.cuh` at `cuda/glimmer_common.cuh`.
-- Rust calls kernels only through `src/ffi.rs` `extern "C"` declarations;
+- Rust calls kernels only through `src/ffi/mod.rs` `extern "C"` declarations;
   `TokenMeta` (32 bytes) must stay byte-identical on both sides.
 
 ## Build flags (build.rs, do not drift)
@@ -77,9 +85,11 @@ Present-state contract for `cuda/` only. See `AGENTS.md` for global rules and
   `--use_fast_math`, `-std=c++17`, `-Icuda` plus every `cuda/` subdirectory,
   `--expt-relaxed-constexpr`, `-Xptxas -v` (diagnostics to stdout/stderr).
 - Files whose path contains `gemm` or `attn` also get
-  `-Xptxas --register-usage-level=6` (today: every `cuda/attn/*.cu` and
-  every `cuda/gemm/*.cu`; the path-based check is required so units like
-  `cuda/attn/decode_gqa16.cu` are covered). Those units additionally get
+  `-Xptxas --register-usage-level=6`, except `decode_global_i8_fast12.cu`,
+  which gets `--register-usage-level=5` (0 spills vs 16 B at 6). Today this
+  covers every `cuda/attn/*.cu` and every `cuda/gemm/*.cu`; the path-based
+  check is required so units like `cuda/attn/decode_gqa16.cu` are covered.
+  Those units additionally get
   `-static-global-template-stub=false`, so explicit template
   instantiations in the defining units emit external-linkage host stubs
   for `dispatch.cu`. On normal builds, `build.rs` emits

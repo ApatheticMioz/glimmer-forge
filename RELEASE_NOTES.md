@@ -22,7 +22,7 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
 - **Build, Hygiene & CI:**
   - MSRV raised to `1.87`, enabled `redundant_clone` and `needless_pass_by_value` clippy lints, added CI path filters and `dev-release` CUDA tests (retaining the 5 CPU-runner skips from `0480beb`), and extended `scripts/verify_release_assets.py` to scan delay-load PE imports.
 
-**Release assets:** `v0.3.2` archive SHA-256 digests and binary checksum are published in `SHA256SUMS.txt` on the GitHub Release (built and provenance-attested by `.github/workflows/release.yml` on `windows-2022` with CUDA 13.1, then recorded in `results/MANIFEST.json` after publication).
+**Release assets (`d16e70e`, GitHub Actions run `52392566466`):** slim `glimmer-forge-v0.3.2-win-x64-sm86.zip` (`11,225,111 B`, SHA-256 `ce110362c15cbbf51985a69f8790b27c44a8de3616af9957d8fbe44a7e6db926`; inner `glimmer-forge.exe` `26,027,008 B`, SHA-256 `A5B1D430899A917ABF2105EEA36A77BF9450DE6BCC0937C77ADDEC2BDC5561A7`), optional `cuda131-runtime-dlls-win-x64.zip` (`403,887,915 B`, SHA-256 `3dd338d8beca1ab87cbe659363442623f2e56b436f0cfdee7677a18478672d33`, byte-identical to the v0.3.0 and v0.3.1 runtime pack), and `SHA256SUMS.txt` (`205 B`, SHA-256 `872954b0a4f3823eebb4c60f7e3547ddbf20ecd1d0351cbb2625ab8c335046d9`).
 
 ## Verification (v0.3.2, Windows 11, RTX 3090 24 GB, `262.5 W`)
 
@@ -31,6 +31,7 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
 - `cargo test --release --locked`: `140/140 passed` (`1.06 s`); `135 passed, 5 filtered out` with the 5 CI CPU-runner skips.
 - `production_gate.py`: `6/6` passed.
 - `selftest` P1, P2, and P3: `16/16` exact parity (including `M96/M128` `global_i8` parity).
+- GitHub Actions (`d16e70e87cbb35d65b15e3c1354fee16b9cbbb40`): CI run `52392562231` and Release run `52392566466` passed green (`actions/attest-build-provenance@v4`).
 
 ---
 

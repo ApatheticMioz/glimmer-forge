@@ -15,6 +15,7 @@ paths/noise, and no negative-multiplier syntax. Exits 0 on pass/warn,
 """
 
 import argparse
+import json
 import os
 import re
 import subprocess
@@ -25,6 +26,7 @@ from urllib.parse import unquote
 ROOT = Path(__file__).resolve().parents[1]
 WARN_LINES = 700
 HARD_LINES = 1000
+AGENTS_MAX_LINES = 70
 RUST_EXTS = {".rs"}
 CUDA_EXTS = {".cu", ".cuh"}
 CONTEXT_FILES = ("src/CONTEXT.md", "cuda/CONTEXT.md")
@@ -44,6 +46,13 @@ LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)(?:\s+[^)]*)?\)")
 TABLE_DIVIDER_RE = re.compile(r"^\|?(?:\s*:?-{3,}:?\s*\|)+$")
 NEGATIVE_MULTIPLIER_RE = re.compile(r"-\d+(?:\.\d+)?\s*[x×]")
 FORBIDDEN_NOISE = ("target/staging", r"D:\LLM", r"C:\Users")
+CARGO_VERSION_RE = re.compile(r'(?m)^version\s*=\s*"([^"]+)"\s*$')
+CUDA_REF_RE = re.compile(
+    r"(?<![A-Za-z0-9_*/.-])([A-Za-z0-9_./-]+\.(?:cu|cuh))(?![A-Za-z0-9_])"
+)
+MANIFEST_PLACEHOLDERS = ("pending-", "published-in-SHA256SUMS")
+HISTORICAL_METRICS_WORDS = ("removed", "replaced", "deprecated", "no longer")
+BANNER_SVGS = ("docs/assets/banner-dark.svg", "docs/assets/banner-light.svg")
 
 
 def _git_ls_files(args: list[str]) -> list[str] | None:
@@ -189,6 +198,178 @@ def check_public_docs() -> bool:
     return failed
 
 
+def _walk_json_strings(value: object, prefix: str = "$") -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    if isinstance(value, str):
+        out.append((prefix, value))
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            out.extend(_walk_json_strings(v, f"{prefix}.{k}"))
+    elif isinstance(value, list):
+        for i, v in enumerate(value):
+            out.extend(_walk_json_strings(v, f"{prefix}[{i}]"))
+    return out
+
+
+def check_anti_drift(allow_pending: bool) -> bool:
+    """Single-source version parity, manifest placeholders, AGENTS cap, stale refs."""
+    failed = False
+
+    cargo_path = ROOT / "Cargo.toml"
+    cargo_text = cargo_path.read_text(encoding="utf-8", errors="replace")
+    m_ver = CARGO_VERSION_RE.search(cargo_text)
+    if not m_ver:
+        print("FAIL: Cargo.toml: could not parse package version", file=sys.stderr)
+        return True
+    ver = m_ver.group(1)
+    tag = f"v{ver}"
+
+    manifest_path = ROOT / "results/MANIFEST.json"
+    if not manifest_path.is_file():
+        print("FAIL: missing results/MANIFEST.json", file=sys.stderr)
+        failed = True
+        manifest: dict[str, object] = {}
+    else:
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            print(f"FAIL: results/MANIFEST.json: invalid JSON: {exc}", file=sys.stderr)
+            failed = True
+            manifest = {}
+        else:
+            if manifest.get("version") != ver:
+                print(
+                    f"FAIL: results/MANIFEST.json version {manifest.get('version')!r} "
+                    f"!= Cargo.toml {ver!r}",
+                    file=sys.stderr,
+                )
+                failed = True
+            if not allow_pending:
+                for path_str, val in _walk_json_strings(manifest):
+                    for marker in MANIFEST_PLACEHOLDERS:
+                        if marker in val:
+                            print(
+                                f"FAIL: results/MANIFEST.json {path_str}: placeholder "
+                                f"{marker!r} in {val!r} (pass --allow-pending pre-tag)",
+                                file=sys.stderr,
+                            )
+                            failed = True
+
+    readme_path = ROOT / "README.md"
+    if readme_path.is_file():
+        readme = readme_path.read_text(encoding="utf-8", errors="replace")
+        badge = f"badge/release-{tag}-"
+        zip_name = f"glimmer-forge-{tag}-win-x64-sm86.zip"
+        if badge not in readme:
+            print(f"FAIL: README.md: missing release badge {badge!r}", file=sys.stderr)
+            failed = True
+        if zip_name not in readme:
+            print(f"FAIL: README.md: missing zip filename {zip_name!r}", file=sys.stderr)
+            failed = True
+        for lineno, line in enumerate(readme.splitlines(), start=1):
+            stripped = line.strip()
+            if stripped.startswith("|") and "/metrics.json" in stripped:
+                lower = stripped.lower()
+                if not any(w in lower for w in HISTORICAL_METRICS_WORDS):
+                    print(
+                        f"FAIL: README.md:{lineno}: non-historical /metrics.json "
+                        f"in API table: {stripped}",
+                        file=sys.stderr,
+                    )
+                    failed = True
+
+    notes_path = ROOT / "RELEASE_NOTES.md"
+    if notes_path.is_file():
+        notes_lines = notes_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        expected_h1 = f"# Glimmer Forge {tag} Release Notes"
+        top_h1 = next((ln.strip() for ln in notes_lines if ln.strip()), "")
+        if top_h1 != expected_h1:
+            print(
+                f"FAIL: RELEASE_NOTES.md: top heading {top_h1!r} != {expected_h1!r}",
+                file=sys.stderr,
+            )
+            failed = True
+
+    for rel in BANNER_SVGS:
+        svg_path = ROOT / rel
+        if not svg_path.is_file():
+            print(f"FAIL: missing banner SVG: {rel}", file=sys.stderr)
+            failed = True
+            continue
+        svg = svg_path.read_text(encoding="utf-8", errors="replace")
+        pill = f">{tag}</text>"
+        aria = f'aria-label="Glimmer Forge {tag}:'
+        if pill not in svg:
+            print(f"FAIL: {rel}: missing version pill {pill!r}", file=sys.stderr)
+            failed = True
+        if aria not in svg:
+            print(f"FAIL: {rel}: missing {aria!r}", file=sys.stderr)
+            failed = True
+
+    agents_path = ROOT / "AGENTS.md"
+    if agents_path.is_file():
+        agents_lines = count_lines(agents_path)
+        if agents_lines > AGENTS_MAX_LINES:
+            print(
+                f"FAIL: AGENTS.md: {agents_lines} lines (> {AGENTS_MAX_LINES})",
+                file=sys.stderr,
+            )
+            failed = True
+
+    for rel in PUBLIC_DOCS:
+        doc_path = ROOT / rel
+        if doc_path.is_file():
+            doc_text = doc_path.read_text(encoding="utf-8", errors="replace")
+            if r"D:\LLM\models" in doc_text:
+                print(
+                    f"FAIL: {rel}: hardcoded local model path 'D:\\LLM\\models'",
+                    file=sys.stderr,
+                )
+                failed = True
+
+    for rel in CONTEXT_FILES:
+        ctx_path = ROOT / rel
+        if ctx_path.is_file():
+            ctx_text = ctx_path.read_text(encoding="utf-8", errors="replace")
+            if "src/ffi.rs" in ctx_text:
+                print(
+                    f"FAIL: {rel}: stale reference 'src/ffi.rs' (use 'src/ffi/mod.rs')",
+                    file=sys.stderr,
+                )
+                failed = True
+
+    cuda_ctx_path = ROOT / "cuda/CONTEXT.md"
+    if cuda_ctx_path.is_file():
+        cuda_dir = ROOT / "cuda"
+        cuda_basenames = {
+            p.name
+            for p in cuda_dir.rglob("*")
+            if p.is_file() and p.suffix.lower() in CUDA_EXTS
+        }
+        cuda_ctx = cuda_ctx_path.read_text(encoding="utf-8", errors="replace")
+        seen_missing: set[str] = set()
+        for match in CUDA_REF_RE.finditer(cuda_ctx):
+            ref = match.group(1)
+            if ref.startswith(".") or "*" in ref:
+                continue
+            if "/" in ref:
+                cand = (ROOT / ref) if ref.startswith("cuda/") else (cuda_dir / ref)
+                exists = cand.is_file()
+            else:
+                exists = ref in cuda_basenames
+            if not exists and ref not in seen_missing:
+                seen_missing.add(ref)
+                print(
+                    f"FAIL: cuda/CONTEXT.md: referenced CUDA file does not exist on disk: {ref}",
+                    file=sys.stderr,
+                )
+                failed = True
+
+    if not failed:
+        print(f"OK: anti-drift checks clean (version {tag})")
+    return failed
+
+
 def count_lines(path: Path) -> int:
     data = path.read_bytes()
     if not data:
@@ -201,6 +382,11 @@ def main(argv: list[str] | None = None) -> int:
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--rust-only", action="store_true", help="check only .rs files")
     group.add_argument("--cuda-only", action="store_true", help="check only .cu/.cuh files")
+    parser.add_argument(
+        "--allow-pending",
+        action="store_true",
+        help="allow pre-tag pending placeholders in results/MANIFEST.json",
+    )
     args = parser.parse_args(argv)
 
     if args.rust_only:
@@ -244,6 +430,9 @@ def main(argv: list[str] | None = None) -> int:
         failed = True
 
     if check_public_docs():
+        failed = True
+
+    if check_anti_drift(allow_pending=args.allow_pending):
         failed = True
 
     if failed:

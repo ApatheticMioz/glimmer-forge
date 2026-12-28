@@ -33,9 +33,12 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   `attn`, `iq`, `dflash`, `vision`.
 - `engine/` (via `src/engine/mod.rs`, which holds `GlimmerEngine`,
   `ModelBackend`, the `KV_*`/`MAX_TOPK` constants, constructors, and
-  `launch_*` helpers): `kv_pool`, `scratch`, `forward_q4tc` (+ `q4tc_layers`
-  per-layer loop), `forward_iq`, `graph`, `bench_ops`, `bench_roofline`
-  (all-52-layer per-op profiler + RTX 3090 roofline accounting).
+  `launch_*` helpers): `kv_pool`, `kv_groups` (host-built variable-group
+  shared-KV plan), `scratch`, `forward_q4tc` (+ `q4tc_layers` per-layer loop),
+  `forward_iq`, `lm_head` (chunked `lm_head` tail reusing 64-row scratch),
+  `graph`, `bench_ops`, `bench_layers` (per-layer launch helpers for the
+  all-52-layer profiler), `bench_roofline` (all-52-layer per-op profiler + RTX
+  3090 roofline accounting).
 - `scheduler/` (via `src/scheduler/mod.rs`, which holds `spawn_scheduler`
   and the main loop): `state` (request/event/metrics types, `ActiveSeq`,
   scheduler handle), `admission` (`prepare_request`, queue admission with
@@ -62,7 +65,7 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
 - `cli/` (via `src/cli/mod.rs`, which holds `format_chat` and
   `run_spec_generate`): `generate` (`run_generate`), `spec_bench`
   (`run_spec_bench`), `long_ctx` (`run_long_ctx_bench`), `vision`
-  (`run_vision_test`), `serve` (`run_serve`), plus `tests`/`qe_tests`
+  (`run_vision_test`), `serve` (`run_serve`), plus `tests.rs` and `qe_tests.rs`
   parity suites. The `Bench` subcommand is a one-line `run_fast_roi_bench`
   dispatch in `main.rs`.
 - `selftest/` (via `src/selftest/mod.rs`, which holds `run_selftest` and the
