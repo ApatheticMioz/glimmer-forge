@@ -2,16 +2,16 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg">
-    <img alt="Glimmer Forge v0.3.2" src="docs/assets/banner-dark.svg" width="100%">
+    <img alt="Glimmer Forge v0.3.3" src="docs/assets/banner-dark.svg" width="100%">
   </picture>
 </p>
 
 <p align="center">
-  <a href="https://github.com/ApatheticMioz/glimmer-forge/releases/latest"><img src="https://img.shields.io/badge/release-v0.3.2-blue.svg" alt="Release v0.3.2"></a>
+  <a href="https://github.com/ApatheticMioz/glimmer-forge/releases/latest"><img src="https://img.shields.io/badge/release-v0.3.3-blue.svg" alt="Release v0.3.3"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License: MIT"></a>
   <a href="#build-from-source"><img src="https://img.shields.io/badge/CUDA-12%2F13%20sm__86-76B900.svg" alt="CUDA 12/13 sm_86"></a>
   <a href="#profiles"><img src="https://img.shields.io/badge/KV-1M%20%2F%202M-orange.svg" alt="1M / 2M KV"></a>
-  <a href="#verification"><img src="https://img.shields.io/badge/tests-140%2F140-success.svg" alt="140/140 tests"></a>
+  <a href="#verification"><img src="https://img.shields.io/badge/tests-146%2F146-success.svg" alt="146/146 tests"></a>
   <a href="#quickstart"><img src="https://img.shields.io/badge/release-CI--attested-0969DA.svg" alt="CI-attested"></a>
 </p>
 
@@ -178,13 +178,13 @@ Author-reported figures for other custom RTX 3090 engines, measured under each p
 
 Prebuilt Windows releases are built from source on GitHub Actions (`windows-2022`, CUDA 13.1, `sm_86`) and signed with GitHub build-provenance attestations via `actions/attest-build-provenance@v4`. Releases ship as two split archives plus `SHA256SUMS.txt`:
 
-- `glimmer-forge-v0.3.2-win-x64-sm86.zip` (`~11 MB`): `glimmer-forge.exe` + `LICENSE`, `NOTICE`, `README.md` (sufficient on its own if CUDA Toolkit 13.1 is installed).
+- `glimmer-forge-v0.3.3-win-x64-sm86.zip` (`~11 MB`): `glimmer-forge.exe` + `LICENSE`, `NOTICE`, `README.md` (sufficient on its own if CUDA Toolkit 13.1 is installed).
 - `cuda131-runtime-dlls-win-x64.zip` (`~404 MB`, optional): `cublas64_13.dll`, `cublasLt64_13.dll`, and `cudart64_13.dll` for machines without a local CUDA 13.1 SDK install (download once and reuse across Forge releases).
 
-1. Download `glimmer-forge-v0.3.2-win-x64-sm86.zip` (and `cuda131-runtime-dlls-win-x64.zip` if you do not have CUDA Toolkit 13.1 installed) plus `SHA256SUMS.txt` from [releases](https://github.com/ApatheticMioz/glimmer-forge/releases/latest) and verify provenance:
+1. Download `glimmer-forge-v0.3.3-win-x64-sm86.zip` (and `cuda131-runtime-dlls-win-x64.zip` if you do not have CUDA Toolkit 13.1 installed) plus `SHA256SUMS.txt` from [releases](https://github.com/ApatheticMioz/glimmer-forge/releases/latest) and verify provenance:
 
 ```bash
-gh attestation verify glimmer-forge-v0.3.2-win-x64-sm86.zip --repo ApatheticMioz/glimmer-forge
+gh attestation verify glimmer-forge-v0.3.3-win-x64-sm86.zip --repo ApatheticMioz/glimmer-forge
 # Optional, if you downloaded the CUDA 13.1 runtime pack:
 gh attestation verify cuda131-runtime-dlls-win-x64.zip --repo ApatheticMioz/glimmer-forge
 ```
@@ -406,14 +406,15 @@ cargo test --release
 |---|---|
 | `python -I scripts/check_hygiene.py` | OK |
 | `GLIMMER_CHECK_ONLY=1 cargo clippy --all-targets -- -D warnings` | 0 warnings |
-| `cargo test --release --locked` (`v0.3.2`) | 140/140 passed |
-| `cargo test --profile dev-release --locked` Windows CUDA CI (`v0.3.2`) | 135 passed, 5 skipped (ISTA fixture + 4 GPU-only parity tests) |
+| `cargo test --release --locked` (`v0.3.3`) | 146/146 passed |
+| `cargo test --release --locked` CI-skip filter (`v0.3.3`) | 141 passed, 5 skipped (ISTA fixture + 4 GPU-only parity tests) |
 | `selftest` P1 / P2 / P3 (`v0.3.2`) | `PASS` on all 3 profiles; `16/16` graph parity `max_logit_diff=0.00000`, `M96/M128` parity |
 
 Release history:
 
 | Version | Commit / Binary | Summary |
 |---|---|---|
+| v0.3.3 | CI-attested release | Speculative decoding in JSON mode (`json_rows.rs`, PR `#16` without silent prompt-tail schema injection; 0.5% delta vs plain DFlash-2, strict `json_guard.rs` intact), short-message system-prompt boundary snapshot (`keep`) + strictly validated `GLIMMER_SNAPSHOT_CACHE_MIB` (PR `#15`, 98.8% hit on short follow-ups), strictly validated `GLIMMER_DEFAULT_REASONING_EFFORT` + pageable host-RAM `ParkedVision` saving 1.80 GiB VRAM at flat 100.0 MiB WDDM shared memory (PR `#11`). Hashes published in `SHA256SUMS.txt` on the GitHub Release |
 | v0.3.2 | `d16e70e` / `A5B1D430` (CI-attested release) | Decoupled `SnapCache` + `GLIMMER_HIDRAFT_SNAP_MIB` (1024 MiB LRU-strip), `finish_seq` reply caching (`99.96%` 59K hit), CoW/PR#8/`VisionSwap`/`VisCache`/PR#13/PR#9 fixes; Prometheus `/metrics`, `/props`, `/slots`, `/tokenize`, `/detokenize`, `/v1/messages/count_tokens`, optional auth, portable CLI, external `ffmpeg` MP4, strict `json_guard`; PR#14 core wins, zero-spill `fast12`/`fast8`/`fast4x2` + `13.4×` TC HiDraft (`lc480k` `28.26/28.87 ms/step`, `lc900k` `34.28/37.25 ms/step`), `M=64→128`, `bidir_attn` wave-fill, native `TOK=48` `Q4TC_QE` (`club_t06` `233.5 tok/s`, `multiproj N=8` `113.1 s` / `989.2` e2e / `100 MiB` WDDM shared), `6/6` `production_gate`, `16/16` exact `selftest`. Release run `52392566466`; hashes pinned in `RELEASE_NOTES.md` and `results/MANIFEST.json` |
 | v0.3.1 | CI-attested patch release | Fixes issue #7 full-KV-pool admission (counts every cached page as evictable; 141 → 351 tok/s full-pool, 23.5 s → 0.3 s slowest first token), LRU vision cache eviction instead of clear-all at 16 images (#10), minimal CUDA 13.1 subpackages + Rust-cached CI, Windows CUDA test job, strict release PE import gate |
 | v0.3.0 | CI-attested release | Zero-spill `T4_B` contiguous 64-key global `Q4_1` KV + `fast12`/`48k` attention (`-21.9%`/`-26.1%` 480K/900K `step_ms`), 1-bit `bmma` draft screen head (`B=1..8`, `P1` Q4TC + `P2` `IQ4_XS`), 82-SM persistent fused `A+B` LoRA (`-67%` M=1/4 op, `+59%` P3 ZE), PR #5 turn checkpointing + unified packed-prefill + `384 MiB` `SnapCache` (`99.93%` multi-turn cache hit), Issue #6 `prompt_progress.processed` fix (all 5 sites), split slim release zip + optional CUDA 13.1 runtime DLL pack, incremental `build.rs` + parallel `113/113` tests, `6/6` `production_gate` on P1/P2/P3 |

@@ -1,3 +1,31 @@
+# Glimmer Forge v0.3.3 Release Notes
+
+Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
+
+## Highlights
+
+- **Speculative Decoding in JSON Mode (`src/scheduler/json_rows.rs`, PR `#16`; thanks `@ChriZzn`):**
+  - Added `GuardedTreeRows` to run speculative DFlash-2 tree verification while enforcing strict `json_guard.rs` grammar state row-by-row.
+  - Excludes silent `openai.rs` prompt-tail schema injection so caller prompts remain unmodified.
+  - Within 0.5% of plain DFlash-2 throughput with strict JSON output validation intact.
+- **Short-Message System-Prompt Boundary Snapshot & Cache Budget (PR `#15`; thanks `@ChriZzn` and `@mkjplayer`):**
+  - Saves the system-prompt boundary snapshot (`keep`) before short user messages instead of dropping short prefixes from snapshot retention, while preserving decoupled `SnapCache`, `GLIMMER_HIDRAFT_SNAP_MIB`, and slot fairness.
+  - Reaches 98.8% cache hit on short follow-ups.
+  - Added strictly validated `GLIMMER_SNAPSHOT_CACHE_MIB` (default `384` MiB; invalid values fail loudly at startup).
+- **Default Reasoning Effort & Pageable Host-RAM `ParkedVision` (PR `#11`; thanks `@ChriZzn`):**
+  - Added strictly validated `GLIMMER_DEFAULT_REASONING_EFFORT` (default `xhigh`; invalid values fail loudly at startup) for requests that omit `reasoning_effort`.
+  - Moved `ParkedVision` weights to pageable host RAM (`Vec<u8>`), saving 1.80 GiB VRAM while keeping Windows WDDM shared memory flat at 100.0 MiB.
+
+**Release assets:** `v0.3.3` hashes are published in `SHA256SUMS.txt` on the GitHub Release and will be pinned here after `release.yml` completes.
+
+## Verification (v0.3.3, Windows 11, RTX 3090 24 GB, `262.5 W`)
+
+- `python -I scripts/check_hygiene.py --allow-pending`: `hygiene: OK`.
+- `cargo clippy --release --locked --all-targets -- -D warnings`: 0 warnings.
+- `cargo test --release --locked`: `146/146 passed`; `141 passed, 5 filtered out` with the 5 CI CPU-runner skips.
+
+---
+
 # Glimmer Forge v0.3.2 Release Notes
 
 Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
