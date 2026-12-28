@@ -406,7 +406,10 @@ __global__ void dflash_conv_side1_add_kernel(
             v1 = fmaf(pb.y + pd, p.y, v1);
         }
         float2 r = __half22float2(*reinterpret_cast<const half2*>(dst + i));
-        *reinterpret_cast<half2*>(dst + i) = __floats2half2_rn(r.x + v0, r.y + v1);
+        // Saturate: an FP16 overflow to inf would turn the whole draft row into NaN.
+        const float o0 = fminf(fmaxf(r.x + v0, -65504.0f), 65504.0f);
+        const float o1 = fminf(fmaxf(r.y + v1, -65504.0f), 65504.0f);
+        *reinterpret_cast<half2*>(dst + i) = __floats2half2_rn(o0, o1);
     }
 }
 

@@ -13,9 +13,24 @@ use crate::engine::GlimmerEngine;
 use crate::ffi::*;
 use crate::weights::{Q4TcMatrix, Q4TcQeMatrix, WeightMat};
 use anyhow::{bail, Result};
+use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::{Mutex, OnceLock};
 
 use super::graph::{prof_draft_ops_enabled, prof_enabled};
+
+const DRAFT_GRAPH_CAP: usize = 32;
+
+#[derive(Default)]
+struct DraftGraphLru {
+    used: HashMap<(usize, usize), u64>,
+    tick: u64,
+}
+
+fn draft_graph_lru_map() -> &'static Mutex<HashMap<usize, DraftGraphLru>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, DraftGraphLru>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 impl DFlash2Drafter {
     pub(super) fn launch_q4tc(&self, mat: &Q4TcMatrix, y_ptr: *mut c_void, m: usize, m_pad: usize, stream: *mut c_void) {
@@ -430,15 +445,49 @@ impl DFlash2Drafter {
             self.enqueue_draft_block_batch(eng, batch_size, block_len, stream)?;
         } else {
             let mut graphs = self.draft_graphs.lock().unwrap();
+            let mut lru_map = draft_graph_lru_map().lock().unwrap();
+            let lru = lru_map.entry(self.tokens_dev.ptr as usize).or_default();
             let key = (batch_size, block_len);
-            if let std::collections::hash_map::Entry::Vacant(e) = graphs.entry(key) {
-                let g = GraphExec::capture(stream, || {
+            if let Some(g) = graphs.get(&key) {
+                g.launch(stream)?;
+                lru.tick += 1;
+                lru.used.insert(key, lru.tick);
+            } else {
+                if graphs.len() >= DRAFT_GRAPH_CAP {
+                    eng.stream.sync()?;
+                    let n = graphs.len();
+                    let keep = DRAFT_GRAPH_CAP / 2;
+                    lru.used.retain(|k, _| graphs.contains_key(k));
+                    let mut order: Vec<(u64, (usize, usize))> = graphs
+                        .keys()
+                        .map(|k| (lru.used.get(k).copied().unwrap_or(0), *k))
+                        .collect();
+                    order.sort_unstable();
+                    for (_, k) in order.into_iter().take(n.saturating_sub(keep)) {
+                        graphs.remove(&k);
+                        lru.used.remove(&k);
+                    }
+                    tracing::info!("draft graph cache: dropped {} of {} graphs", n.saturating_sub(keep), n);
+                }
+                match GraphExec::capture(stream, || {
                     self.enqueue_draft_block_batch(eng, batch_size, block_len, stream)
-                })?;
-                e.insert(g);
-                newly_captured = true;
+                }) {
+                    Ok(g) => {
+                        g.launch(stream)?;
+                        graphs.insert(key, g);
+                        lru.tick += 1;
+                        lru.used.insert(key, lru.tick);
+                        newly_captured = true;
+                    }
+                    Err(e) => {
+                        tracing::warn!("draft graph capture failed ({}), dropping cached graphs and running this step without one", e);
+                        eng.stream.sync()?;
+                        graphs.clear();
+                        lru.used.clear();
+                        self.enqueue_draft_block_batch(eng, batch_size, block_len, stream)?;
+                    }
+                }
             }
-            graphs.get(&key).unwrap().launch(stream)?;
         }
         if prof && !prof_ops {
             let e1 = Event::new(true)?;

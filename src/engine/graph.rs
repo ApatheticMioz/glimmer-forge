@@ -1,15 +1,96 @@
 //! `forward_step*` entry points, CUDA graph capture/replay, and the eager
 //! prefill pipeline.
 
-use crate::cuda::{cudaMemcpyAsync, cuda_check, DevBuf, Event, GraphExec, CUDA_MEMCPY_DEVICE_TO_HOST};
+use crate::cuda::{cudaMemcpyAsync, cuda_check, vram_info, DevBuf, Event, GraphExec, CUDA_MEMCPY_DEVICE_TO_HOST};
 use crate::ffi::*;
 use anyhow::{bail, Result};
+use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::{Mutex, OnceLock};
 
 use super::GlimmerEngine;
 
 use super::MAX_TOPK;
+
+type GraphKey = (usize, usize, bool, i32, bool);
+
+const GRAPH_MIN_FREE_BYTES: usize = 512 * 1024 * 1024;
+
+struct GraphLruState {
+    used: HashMap<GraphKey, u64>,
+    tick: u64,
+    cap: usize,
+}
+
+impl GraphLruState {
+    fn new() -> Self {
+        Self { used: HashMap::new(), tick: 0, cap: max_graphs() }
+    }
+}
+
+/// Most decode graphs kept at once (`GLIMMER_MAX_GRAPHS`, default 48).
+pub(super) fn max_graphs() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("GLIMMER_MAX_GRAPHS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(48).max(2)
+    })
+}
+
+fn graph_lru_map() -> &'static Mutex<HashMap<usize, GraphLruState>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, GraphLruState>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 impl GlimmerEngine {
+    fn touch_graph_lru(&self, key: GraphKey) {
+        let mut map = graph_lru_map().lock().unwrap();
+        let st = map.entry(self.stream.raw as usize).or_insert_with(GraphLruState::new);
+        st.tick += 1;
+        st.used.insert(key, st.tick);
+    }
+
+    /// Drop the least recently used decode graphs until `keep` remain.
+    pub(crate) fn drop_lru_graphs(&mut self, keep: usize) -> Result<()> {
+        let n = self.graphs.len();
+        if n <= keep {
+            return Ok(());
+        }
+        self.stream.sync()?;
+        let before = vram_info()?.0;
+        let mut map = graph_lru_map().lock().unwrap();
+        let st = map.entry(self.stream.raw as usize).or_insert_with(GraphLruState::new);
+        st.used.retain(|k, _| self.graphs.contains_key(k));
+        let mut order: Vec<(u64, GraphKey)> = self.graphs.keys().map(|k| (st.used.get(k).copied().unwrap_or(0), *k)).collect();
+        order.sort_unstable();
+        for (_, k) in order.into_iter().take(n - keep) {
+            self.graphs.remove(&k);
+            st.used.remove(&k);
+        }
+        drop(map);
+        let after = vram_info()?.0;
+        tracing::info!("graph cache: dropped {} of {} graphs, free VRAM {} -> {} MiB", n - keep, n, before >> 20, after >> 20);
+        Ok(())
+    }
+
+    /// Make room for one more graph. The driver keeps the memory of dropped graphs for new ones
+    /// instead of freeing it, so once free VRAM reaches `GRAPH_MIN_FREE_BYTES` the cache stops growing.
+    fn graph_room(&mut self) -> Result<()> {
+        let free = vram_info()?.0;
+        let n = self.graphs.len().max(16);
+        let drop_to = {
+            let mut map = graph_lru_map().lock().unwrap();
+            let st = map.entry(self.stream.raw as usize).or_insert_with(GraphLruState::new);
+            if free < GRAPH_MIN_FREE_BYTES && n < st.cap {
+                tracing::info!("graph cache: limited to {} graphs, free VRAM {} MiB", n, free >> 20);
+                st.cap = n;
+            }
+            if self.graphs.len() >= st.cap { Some(st.cap / 2) } else { None }
+        };
+        if let Some(keep) = drop_to {
+            self.drop_lru_graphs(keep)?;
+        }
+        Ok(())
+    }
 
     pub(crate) fn enqueue_forward(&self, m: usize, max_kv_len: usize, logit_rows: usize) -> Result<()> {
         self.scratch.set_active_slot(0);
@@ -386,14 +467,31 @@ impl GlimmerEngine {
             let is_canonical_m = matches!(m, 1 | 2 | 3 | 4 | 6 | 8 | 12 | 16 | 20 | 24 | 28 | 32 | 40 | 48 | 56 | 64);
             if self.graphs.contains_key(&key) {
                 self.graphs.get(&key).unwrap().launch(self.stream.raw)?;
+                self.touch_graph_lru(key);
             } else if is_canonical_m {
-                let g = GraphExec::capture(self.stream.raw, || {
+                self.graph_room()?;
+                let captured = GraphExec::capture(self.stream.raw, || {
                     self.enqueue_forward_with_taps(
                         m, kv_bucket, logit_rows, capture_taps, false, 0, 0, kv_group_size, std::ptr::null(), need_lse,
                     )
-                })?;
-                self.graphs.insert(key, g);
-                self.graphs.get(&key).unwrap().launch(self.stream.raw)?;
+                });
+                match captured {
+                    Ok(g) => {
+                        g.launch(self.stream.raw)?;
+                        self.graphs.insert(key, g);
+                        self.touch_graph_lru(key);
+                        if self.graphs.len().is_multiple_of(8) {
+                            tracing::info!("graph cache: {} graphs, free VRAM {} MiB", self.graphs.len(), vram_info()?.0 >> 20);
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("graph capture failed ({}), dropping cached graphs and running this step without one", e);
+                        self.drop_lru_graphs(0)?;
+                        self.enqueue_forward_with_taps(
+                            m, max_kv_len, logit_rows, capture_taps, is_causal_prefill, page_off_prefill, stage_pos0, kv_group_size, vis_ptr, need_lse,
+                        )?;
+                    }
+                }
             } else {
                 // Transient ramp-down batch size: run eagerly to avoid 150ms WDDM graph compile!
                 self.enqueue_forward_with_taps(
