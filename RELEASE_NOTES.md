@@ -23,7 +23,7 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
 - `python -I scripts/check_hygiene.py`: `hygiene: OK`.
 - `cargo clippy --release --locked --all-targets -- -D warnings`: 0 warnings.
 - `cargo test --release --locked`: `146/146 passed`; `141 passed, 5 filtered out` with the 5 CI CPU-runner skips.
-- GitHub Actions (`5bf872412b8b0357e6975473943d2c0871e194a9`): Release run `52397228892` passed green (`actions/attest-build-provenance@v4`); Windows CUDA CI (`cuda-tests` in run `52397223172`) passed green (`141 passed, 5 skipped`).
+- GitHub Actions (`5bf872412b8b0357e6975473943d2c0871e194a9` / pinned `ee718ef`): Release run `52397228892` and CI run `52398381384` passed green (`actions/attest-build-provenance@v4`; `141 passed, 5 skipped`).
 
 ---
 
