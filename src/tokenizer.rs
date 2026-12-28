@@ -358,7 +358,7 @@ impl Tokenizer {
             special_tokens: Vec::new(),
             is_special,
             bos_id: 0,
-            ignore_merges: false,
+            ignore_merges: true,
             b2c,
             pre_re: Regex::new(r".+").unwrap(),
             prefix_cache: Mutex::new(FxHashMap::default()),
