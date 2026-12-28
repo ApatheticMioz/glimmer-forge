@@ -300,7 +300,7 @@ gqa16_global_i8_fast12_kernel(
     for (uint32_t fi_u = 0; fi_u < n_tiles_u; ++fi_u) {
         const uint32_t sl = fi_u & (gi8f::A_S - 1);
         const char* sl_p = sm + gi8f::OFF_T8 + sl * gi8f::T8_BYTES;
-        gi8::bar_wait(&s_full[sl], (fi_u / gi8f::A_S) & 1u);
+        gi8::bar_wait_asleep(&s_full[sl], (fi_u / gi8f::A_S) & 1u);
         if (warp >= M) {
             gi8::bar_arrive_flat(&s_empty[sl]);
             continue;
@@ -438,8 +438,10 @@ gqa16_global_i8_fast12_kernel(
 
 // Combines n_splits full-visible partials AND folds the exact remaining tail keys
 // [tail_start, row_khi) (<= 128 keys: partial tile + ZE tree) cooperatively via
-// shared memory (1 warp/Q-head reads K/V only once across all 16 Q heads!).
-__global__ void __launch_bounds__(256, 2)
+// shared memory. Grid dim3(M, GL_N_HEAD_KV, 4) splits the 16 Q heads 4 ways
+// (4 warps/CTA, 1 Q head/warp) -> 96 CTAs at M=12 (fills all 82 SMs, 0 extra
+// part_O reads, halved combine registers vs 2-heads/warp).
+__global__ void __launch_bounds__(128, 4)
 gqa16_global_i8_fast12_combine_kernel(
     const half* __restrict__ Q,
     const uint8_t* __restrict__ kv_pool,
@@ -450,10 +452,10 @@ gqa16_global_i8_fast12_combine_kernel(
     half* __restrict__ out,
     int M, int plan_grid, int layer_idx, int n_layers, float k_mul
 ) {
-    const int cid = blockIdx.x;
-    if (cid >= M * GL_N_HEAD_KV) return;
-    const int hkv = cid / M;
-    const int row = cid - hkv * M;
+    const int row  = blockIdx.x;
+    const int hkv  = blockIdx.y;
+    const int hgrp = blockIdx.z;
+    if (row >= M) return;
     const TokenMeta tm = meta[row];
     if (tm.page_off < 0 || tm.swa_slot < 0 || tm.kv_len <= 0) return;
 
@@ -464,6 +466,7 @@ gqa16_global_i8_fast12_combine_kernel(
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
+    const int wh = hgrp * 4 + warp;
 
     if (tid == 0) {
         int min_qfe = 0x7fffffff;
@@ -483,45 +486,34 @@ gqa16_global_i8_fast12_combine_kernel(
 
     const int n_splits = plan_grid >> 1;
     const int uid0 = hkv * n_splits;
-    float4 acc0 = make_float4(0, 0, 0, 0), acc1 = make_float4(0, 0, 0, 0);
-    float w0 = 0.0f, w1 = 0.0f, m0 = -1e37f, m1 = -1e37f;
-
-    #pragma unroll
-    for (int hh = 0; hh < 2; ++hh) {
-        const int wh = warp + hh * 8;
-        float mx = -1e37f;
+    float mx = -1e37f;
+    for (int sp = 0; sp < n_splits; ++sp) {
+        const float2 ml = reinterpret_cast<const float2*>(part_L)[((size_t)(uid0 + sp) * gi8f::A_W + row) * 16 + wh];
+        if (ml.y > 0.0f && ml.x > mx) mx = ml.x;
+    }
+    float4 acc0 = make_float4(0, 0, 0, 0);
+    float w0 = 0.0f, m0 = mx;
+    if (mx > -1e20f) {
         for (int sp = 0; sp < n_splits; ++sp) {
-            const float2 ml = reinterpret_cast<const float2*>(part_L)[((size_t)(uid0 + sp) * gi8f::A_W + row) * 16 + wh];
-            if (ml.y > 0.0f && ml.x > mx) mx = ml.x;
+            const size_t base_h = ((size_t)(uid0 + sp) * gi8f::A_W + row) * 16 + wh;
+            const float2 ml = reinterpret_cast<const float2*>(part_L)[base_h];
+            if (ml.y <= 0.0f) continue;
+            const float w = ml.y * gi8::ex2(ml.x - mx);
+            const float4 v = reinterpret_cast<const float4*>(part_O + base_h * GL_HEAD_DIM)[lane];
+            acc0.x = fmaf(w, v.x, acc0.x); acc0.y = fmaf(w, v.y, acc0.y);
+            acc0.z = fmaf(w, v.z, acc0.z); acc0.w = fmaf(w, v.w, acc0.w);
+            w0 += w;
         }
-        float4 a = make_float4(0, 0, 0, 0);
-        float ws = 0.0f;
-        if (mx > -1e20f) {
-            for (int sp = 0; sp < n_splits; ++sp) {
-                const size_t base_h = ((size_t)(uid0 + sp) * gi8f::A_W + row) * 16 + wh;
-                const float2 ml = reinterpret_cast<const float2*>(part_L)[base_h];
-                if (ml.y <= 0.0f) continue;
-                const float w = ml.y * gi8::ex2(ml.x - mx);
-                const float4 v = reinterpret_cast<const float4*>(part_O + base_h * GL_HEAD_DIM)[lane];
-                a.x = fmaf(w, v.x, a.x); a.y = fmaf(w, v.y, a.y);
-                a.z = fmaf(w, v.z, a.z); a.w = fmaf(w, v.w, a.w);
-                ws += w;
-            }
-        }
-        if (hh == 0) { acc0 = a; w0 = ws; m0 = mx; }
-        else         { acc1 = a; w1 = ws; m1 = mx; }
     }
 
-    // Cooperative tail KV fold in 32-key chunks (all 16 Q heads share each key load!).
+    // Cooperative tail KV fold in 32-key chunks (4 Q heads share each key load via L2/SMEM).
     if (tail_start < row_khi) {
         const int d0 = lane * 4;
-        const half* qp0 = Q + ((size_t)row * GL_N_HEAD + hkv * 16 + warp) * GL_HEAD_DIM + d0;
-        const half* qp1 = qp0 + 8 * GL_HEAD_DIM;
+        const half* qp0 = Q + ((size_t)row * GL_N_HEAD + hkv * 16 + wh) * GL_HEAD_DIM + d0;
         const float4 q0 = make_float4(__half2float(qp0[0]), __half2float(qp0[1]), __half2float(qp0[2]), __half2float(qp0[3]));
-        const float4 q1 = make_float4(__half2float(qp1[0]), __half2float(qp1[1]), __half2float(qp1[2]), __half2float(qp1[3]));
         for (int kb = tail_start; kb < row_khi; kb += 32) {
             const int cnt = min(32, row_khi - kb);
-            for (int idx = tid; idx < cnt * 32; idx += 256) {
+            for (int idx = tid; idx < cnt * 32; idx += 128) {
                 const int kl = idx >> 5;
                 const int dd = (idx & 31) * 4;
                 const int k = kb + kl;
@@ -544,45 +536,25 @@ gqa16_global_i8_fast12_combine_kernel(
                 const float k0 = __half2float(kp[0]), k1 = __half2float(kp[1]), k2 = __half2float(kp[2]), k3 = __half2float(kp[3]);
                 const float v0 = __half2float(vp[0]), v1 = __half2float(vp[1]), v2 = __half2float(vp[2]), v3 = __half2float(vp[3]);
                 float d_0 = fmaf(q0.x, k0, fmaf(q0.y, k1, fmaf(q0.z, k2, q0.w * k3)));
-                float d_1 = fmaf(q1.x, k0, fmaf(q1.y, k1, fmaf(q1.z, k2, q1.w * k3)));
                 #pragma unroll
                 for (int off = 16; off > 0; off >>= 1) {
                     d_0 += __shfl_xor_sync(0xffffffffu, d_0, off);
-                    d_1 += __shfl_xor_sync(0xffffffffu, d_1, off);
                 }
-                {
-                    const float sc = d_0 * k_mul, nm = fmaxf(m0, sc);
-                    const float al = (w0 > 0.0f) ? gi8::ex2(m0 - nm) : 0.0f, p = gi8::ex2(sc - nm);
-                    acc0.x = fmaf(p, v0, acc0.x * al); acc0.y = fmaf(p, v1, acc0.y * al);
-                    acc0.z = fmaf(p, v2, acc0.z * al); acc0.w = fmaf(p, v3, acc0.w * al);
-                    w0 = fmaf(w0, al, p); m0 = nm;
-                }
-                {
-                    const float sc = d_1 * k_mul, nm = fmaxf(m1, sc);
-                    const float al = (w1 > 0.0f) ? gi8::ex2(m1 - nm) : 0.0f, p = gi8::ex2(sc - nm);
-                    acc1.x = fmaf(p, v0, acc1.x * al); acc1.y = fmaf(p, v1, acc1.y * al);
-                    acc1.z = fmaf(p, v2, acc1.z * al); acc1.w = fmaf(p, v3, acc1.w * al);
-                    w1 = fmaf(w1, al, p); m1 = nm;
-                }
+                const float sc = d_0 * k_mul, nm = fmaxf(m0, sc);
+                const float al = (w0 > 0.0f) ? gi8::ex2(m0 - nm) : 0.0f, p = gi8::ex2(sc - nm);
+                acc0.x = fmaf(p, v0, acc0.x * al); acc0.y = fmaf(p, v1, acc0.y * al);
+                acc0.z = fmaf(p, v2, acc0.z * al); acc0.w = fmaf(p, v3, acc0.w * al);
+                w0 = fmaf(w0, al, p); m0 = nm;
             }
             __syncthreads();
         }
     }
 
-    {
-        const float inv = (w0 > 0.0f) ? (1.0f / w0) : 0.0f;
-        const half2 h01 = __floats2half2_rn(acc0.x * inv, acc0.y * inv);
-        const half2 h23 = __floats2half2_rn(acc0.z * inv, acc0.w * inv);
-        reinterpret_cast<uint2*>(out + ((size_t)row * GL_N_HEAD + hkv * 16 + warp) * GL_HEAD_DIM)[lane] =
-            make_uint2(*reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23));
-    }
-    {
-        const float inv = (w1 > 0.0f) ? (1.0f / w1) : 0.0f;
-        const half2 h01 = __floats2half2_rn(acc1.x * inv, acc1.y * inv);
-        const half2 h23 = __floats2half2_rn(acc1.z * inv, acc1.w * inv);
-        reinterpret_cast<uint2*>(out + ((size_t)row * GL_N_HEAD + hkv * 16 + warp + 8) * GL_HEAD_DIM)[lane] =
-            make_uint2(*reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23));
-    }
+    const float inv = (w0 > 0.0f) ? (1.0f / w0) : 0.0f;
+    const half2 h01 = __floats2half2_rn(acc0.x * inv, acc0.y * inv);
+    const half2 h23 = __floats2half2_rn(acc0.z * inv, acc0.w * inv);
+    reinterpret_cast<uint2*>(out + ((size_t)row * GL_N_HEAD + hkv * 16 + wh) * GL_HEAD_DIM)[lane] =
+        make_uint2(*reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23));
 }
 
 void global_i8_fast12_configure_attrs(int* out_smem_bytes, int* out_active_blocks) {
@@ -605,7 +577,8 @@ void launch_gqa16_global_i8_fast12(
         Q, kv_pool, page_tbl, meta, part_O, part_L,
         M, layer_idx, n_layers, k_mul
     );
-    gqa16_global_i8_fast12_combine_kernel<<<M * GL_N_HEAD_KV, 256, 0, stream>>>(
+    dim3 cgrid(M, GL_N_HEAD_KV, 4);
+    gqa16_global_i8_fast12_combine_kernel<<<cgrid, 128, 0, stream>>>(
         Q, kv_pool, page_tbl, meta, part_O, part_L, out,
         M, grid, layer_idx, n_layers, k_mul
     );

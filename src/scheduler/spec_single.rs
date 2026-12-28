@@ -3,7 +3,7 @@
 use super::logprobs::emit_seq_token_isolated;
 use super::prefill::{ensure_seq_pages, sample_with_guard};
 use super::state::{flush_hidraft_pending, ActiveSeq, ServerMetrics};
-use crate::dflash::{DFlash2Drafter, HD_LOCAL_TOKENS, HD_PAGE};
+use crate::dflash::{DFlash2Drafter, DF_RING_CAP, HD_LOCAL_TOKENS, HD_PAGE};
 use crate::engine::{GlimmerEngine, MAX_TOPK};
 use crate::ffi::{glimmer_compact_tree, glimmer_hidraft_commit_q_path, TokenMeta};
 use crate::radix::RadixKvManager;
@@ -178,7 +178,7 @@ pub(super) fn step_single_spec(
             seq.gov.ema_committed, seq.pos, eng.backend.is_mixed(), rem_tokens, rem_ctx,
         );
         let (df_pos0, df_ctx_len, df_ctx_beg) = if seq.hidraft_enabled && seq.pos >= HD_LOCAL_TOKENS + HD_PAGE {
-            if seq.hidraft_staged_len == 0 || seq.hidraft_staged_len + draft_k > 2048 {
+            if seq.hidraft_staged_len == 0 || seq.hidraft_staged_len + draft_k > DF_RING_CAP - 32 {
                 flush_hidraft_pending(eng, df, seq, true)?;
                 let hd_base: &[u8] = seq.hidraft_base.as_deref().map(|v| v.as_slice()).unwrap_or(&[]);
                 let st = df.hidraft_score_and_stage(

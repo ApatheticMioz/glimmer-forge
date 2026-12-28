@@ -357,10 +357,14 @@ static int launch_paged_attn_core(
         return 1;
     }
 
-    // Keep bit-exact tc kernel for M < 16 (except M=12 shared-KV SWA long-ctx) or short <= 256 parity path.
-    if ((M < 16 && !(is_swa && M == 12 && max_kv_len > 256 && (kv_group_size == 12 || kv_group_size == 4 || kv_group_size < 0)))
+    // Keep bit-exact tc kernel for M < 16 (except shared-KV SWA long-ctx M=2..12) or short <= 256 parity path.
+    const bool swa_shared_m2_12 =
+        is_swa && max_kv_len > 256 && M >= 2 && M <= 12 &&
+        (kv_group_size == M || (M == 12 && (kv_group_size == 4 || kv_group_size < 0)));
+    if ((M < 16 && !swa_shared_m2_12)
         || (M == 16 && max_kv_len <= 256)) {
-        int n_splits = (max_kv_len + 31) / 32;
+        const int eff_kv = is_swa ? (max_kv_len < GL_SWA_WINDOW ? max_kv_len : GL_SWA_WINDOW) : max_kv_len;
+        int n_splits = (eff_kv + 31) / 32;
         if (n_splits > 128) n_splits = 128;
         if (max_splits > 0 && n_splits > max_splits) n_splits = max_splits;
         if (n_splits < 1) n_splits = 1;
@@ -398,18 +402,25 @@ static int launch_paged_attn_core(
     }
 
     // 3A. Unified Register-Q Shared-KV FlashDecoding (BOTH all 39 SWA Q8_0 layers AND all 13 Global Q4_1 layers!)
-    //     B1: occupancy-aware target_ctas + SWA min_k_split=24; B2: Q_PER_CTA=2 paired-row verify (64 threads)
-    if ((kv_group_size == 16 || kv_group_size == 12 || kv_group_size == 8 || kv_group_size == 4 || kv_group_size == 2) && M >= kv_group_size) {
+    //     B1: occupancy-aware target_ctas + SWA min_k_split=96 (fits part_O in 6 MB L2 for M<=16!);
+    //     B2: Q_PER_CTA=2 paired-row verify (64 threads)
+    if (((kv_group_size == 16 || kv_group_size == 12 || kv_group_size == 8 || kv_group_size == 4 || kv_group_size == 2) && M >= kv_group_size)
+        || (is_swa && max_kv_len > 256 && M >= 2 && M <= 12 && kv_group_size == M)) {
         const int eff_kv = is_swa ? (max_kv_len < GL_SWA_WINDOW ? max_kv_len : GL_SWA_WINDOW) : max_kv_len;
         if (eff_kv >= 64) {
-            const int eff_grp = (kv_group_size == 12) ? 4 : ((is_swa && kv_group_size == 16) ? 8 : kv_group_size);
+            int eff_grp;
+            if (is_swa && kv_group_size == M && M >= 2 && M <= 12) {
+                eff_grp = (M == 2) ? 2 : ((M <= 4) ? 4 : 8);
+            } else {
+                eff_grp = (kv_group_size == 12) ? (is_swa ? 8 : 4) : ((is_swa && kv_group_size == 16) ? 8 : kv_group_size);
+            }
             const int n_qgrps = (M + eff_grp - 1) / eff_grp;
             // Exact sm_86 register occupancy for gqa16_splitkv_shared_kernel at 128 regs/thread:
             //   Q=16 (512 thr) -> 1 CTA/SM, Q=8 (256 thr) -> 2, Q=4 (128 thr) -> 4, Q=2 (64 thr) -> 8.
             const int occ = (eff_grp == 16) ? 1 : ((eff_grp == 8) ? 2 : ((eff_grp == 4) ? 4 : 8));
             const int target_ctas = g_attn_sms * occ;
             int n_splits = 1;
-            const int min_k_split = is_swa ? 24 : 64;
+            const int min_k_split = is_swa ? 96 : 64;
             const int base_ctas = n_qgrps * GL_N_HEAD_KV;
             if (eff_kv >= (is_swa ? 48 : 128) && base_ctas < target_ctas) {
                 // Fit exactly within one full hardware wave (floor) to avoid spilling a tiny

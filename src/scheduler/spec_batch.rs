@@ -34,7 +34,6 @@ pub(super) fn step_batched_spec(
     eom: u32,
     metrics: &ServerMetrics,
 ) -> Result<()> {
-    flush_all_hidraft_pending(eng, Some(df), active, true)?;
     let mut spec_idx: Vec<usize> = Vec::with_capacity(active.len());
     let mut plain_idx: Vec<usize> = Vec::with_capacity(active.len());
     for (i, s) in active.iter().enumerate() {
@@ -55,6 +54,7 @@ pub(super) fn step_batched_spec(
     // Aligned with the 2..=32 dispatch gates in `scheduler/mod.rs` and
     // `spec_mixed.rs`; batched speculation for 33..=64 sequences is untested.
     if decoding_count > 32 || spec_idx.is_empty() {
+        flush_all_hidraft_pending(eng, Some(df), active, true)?;
         let dec_all: Vec<usize> = active.iter().enumerate().filter(|(_, s)| s.prefill_done).map(|(i, _)| i).collect();
         if dec_all.is_empty() {
             return Ok(());
@@ -98,7 +98,6 @@ pub(super) fn step_batched_spec_wave(
     if n_spec == 0 {
         return Ok(());
     }
-    flush_all_hidraft_pending(eng, Some(df), active, true)?;
 
     static USE_ZE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let use_ze = *USE_ZE.get_or_init(|| std::env::var("GLIMMER_TREE_MODE").ok().as_deref() == Some("ze"));
@@ -115,6 +114,7 @@ pub(super) fn step_batched_spec_wave(
         && spec_idx.iter().all(|&i| active[i].decode_steps >= 4 && active[i].suffix.is_none())
         && avg_ema < min_ema_spec;
     if low_ema_fallback {
+        flush_all_hidraft_pending(eng, Some(df), active, true)?;
         let mut wave_idx = spec_idx.to_vec();
         wave_idx.extend_from_slice(plain_idx);
         return step_batched_decode_plain(eng, Some(df), rkv, active, &wave_idx, tok, eos, eot, eom, metrics, df.max_slots);
@@ -361,6 +361,9 @@ pub(super) fn step_batched_spec_wave(
         .chain(piggy_pf.iter())
         .any(|&idx| active[idx].logprobs_top_n.is_some());
     let (ti, tv) = eng.forward_step_ex_with_lse(&all_toks, &all_meta, &flat_ptbl, max_kv, total_m, true, true, need_lse)?;
+    // `forward_step_ex_with_lse` already synced `eng.stream`; flush deferred HiDraft D2H copies
+    // here (before `inject_taps_deferred` reuses `hd_cap_host`) with zero extra stream sync.
+    flush_all_hidraft_pending(eng, Some(df), active, false)?;
 
     let tap_row_bytes = 33280 * 2;
     let mut pack_cursor = 0usize;
@@ -453,6 +456,9 @@ pub(super) fn step_batched_spec_wave(
         }
         if !used_suf[k] {
             seq.gov.record(n_keep);
+            if seq.gov.skip_remaining > 0 {
+                seq.gov.skip_remaining -= 1;
+            }
         }
         seq.df_ema = seq.gov.ema_committed;
         if !stopped {
