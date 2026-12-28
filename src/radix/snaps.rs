@@ -4,9 +4,10 @@
 //! pin ~2.3 GiB. `SnapCache` instead evicts by `last_tick` (LRU) once the
 //! summed snapshot bytes pass `SNAP_BUDGET_BYTES` (384 MiB, holding 4 full
 //! SWA+DFlash turn checkpoints while keeping RSS growth inside the 512 MiB
-//! production soak budget; `GLIMMER_SNAPSHOT_CACHE_MIB` changes it). Snapshots
-//! marked `keep` (turn checkpoints and ends of system prompts) are evicted only
-//! after all others, so redundant full-prompt snapshots never displace them.
+//! production soak budget; `GLIMMER_SNAPSHOT_CACHE_MIB` changes it). HiDraft pages
+//! go before any snapshot. Snapshots marked `keep` (turn checkpoints and ends of
+//! system prompts) are evicted only after all others, so redundant full-prompt
+//! snapshots never displace them.
 
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
@@ -19,8 +20,8 @@ pub const SNAP_MIN_TOKENS: usize = 512;
 /// Default host-RAM budget for all SWA/DFlash tail snapshots combined.
 pub const SNAP_BUDGET_BYTES: usize = 384 * 1024 * 1024; // 384 MiB
 
-/// Cap on cached HiDraft host snapshots (separate from the SWA budget;
-/// HiDraft pages are stripped LRU-first when this is exceeded).
+/// Cap on cached HiDraft host snapshots. They also count towards the budget
+/// above; either limit strips HiDraft pages LRU-first.
 pub const MAX_HIDRAFT_SNAP_BYTES: usize = 2_500 * 1024 * 1024; // 2.5 GiB
 
 pub struct SwaTailSnap {
@@ -108,24 +109,24 @@ impl SnapCache {
         self.entries.values().filter_map(|s| s.hidraft_q8.as_ref().map(|v| v.len())).sum()
     }
 
-    /// Insert a snapshot, then evict LRU-first (those without `keep` before
-    /// the kept ones) while over budget. A lone oversized snapshot is
-    /// kept: evicting it would leave nothing to restore.
+    /// Insert a snapshot, then make room while over budget (see `evict_to_budget`).
+    /// A lone oversized snapshot is kept: evicting it would leave nothing to restore.
     pub fn insert(&mut self, snap: SwaTailSnap) {
         self.entries.insert(snap.hash, snap);
         self.evict_to_budget();
     }
 
+    /// Drop HiDraft pages first and whole snapshots only when none are left, both
+    /// LRU-first and those without `keep` before the kept ones. HiDraft takes ~10.6 KiB
+    /// per token, so at 32K tokens it is several times the rest of the snapshot, and
+    /// without it the prefix is still restored: only the drafter loses its far pages.
     pub fn evict_to_budget(&mut self) {
         while self.entries.len() > 1 && self.total_bytes() > self.budget_bytes {
-            let victim = self
-                .entries
-                .values()
-                .filter(|s| !s.keep)
-                .min_by_key(|s| s.last_tick)
-                .or_else(|| self.entries.values().min_by_key(|s| s.last_tick))
-                .map(|s| s.hash);
-            match victim {
+            if let Some(s) = self.entries.values_mut().filter(|s| s.hidraft_q8.is_some()).min_by_key(|s| (s.keep, s.last_tick)) {
+                s.hidraft_q8 = None;
+                continue;
+            }
+            match self.entries.values().min_by_key(|s| (s.keep, s.last_tick)).map(|s| s.hash) {
                 Some(h) => {
                     self.entries.remove(&h);
                 }
@@ -225,6 +226,57 @@ mod tests {
             cache.get_mut(&1).unwrap().last_tick = i * 3 + 2; // restored by the next request
         }
         assert!(cache.total_bytes() <= 200);
+    }
+
+    fn with_hidraft(mut s: SwaTailSnap, bytes: usize) -> SwaTailSnap {
+        s.hidraft_q8 = Some(Arc::new(vec![0u8; bytes]));
+        s
+    }
+
+    /// 12 conversations of 32K tokens, each with the end of its system prompt and a turn
+    /// checkpoint, in MiB: 24 x 76 fit into 2048, the 12 x 342 of HiDraft do not.
+    #[test]
+    fn hidraft_goes_before_any_snapshot() {
+        let mut cache = SnapCache::new(2048);
+        for i in 0..12u64 {
+            cache.insert(snap(100 + i, 76, 2 * i, true));
+            cache.insert(with_hidraft(snap(200 + i, 76, 2 * i + 1, true), 342));
+            assert!(cache.total_bytes() <= 2048);
+        }
+        for i in 0..12u64 {
+            assert!(cache.contains_key(&(100 + i)) && cache.contains_key(&(200 + i)), "conversation {i}");
+        }
+        assert!(cache.get_mut(&200).unwrap().hidraft_q8.is_none(), "oldest HiDraft pages go first");
+    }
+
+    /// A new long conversation does not push out the system prompt of another one.
+    #[test]
+    fn a_long_conversation_leaves_the_system_prompt_cached() {
+        let mut cache = SnapCache::new(384);
+        cache.insert(snap(1, 94, 1, true));
+        cache.insert(with_hidraft(snap(2, 94, 2, true), 1360));
+        assert!(cache.contains_key(&1) && cache.contains_key(&2));
+        assert_eq!(cache.total_bytes(), 188);
+    }
+
+    #[test]
+    fn hidraft_is_stripped_lru_first_and_from_kept_snapshots_last() {
+        let mut cache = SnapCache::new(230);
+        cache.insert(with_hidraft(snap(1, 10, 1, true), 50));
+        cache.insert(with_hidraft(snap(2, 10, 2, false), 50));
+        cache.insert(with_hidraft(snap(3, 10, 3, false), 50));
+        cache.insert(with_hidraft(snap(4, 10, 4, true), 50)); // 240 > 230
+        assert!(cache.get_mut(&2).unwrap().hidraft_q8.is_none());
+        for h in [1, 3, 4] {
+            assert!(cache.get_mut(&h).unwrap().hidraft_q8.is_some(), "snapshot {h}");
+        }
+    }
+
+    #[test]
+    fn a_lone_oversized_snapshot_keeps_its_hidraft() {
+        let mut cache = SnapCache::new(100);
+        cache.insert(with_hidraft(snap(1, 40, 1, true), 500));
+        assert!(cache.get_mut(&1).unwrap().hidraft_q8.is_some());
     }
 
     #[test]

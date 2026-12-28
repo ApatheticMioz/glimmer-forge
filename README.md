@@ -351,7 +351,7 @@ Pass `--model`, `--draft`, and `--mmproj`, or set `GLIMMER_MODEL`, `GLIMMER_DRAF
 | GLIMMER_ZE_BETA | 0.40 | Beta parameter for ZE tree construction (> 0) |
 | GLIMMER_DRAFT_MIN_JOINT_P | 0.0 | Same as --draft-min-joint-p |
 | GLIMMER_ALLOW_LOCAL_FILES | 0 | Set 1 to allow file:// or local paths in image_url |
-| GLIMMER_SNAPSHOT_CACHE_MIB | 384 | Host RAM for prefix-cache snapshots (about 55 MiB each, more for long prompts); raise it when many different prompts share one server |
+| GLIMMER_SNAPSHOT_CACHE_MIB | 384 | Host RAM for prefix-cache snapshots (about 55 MiB each, plus HiDraft pages of ~10.6 KiB per token, which are dropped first when it is full); raise it when many different prompts share one server |
 
 ---
 
