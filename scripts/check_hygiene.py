@@ -164,6 +164,29 @@ def check_public_docs() -> bool:
                     file=sys.stderr,
                 )
                 doc_failed = True
+        in_fence = False
+        exp_cols: int | None = None
+        for lineno, line in enumerate(lines, start=1):
+            s = line.strip()
+            if s.startswith("```"):
+                in_fence = not in_fence
+                exp_cols = None
+                continue
+            if in_fence:
+                continue
+            if s.startswith("|") and s.endswith("|"):
+                cols = len(re.findall(r"(?<!\\)\|", s)) - 1
+                if exp_cols is None:
+                    exp_cols = cols
+                elif cols != exp_cols:
+                    print(
+                        f"FAIL: {rel}:{lineno}: GFM table column count {cols} != {exp_cols} "
+                        f"(escape literal pipes inside cells as \\|)",
+                        file=sys.stderr,
+                    )
+                    doc_failed = True
+            else:
+                exp_cols = None
         if rel in PUBLIC_NOISE_DOCS:
             for lineno, line in enumerate(lines, start=1):
                 if (
