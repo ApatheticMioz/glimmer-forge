@@ -33,18 +33,18 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
 
 ## Highlights
 
-- **Cache, Vision & Stability Fixes:**
-  - Decoupled `SnapCache` (`384 MiB` for SWA/DFlash) from HiDraft host snapshots with `GLIMMER_HIDRAFT_SNAP_MIB` (`1024 MiB` default, LRU-stripping `hidraft_q8` without evicting parent tail snapshots).
-  - Restored `finish_seq` reply caching (`99.96%` alternating `59K` cache hit), added CoW self-eviction pinning, and integrated PR `#8` `pin_children`.
+- **Cache, Vision & Stability Fixes (thanks `@ChriZzn`, `@mkjplayer`, and `@paciox`):**
+  - Decoupled `SnapCache` (`384 MiB` for SWA/DFlash) from HiDraft host snapshots with `GLIMMER_HIDRAFT_SNAP_MIB` (`1024 MiB` default, LRU-stripping `hidraft_q8` without evicting parent tail snapshots), addressing the `cached_tokens: 0` cache-eviction traces reported in Issue `#12` (`@mkjplayer`, `@paciox`).
+  - Restored `finish_seq` reply caching (`99.96%` alternating `59K` cache hit), added CoW self-eviction pinning, and integrated PR `#8` `pin_children` (`@ChriZzn`).
   - `VisionSwap` preserves `hidraft_q8`; byte-budgeted `VisCache`, aspect-ratio clamp, and alpha-to-white compositing in `src/vision.rs`.
-  - Integrated PR `#13` FP16 saturation and `>= 0` guard in DFlash and PR `#9` LRU-half graph eviction.
+  - Integrated PR `#13` FP16 saturation and `>= 0` guard in DFlash and PR `#9` LRU-half graph eviction (`@ChriZzn`).
 - **API, Observability, CLI & Video:**
   - Replaced JSON counters with Prometheus `/metrics` (`vllm:*` + `forge_*`; `/metrics.json` removed).
   - Added `/props`, `/slots`, `/tokenize`, `/detokenize`, `/v1/messages/count_tokens`, and enriched `/v1/models`.
   - Added `stream_options.include_usage`, `ignore_eos`, `cache_prompt`, and optional Bearer / `x-api-key` auth (`--api-key` / `GLIMMER_API_KEY`).
   - Portable CLI (no hardcoded local model/draft/mmproj defaults; default `--alias muse-glimmer-1.5-30b`), external `ffmpeg`/`ffprobe` MP4 frame extraction (`--video-ffmpeg-dir` / `GLIMMER_VIDEO_FFMPEG_DIR`, `--max-video-frames`, `--video-fps`), and strict `src/chat/json_guard.rs`.
 - **Kernel & Scheduler Speedups (RTX 3090, `262.5 W`, `--release --locked`):**
-  - PR `#14` core wins: exact top-8K screen merge, host-planned `kv_groups`, vectorized planner, and `256x64` GEMM tiles.
+  - PR `#14` core wins (`@ChriZzn`): exact top-8K screen merge, host-planned `kv_groups`, vectorized planner, and `256x64` GEMM tiles.
   - Zero-spill `fast12`/`fast8`/`fast4x2` long-context decode plus `13.4×` FP16-TC HiDraft page scorer: `lc480k` **`28.26 / 28.87 ms/step`** and `lc900k` **`34.28 / 37.25 ms/step`** (beating `QEngine v2.7.1` at `32.65 / 32.63` and `38.51 / 38.83 ms/step`).
   - `M=64 -> 128` safety unlock with `M96/M128` `selftest` parity, DFlash `bidir_attn` wave-fill (`-1.24 ms/step`), and `M=32` `N=8` scheduler improvements.
   - Native `TOK=48` persistent `Q4TC_QE` tiles, `NS=5` `256x64`, and exact 202K `lm_head` for `out_rows > 16`: `club_t06` **`233.5 tok/s`**, `multiproj N=8` **`113.1 s` wall / `989.2` e2e combined / `100 MiB` WDDM shared**.

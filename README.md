@@ -441,3 +441,5 @@ Full historical results, binary lineage, and compiler audits are in [RELEASE_NOT
 ## License and Attributions
 
 Licensed under the MIT License; see [LICENSE](LICENSE). `src/planner.rs` adapts `HybridDraftPlanner`, `DraftEcho`, and `DRAFT_ODDS_TABLE` from [oscarsantanaarias/Sneo](https://github.com/oscarsantanaarias/Sneo) (MIT). Full attributions for OrtariaCore/Glimmer-3090, fjlmcm/glimmer-apex, lxe/mgx, HiDraft, ashhalliants/ninfer-3090, ggml-org/llama.cpp, and turboderp/exllamav3 are in [NOTICE](NOTICE).
+
+Community contributors and field testers: `@ChriZzn`, `@Johnniedarkoo`, `@marvinhinz`, `@plantpalboy`, `@mkjplayer`, `@paciox`, and `@ShockWave2048`.

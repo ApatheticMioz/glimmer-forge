@@ -31,9 +31,11 @@ Route by area; do not re-derive contracts from history — read the linked file 
   - Tier 1 (incremental): `cargo test --profile dev-release --target-dir target\staging <module_filter>` (Rust) or `cargo build --profile dev-release --target-dir target\staging` (CUDA).
   - Tier 2 (GPU smoke, ~1–2 min): single-profile `selftest`/repro when GPU is free and behavior changed.
   - Tier 3 (release gate only): `cargo clippy --release --locked --all-targets -- -D warnings`, `cargo test --release --locked`, full GPU `selftest`, and public docs read-back.
-- **Git:** make clean, atomic local commits after verified milestones. Never
-  `git push`, force-push, or rewrite published history without explicit user
-  approval.
+- **Git & PRs:** make clean, atomic local commits after verified milestones.
+  Never `git push`, force-push, or rewrite published history without explicit
+  user approval. Merge clean contributor PRs directly via GitHub; for adapted
+  PRs, push adapted commits to the PR branch when maintainer edits are enabled
+  and merge, or always include `Co-authored-by:` and release-note credit.
 - `build.rs` compiles every `cuda/**/*.cu` (recursive, sorted) in parallel;
   `GLIMMER_CHECK_ONLY=1` must keep working without a CUDA toolkit.
 - No stray `*.log` files (`*.log` is gitignored; delete strays, do not commit).
