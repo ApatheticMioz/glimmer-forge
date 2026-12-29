@@ -1,6 +1,7 @@
 //! Request admission: tokenization/vision preparation, SRPF-ordered queue
 //! admission with Radix prefix matching, and sequence retirement/cleanup.
 
+use super::spec_mixed::flush_all_hidraft_pending;
 use super::state::{flush_hidraft_pending, ActiveSeq, GenRequest, PendingRequest, ServerMetrics, StreamEvent};
 use crate::chat::{FastJsonGuard, PromptPart};
 use crate::dflash::{DFlash2Drafter, DF_RING_CAP, HD_TOK_Q8_BYTES};
@@ -18,7 +19,7 @@ use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 /// Tokenized prompt text and image placements ready for admission.
@@ -82,6 +83,17 @@ impl VisCache {
     }
 }
 
+pub(super) const DRAFTER_RELOAD_COOLDOWN: Duration = Duration::from_secs(30);
+
+/// Whether a DFlash reload attempt may start at `now`, given the last
+/// attempt. `None` (no attempt yet, or a fresh vision swap reset it)
+/// attempts immediately; a previous attempt waits the full cooldown
+/// before another `DFlash2Drafter::load` call. This gates the load
+/// itself, not just the warning log.
+pub(super) fn drafter_reload_attempt_allowed(last_attempt: Option<Instant>, now: Instant) -> bool {
+    last_attempt.is_none_or(|t| now.saturating_duration_since(t) >= DRAFTER_RELOAD_COOLDOWN)
+}
+
 pub(super) fn prepare_request<'a>(
     eng: &mut GlimmerEngine,
     req: &GenRequest,
@@ -91,6 +103,8 @@ pub(super) fn prepare_request<'a>(
     mmproj_swap_path: Option<&std::path::Path>,
     draft_swap_cfg: Option<(&'a std::path::Path, usize)>,
     dflash_swapped: &mut Option<(&'a std::path::Path, usize)>,
+    drafter_reload_pending: &mut bool,
+    drafter_reload_last_attempt: &mut Option<Instant>,
     drafter: &mut Option<DFlash2Drafter>,
     active: &mut [ActiveSeq],
     free_df: &mut Vec<usize>,
@@ -139,7 +153,25 @@ pub(super) fn prepare_request<'a>(
                     }
                     if tight && dflash_swapped.is_none() {
                         if let Some((dpath, dslots)) = draft_swap_cfg.filter(|_| drafter.is_some()) {
+                            // Drain in-flight work before freeing the
+                            // drafter's VRAM.
+                            eng.stream.sync()?;
+                            // The sync above makes the capture D2H
+                            // complete, so flush pending HiDraft rows
+                            // into hidraft_tail (sync_stream=false)
+                            // BEFORE dropping the drafter and before
+                            // reset_hidraft_slot_state() below drops
+                            // hidraft_pending_bytes.
+                            if let Err(e) =
+                                flush_all_hidraft_pending(eng, drafter.as_ref(), active, false)
+                            {
+                                tracing::warn!(
+                                    "ParkedVisionSwap: flush hidraft pending before DFlash drop failed: {e}"
+                                );
+                            }
                             drop(drafter.take());
+                            *drafter_reload_pending = true;
+                            *drafter_reload_last_attempt = None;
                             for s in active.iter_mut() {
                                 if s.dflash_slot.is_some() {
                                     s.dflash_slot = None;
@@ -147,9 +179,7 @@ pub(super) fn prepare_request<'a>(
                                     s.df_taps_seeded = 0;
                                     s.df_ring_seeded = 0;
                                 }
-                                s.hidraft_staged_len = 0;
-                                s.hidraft_pending_off = 0;
-                                s.hidraft_pending_bytes = 0;
+                                s.reset_hidraft_slot_state();
                             }
                             // Keep slots out of `free_df` until the drafter is
                             // successfully reloaded in `admit_waiting`.
@@ -172,7 +202,27 @@ pub(super) fn prepare_request<'a>(
                     let dflash_swap = draft_swap_cfg
                         .filter(|_| drafter.is_some() && crate::cuda::vram_info().map(|(f, _)| f).unwrap_or(0) < 2_450 * 1024 * 1024);
                     if let Some((_, dslots)) = dflash_swap {
+                        // Sync before freeing VRAM and drop cached
+                        // decode graphs (as `parked_vision` does) so
+                        // the vision encoder loads with headroom.
+                        eng.stream.sync()?;
+                        // The sync above makes the capture D2H
+                        // complete, so flush pending HiDraft rows
+                        // into hidraft_tail (sync_stream=false)
+                        // BEFORE dropping the drafter and before
+                        // reset_hidraft_slot_state() below drops
+                        // hidraft_pending_bytes.
+                        if let Err(e) =
+                            flush_all_hidraft_pending(eng, drafter.as_ref(), active, false)
+                        {
+                            tracing::warn!(
+                                "VisionSwap: flush hidraft pending before DFlash drop failed: {e}"
+                            );
+                        }
+                        eng.clear_graphs();
                         drop(drafter.take());
+                        *drafter_reload_pending = true;
+                        *drafter_reload_last_attempt = None;
                         for s in active.iter_mut() {
                             if s.dflash_slot.is_some() {
                                 s.dflash_slot = None;
@@ -180,9 +230,7 @@ pub(super) fn prepare_request<'a>(
                                 s.df_taps_seeded = 0;
                                 s.df_ring_seeded = 0;
                             }
-                            s.hidraft_staged_len = 0;
-                            s.hidraft_pending_off = 0;
-                            s.hidraft_pending_bytes = 0;
+                            s.reset_hidraft_slot_state();
                         }
                         // Same invariant as ParkedVisionSwap: slots return
                         // to `free_df` only after a successful reload.
@@ -200,10 +248,30 @@ pub(super) fn prepare_request<'a>(
                         Ok(e)
                     })();
                     if let Some((dpath, dslots)) = dflash_swap {
-                        let reloaded = DFlash2Drafter::load(dpath, dslots)?;
-                        *drafter = Some(reloaded);
-                        free_df.extend((0..dslots).rev());
-                        tracing::info!("VisionSwap: reloaded DFlash drafter ({} slots) after vision encode", dslots);
+                        // A failed reload must not discard a successful
+                        // vision encode: keep `drafter_reload_pending`
+                        // set so `admit_waiting` retries when idle, and
+                        // fall through to the encoded result below.
+                        match DFlash2Drafter::load(dpath, dslots) {
+                            Ok(reloaded) => {
+                                *drafter = Some(reloaded);
+                                *drafter_reload_pending = false;
+                                *drafter_reload_last_attempt = None;
+                                free_df.extend((0..dslots).rev());
+                                tracing::info!("VisionSwap: reloaded DFlash drafter ({} slots) after vision encode", dslots);
+                            }
+                            Err(e) => {
+                                // Start the cooldown from this attempt
+                                // so the idle retry does not re-load
+                                // immediately on the next loop tick.
+                                *drafter_reload_last_attempt = Some(Instant::now());
+                                tracing::warn!(
+                                    "VisionSwap: failed to reload DFlash drafter ({} slots): {} (retry pending when idle)",
+                                    dslots,
+                                    e
+                                );
+                            }
+                        }
                     }
                     let e = encoded?;
                     vis_cache.insert(h, e.clone());
@@ -245,6 +313,26 @@ pub(super) fn decode_reserve_pages(active: &[(usize, usize)], new_max_tokens: us
     active_decode_reserve.saturating_add(new_decode_reserve)
 }
 
+fn victim_by_smallest_gen<'a, I>(iter: I) -> Option<usize>
+where
+    I: Iterator<Item = (usize, &'a ActiveSeq)>,
+{
+    iter.min_by_key(|(_, s)| (s.gen_tokens.len(), std::cmp::Reverse(s.req_id)))
+        .map(|(i, _)| i)
+}
+
+/// Index of the KV-OOM victim in a mixed batch: prefer decoders
+/// (`prefill_done`) over prefillers, since a prefiller has
+/// `gen_tokens.len() == 0` and would otherwise always be evicted.
+/// Within the preferred pool, pick the smallest generated length
+/// (newest `req_id` on ties); fall back to all of `active` when no
+/// sequence has finished prefill.
+pub(super) fn batched_decode_oom_victim_index(active: &[ActiveSeq]) -> usize {
+    victim_by_smallest_gen(active.iter().enumerate().filter(|(_, s)| s.prefill_done))
+        .or_else(|| victim_by_smallest_gen(active.iter().enumerate()))
+        .unwrap_or(0)
+}
+
 /// On a batched decode failure, isolate KV OOM to a single active sequence when peers remain so one
 /// short-headroom sequence never kills the entire batch. Non-OOM errors (or a sole sequence) still
 /// finish all remaining sequences with the error.
@@ -261,19 +349,20 @@ pub(super) fn isolate_batched_decode_error(
 ) {
     let msg = e.to_string();
     if msg.contains("KV OOM") && active.len() > 1 {
-        // Evict the single sequence with the smallest generated length (newest req_id on ties).
-        let victim = active
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, s)| (s.gen_tokens.len(), std::cmp::Reverse(s.req_id)))
-            .map(|(i, _)| i)
-            .unwrap_or(0);
+        // Evict one decoder (`prefill_done`) with the smallest generated
+        // length (newest req_id on ties), falling back to all of `active`
+        // only when no decoder is present; never evict an innocent
+        // prefiller in a mixed batch.
+        let victim = batched_decode_oom_victim_index(active);
         tracing::error!(
             "{} on req {}: {} (isolating to this sequence only)",
             label,
             active[victim].req_id,
             msg
         );
+        // Flag errored BEFORE finish_seq so the victim never caches
+        // into RadixKvManager and never emits Done after Error.
+        active[victim].errored = true;
         let _ = active[victim]
             .tx
             .send(StreamEvent::Error(format!("{}: {}", label, msg)));
@@ -282,6 +371,7 @@ pub(super) fn isolate_batched_decode_error(
     }
     while !active.is_empty() {
         let idx = active.len() - 1;
+        active[idx].errored = true;
         let _ = active[idx]
             .tx
             .send(StreamEvent::Error(format!("{}: {}", label, msg)));
@@ -309,6 +399,26 @@ pub(super) fn needs_final_stop_tap_flush(
         && seq.history.len() + 1 >= SNAP_MIN_TOKENS
 }
 
+/// Whether `finish_seq` may cache the `history` prefix into
+/// `RadixKvManager`. Requires exact `pos == history.len()` parity: a
+/// mid-burst EOS in `spec_batch` advances `pos` by the full verified
+/// `n_keep` while `history` stops at the stopping token, so the
+/// SWA/DFlash ring holds post-EOS speculative rows that must not be
+/// snapshotted against a shorter history. Errored sequences never cache.
+pub(super) fn should_cache_finish_prefix(seq: &ActiveSeq) -> bool {
+    seq.cache_prompt
+        && seq.prefill_done
+        && !seq.errored
+        && seq.pos == seq.history.len()
+        && seq.history.len() >= SNAP_MIN_TOKENS
+}
+
+/// `finish_seq` must never emit `StreamEvent::Done` for an errored
+/// sequence: the caller already sent `StreamEvent::Error`.
+pub(super) fn should_emit_done(seq: &ActiveSeq) -> bool {
+    !seq.errored
+}
+
 pub(super) fn finish_seq(
     eng: &mut GlimmerEngine,
     drafter: Option<&DFlash2Drafter>,
@@ -321,6 +431,12 @@ pub(super) fn finish_seq(
     metrics: &ServerMetrics,
 ) {
     let mut seq = active.swap_remove(idx);
+    // Defence in depth: `finish_seq` is only called with "error" for an
+    // error termination, so flag it here too even if a caller forgot to
+    // set `errored` before the call.
+    if reason == "error" {
+        seq.errored = true;
+    }
     // Flush pending HiDraft BEFORE any `hidraft_staged_len` check below
     // (`needs_final_stop_tap_flush` and the insert gate). The flush itself
     // no-ops when `hidraft_pending_bytes == 0`.
@@ -371,7 +487,7 @@ pub(super) fn finish_seq(
     let skip_degraded_snap = seq.turn_ckpt_saved
         && drafter.is_none()
         && seq.history.len() <= seq.prompt_len + 16;
-    if !skip_degraded_snap && seq.cache_prompt && seq.prefill_done && !seq.errored && seq.history.len() >= SNAP_MIN_TOKENS {
+    if !skip_degraded_snap && should_cache_finish_prefix(&seq) {
         let _ = rkv.insert_prefix(
             &mut eng.kv,
             if seq.dflash_slot.is_some() && seq.df_ring_seeded > 0 && seq.hidraft_staged_len == 0 { drafter } else { None },
@@ -397,7 +513,7 @@ pub(super) fn finish_seq(
     // Flush held trailing multibyte bytes unconditionally (also on errored seqs, which previously
     // dropped dangling bytes silently); Done is still sent only if !errored.
     seq.emit_utf8_tail();
-    if !seq.errored {
+    if should_emit_done(&seq) {
         let logprobs = if seq.logprobs_top_n.is_some() {
             Some(seq.logprobs)
         } else {
@@ -446,7 +562,49 @@ pub(super) fn admit_waiting(
     img_end_id: u32,
     metrics: &ServerMetrics,
     telemetry: &crate::server::PromTelemetry,
+    drafter_reload_pending: &mut bool,
+    drafter_reload_last_attempt: &mut Option<Instant>,
 ) -> bool {
+    // Retry a DFlash reload that failed after a vision swap, but only
+    // when the scheduler is idle (0 active seqs) and no drafter is
+    // resident, so admission below can pick up draft slots again.
+    if *drafter_reload_pending
+        && drafter.is_none()
+        && active.is_empty()
+        && drafter_reload_attempt_allowed(*drafter_reload_last_attempt, Instant::now())
+    {
+        match draft_swap_ref {
+            Some((dpath, dslots)) => {
+                // Record the attempt before loading so a failure
+                // starts the cooldown immediately; the warning is
+                // therefore also throttled by the same gate.
+                *drafter_reload_last_attempt = Some(Instant::now());
+                match DFlash2Drafter::load(dpath, dslots) {
+                    Ok(reloaded) => {
+                        *drafter = Some(reloaded);
+                        *drafter_reload_pending = false;
+                        *drafter_reload_last_attempt = None;
+                        free_df.extend((0..dslots).rev());
+                        tracing::info!(
+                            "DFlash reload retry: reloaded drafter ({} slots) while idle",
+                            dslots
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "DFlash reload retry failed ({} slots): {} (retry pending when idle)",
+                            dslots,
+                            e
+                        );
+                    }
+                }
+            }
+            None => {
+                *drafter_reload_pending = false;
+                *drafter_reload_last_attempt = None;
+            }
+        }
+    }
     let mut dflash_swapped: Option<(&std::path::Path, usize)> = None;
     // 1. Drain newly arrived requests (block when completely idle -> 0.000 CPU cores!)
     if active.is_empty() && waiting.is_empty() {
@@ -454,7 +612,7 @@ pub(super) fn admit_waiting(
             Some(req) => {
                 if !req.tx.is_closed() {
                     let t_sub = Instant::now();
-                    match prepare_request(&mut *eng, &req, tok, vision, parked_vision, mmproj_swap_path, draft_swap_ref, &mut dflash_swapped, drafter, active, free_df, rkv, vis_cache, img_start_id, img_end_id) {
+                    match prepare_request(&mut *eng, &req, tok, vision, parked_vision, mmproj_swap_path, draft_swap_ref, &mut dflash_swapped, drafter_reload_pending, drafter_reload_last_attempt, drafter, active, free_df, rkv, vis_cache, img_start_id, img_end_id) {
                         Ok((ptoks, vimgs)) => waiting.push_back((req, ptoks, vimgs, t_sub)),
                         Err(e) => { let _ = req.tx.send(StreamEvent::Error(format!("{}", e))); }
                     }
@@ -468,7 +626,7 @@ pub(super) fn admit_waiting(
             continue;
         }
         let t_sub = Instant::now();
-        match prepare_request(&mut *eng, &req, tok, vision, parked_vision, mmproj_swap_path, draft_swap_ref, &mut dflash_swapped, drafter, active, free_df, rkv, vis_cache, img_start_id, img_end_id) {
+        match prepare_request(&mut *eng, &req, tok, vision, parked_vision, mmproj_swap_path, draft_swap_ref, &mut dflash_swapped, drafter_reload_pending, drafter_reload_last_attempt, drafter, active, free_df, rkv, vis_cache, img_start_id, img_end_id) {
             Ok((ptoks, vimgs)) => waiting.push_back((req, ptoks, vimgs, t_sub)),
             Err(e) => { let _ = req.tx.send(StreamEvent::Error(format!("{}", e))); }
         }
@@ -482,6 +640,8 @@ pub(super) fn admit_waiting(
         match DFlash2Drafter::load(dpath, dslots) {
             Ok(reloaded) => {
                 *drafter = Some(reloaded);
+                *drafter_reload_pending = false;
+                *drafter_reload_last_attempt = None;
                 free_df.extend((0..dslots).rev());
                 tracing::info!(
                     "ParkedVisionSwap: reloaded DFlash drafter ({} slots) after parked vision encode",
@@ -489,8 +649,15 @@ pub(super) fn admit_waiting(
                 );
             }
             Err(e) => {
+                // Keep the pending flag set: the idle retry at the top
+                // of the next `admit_waiting` call can restore speculation.
+                // A fresh vision swap just finished, so reset the
+                // cooldown: the first idle retry attempts immediately,
+                // and its own failure starts the 30s cooldown.
+                *drafter_reload_pending = true;
+                *drafter_reload_last_attempt = None;
                 tracing::error!(
-                    "ParkedVisionSwap: failed to reload DFlash drafter ({} slots): {}",
+                    "ParkedVisionSwap: failed to reload DFlash drafter ({} slots): {} (retry pending when idle)",
                     dslots,
                     e
                 );
@@ -604,7 +771,13 @@ pub(super) fn admit_waiting(
 
         metrics.prompt_tokens_total.fetch_add(ptoks.len() as u64, Ordering::Relaxed);
         metrics.cached_tokens_total.fetch_add(matched as u64, Ordering::Relaxed);
-        let _ = eng.kv.reset_hidraft_q_slot(swa_slot, eng.stream.raw);
+        if let Err(e) = eng.kv.reset_hidraft_q_slot(swa_slot, eng.stream.raw) {
+            tracing::warn!(
+                "reset_hidraft_q_slot failed for swa_slot {}: {}",
+                swa_slot,
+                e
+            );
+        }
 
         // SuffixDrafterV5 is decoupled from dflash_slot: every sequence
         // with prompt_len >= 24 gets one (zero-GPU-cost suffix bursts for
@@ -728,6 +901,13 @@ pub(super) fn admit_waiting(
     //     reclaim prefilling/JSON/low-acceptance/aged slots and re-grant
     //     fairly. Also invoked after reap_finished in the main loop.
     let max_df_slots = drafter.as_ref().map(|d| d.max_slots).unwrap_or(0);
+    // Flush unflushed HiDraft rows into hidraft_tail before any
+    // reclaim/grant resets hidraft_pending_bytes.
+    if active.iter().any(|s| s.hidraft_pending_bytes > 0) {
+        if let Err(e) = flush_all_hidraft_pending(eng, drafter.as_ref(), active, true) {
+            tracing::error!("flush hidraft pending before draft-slot rebalance error: {e}");
+        }
+    }
     super::draft_pool::rebalance_draft_slots(active, free_df, max_df_slots);
     metrics.active_seqs.store(active.len() as u64, Ordering::Relaxed);
     metrics.waiting_seqs.store(waiting.len() as u64, Ordering::Relaxed);

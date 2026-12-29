@@ -245,6 +245,41 @@ pub(super) fn checkpoint_tier(is_turn_ckpt: bool, is_system_end: bool, cache_pro
     }
 }
 
+/// Apply the outcome of `rkv.insert_prefix_with_tier` for a prefill
+/// checkpoint. On `Ok`, publish a taken HiDraft tail as `hidraft_base`
+/// and (for a real turn checkpoint) set `turn_ckpt_saved`. On `Err`,
+/// log a warning, restore `hidraft_tail` from the Arc, and leave both
+/// `hidraft_base` and `turn_ckpt_saved` untouched so a later retry or
+/// `finish_prefill_seq` can still save the checkpoint.
+pub(super) fn finalize_prefill_checkpoint(
+    seq: &mut ActiveSeq,
+    insert_result: Result<()>,
+    hd_snap: Option<Arc<Vec<u8>>>,
+    is_turn_ckpt: bool,
+    thin_only: bool,
+) {
+    match insert_result {
+        Ok(()) => {
+            if let Some(arc) = hd_snap {
+                seq.hidraft_base = Some(arc);
+            }
+            if is_turn_ckpt && !thin_only {
+                seq.turn_ckpt_saved = true;
+            }
+        }
+        Err(e) => {
+            tracing::warn!(
+                "save_prefill_checkpoint: insert_prefix_with_tier failed (turn_ckpt={}, thin_only={}): {e:#}",
+                is_turn_ckpt,
+                thin_only
+            );
+            if let Some(arc) = hd_snap {
+                seq.hidraft_tail = Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone());
+            }
+        }
+    }
+}
+
 pub(super) fn save_prefill_checkpoint(
     eng: &mut GlimmerEngine,
     drafter: Option<&DFlash2Drafter>,
@@ -262,20 +297,22 @@ pub(super) fn save_prefill_checkpoint(
     // tail, and they never satisfy the turn-checkpoint obligation.
     let thin_only = is_thin_ckpt && !is_turn_ckpt && !is_system_end;
     let aligned = (seq.pos / 16) * 16;
-    // Zero-copy Arc wrap ONLY at final turn checkpoint (never consume hidraft_tail early at a system <|eot|>!)
+    // Zero-copy Arc wrap ONLY at final turn checkpoint (never consume
+    // hidraft_tail early at a system < |eot|>!). Take the tail into the
+    // Arc now, but only publish it as `hidraft_base` on `Ok` below: on
+    // `Err` the helper restores the tail so a retry or
+    // `finish_prefill_seq` can still save the checkpoint.
     let hd_snap = if !thin_only
         && is_turn_ckpt
         && seq.hidraft_enabled
         && seq.hidraft_base.is_none()
         && seq.hidraft_tail.len() == aligned * HD_TOK_Q8_BYTES
     {
-        let arc = Arc::new(std::mem::take(&mut seq.hidraft_tail));
-        seq.hidraft_base = Some(Arc::clone(&arc));
-        Some(arc)
+        Some(Arc::new(std::mem::take(&mut seq.hidraft_tail)))
     } else {
         None
     };
-    let _ = rkv.insert_prefix_with_tier(
+    let insert_result = rkv.insert_prefix_with_tier(
         eng,
         if thin_only || !(seq.dflash_slot.is_some() && seq.df_ring_seeded > 0) {
             None
@@ -286,12 +323,10 @@ pub(super) fn save_prefill_checkpoint(
         &seq.page_tbl,
         seq.swa_slot,
         seq.dflash_slot,
-        if thin_only { None } else { hd_snap },
+        if thin_only { None } else { hd_snap.clone() },
         tier,
     );
-    if is_turn_ckpt && !thin_only {
-        seq.turn_ckpt_saved = true;
-    }
+    finalize_prefill_checkpoint(seq, insert_result, hd_snap, is_turn_ckpt, thin_only);
     // Release in-flight hold immediately once shared prefix boundary is cached so Swarm workers wake up!
     rkv.in_flight.retain(|inf| inf.req_id != seq.req_id);
 }

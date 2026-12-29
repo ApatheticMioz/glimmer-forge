@@ -598,6 +598,13 @@ pub(super) fn step_batched_spec_wave(
                 break;
             }
         }
+        // Mid-burst EOS: `pos` advances by the full verified `n_keep`
+        // (KV and ring rows were populated for all of them), while
+        // `history` stopped at the stopping token, so `pos >
+        // history.len()` by design. Do not repair the parity here;
+        // `admission::should_cache_finish_prefix` skips radix caching
+        // on this mismatch rather than snapshotting a SWA/DFlash ring
+        // containing post-EOS speculative tokens.
         seq.pos += n_keep;
         seq.decode_steps += 1;
         wave_committed += n_keep;

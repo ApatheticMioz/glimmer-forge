@@ -1,5 +1,13 @@
 //! Disk tier for radix KV pages and SWA-only tail snapshots. Pure CPU / GPU-free.
 //! One `glimmer-kv-disk` thread writes atomically; reads check in-flight maps first. Snaps are SWA-only — DFlash K/V never reach disk.
+//!
+//! Format v2 is a clean break (no v1 shim): the header carries `hash` and
+//! its `xxh3_128` checksum covers the header prefix plus the payload, so
+//! tampering with `hash`, `parent_hash`, `block_idx`, `block_len`, or `kind`
+//! fails verification. Files whose header version differs are purged on
+//! scan. Free-space reserve breaches evict leaf-first from an in-memory
+//! index, bounded by the computed deficit and by a shared-volume guard
+//! that never wipes existing cache for a deficit it cannot cover.
 use anyhow::{Context, Result};
 use rustc_hash::FxHashMap;
 use std::ffi::c_int;
@@ -16,18 +24,71 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use xxhash_rust::xxh3::{xxh3_128, Xxh3};
-pub const KV_DISK_FORMAT_VERSION: u32 = 1;
-pub const HEADER_LEN: usize = 44;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use xxhash_rust::xxh3::Xxh3;
+pub const KV_DISK_FORMAT_VERSION: u32 = 2;
+pub const HEADER_LEN: usize = 51;
+const HEADER_PREFIX_LEN: usize = 35; // magic..payload_len; checksum follows
 const FGKV_MAGIC: [u8; 4] = *b"FGKV";
 const SAMPLE_LEN: usize = 1024 * 1024;
-const QUEUE_CAPACITY: usize = 2048; // ~1 GiB max transient burst queue (~250K-tok spill)
-const MIN_FREE_FLOOR: u64 = 8u64 << 30; const MIN_FREE_CEIL: u64 = 32u64 << 30;
+const QUEUE_CAPACITY: usize = 2048;
+pub const MAX_PENDING_BYTES: u64 = 256 * 1024 * 1024;
+const MIN_FREE_FLOOR: u64 = 8u64 << 30;
+const MIN_FREE_CEIL: u64 = 32u64 << 30;
+const LOW_SPACE_WARN_INTERVAL: Duration = Duration::from_secs(60);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiskRecordKind { Page, SwaSnap }
 impl DiskRecordKind {
     fn as_u8(self) -> u8 { match self { Self::Page => 0, Self::SwaSnap => 1 } }
     fn from_u8(v: u8) -> Option<Self> { match v { 0 => Some(Self::Page), 1 => Some(Self::SwaSnap), _ => None } }
+}
+fn kind_index(is_snap: bool) -> usize { if is_snap { 1 } else { 0 } }
+/// Why a write was dropped, or why an eviction was charged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DiskDropReason { LowSpace, CapFull, Oversize, IoError, QueueFull, Closed }
+impl DiskDropReason {
+    #[allow(dead_code)] // Wave 1B surfaces these names in acks / metrics.
+    pub fn as_str(self) -> &'static str {
+        match self { Self::LowSpace => "low_space", Self::CapFull => "cap_full", Self::Oversize => "oversize", Self::IoError => "io_error", Self::QueueFull => "queue_full", Self::Closed => "closed" }
+    }
+    pub fn as_index(self) -> usize { match self { Self::LowSpace => 0, Self::CapFull => 1, Self::Oversize => 2, Self::IoError => 3, Self::QueueFull => 4, Self::Closed => 5 } }
+    pub const COUNT: usize = 6;
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskAckOutcome { Committed, Dropped(DiskDropReason), Evicted }
+/// Completion record for one tracked write (`gen` from `*_tracked`) or an
+/// eviction / explicit delete (`gen == 0`, no tracked job).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskAck { pub gen: u64, pub is_snap: bool, pub hash: u64, pub outcome: DiskAckOutcome }
+/// Per-reason, per-kind drop counts, indexed `[reason][kind]` where kind
+/// is `0 = page`, `1 = snap` and reasons follow `DiskDropReason::as_index`.
+#[allow(dead_code)] // Consumed by Wave 1B via `RadixKvManager` snapshot accessors.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiskDropCounts { pub by_reason: [[u64; 2]; DiskDropReason::COUNT] }
+#[allow(dead_code)]
+impl DiskDropCounts {
+    pub fn get(&self, reason: DiskDropReason, is_snap: bool) -> u64 { self.by_reason[reason.as_index()][kind_index(is_snap)] }
+    pub fn total(&self) -> u64 { self.by_reason.iter().flatten().sum() }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadError { Transient, Corrupt }
+impl ReadError {
+    #[allow(dead_code)] // Wave 1B branches on this distinction.
+    pub fn is_transient(self) -> bool { matches!(self, Self::Transient) }
+}
+/// Outcome of a disk-tier read: a hit, a definite miss, or a transient
+/// lock / permission failure that must never be treated as corruption.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiskRead {
+    Hit(Vec<u8>),
+    Miss,
+    Transient,
+}
+/// Windows sharing/lock violations surface as raw OS errors 32/33; other
+/// OSes use the `PermissionDenied` / `WouldBlock` kinds.
+fn is_transient_io(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::WouldBlock)
+        || matches!(e.raw_os_error(), Some(32) | Some(33))
 }
 pub struct LayoutFingerprintInputs<'a> {
     pub model_path: &'a Path,
@@ -82,7 +143,13 @@ pub fn compute_layout_fingerprint(inp: &LayoutFingerprintInputs<'_>) -> Result<u
     }
     Ok(hasher.digest128())
 }
-pub trait FreeSpaceProvider: Send + Sync { fn volume_space(&self, path: &Path) -> Option<(u64, u64)>; }
+pub trait FreeSpaceProvider: Send + Sync {
+    fn volume_space(&self, path: &Path) -> Option<(u64, u64)>;
+    /// Called by the writer after an eviction actually unlinks a record.
+    /// Test providers track reclaimed bytes here so their `free` grows
+    /// like a real volume; the OS provider ignores it.
+    fn on_reclaimed(&self, _bytes: u64) {}
+}
 /// 1/16 of the volume, clamped to [8 GiB, 32 GiB].
 pub fn min_free_bytes(total_bytes: u64) -> u64 { (total_bytes / 16).clamp(MIN_FREE_FLOOR, MIN_FREE_CEIL) }
 #[cfg(windows)]
@@ -118,46 +185,62 @@ impl FreeSpaceProvider for OsFreeSpaceProvider {
         { let _ = path; None }
     }
 }
-struct RecordHeader { kind: DiskRecordKind, block_len: u16, payload_len: u32, parent_hash: u64, block_idx: u32, checksum: u128 }
-fn encode_header(kind: DiskRecordKind, block_len: u16, parent_hash: u64, block_idx: u32, payload: &[u8]) -> [u8; HEADER_LEN] {
+// Header v2 layout (51 bytes): magic[4] version u32 kind u8 hash u64
+// parent_hash u64 block_idx u32 block_len u16 payload_len u32 checksum u128.
+// The checksum covers header[0..35] || payload.
+struct RecordHeader { version: u32, kind: DiskRecordKind, hash: u64, parent_hash: u64, block_idx: u32, block_len: u16, payload_len: u32, checksum: u128 }
+fn header_checksum(prefix: &[u8; HEADER_PREFIX_LEN], payload: &[u8]) -> u128 {
+    let mut h = Xxh3::new(); h.update(prefix); h.update(payload); h.digest128()
+}
+fn encode_header(kind: DiskRecordKind, hash: u64, parent_hash: u64, block_idx: u32, block_len: u16, payload: &[u8]) -> [u8; HEADER_LEN] {
     let mut h = [0u8; HEADER_LEN];
     h[0..4].copy_from_slice(&FGKV_MAGIC);
     h[4..8].copy_from_slice(&KV_DISK_FORMAT_VERSION.to_le_bytes());
     h[8] = kind.as_u8();
-    h[9..11].copy_from_slice(&block_len.to_le_bytes());
-    h[12..16].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-    h[16..24].copy_from_slice(&parent_hash.to_le_bytes());
-    h[24..28].copy_from_slice(&block_idx.to_le_bytes());
-    h[28..44].copy_from_slice(&xxh3_128(payload).to_le_bytes());
+    h[9..17].copy_from_slice(&hash.to_le_bytes());
+    h[17..25].copy_from_slice(&parent_hash.to_le_bytes());
+    h[25..29].copy_from_slice(&block_idx.to_le_bytes());
+    h[29..31].copy_from_slice(&block_len.to_le_bytes());
+    h[31..35].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    let prefix: [u8; HEADER_PREFIX_LEN] = h[..HEADER_PREFIX_LEN].try_into().unwrap();
+    h[35..51].copy_from_slice(&header_checksum(&prefix, payload).to_le_bytes());
     h
 }
 fn parse_header(bytes: &[u8; HEADER_LEN]) -> Option<RecordHeader> {
-    if bytes[0..4] != FGKV_MAGIC || u32::from_le_bytes(bytes[4..8].try_into().ok()?) != KV_DISK_FORMAT_VERSION { return None; }
+    if bytes[0..4] != FGKV_MAGIC { return None; }
     Some(RecordHeader {
+        version: u32::from_le_bytes(bytes[4..8].try_into().ok()?),
         kind: DiskRecordKind::from_u8(bytes[8])?,
-        block_len: u16::from_le_bytes(bytes[9..11].try_into().ok()?),
-        payload_len: u32::from_le_bytes(bytes[12..16].try_into().ok()?),
-        parent_hash: u64::from_le_bytes(bytes[16..24].try_into().ok()?),
-        block_idx: u32::from_le_bytes(bytes[24..28].try_into().ok()?),
-        checksum: u128::from_le_bytes(bytes[28..44].try_into().ok()?),
+        hash: u64::from_le_bytes(bytes[9..17].try_into().ok()?),
+        parent_hash: u64::from_le_bytes(bytes[17..25].try_into().ok()?),
+        block_idx: u32::from_le_bytes(bytes[25..29].try_into().ok()?),
+        block_len: u16::from_le_bytes(bytes[29..31].try_into().ok()?),
+        payload_len: u32::from_le_bytes(bytes[31..35].try_into().ok()?),
+        checksum: u128::from_le_bytes(bytes[35..51].try_into().ok()?),
     })
 }
-fn page_path(ns_dir: &Path, hash: u64) -> PathBuf { ns_dir.join(format!("blk_{hash:016x}.fgkv")) } fn snap_path(ns_dir: &Path, hash: u64) -> PathBuf { ns_dir.join(format!("snp_{hash:016x}.fgsnp")) }
+fn page_path(ns_dir: &Path, hash: u64) -> PathBuf { ns_dir.join(format!("blk_{hash:016x}.fgkv")) }
+fn snap_path(ns_dir: &Path, hash: u64) -> PathBuf { ns_dir.join(format!("snp_{hash:016x}.fgsnp")) }
 #[derive(Clone, Debug)]
 enum WriteJob {
-    Page { hash: u64, parent_hash: u64, block_idx: u32, block_len: u16, payload: Arc<[u8]> },
-    Snap { hash: u64, payload: Arc<[u8]> },
+    Page { gen: u64, hash: u64, parent_hash: u64, block_idx: u32, block_len: u16, payload: Arc<[u8]> },
+    Snap { gen: u64, hash: u64, payload: Arc<[u8]> },
+    Delete { is_snap: bool, hash: u64 },
 }
 impl WriteJob {
-    fn hash(&self) -> u64 { match self { Self::Page { hash, .. } | Self::Snap { hash, .. } => *hash } }
-    fn kind(&self) -> DiskRecordKind { match self { Self::Page { .. } => DiskRecordKind::Page, Self::Snap { .. } => DiskRecordKind::SwaSnap } }
-    fn payload(&self) -> &[u8] { match self { Self::Page { payload, .. } | Self::Snap { payload, .. } => payload } }
+    fn gen(&self) -> u64 { match self { Self::Page { gen, .. } | Self::Snap { gen, .. } => *gen, Self::Delete { .. } => 0 } }
+    fn hash(&self) -> u64 { match self { Self::Page { hash, .. } | Self::Snap { hash, .. } | Self::Delete { hash, .. } => *hash } }
+    fn is_snap(&self) -> bool { matches!(self, Self::Snap { .. } | Self::Delete { is_snap: true, .. }) }
+    fn is_delete(&self) -> bool { matches!(self, Self::Delete { .. }) }
+    fn payload(&self) -> &[u8] { match self { Self::Page { payload, .. } | Self::Snap { payload, .. } => payload, Self::Delete { .. } => &[] } }
+    fn block_idx(&self) -> u32 { match self { Self::Page { block_idx, .. } => *block_idx, _ => 0 } }
     fn record_len(&self) -> usize { HEADER_LEN + self.payload().len() }
-    fn final_path(&self, ns_dir: &Path) -> PathBuf { match self { Self::Page { hash, .. } => page_path(ns_dir, *hash), Self::Snap { hash, .. } => snap_path(ns_dir, *hash) } }
+    fn final_path(&self, ns_dir: &Path) -> PathBuf { if self.is_snap() { snap_path(ns_dir, self.hash()) } else { page_path(ns_dir, self.hash()) } }
     fn header(&self) -> [u8; HEADER_LEN] {
         match self {
-            Self::Page { parent_hash, block_idx, block_len, payload, .. } => encode_header(DiskRecordKind::Page, *block_len, *parent_hash, *block_idx, payload),
-            Self::Snap { payload, .. } => encode_header(DiskRecordKind::SwaSnap, 0, 0, 0, payload),
+            Self::Page { hash, parent_hash, block_idx, block_len, payload, .. } => encode_header(DiskRecordKind::Page, *hash, *parent_hash, *block_idx, *block_len, payload),
+            Self::Snap { hash, payload, .. } => encode_header(DiskRecordKind::SwaSnap, *hash, 0, 0, 0, payload),
+            Self::Delete { .. } => unreachable!("delete jobs carry no record header"),
         }
     }
 }
@@ -173,31 +256,50 @@ fn write_record_atomic(ns_dir: &Path, final_path: &Path, header: &[u8; HEADER_LE
     tmp.persist(final_path).map_err(io::Error::other)?;
     Ok(())
 }
-enum ReadOutcome { Found(Arc<[u8]>), Missing, Corrupt }
-fn read_record(path: &Path, expected_len: usize, kind: DiskRecordKind) -> ReadOutcome {
+enum ReadOutcome { Found(Arc<[u8]>), Missing, Err(ReadError) }
+fn read_record(path: &Path, expected_hash: u64, expected_len: usize, kind: DiskRecordKind) -> ReadOutcome {
     let file = match File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return ReadOutcome::Missing,
-        Err(_) => return ReadOutcome::Corrupt,
+        Err(e) if is_transient_io(&e) => return ReadOutcome::Err(ReadError::Transient),
+        Err(_) => return ReadOutcome::Err(ReadError::Corrupt),
     };
     let mut hdr = [0u8; HEADER_LEN];
-    if read_at_exact(&file, &mut hdr, 0).is_err() { return ReadOutcome::Corrupt; }
-    let header = match parse_header(&hdr) { Some(h) => h, None => return ReadOutcome::Corrupt };
-    if header.kind != kind || header.payload_len as usize != expected_len { return ReadOutcome::Corrupt; }
+    if let Err(e) = read_at_exact(&file, &mut hdr, 0) {
+        return ReadOutcome::Err(if is_transient_io(&e) { ReadError::Transient } else { ReadError::Corrupt });
+    }
+    let Some(header) = parse_header(&hdr) else { return ReadOutcome::Err(ReadError::Corrupt) };
+    if header.version != KV_DISK_FORMAT_VERSION || header.kind != kind || header.hash != expected_hash || header.payload_len as usize != expected_len {
+        return ReadOutcome::Err(ReadError::Corrupt);
+    }
     let mut payload = vec![0u8; expected_len];
-    if read_at_exact(&file, &mut payload, HEADER_LEN as u64).is_err() { return ReadOutcome::Corrupt; }
-    if xxh3_128(&payload) != header.checksum { return ReadOutcome::Corrupt; }
+    if let Err(e) = read_at_exact(&file, &mut payload, HEADER_LEN as u64) {
+        return ReadOutcome::Err(if is_transient_io(&e) { ReadError::Transient } else { ReadError::Corrupt });
+    }
+    let prefix: [u8; HEADER_PREFIX_LEN] = hdr[..HEADER_PREFIX_LEN].try_into().unwrap();
+    if header_checksum(&prefix, &payload) != header.checksum { return ReadOutcome::Err(ReadError::Corrupt); }
     ReadOutcome::Found(payload.into())
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DiscoveredBlock { pub hash: u64, pub parent_hash: u64, pub block_idx: u32, pub block_len: u16 }
+#[derive(Clone, Debug)]
+struct IndexEntry { path: PathBuf, is_snap: bool, hash: u64, block_idx: u32, len: u64, mtime: SystemTime, insert_seq: u64 }
+struct DiskIndex { entries: FxHashMap<(bool, u64), IndexEntry>, next_seq: u64 }
+impl DiskIndex {
+    fn insert(&mut self, entry: IndexEntry) { self.entries.insert((entry.is_snap, entry.hash), entry); }
+    fn take_seq(&mut self) -> u64 { let s = self.next_seq; self.next_seq += 1; s }
+}
 /// Header-only rescan: invalid/truncated entries are skipped, stale `.tmp-*`
-/// files are removed. Returns blocks, snap hashes, and used bytes.
-fn scan_namespace(ns_dir: &Path) -> (Vec<DiscoveredBlock>, Vec<u64>, u64) {
+/// files are removed, and files from any other format version are unlinked
+/// (logged once, aggregated) and excluded. Returns blocks, snap hashes,
+/// used bytes, and the seeded writer index.
+fn scan_namespace(ns_dir: &Path) -> (Vec<DiscoveredBlock>, Vec<u64>, u64, DiskIndex) {
     let mut blocks = Vec::new();
     let mut snaps = Vec::new();
     let mut used = 0u64;
-    let Ok(entries) = fs::read_dir(ns_dir) else { return (blocks, snaps, used) };
+    let mut index = DiskIndex { entries: FxHashMap::default(), next_seq: 1 };
+    let mut purged: u64 = 0;
+    let Ok(entries) = fs::read_dir(ns_dir) else { return (blocks, snaps, used, index) };
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -208,12 +310,27 @@ fn scan_namespace(ns_dir: &Path) -> (Vec<DiscoveredBlock>, Vec<u64>, u64) {
             (h, DiskRecordKind::SwaSnap)
         } else { continue };
         let Some(hash) = (hex.len() == 16).then(|| u64::from_str_radix(hex, 16).ok()).flatten() else { continue };
-        let (Ok(file), Ok(md)) = (File::open(&path), entry.metadata()) else { continue };
+        let file = match File::open(&path) {
+            Ok(f) => f,
+            Err(e) if is_transient_io(&e) => continue, // NTFS lock: retry next open, never purge
+            Err(_) => continue,
+        };
+        let Ok(md) = entry.metadata() else { continue };
+        // Version first (8-byte prefix): purge foreign versions even when
+        // the file is too short to hold a full v2 header.
+        let mut prefix = [0u8; 8];
+        if read_at_exact(&file, &mut prefix, 0).is_err() { continue; }
+        if prefix[0..4] != FGKV_MAGIC { continue; }
+        if u32::from_le_bytes(prefix[4..8].try_into().unwrap()) != KV_DISK_FORMAT_VERSION {
+            let _ = fs::remove_file(&path); purged += 1; continue;
+        }
         let mut hdr = [0u8; HEADER_LEN];
         if read_at_exact(&file, &mut hdr, 0).is_err() { continue; }
         let Some(header) = parse_header(&hdr) else { continue };
-        if header.kind != kind || md.len() != HEADER_LEN as u64 + header.payload_len as u64 { continue; }
+        if header.kind != kind || header.hash != hash || md.len() != HEADER_LEN as u64 + header.payload_len as u64 { continue; }
         used += md.len();
+        let insert_seq = index.take_seq();
+        index.insert(IndexEntry { path, is_snap: kind == DiskRecordKind::SwaSnap, hash, block_idx: header.block_idx, len: md.len(), mtime: md.modified().unwrap_or(UNIX_EPOCH), insert_seq });
         match kind {
             DiskRecordKind::Page => blocks.push(DiscoveredBlock { hash, parent_hash: header.parent_hash, block_idx: header.block_idx, block_len: header.block_len }),
             DiskRecordKind::SwaSnap => snaps.push(hash),
@@ -221,86 +338,263 @@ fn scan_namespace(ns_dir: &Path) -> (Vec<DiscoveredBlock>, Vec<u64>, u64) {
     }
     blocks.sort_by_key(|b| (b.block_idx, b.hash));
     snaps.sort_unstable();
-    (blocks, snaps, used)
+    if purged > 0 {
+        tracing::info!(dir = %ns_dir.display(), purged, "purged disk KV files with unsupported format version");
+    }
+    (blocks, snaps, used, index)
 }
 fn lock_map<'a, K, V>(map: &'a Mutex<FxHashMap<K, V>>) -> MutexGuard<'a, FxHashMap<K, V>> where K: Eq + std::hash::Hash {
     map.lock().unwrap_or_else(|e| e.into_inner())
 }
-
-/// Payloads accepted by the writer thread but not yet durable on disk.
-type InFlightMap = Arc<Mutex<FxHashMap<u64, Arc<[u8]>>>>;
-fn remove_in_flight(job: &WriteJob, pages: &InFlightMap, snaps: &InFlightMap) {
-    match job.kind() {
-        DiskRecordKind::Page => { lock_map(pages).remove(&job.hash()); }
-        DiskRecordKind::SwaSnap => { lock_map(snaps).remove(&job.hash()); }
+fn lock_index<'a>(index: &'a Mutex<DiskIndex>) -> MutexGuard<'a, DiskIndex> { index.lock().unwrap_or_else(|e| e.into_inner()) }
+fn lock_vec<'a, T>(v: &'a Mutex<Vec<T>>) -> MutexGuard<'a, Vec<T>> { v.lock().unwrap_or_else(|e| e.into_inner()) }
+fn lock_opt<'a, T>(v: &'a Mutex<Option<T>>) -> MutexGuard<'a, Option<T>> { v.lock().unwrap_or_else(|e| e.into_inner()) }
+/// Generation-tagged in-flight payloads: `hash -> (gen, payload)`.
+pub type InFlightMap = Arc<Mutex<FxHashMap<u64, (u64, Arc<[u8]>)>>>;
+/// Remove an in-flight entry only when it still belongs to `gen`; a stale
+/// writer finishing after a newer enqueue for the same hash must not evict
+/// the newer payload (ABA guard).
+fn remove_in_flight_gen(map: &InFlightMap, hash: u64, gen: u64) -> bool {
+    let mut guard = lock_map(map);
+    if guard.get(&hash).map(|(g, _)| *g) == Some(gen) { guard.remove(&hash); true } else { false }
+}
+fn atomic_sub_saturating(counter: &AtomicU64, value: u64) {
+    loop {
+        let cur = counter.load(Ordering::SeqCst);
+        let target = cur.saturating_sub(value);
+        if target == cur { return; }
+        if counter.compare_exchange(cur, target, Ordering::SeqCst, Ordering::SeqCst).is_ok() { return; }
     }
 }
-/// Record a writer-dropped or disk-cap-evicted key so
-/// `RadixKvManager::reconcile_disk_drops` can drop the ghost
-/// `disk_persisted` / `disk_snaps` entry. `dropped` is monotonic:
-/// `take_evicted_or_dropped_keys` drains the list, `dropped_count`
-/// must not fall back with it.
-fn record_drop(dropped_keys: &Mutex<Vec<(bool, u64)>>, dropped: &AtomicU64, is_snap: bool, hash: u64) {
-    dropped.fetch_add(1, Ordering::SeqCst);
-    if let Ok(mut keys) = dropped_keys.lock() { keys.push((is_snap, hash)); }
-}
-fn record_job_drop(dropped_keys: &Mutex<Vec<(bool, u64)>>, dropped: &AtomicU64, job: &WriteJob) {
-    record_drop(dropped_keys, dropped, matches!(job.kind(), DiskRecordKind::SwaSnap), job.hash());
-}
-fn evict_one(ns_dir: &Path, exclude: &Path, used_bytes: &AtomicU64, evictions: &AtomicU64, dropped: &AtomicU64, dropped_keys: &Mutex<Vec<(bool, u64)>>) -> bool {
-    let mut candidates: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
-    let Ok(entries) = fs::read_dir(ns_dir) else { return false };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path == exclude || !path.extension().is_some_and(|e| e == "fgkv" || e == "fgsnp") { continue; }
-        if let Ok(md) = entry.metadata() {
-            if let Ok(mtime) = md.modified() { candidates.push((mtime, md.len(), path)); }
-        }
+fn update_used_bytes(used: &AtomicU64, old: u64, new_len: u64) {
+    loop {
+        let cur = used.load(Ordering::SeqCst);
+        let target = cur.saturating_sub(old).saturating_add(new_len);
+        if target == cur { return; }
+        if used.compare_exchange(cur, target, Ordering::SeqCst, Ordering::SeqCst).is_ok() { return; }
     }
-    candidates.sort_by_key(|(mtime, _, _)| *mtime);
-    let Some((_, len, path)) = candidates.into_iter().next() else { return false };
-    if fs::remove_file(&path).is_ok() {
-        let used = used_bytes.load(Ordering::SeqCst);
-        used_bytes.store(used.saturating_sub(len), Ordering::SeqCst);
-        evictions.fetch_add(1, Ordering::SeqCst);
-        // The evicted file may still be marked persisted by the manager:
-        // report it as dropped so `reconcile_disk_drops` clears the ghost.
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if let Some(hex) = name.strip_prefix("snp_").and_then(|s| s.strip_suffix(".fgsnp")) {
-            if hex.len() == 16 { if let Ok(hash) = u64::from_str_radix(hex, 16) { record_drop(dropped_keys, dropped, true, hash); } }
-        } else if let Some(hex) = name.strip_prefix("blk_").and_then(|s| s.strip_suffix(".fgkv")) {
-            if hex.len() == 16 { if let Ok(hash) = u64::from_str_radix(hex, 16) { record_drop(dropped_keys, dropped, false, hash); } }
-        }
-        true
-    } else { false }
 }
-fn writer_loop(rx: &mut Receiver<WriteJob>, ns_dir: &Path, max_bytes: u64, provider: &dyn FreeSpaceProvider,
-    pages: &InFlightMap, snaps: &InFlightMap,
-    writes: &Arc<AtomicU64>, errors: &Arc<AtomicU64>, evictions: &Arc<AtomicU64>, dropped: &Arc<AtomicU64>, used_bytes: &Arc<AtomicU64>, dropped_keys: &Arc<Mutex<Vec<(bool, u64)>>> ) {
-    while let Ok(job) = rx.recv() {
-        let final_path = job.final_path(ns_dir);
-        if let Some((free, total)) = provider.volume_space(ns_dir) {
-            if free < min_free_bytes(total) { remove_in_flight(&job, pages, snaps); record_job_drop(dropped_keys, dropped, &job); continue; }
+fn release_pending(pending: &AtomicU64, len: usize) { atomic_sub_saturating(pending, len as u64); }
+fn should_warn(last: &mut Option<Instant>) -> bool {
+    if last.is_none_or(|t| t.elapsed() >= LOW_SPACE_WARN_INTERVAL) { *last = Some(Instant::now()); true } else { false }
+}
+struct WriterCtx {
+    ns_dir: PathBuf, max_bytes: u64, reserve_override: Option<u64>, provider: Arc<dyn FreeSpaceProvider>,
+    pages: InFlightMap, snaps: InFlightMap, index: Arc<Mutex<DiskIndex>>,
+    writes: Arc<AtomicU64>, errors: Arc<AtomicU64>, evictions: Arc<AtomicU64>, dropped: Arc<AtomicU64>, used_bytes: Arc<AtomicU64>,
+    acks: Arc<Mutex<Vec<DiskAck>>>, 
+    drop_counts: Arc<[AtomicU64; DiskDropReason::COUNT * 2]>,
+    last_drop_reason: Arc<Mutex<Option<DiskDropReason>>>,
+    free_bytes: Arc<AtomicU64>, reserve_bytes: Arc<AtomicU64>, pending_bytes: Arc<AtomicU64>,
+}
+impl WriterCtx {
+    fn effective_reserve(&self, total: u64) -> u64 { self.reserve_override.unwrap_or_else(|| min_free_bytes(total)) }
+    fn push_ack(&self, gen: u64, is_snap: bool, hash: u64, outcome: DiskAckOutcome) {
+        lock_vec(&self.acks).push(DiskAck { gen, is_snap, hash, outcome });
+    }
+    fn record_drop_reason(&self, reason: DiskDropReason, is_snap: bool) {
+        self.dropped.fetch_add(1, Ordering::SeqCst);
+        self.drop_counts[reason.as_index() * 2 + kind_index(is_snap)].fetch_add(1, Ordering::SeqCst);
+        *lock_opt(&self.last_drop_reason) = Some(reason);
+    }
+    /// Drop accounting for a write job. The ack comes first so a waiter
+    /// on `dropped_count` observes it. When `preserve_existing`
+    /// the prior on-disk file is still valid: emit a `Committed` ack for the
+    /// tracked `gen` (never a destructive drop) so `pending_disk_*` /
+    /// `PendingDisk` are promoted, not stranded.
+    fn drop_job(&self, job: &WriteJob, reason: DiskDropReason, preserve_existing: bool) {
+        if preserve_existing {
+            self.push_ack(job.gen(), job.is_snap(), job.hash(), DiskAckOutcome::Committed);
+            return;
         }
-        while used_bytes.load(Ordering::SeqCst) + job.record_len() as u64 > max_bytes {
-            if !evict_one(ns_dir, &final_path, used_bytes, evictions, dropped, dropped_keys) { break; }
+        self.push_ack(job.gen(), job.is_snap(), job.hash(), DiskAckOutcome::Dropped(reason));
+        self.record_drop_reason(reason, job.is_snap());
+    }
+    fn evict_record(&self, entry: &IndexEntry, reason: DiskDropReason) {
+        self.push_ack(0, entry.is_snap, entry.hash, DiskAckOutcome::Evicted);
+        self.evictions.fetch_add(1, Ordering::SeqCst);
+        self.record_drop_reason(reason, entry.is_snap);
+    }
+    fn finish_write_job(&self, job: &WriteJob) {
+        if job.is_snap() { remove_in_flight_gen(&self.snaps, job.hash(), job.gen()); } else { remove_in_flight_gen(&self.pages, job.hash(), job.gen()); }
+        release_pending(&self.pending_bytes, job.payload().len());
+    }
+    fn old_len_for(&self, job: &WriteJob) -> u64 {
+        // Authoritative `DiskIndex` only: never fall back to `fs::metadata`.
+        lock_index(&self.index).entries.get(&(job.is_snap(), job.hash())).map_or(0, |e| e.len)
+    }
+    fn remove_index_entry(&self, is_snap: bool, hash: u64) -> Option<IndexEntry> { lock_index(&self.index).entries.remove(&(is_snap, hash)) }
+    fn index_upsert(&self, job: &WriteJob, len: u64) {
+        let path = job.final_path(&self.ns_dir);
+        let mtime = fs::metadata(&path).and_then(|m| m.modified()).unwrap_or_else(|_| SystemTime::now());
+        let mut idx = lock_index(&self.index);
+        let seq = idx.take_seq();
+        idx.insert(IndexEntry { path, is_snap: job.is_snap(), hash: job.hash(), block_idx: job.block_idx(), len, mtime, insert_seq: seq });
+    }
+}
+/// Evict the leaf-first victim from the in-memory index: oldest mtime,
+/// then deepest `block_idx`, then earliest insertion, then largest hash.
+/// NTFS mtimes are coarse, so `block_idx DESC` is the leaf-first key.
+fn evict_one(ctx: &WriterCtx, exclude: &Path, reason: DiskDropReason) -> Option<u64> {
+    let victim = {
+        let idx = lock_index(&ctx.index);
+        idx.entries.values().filter(|e| {
+            e.path != exclude
+                && !lock_map(&ctx.pages).contains_key(&e.hash)
+                && !lock_map(&ctx.snaps).contains_key(&e.hash)
+        }).min_by(|a, b| {
+            a.mtime.cmp(&b.mtime).then_with(|| b.block_idx.cmp(&a.block_idx))
+                .then_with(|| a.insert_seq.cmp(&b.insert_seq)).then_with(|| b.hash.cmp(&a.hash))
+        }).cloned()?
+    };
+    ctx.remove_index_entry(victim.is_snap, victim.hash)?;
+    match fs::remove_file(&victim.path) {
+        Ok(()) => {
+            atomic_sub_saturating(&ctx.used_bytes, victim.len);
+            ctx.provider.on_reclaimed(victim.len);
+            ctx.evict_record(&victim, reason);
+            Some(victim.len)
         }
-        if used_bytes.load(Ordering::SeqCst) + job.record_len() as u64 > max_bytes {
-            remove_in_flight(&job, pages, snaps); record_job_drop(dropped_keys, dropped, &job); continue;
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // Already gone externally: reclaim the accounting, no drop signal.
+            atomic_sub_saturating(&ctx.used_bytes, victim.len);
+            ctx.provider.on_reclaimed(victim.len);
+            Some(victim.len)
         }
-        // Record (do not yet subtract) any record being replaced:
-        // `used_bytes` must only move once the atomic write succeeds,
-        // so a write failure leaves accounting for the old file intact.
-        let old_len = fs::metadata(&final_path).map(|md| md.len()).unwrap_or(0);
-        match write_record_atomic(ns_dir, &final_path, &job.header(), job.payload()) {
-            Ok(()) => {
-                let used = used_bytes.load(Ordering::SeqCst);
-                used_bytes.store(used.saturating_sub(old_len).saturating_add(job.record_len() as u64), Ordering::SeqCst);
-                writes.fetch_add(1, Ordering::SeqCst);
+        Err(_) => { lock_index(&ctx.index).insert(victim); None }
+    }
+}
+fn handle_delete(ctx: &WriterCtx, job: &WriteJob) {
+    let (is_snap, hash) = (job.is_snap(), job.hash());
+    let path = job.final_path(&ctx.ns_dir);
+    let entry = ctx.remove_index_entry(is_snap, hash);
+    match fs::remove_file(&path) {
+        Ok(()) => {
+            // Subtract only from the authoritative index entry, never a
+            // `fs::metadata` fallback.
+            if let Some(entry) = entry {
+                atomic_sub_saturating(&ctx.used_bytes, entry.len);
+                ctx.provider.on_reclaimed(entry.len);
             }
-            Err(_) => { errors.fetch_add(1, Ordering::SeqCst); }
+            ctx.evictions.fetch_add(1, Ordering::SeqCst);
+            ctx.push_ack(0, is_snap, hash, DiskAckOutcome::Evicted);
         }
-        remove_in_flight(&job, pages, snaps);
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if let Some(entry) = entry {
+                atomic_sub_saturating(&ctx.used_bytes, entry.len);
+                ctx.provider.on_reclaimed(entry.len);
+            }
+            ctx.push_ack(0, is_snap, hash, DiskAckOutcome::Evicted);
+        }
+        Err(_) => {
+            if let Some(entry) = entry { lock_index(&ctx.index).insert(entry); }
+        }
+    }
+}
+fn writer_loop(rx: &mut Receiver<WriteJob>, ctx: &WriterCtx) {
+    let mut last_warn: Option<Instant> = None;
+    while let Ok(job) = rx.recv() {
+        if job.is_delete() { handle_delete(ctx, &job); continue; }
+        let record_len = job.record_len();
+        let final_path = job.final_path(&ctx.ns_dir);
+        let old_len = ctx.old_len_for(&job);
+        // `final_path.is_file()` is an independent prior-existence proof:
+        // an indexed-or-not existing record must never get a destructive drop.
+        let preserve_existing = old_len > 0 || final_path.is_file();
+        // Oversize: reject upfront, before any eviction, never wipe cache.
+        if record_len as u64 > ctx.max_bytes {
+            ctx.finish_write_job(&job);
+            ctx.drop_job(&job, DiskDropReason::Oversize, preserve_existing);
+            continue;
+        }
+        let net_added = (record_len as u64).saturating_sub(old_len);
+        if let Some((free, total)) = ctx.provider.volume_space(&ctx.ns_dir) {
+            let reserve = ctx.effective_reserve(total);
+            ctx.free_bytes.store(free, Ordering::SeqCst);
+            ctx.reserve_bytes.store(reserve, Ordering::SeqCst);
+            if free < reserve {
+                let deficit = reserve.saturating_add(net_added).saturating_sub(free);
+                if ctx.used_bytes.load(Ordering::SeqCst) < deficit {
+                    // Shared-volume guard: existing cache cannot cover the
+                    // deficit; drop the incoming write, preserve the cache.
+                    if should_warn(&mut last_warn) {
+                        tracing::warn!(free_mib = free >> 20, reserve_mib = reserve >> 20,
+                            cache_used_mib = ctx.used_bytes.load(Ordering::SeqCst) >> 20, deficit_mib = deficit >> 20,
+                            "disk KV reserve breach unwinnable: dropping write to preserve existing cache");
+                    }
+                    ctx.finish_write_job(&job);
+                    ctx.drop_job(&job, DiskDropReason::LowSpace, preserve_existing);
+                    continue;
+                }
+                let mut evicted_bytes = 0u64;
+                loop {
+                    if let Some((free_now, total_now)) = ctx.provider.volume_space(&ctx.ns_dir) {
+                        let res_now = ctx.effective_reserve(total_now);
+                        ctx.free_bytes.store(free_now, Ordering::SeqCst);
+                        ctx.reserve_bytes.store(res_now, Ordering::SeqCst);
+                        if free_now >= res_now.saturating_add(net_added) { break; }
+                    }
+                    if evicted_bytes >= deficit { break; }
+                    match evict_one(ctx, &final_path, DiskDropReason::LowSpace) {
+                        Some(len) => evicted_bytes += len,
+                        None => break,
+                    }
+                }
+                let space_ok = match ctx.provider.volume_space(&ctx.ns_dir) {
+                    Some((free_now, total_now)) => {
+                        let res_now = ctx.effective_reserve(total_now);
+                        ctx.free_bytes.store(free_now, Ordering::SeqCst);
+                        ctx.reserve_bytes.store(res_now, Ordering::SeqCst);
+                        free_now >= res_now.saturating_add(net_added)
+                    }
+                    None => true,
+                };
+                if !space_ok {
+                    if should_warn(&mut last_warn) {
+                        tracing::warn!(free_mib = ctx.free_bytes.load(Ordering::SeqCst) >> 20,
+                            reserve_mib = ctx.reserve_bytes.load(Ordering::SeqCst) >> 20,
+                            cache_used_mib = ctx.used_bytes.load(Ordering::SeqCst) >> 20, deficit_mib = deficit >> 20,
+                            "disk KV reserve breach not recovered after eviction: dropping write");
+                    }
+                    ctx.finish_write_job(&job);
+                    ctx.drop_job(&job, DiskDropReason::LowSpace, preserve_existing);
+                    continue;
+                }
+            }
+        }
+        while ctx.used_bytes.load(Ordering::SeqCst).saturating_add(net_added) > ctx.max_bytes {
+            if evict_one(ctx, &final_path, DiskDropReason::CapFull).is_none() { break; }
+        }
+        if ctx.used_bytes.load(Ordering::SeqCst).saturating_add(net_added) > ctx.max_bytes {
+            ctx.finish_write_job(&job);
+            ctx.drop_job(&job, DiskDropReason::CapFull, preserve_existing);
+            continue;
+        }
+        match write_record_atomic(&ctx.ns_dir, &final_path, &job.header(), job.payload()) {
+            Ok(()) => {
+                ctx.push_ack(job.gen(), job.is_snap(), job.hash(), DiskAckOutcome::Committed);
+                update_used_bytes(&ctx.used_bytes, old_len, record_len as u64);
+                ctx.index_upsert(&job, record_len as u64);
+                ctx.writes.fetch_add(1, Ordering::SeqCst);
+            }
+            Err(e) => {
+                ctx.errors.fetch_add(1, Ordering::SeqCst);
+                if should_warn(&mut last_warn) {
+                    tracing::warn!(hash = job.hash(), is_snap = job.is_snap(), error = %e, "disk KV write failed");
+                }
+                // A failed overwrite leaves the prior valid file in place
+                // (a failed atomic write never touches `final_path`); do
+                // not emit a drop that would prune it. `old_len > 0` is
+                // the prior-existence proof, captured before the write.
+                // Preserve the tracked `gen` with a `Committed` ack so it
+                // is never stranded in `pending_disk_*` / `PendingDisk`.
+                ctx.finish_write_job(&job);
+                if old_len == 0 && !final_path.is_file() { ctx.drop_job(&job, DiskDropReason::IoError, false); }
+                else { ctx.push_ack(job.gen(), job.is_snap(), job.hash(), DiskAckOutcome::Committed); }
+                continue;
+            }
+        }
+        ctx.finish_write_job(&job);
     }
 }
 pub struct DiskKvTier {
@@ -308,103 +602,231 @@ pub struct DiskKvTier {
     pub in_flight_pages: InFlightMap, pub in_flight_snaps: InFlightMap,
     pub writes: Arc<AtomicU64>, pub restores: Arc<AtomicU64>, pub errors: Arc<AtomicU64>,
     pub evictions: Arc<AtomicU64>, pub dropped: Arc<AtomicU64>, pub used_bytes: Arc<AtomicU64>,
-    dropped_keys: Arc<Mutex<Vec<(bool, u64)>>>, // (is_snap, hash) writer-dropped / cap-evicted
+    acks: Arc<Mutex<Vec<DiskAck>>>, 
+    drop_counts: Arc<[AtomicU64; DiskDropReason::COUNT * 2]>,
+    last_drop_reason: Arc<Mutex<Option<DiskDropReason>>>,
+    free_bytes_gauge: Arc<AtomicU64>, reserve_bytes_gauge: Arc<AtomicU64>,
+    pending_bytes: Arc<AtomicU64>, next_gen: Arc<AtomicU64>,
+    index: Arc<Mutex<DiskIndex>>,
     tx: Mutex<Option<SyncSender<WriteJob>>>,
     writer: Mutex<Option<JoinHandle<()>>>,
 }
+// Tracked / ack / delete APIs are consumed by Wave 1B (`blocks.rs` /
+// `restore.rs` migration); allow their temporary dead-code warnings here
+// instead of weakening the crate-wide `-D warnings` gate.
+#[allow(dead_code)]
 impl DiskKvTier {
     pub fn open(root_dir: &Path, fingerprint: u128, max_bytes: u64) -> Result<(Self, Vec<DiscoveredBlock>, Vec<u64>)> {
         Self::open_with_provider(root_dir, fingerprint, max_bytes, Arc::new(OsFreeSpaceProvider))
     }
+    pub fn open_with_reserve(root_dir: &Path, fingerprint: u128, max_bytes: u64, reserve: Option<u64>) -> Result<(Self, Vec<DiscoveredBlock>, Vec<u64>)> {
+        Self::open_with_provider_and_reserve(root_dir, fingerprint, max_bytes, Arc::new(OsFreeSpaceProvider), reserve)
+    }
     pub fn open_with_provider(root_dir: &Path, fingerprint: u128, max_bytes: u64, provider: Arc<dyn FreeSpaceProvider>)
+        -> Result<(Self, Vec<DiscoveredBlock>, Vec<u64>)> {
+        Self::open_with_provider_and_reserve(root_dir, fingerprint, max_bytes, provider, None)
+    }
+    pub fn open_with_provider_and_reserve(root_dir: &Path, fingerprint: u128, max_bytes: u64, provider: Arc<dyn FreeSpaceProvider>, reserve: Option<u64>)
         -> Result<(Self, Vec<DiscoveredBlock>, Vec<u64>)> {
         let ns_dir = root_dir.join(fingerprint_hex(fingerprint));
         fs::create_dir_all(&ns_dir).with_context(|| format!("creating disk KV namespace {}", ns_dir.display()))?;
-        let (blocks, snaps, used) = scan_namespace(&ns_dir);
+        let (blocks, snaps, used, index) = scan_namespace(&ns_dir);
         let (tx, mut rx) = mpsc::sync_channel::<WriteJob>(QUEUE_CAPACITY);
         let pages: InFlightMap = Arc::new(Mutex::new(FxHashMap::default()));
         let snaps_map: InFlightMap = Arc::new(Mutex::new(FxHashMap::default()));
         let (writes, errors, evictions, dropped, restores) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
         let used_bytes = Arc::new(AtomicU64::new(used));
-        let dropped_keys: Arc<Mutex<Vec<(bool, u64)>>> = Arc::new(Mutex::new(Vec::new()));
-        // Clone the shared handles for the writer thread before spawning:
-        // a `move` closure captures by move even when only borrowing inside,
-        // so the originals must survive for the `Self` below.
-        let (ns_for_writer, pages_for_writer, snaps_for_writer) = (ns_dir.clone(), pages.clone(), snaps_map.clone());
-        let (writes_for_writer, errors_for_writer, evictions_for_writer, dropped_for_writer, used_for_writer) =
-            (writes.clone(), errors.clone(), evictions.clone(), dropped.clone(), used_bytes.clone());
-        let dropped_keys_for_writer = dropped_keys.clone();
-        let handle = thread::Builder::new().name("glimmer-kv-disk".to_string()).spawn(move || {
-            writer_loop(&mut rx, &ns_for_writer, max_bytes, &*provider, &pages_for_writer, &snaps_for_writer,
-                &writes_for_writer, &errors_for_writer, &evictions_for_writer, &dropped_for_writer, &used_for_writer, &dropped_keys_for_writer);
-        }).context("spawning glimmer-kv-disk writer thread")?;
+        let acks: Arc<Mutex<Vec<DiskAck>>> = Arc::new(Mutex::new(Vec::new()));
+        let drop_counts: Arc<[AtomicU64; DiskDropReason::COUNT * 2]> =
+            Arc::from([const { AtomicU64::new(0) }; DiskDropReason::COUNT * 2]);
+        let last_drop_reason: Arc<Mutex<Option<DiskDropReason>>> = Arc::new(Mutex::new(None));
+        let free_bytes_gauge = Arc::new(AtomicU64::new(0));
+        let reserve_bytes_gauge = Arc::new(AtomicU64::new(0));
+        if let Some((free, total)) = provider.volume_space(&ns_dir) {
+            free_bytes_gauge.store(free, Ordering::SeqCst);
+            reserve_bytes_gauge.store(reserve.unwrap_or_else(|| min_free_bytes(total)), Ordering::SeqCst);
+        }
+        let pending_bytes = Arc::new(AtomicU64::new(0));
+        let next_gen = Arc::new(AtomicU64::new(1));
+        let index = Arc::new(Mutex::new(index));
+        let ctx = WriterCtx {
+            ns_dir: ns_dir.clone(), max_bytes, reserve_override: reserve, provider,
+            pages: pages.clone(), snaps: snaps_map.clone(), index: index.clone(),
+            writes: writes.clone(), errors: errors.clone(), evictions: evictions.clone(), dropped: dropped.clone(),
+            used_bytes: used_bytes.clone(), acks: acks.clone(),
+            drop_counts: drop_counts.clone(), last_drop_reason: last_drop_reason.clone(),
+            free_bytes: free_bytes_gauge.clone(), reserve_bytes: reserve_bytes_gauge.clone(),
+            pending_bytes: pending_bytes.clone(),
+        };
+        let handle = thread::Builder::new().name("glimmer-kv-disk".to_string())
+            .spawn(move || writer_loop(&mut rx, &ctx)).context("spawning glimmer-kv-disk writer thread")?;
         Ok((Self { namespace_dir: ns_dir, in_flight_pages: pages, in_flight_snaps: snaps_map,
-            writes, restores, errors, evictions, dropped, used_bytes, dropped_keys, tx: Mutex::new(Some(tx)), writer: Mutex::new(Some(handle)) }, blocks, snaps))
+            writes, restores, errors, evictions, dropped, used_bytes, acks, drop_counts,
+            last_drop_reason, free_bytes_gauge, reserve_bytes_gauge, pending_bytes, next_gen, index,
+            tx: Mutex::new(Some(tx)), writer: Mutex::new(Some(handle)) }, blocks, snaps))
     }
-    fn record_drop(&self, is_snap: bool, hash: u64) { record_drop(&self.dropped_keys, &self.dropped, is_snap, hash); }
+    fn note_drop_metrics_only(&self, reason: DiskDropReason, is_snap: bool) {
+        self.dropped.fetch_add(1, Ordering::SeqCst);
+        self.drop_counts[reason.as_index() * 2 + kind_index(is_snap)].fetch_add(1, Ordering::SeqCst);
+        *lock_opt(&self.last_drop_reason) = Some(reason);
+    }
+    fn note_drop(&self, reason: DiskDropReason, is_snap: bool, hash: u64, gen: Option<u64>) {
+        if let Some(gen) = gen {
+            lock_vec(&self.acks).push(DiskAck { gen, is_snap, hash, outcome: DiskAckOutcome::Dropped(reason) });
+        }
+        self.note_drop_metrics_only(reason, is_snap);
+    }
     /// Monotonic count of writer-dropped and disk-cap-evicted records.
     pub fn dropped_count(&self) -> u64 { self.dropped.load(Ordering::SeqCst) }
-    /// Drain `(is_snap, hash)` keys dropped by the writer or evicted under
-    /// the disk cap; the manager reconciles its ghost sets from this.
-    pub fn take_evicted_or_dropped_keys(&self) -> Vec<(bool, u64)> {
-        let mut guard = self.dropped_keys.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *guard)
+    /// Drain completion acks (commits, drops, evictions) in writer order.
+    pub fn take_acks(&self) -> Vec<DiskAck> { std::mem::take(&mut *lock_vec(&self.acks)) }
+    pub fn last_drop_reason(&self) -> Option<DiskDropReason> { *lock_opt(&self.last_drop_reason) }
+    pub fn free_bytes(&self) -> u64 { self.free_bytes_gauge.load(Ordering::SeqCst) }
+    pub fn reserve_bytes(&self) -> u64 { self.reserve_bytes_gauge.load(Ordering::SeqCst) }
+    pub fn drop_counts_by_reason(&self) -> DiskDropCounts {
+        let mut by_reason = [[0u64; 2]; DiskDropReason::COUNT];
+        for (i, cell) in self.drop_counts.iter().enumerate() { by_reason[i / 2][i % 2] = cell.load(Ordering::SeqCst); }
+        DiskDropCounts { by_reason }
     }
-    fn dispatch(&self, job: WriteJob) -> bool {
-        let (is_snap, hash) = (matches!(job.kind(), DiskRecordKind::SwaSnap), job.hash());
-        // Clone the sender under the lock, then send outside it: a full
-        // queue must backpressure (bounded, while the writer drains
-        // without fsync) instead of amputating the caller's subtree.
+    fn dispatch(&self, job: WriteJob) -> Result<(), DiskDropReason> {
         let tx = {
             let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
-            match &*guard {
-                Some(tx) => tx.clone(),
-                None => {
-                    if is_snap { lock_map(&self.in_flight_snaps).remove(&hash); } else { lock_map(&self.in_flight_pages).remove(&hash); }
-                    self.record_drop(is_snap, hash); return false;
-                }
-            }
-        };
-        let fail = |is_snap: bool, hash: u64| {
-            if is_snap { lock_map(&self.in_flight_snaps).remove(&hash); } else { lock_map(&self.in_flight_pages).remove(&hash); }
-            self.record_drop(is_snap, hash); false
+            match &*guard { Some(tx) => tx.clone(), None => return Err(DiskDropReason::Closed) }
         };
         match tx.try_send(job) {
-            Ok(()) => true,
-            Err(TrySendError::Full(job)) => match tx.send(job) { Ok(()) => true, Err(_) => fail(is_snap, hash) },
-            Err(TrySendError::Disconnected(_)) => fail(is_snap, hash),
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => Err(DiskDropReason::QueueFull),
+            Err(TrySendError::Disconnected(_)) => Err(DiskDropReason::Closed),
+        }
+    }
+    fn remove_in_flight_by_gen(&self, is_snap: bool, hash: u64, gen: u64) {
+        if is_snap { remove_in_flight_gen(&self.in_flight_snaps, hash, gen); } else { remove_in_flight_gen(&self.in_flight_pages, hash, gen); }
+    }
+    pub fn enqueue_page_tracked(&self, hash: u64, parent_hash: u64, block_idx: u32, block_len: u16, payload: Arc<[u8]>) -> Option<u64> {
+        Self::enqueue_tracked_page_impl(self, hash, parent_hash, block_idx, block_len, payload)
+    }
+    fn enqueue_tracked_page_impl(tier: &Self, hash: u64, parent_hash: u64, block_idx: u32, block_len: u16, payload: Arc<[u8]>) -> Option<u64> {
+        // Inline (not via a closure) so the payload Arc is moved exactly once.
+        if payload.len() > u32::MAX as usize {
+            if page_path(&tier.namespace_dir, hash).is_file() {
+                tier.note_drop_metrics_only(DiskDropReason::Oversize, false);
+            } else { tier.note_drop(DiskDropReason::Oversize, false, hash, None); }
+            return None;
+        }
+        let gen = tier.next_gen.fetch_add(1, Ordering::SeqCst);
+        let prev = tier.pending_bytes.fetch_add(payload.len() as u64, Ordering::SeqCst);
+        if prev + payload.len() as u64 > MAX_PENDING_BYTES {
+            tier.pending_bytes.fetch_sub(payload.len() as u64, Ordering::SeqCst);
+            if page_path(&tier.namespace_dir, hash).is_file() {
+                tier.note_drop_metrics_only(DiskDropReason::QueueFull, false);
+            } else { tier.note_drop(DiskDropReason::QueueFull, false, hash, Some(gen)); }
+            return None;
+        }
+        let plen = payload.len();
+        lock_map(&tier.in_flight_pages).insert(hash, (gen, payload.clone()));
+        let final_path = page_path(&tier.namespace_dir, hash);
+        match tier.dispatch(WriteJob::Page { gen, hash, parent_hash, block_idx, block_len, payload }) {
+            Ok(()) => Some(gen),
+            Err(reason) => {
+                tier.remove_in_flight_by_gen(false, hash, gen);
+                release_pending(&tier.pending_bytes, plen);
+                if final_path.is_file() { tier.note_drop_metrics_only(reason, false); }
+                else { tier.note_drop(reason, false, hash, Some(gen)); }
+                None
+            }
+        }
+    }
+    pub fn enqueue_snap_tracked(&self, hash: u64, payload: Arc<[u8]>) -> Option<u64> {
+        if payload.len() > u32::MAX as usize {
+            if snap_path(&self.namespace_dir, hash).is_file() {
+                self.note_drop_metrics_only(DiskDropReason::Oversize, true);
+            } else { self.note_drop(DiskDropReason::Oversize, true, hash, None); }
+            return None;
+        }
+        let gen = self.next_gen.fetch_add(1, Ordering::SeqCst);
+        let plen = payload.len();
+        let prev = self.pending_bytes.fetch_add(plen as u64, Ordering::SeqCst);
+        if prev + plen as u64 > MAX_PENDING_BYTES {
+            self.pending_bytes.fetch_sub(plen as u64, Ordering::SeqCst);
+            if snap_path(&self.namespace_dir, hash).is_file() {
+                self.note_drop_metrics_only(DiskDropReason::QueueFull, true);
+            } else { self.note_drop(DiskDropReason::QueueFull, true, hash, Some(gen)); }
+            return None;
+        }
+        lock_map(&self.in_flight_snaps).insert(hash, (gen, payload.clone()));
+        let final_path = snap_path(&self.namespace_dir, hash);
+        match self.dispatch(WriteJob::Snap { gen, hash, payload }) {
+            Ok(()) => Some(gen),
+            Err(reason) => {
+                self.remove_in_flight_by_gen(true, hash, gen);
+                release_pending(&self.pending_bytes, plen);
+                if final_path.is_file() { self.note_drop_metrics_only(reason, true); }
+                else { self.note_drop(reason, true, hash, Some(gen)); }
+                None
+            }
         }
     }
     pub fn enqueue_page(&self, hash: u64, parent_hash: u64, block_idx: u32, block_len: u16, payload: Arc<[u8]>) -> bool {
-        if payload.len() > u32::MAX as usize { self.record_drop(false, hash); return false; }
-        lock_map(&self.in_flight_pages).insert(hash, payload.clone());
-        self.dispatch(WriteJob::Page { hash, parent_hash, block_idx, block_len, payload })
+        self.enqueue_page_tracked(hash, parent_hash, block_idx, block_len, payload).is_some()
     }
     pub fn enqueue_snap(&self, hash: u64, payload: Arc<[u8]>) -> bool {
-        if payload.len() > u32::MAX as usize { self.record_drop(true, hash); return false; }
-        lock_map(&self.in_flight_snaps).insert(hash, payload.clone());
-        self.dispatch(WriteJob::Snap { hash, payload })
+        self.enqueue_snap_tracked(hash, payload).is_some()
     }
+    pub fn enqueue_delete_page(&self, hash: u64) { self.enqueue_delete(hash, false); }
+    pub fn enqueue_delete_snap(&self, hash: u64) { self.enqueue_delete(hash, true); }
+    fn enqueue_delete(&self, hash: u64, is_snap: bool) {
+        // Best-effort, non-blocking: a full queue drops the delete (the
+        // record is already absent from the manager's intent); acks report
+        // `Evicted` with gen 0 when the delete is actually processed.
+        if let Ok(guard) = self.tx.lock() {
+            if let Some(tx) = &*guard { let _ = tx.try_send(WriteJob::Delete { is_snap, hash }); }
+        }
+    }
+    fn remove_index_entry(&self, is_snap: bool, hash: u64) -> Option<IndexEntry> {
+        lock_index(&self.index).entries.remove(&(is_snap, hash))
+    }
+    fn quarantine_corrupt(&self, path: &Path, is_snap: bool, hash: u64, _expected_len: usize) {
+        let entry = self.remove_index_entry(is_snap, hash);
+        match fs::remove_file(path) {
+            Ok(()) => {
+                if let Some(entry) = entry { atomic_sub_saturating(&self.used_bytes, entry.len); }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if let Some(entry) = entry { atomic_sub_saturating(&self.used_bytes, entry.len); }
+            }
+            Err(_) => {
+                if let Some(entry) = entry { lock_index(&self.index).insert(entry); }
+            }
+        }
+    }
+    fn read_with_ex(&self, is_snap: bool, hash: u64, expected_len: usize) -> DiskRead {
+        let map = if is_snap { &self.in_flight_snaps } else { &self.in_flight_pages };
+        if let Some((_, payload)) = lock_map(map).get(&hash).cloned() {
+            return if payload.len() == expected_len {
+                self.restores.fetch_add(1, Ordering::SeqCst);
+                DiskRead::Hit(payload.to_vec())
+            } else { DiskRead::Miss };
+        }
+        let (path, kind) = if is_snap { (snap_path(&self.namespace_dir, hash), DiskRecordKind::SwaSnap) } else { (page_path(&self.namespace_dir, hash), DiskRecordKind::Page) };
+        match read_record(&path, hash, expected_len, kind) {
+            ReadOutcome::Found(payload) => { self.restores.fetch_add(1, Ordering::SeqCst); DiskRead::Hit(payload.to_vec()) }
+            ReadOutcome::Missing => DiskRead::Miss,
+            ReadOutcome::Err(ReadError::Transient) => DiskRead::Transient,
+            ReadOutcome::Err(ReadError::Corrupt) => {
+                self.errors.fetch_add(1, Ordering::SeqCst);
+                self.quarantine_corrupt(&path, is_snap, hash, expected_len);
+                DiskRead::Miss
+            }
+        }
+    }
+    pub fn read_page_ex(&self, hash: u64, expected_len: usize) -> DiskRead { self.read_with_ex(false, hash, expected_len) }
+    pub fn read_snap_ex(&self, hash: u64, expected_len: usize) -> DiskRead { self.read_with_ex(true, hash, expected_len) }
     pub fn read_page(&self, hash: u64, expected_len: usize) -> Option<Arc<[u8]>> {
-        if let Some(payload) = lock_map(&self.in_flight_pages).get(&hash).cloned() {
-            return if payload.len() == expected_len { self.restores.fetch_add(1, Ordering::SeqCst); Some(payload) } else { None };
-        }
-        match read_record(&page_path(&self.namespace_dir, hash), expected_len, DiskRecordKind::Page) {
-            ReadOutcome::Found(payload) => { self.restores.fetch_add(1, Ordering::SeqCst); Some(payload) }
-            ReadOutcome::Missing => None,
-            ReadOutcome::Corrupt => { self.errors.fetch_add(1, Ordering::SeqCst); let _ = fs::remove_file(page_path(&self.namespace_dir, hash)); None }
-        }
+        match self.read_page_ex(hash, expected_len) { DiskRead::Hit(bytes) => Some(bytes.into()), _ => None }
     }
     pub fn read_snap(&self, hash: u64, expected_len: usize) -> Option<Arc<[u8]>> {
-        if let Some(payload) = lock_map(&self.in_flight_snaps).get(&hash).cloned() {
-            return if payload.len() == expected_len { self.restores.fetch_add(1, Ordering::SeqCst); Some(payload) } else { None };
-        }
-        match read_record(&snap_path(&self.namespace_dir, hash), expected_len, DiskRecordKind::SwaSnap) {
-            ReadOutcome::Found(payload) => { self.restores.fetch_add(1, Ordering::SeqCst); Some(payload) }
-            ReadOutcome::Missing => None,
-            ReadOutcome::Corrupt => { self.errors.fetch_add(1, Ordering::SeqCst); let _ = fs::remove_file(snap_path(&self.namespace_dir, hash)); None }
-        }
+        match self.read_snap_ex(hash, expected_len) { DiskRead::Hit(bytes) => Some(bytes.into()), _ => None }
     }
 }
 impl Drop for DiskKvTier {
@@ -416,145 +838,5 @@ impl Drop for DiskKvTier {
     }
 }
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::{Duration, Instant};
-    struct MockSpace { free: u64, total: u64 }
-    impl FreeSpaceProvider for MockSpace { fn volume_space(&self, _path: &Path) -> Option<(u64, u64)> { Some((self.free, self.total)) } }
-    fn mock(free: u64, total: u64) -> Arc<dyn FreeSpaceProvider> { Arc::new(MockSpace { free, total }) }
-    fn generous() -> Arc<dyn FreeSpaceProvider> { mock(u64::MAX / 2, 1u64 << 40) }
-    fn tier(root: &Path, fp: u128, max: u64, p: Arc<dyn FreeSpaceProvider>) -> DiskKvTier { DiskKvTier::open_with_provider(root, fp, max, p).unwrap().0 }
-    fn wait_for(tier: &DiskKvTier, mut pred: impl FnMut(&DiskKvTier) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !pred(tier) { assert!(Instant::now() < deadline, "timeout waiting for disk tier condition"); std::thread::sleep(Duration::from_millis(2)); }
-    }
-    fn wait_writes(t: &DiskKvTier, n: u64) { wait_for(t, |t| t.writes.load(Ordering::SeqCst) == n); }
-    fn inputs<'a>(path: &'a Path, swa_kv_type: &'a str, loras: &'a [(String, f32)]) -> LayoutFingerprintInputs<'a> {
-        LayoutFingerprintInputs { model_path: path, n_global_layers: 8, n_swa_layers: 4, swa_kv_type, swa_window: 2048, loras }
-    }
-    #[test]
-    fn fingerprint_stable_and_sensitive_to_swa_type_and_lora() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("model.gguf");
-        fs::write(&path, (0..3 * 1024 * 1024 + 7).map(|i| (i % 251) as u8).collect::<Vec<_>>()).unwrap();
-        let loras: [(String, f32); 1] = [("adapter-a".to_string(), 1.0)];
-        let scaled: [(String, f32); 1] = [("adapter-a".to_string(), 1.5)];
-        let base = compute_layout_fingerprint(&inputs(&path, "q4_1", &[])).unwrap();
-        assert_eq!(base, compute_layout_fingerprint(&inputs(&path, "q4_1", &[])).unwrap());
-        assert_ne!(base, compute_layout_fingerprint(&inputs(&path, "q8_0", &[])).unwrap());
-        assert_ne!(compute_layout_fingerprint(&inputs(&path, "q4_1", &loras)).unwrap(), compute_layout_fingerprint(&inputs(&path, "q4_1", &scaled)).unwrap());
-        let mut changed = inputs(&path, "q4_1", &[]); changed.n_global_layers = 9;
-        assert_ne!(base, compute_layout_fingerprint(&changed).unwrap());
-        assert!(compute_layout_fingerprint(&inputs(&dir.path().join("missing.gguf"), "q4_1", &[])).is_err());
-    }
-    #[test]
-    fn min_free_bytes_clamps_to_floor_and_ceiling() {
-        assert_eq!(min_free_bytes(0), 8u64 << 30);
-        assert_eq!(min_free_bytes(1u64 << 38), 16u64 << 30);
-        assert_eq!(min_free_bytes(1u64 << 42), 32u64 << 30);
-    }
-    #[test]
-    fn page_and_snap_round_trip() {
-        let dir = tempfile::tempdir().unwrap();
-        let t = tier(dir.path(), 0xabc, 1 << 30, generous());
-        t.enqueue_page(0x1111, 0x99, 3, 128, Arc::from([1u8, 2, 3, 4, 5]));
-        t.enqueue_snap(0x2222, Arc::from([9u8; 16]));
-        wait_writes(&t, 2);
-        assert_eq!(&*t.read_page(0x1111, 5).unwrap(), &[1u8, 2, 3, 4, 5]);
-        assert_eq!(&*t.read_snap(0x2222, 16).unwrap(), &[9u8; 16]);
-        assert!(t.restores.load(Ordering::SeqCst) >= 2 && t.errors.load(Ordering::SeqCst) == 0);
-    }
-    #[test]
-    fn in_flight_expedite_read_hits_before_disk() {
-        let dir = tempfile::tempdir().unwrap();
-        let t = tier(dir.path(), 7, 1 << 30, generous());
-        lock_map(&t.in_flight_pages).insert(0x42, Arc::from([7u8, 8]));
-        assert_eq!(&*t.read_page(0x42, 2).unwrap(), &[7u8, 8]);
-        assert!(!page_path(&t.namespace_dir, 0x42).exists());
-    }
-    #[test]
-    fn bit_flip_payload_is_quarantined() {
-        let dir = tempfile::tempdir().unwrap();
-        let t = tier(dir.path(), 11, 1 << 30, generous());
-        t.enqueue_page(0x777, 0, 0, 128, Arc::from([1u8, 2, 3, 4]));
-        wait_writes(&t, 1);
-        let path = page_path(&t.namespace_dir, 0x777);
-        let mut data = fs::read(&path).unwrap(); data[HEADER_LEN] ^= 0xff; fs::write(&path, data).unwrap();
-        assert!(t.read_page(0x777, 4).is_none());
-        assert!(t.errors.load(Ordering::SeqCst) >= 1 && !path.exists());
-    }
-    #[test]
-    fn truncated_record_is_quarantined() {
-        let dir = tempfile::tempdir().unwrap();
-        let t = tier(dir.path(), 13, 1 << 30, generous());
-        t.enqueue_page(0x888, 0, 0, 128, Arc::from([1u8, 2, 3, 4]));
-        wait_writes(&t, 1);
-        let path = page_path(&t.namespace_dir, 0x888);
-        fs::write(&path, vec![0u8; 10]).unwrap();
-        assert!(t.read_page(0x888, 4).is_none());
-        assert!(t.errors.load(Ordering::SeqCst) >= 1 && !path.exists());
-    }
-    #[test]
-    fn free_space_below_floor_rejects_write() {
-        let dir = tempfile::tempdir().unwrap();
-        let t = tier(dir.path(), 17, 1 << 30, mock(1, 1u64 << 40));
-        assert!(t.enqueue_page(0x999, 0, 0, 128, Arc::from([1u8, 2, 3])));
-        wait_for(&t, |t| t.dropped.load(Ordering::SeqCst) == 1);
-        assert_eq!(t.writes.load(Ordering::SeqCst), 0);
-        assert!(t.read_page(0x999, 3).is_none() && !page_path(&t.namespace_dir, 0x999).exists());
-    }
-    #[test]
-    fn restart_rescan_discovers_blocks_and_snaps() {
-        let dir = tempfile::tempdir().unwrap();
-        {
-            let t = tier(dir.path(), 0xbeef, 1 << 30, generous());
-            t.enqueue_page(0xdead, 0xbeef, 5, 128, Arc::from([3u8; 8]));
-            t.enqueue_snap(0x1234, Arc::from([4u8; 6]));
-            wait_writes(&t, 2);
-        } // Drop joins the writer.
-        let (t, blocks, snaps) = DiskKvTier::open_with_provider(dir.path(), 0xbeef, 1 << 30, generous()).unwrap();
-        assert!(blocks.contains(&DiscoveredBlock { hash: 0xdead, parent_hash: 0xbeef, block_idx: 5, block_len: 128 }));
-        assert_eq!(snaps, vec![0x1234]);
-        assert_eq!(t.used_bytes.load(Ordering::SeqCst), 2 * HEADER_LEN as u64 + 14);
-        assert_eq!(&*t.read_page(0xdead, 8).unwrap(), &[3u8; 8]);
-    }
-    #[test]
-    fn evicts_oldest_when_over_max_bytes() {
-        let dir = tempfile::tempdir().unwrap();
-        let t = tier(dir.path(), 23, (HEADER_LEN + 16) as u64, generous());
-        t.enqueue_page(1, 0, 0, 128, Arc::from([1u8; 16])); wait_writes(&t, 1);
-        t.enqueue_page(2, 0, 1, 128, Arc::from([2u8; 16])); wait_writes(&t, 2);
-        assert!(t.evictions.load(Ordering::SeqCst) >= 1);
-        assert!(!page_path(&t.namespace_dir, 1).exists() && page_path(&t.namespace_dir, 2).exists());
-    }
-    #[test]
-    fn dropped_count_and_take_keys_track_writer_drops() {
-        let dir = tempfile::tempdir().unwrap();
-        let t = tier(dir.path(), 31, 1 << 30, mock(1, 1u64 << 40));
-        assert!(t.enqueue_page(0x999, 0, 0, 128, Arc::from([1u8, 2, 3])));
-        wait_for(&t, |t| t.dropped_count() == 1);
-        assert_eq!(t.take_evicted_or_dropped_keys(), vec![(false, 0x999u64)]);
-        assert!(t.take_evicted_or_dropped_keys().is_empty());
-        assert_eq!(t.dropped_count(), 1); // monotonic after drain
-    }
-    #[test]
-    fn take_evicted_or_dropped_keys_reports_disk_cap_evictions() {
-        let dir = tempfile::tempdir().unwrap();
-        let t = tier(dir.path(), 37, (HEADER_LEN + 16) as u64, generous());
-        t.enqueue_page(1, 0, 0, 128, Arc::from([1u8; 16])); wait_writes(&t, 1);
-        t.enqueue_page(2, 0, 1, 128, Arc::from([2u8; 16])); wait_writes(&t, 2);
-        assert!(t.evictions.load(Ordering::SeqCst) >= 1);
-        assert_eq!(t.dropped_count(), 1);
-        assert_eq!(t.take_evicted_or_dropped_keys(), vec![(false, 1u64)]);
-        assert!(t.take_evicted_or_dropped_keys().is_empty());
-    }
-    #[test]
-    fn stale_tmp_files_cleaned_on_open() {
-        let dir = tempfile::tempdir().unwrap();
-        { let _ = tier(dir.path(), 29, 1 << 30, generous()); }
-        let stale = dir.path().join(fingerprint_hex(29)).join(".tmp-stale");
-        fs::File::create(&stale).unwrap().write_all(b"junk").unwrap();
-        let _ = tier(dir.path(), 29, 1 << 30, generous());
-        assert!(!stale.exists());
-    }
-}
+#[path = "disk_tier_tests.rs"]
+mod tests;

@@ -18,7 +18,10 @@ mod tests;
 
 pub(crate) use logprobs::TokenLogprob;
 #[allow(unused_imports)]
-pub use state::{EngineSchedulerHandle, GenRequest, ServerMetrics, StreamEvent, initial_req_id};
+pub use state::{
+    DISK_DROP_KIND_NAMES, DISK_DROP_REASON_NAMES, EngineSchedulerHandle, GenRequest, ServerMetrics,
+    StreamEvent, initial_req_id,
+};
 
 use admission::{admit_waiting, finish_seq, isolate_batched_decode_error, reap_finished, spawn_deferred_suffixes};
 use draft_pool::{age_draft_fairness, rebalance_draft_slots};
@@ -39,6 +42,7 @@ use crate::vision::{ParkedVision, VisionEncoder};
 use std::collections::VecDeque;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::mpsc;
 
 /// Resolve all Muse channel control IDs once from the tokenizer vocab,
@@ -98,6 +102,9 @@ fn sync_telemetry(
         rkv.disk_evictions(),
         rkv.disk_used_bytes(),
         rkv.disk_dropped(),
+        rkv.disk_free_bytes(),
+        rkv.disk_reserve_bytes(),
+        &rkv.disk_drop_counts().by_reason,
     );
     let pool = eng.kv.max_global_pages as u64;
     let used = eng.kv.max_global_pages.saturating_sub(eng.kv.free_pages.len()) as u64;
@@ -186,6 +193,9 @@ pub fn spawn_scheduler(
         kv_disk_errors_total: AtomicU64::new(0),
         kv_disk_evictions_total: AtomicU64::new(0),
         kv_disk_dropped_total: AtomicU64::new(0),
+        kv_disk_free_bytes: AtomicU64::new(0),
+        kv_disk_reserve_bytes: AtomicU64::new(0),
+        kv_disk_drops_by_reason: [const { AtomicU64::new(0) }; 12],
         kv_disk_bytes: AtomicU64::new(0),
         max_ctx: eng.kv.max_global_pages * KV_GLOBAL_PAGE,
         max_slots: eng.kv.max_swa_slots,
@@ -242,6 +252,8 @@ pub fn spawn_scheduler(
             }
 
             let draft_swap_ref = draft_swap_cfg.as_ref().map(|(p, n)| (p.as_path(), *n));
+            let mut drafter_reload_pending = false;
+            let mut drafter_reload_last_attempt: Option<Instant> = None;
 
             loop {
 
@@ -266,6 +278,8 @@ pub fn spawn_scheduler(
                     img_end_id,
                     &m_bg,
                     &telemetry,
+                    &mut drafter_reload_pending,
+                    &mut drafter_reload_last_attempt,
                 ) {
                     break;
                 }
@@ -336,6 +350,7 @@ pub fn spawn_scheduler(
                             rev.sort_unstable_by(|a, b| b.cmp(a));
                             for idx in rev {
                                 if idx < active.len() {
+                                    active[idx].errored = true;
                                     let _ = active[idx].tx.send(StreamEvent::Error(format!("prefill error: {}", e)));
                                     finish_seq(&mut eng, drafter.as_ref(), &mut rkv, &mut active, idx, &mut free_swa, &mut free_df, "error", &m_bg);
                                 }
@@ -397,6 +412,7 @@ pub fn spawn_scheduler(
                                 Some(pidx), &tok, eos, eot, eom, &m_bg,
                             ) {
                                 tracing::error!("piggyback prefill wave error: {}", e);
+                                active[pidx].errored = true;
                                 let _ = active[pidx].tx.send(StreamEvent::Error(format!("prefill wave error: {}", e)));
                                 finish_seq(&mut eng, drafter.as_ref(), &mut rkv, &mut active, pidx, &mut free_swa, &mut free_df, "error", &m_bg);
                             }
@@ -425,6 +441,7 @@ pub fn spawn_scheduler(
                                 eot,
                                 eom,
                             ) {
+                                active[pidx].errored = true;
                                 let _ = active[pidx].tx.send(StreamEvent::Error(format!("prefill error: {}", e)));
                                 finish_seq(&mut eng, drafter.as_ref(), &mut rkv, &mut active, pidx, &mut free_swa, &mut free_df, "error", &m_bg);
                             }
@@ -466,8 +483,8 @@ pub fn spawn_scheduler(
                         eom,
                         &m_bg,
                     ) {
-                        let _ = active[0].tx.send(StreamEvent::Error(format!("spec error: {}", e)));
                         active[0].errored = true;
+                        let _ = active[0].tx.send(StreamEvent::Error(format!("spec error: {}", e)));
                         finish_seq(&mut eng, drafter.as_ref(), &mut rkv, &mut active, 0, &mut free_swa, &mut free_df, "error", &m_bg);
                     }
                 } else if let Some(dr) = drafter.as_ref().filter(|_| {
@@ -540,6 +557,13 @@ pub fn spawn_scheduler(
                 m_bg.sync_cache_stats(&rkv, vis_cache.total_bytes());
                 sync_telemetry(&telemetry, &eng, &active, &m_bg, &mut slots_had_active, &rkv);
                 age_draft_fairness(&mut active);
+                if active.iter().any(|s| s.hidraft_pending_bytes > 0) {
+                    if let Err(e) =
+                        flush_all_hidraft_pending(&eng, drafter.as_ref(), &mut active, true)
+                    {
+                        tracing::error!("flush hidraft pending before draft-slot rebalance error: {e}");
+                    }
+                }
                 rebalance_draft_slots(&mut active, &mut free_df, max_df_slots);
 
             }

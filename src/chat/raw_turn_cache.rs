@@ -3,8 +3,9 @@
 
 use lru::LruCache;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::num::NonZeroUsize;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use super::control::normalize_duplicated_tool_name;
 
 /// Bounded true-LRU cache mapping an exact canonical assistant turn key to the
@@ -14,12 +15,14 @@ use super::control::normalize_duplicated_tool_name;
 /// hash-collision risk even when OpenAI `ChatMessage` is lossy (e.g. `to=tool`
 /// vs `to=<func_name>`, `<|eot|>` vs `<|eom|>` after `to=self`, whitespace
 /// trimming, or JSON formatting differences).
-pub const RAW_TURN_CACHE_MAX_ENTRIES: usize = 256;
+/// Maximum number of unique turns (not lookup aliases).
+pub const RAW_TURN_CACHE_MAX_ENTRIES: usize = 512;
 pub const RAW_TURN_CACHE_MAX_ENTRY_BYTES: usize = 256 * 1024;
 pub const RAW_TURN_CACHE_MAX_KEY_BYTES: usize = RAW_TURN_CACHE_MAX_ENTRY_BYTES * 2; // 512 KiB
-/// Strict total byte budget: `256 * 64 KiB` worst case, so raising the
-/// per-entry cap to 256 KiB does not raise the RAM ceiling.
-pub const RAW_TURN_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Strict total byte budget for unique turns. A turn is charged once, for
+/// its first (primary) alias plus its raw payload, regardless of how many
+/// lookup aliases point at it.
+pub const RAW_TURN_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 /// Exact length-prefixed serialized turn key (`(reasoning, content, calls)`).
 /// Avoids silent wrong-turn replay from 64-bit hash collisions.
@@ -32,11 +35,30 @@ pub struct RawTurnEntry {
     pub raw: String,
 }
 
+/// One unique turn payload, stored once and shared by every lookup alias.
+#[derive(Debug)]
+struct StoredTurn {
+    entry: Arc<RawTurnEntry>,
+    /// Lookup aliases in insertion order; `aliases[0]` is the primary alias
+    /// used for the single byte charge.
+    aliases: Vec<RawTurnKey>,
+    /// `aliases[0].0.len() + entry.raw.len()`, charged once per unique turn.
+    byte_cost: usize,
+}
+
+#[derive(Debug)]
+struct RawTurnCacheInner {
+    turns: LruCache<u64, StoredTurn>,
+    alias_index: HashMap<RawTurnKey, u64>,
+    next_id: u64,
+}
+
 #[derive(Debug)]
 pub struct RawTurnCache {
-    inner: Mutex<LruCache<RawTurnKey, RawTurnEntry>>,
-    /// Sum of `key.len() + entry.raw.len()` over live entries. Maintained
-    /// only in `insert` (the sole mutator); `get` changes recency, not bytes.
+    inner: Mutex<RawTurnCacheInner>,
+    /// Sum of `StoredTurn::byte_cost` over live unique turns. Maintained
+    /// only in `insert_aliases` (the sole mutator); `get` changes recency,
+    /// not bytes.
     total_bytes: usize,
 }
 
@@ -44,57 +66,151 @@ impl Default for RawTurnCache {
     fn default() -> Self {
         let cap = NonZeroUsize::new(RAW_TURN_CACHE_MAX_ENTRIES).expect("non-zero cache capacity");
         Self {
-            inner: Mutex::new(LruCache::new(cap)),
+            inner: Mutex::new(RawTurnCacheInner {
+                turns: LruCache::new(cap),
+                alias_index: HashMap::new(),
+                next_id: 0,
+            }),
             total_bytes: 0,
         }
     }
 }
 
 impl RawTurnCache {
+    /// Look up any alias of a turn. `LruCache::get` promotes the turn to
+    /// most recently? If the alias resolves, the shared entry is cloned
+    /// from its `Arc`.
     pub fn get(&self, key: &RawTurnKey) -> Option<RawTurnEntry> {
         let mut guard = self.inner.lock().ok()?;
-        guard.get(key).cloned()
+        let id = *guard.alias_index.get(key)?;
+        let turn = guard.turns.get(&id)?;
+        Some((*turn.entry).clone())
     }
 
-    #[inline]
-    fn entry_bytes(key: &RawTurnKey, entry: &RawTurnEntry) -> usize {
-        key.0.len().saturating_add(entry.raw.len())
-    }
-
+    /// One-key wrapper over [`RawTurnCache::insert_aliases`]. Retained
+    /// for single-alias callers and tests; the production record path
+    /// uses `insert_aliases` directly.
+    #[allow(dead_code)]
     pub fn insert(&mut self, key: RawTurnKey, entry: RawTurnEntry) {
-        if entry.raw.is_empty()
-            || entry.raw.len() > RAW_TURN_CACHE_MAX_ENTRY_BYTES
-            || key.0.len() > RAW_TURN_CACHE_MAX_KEY_BYTES
-        {
+        self.insert_aliases(&[key], entry);
+    }
+
+    /// Store `entry` once behind `Arc<RawTurnEntry>` and register every
+    /// key in `keys` as a lookup alias for that single turn. The turn
+    /// counts as one entry and one `byte_cost` (first alias plus raw
+    /// payload) against `RAW_TURN_CACHE_MAX_ENTRIES` /
+    /// `RAW_TURN_CACHE_MAX_BYTES`, however many aliases it has.
+    pub fn insert_aliases(&mut self, keys: &[RawTurnKey], entry: RawTurnEntry) {
+        if keys.is_empty() || entry.raw.is_empty() || entry.raw.len() > RAW_TURN_CACHE_MAX_ENTRY_BYTES {
             return;
         }
-        let entry_bytes = Self::entry_bytes(&key, &entry);
-        if entry_bytes > RAW_TURN_CACHE_MAX_BYTES {
-            return;
-        }
-        if let Ok(mut guard) = self.inner.lock() {
-            if let Some(old) = guard.pop(&key) {
-                self.total_bytes = self.total_bytes.saturating_sub(Self::entry_bytes(&key, &old));
+        let mut deduped: Vec<RawTurnKey> = Vec::with_capacity(keys.len());
+        for key in keys {
+            if !deduped.contains(key) {
+                deduped.push(key.clone());
             }
-            while !guard.is_empty()
-                && (guard.len() >= RAW_TURN_CACHE_MAX_ENTRIES
-                    || self.total_bytes.saturating_add(entry_bytes) > RAW_TURN_CACHE_MAX_BYTES)
-            {
-                if let Some((evicted_key, evicted)) = guard.pop_lru() {
-                    self.total_bytes = self.total_bytes
-                        .saturating_sub(Self::entry_bytes(&evicted_key, &evicted));
-                } else {
-                    break;
+        }
+        if deduped.iter().any(|key| key.0.len() > RAW_TURN_CACHE_MAX_KEY_BYTES) {
+            return;
+        }
+        let byte_cost = deduped[0].0.len().saturating_add(entry.raw.len());
+        if byte_cost > RAW_TURN_CACHE_MAX_BYTES {
+            return;
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+
+        // Detach the incoming keys from any existing turns. A turn that
+        // loses its last alias is removed whole and its byte cost
+        // refunded; a surviving turn is re-charged from its new
+        // first alias.
+        let mut affected: Vec<u64> = Vec::new();
+        for key in &deduped {
+            if let Some(&id) = guard.alias_index.get(key) {
+                if !affected.contains(&id) {
+                    affected.push(id);
                 }
             }
-            self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
-            guard.put(key, entry);
         }
+        for id in affected {
+            let (became_empty, old_cost, new_cost) = {
+                // `peek_mut` (not `get_mut`): detaching an alias must not
+                // promote a partially-detached surviving turn to MRU.
+                let Some(turn) = guard.turns.peek_mut(&id) else {
+                    continue;
+                };
+                let old_cost = turn.byte_cost;
+                turn.aliases.retain(|alias| !deduped.contains(alias));
+                if turn.aliases.is_empty() {
+                    (true, old_cost, 0)
+                } else {
+                    let new_cost =
+                        turn.aliases[0].0.len().saturating_add(turn.entry.raw.len());
+                    // Keep the stored charge in sync with the recomputed
+                    // cost: later eviction refunds `turn.byte_cost`, so a
+                    // stale first-alias cost would underflow `total_bytes`
+                    // (detached first alias was larger) or leak bytes
+                    // permanently (detached first alias was smaller).
+                    turn.byte_cost = new_cost;
+                    (false, old_cost, new_cost)
+                }
+            };
+            for key in &deduped {
+                if guard.alias_index.get(key) == Some(&id) {
+                    guard.alias_index.remove(key);
+                }
+            }
+            if became_empty {
+                if guard.turns.pop(&id).is_some() {
+                    self.total_bytes = self.total_bytes.saturating_sub(old_cost);
+                }
+            } else {
+                self.total_bytes = self
+                    .total_bytes
+                    .saturating_sub(old_cost)
+                    .saturating_add(new_cost);
+            }
+        }
+
+        // Evict LRU turns until the new turn fits. `byte_cost` and `len()`
+        // are updated in O(1) per eviction from the stored `byte_cost`;
+        // every alias of the evicted turn is removed from the index so
+        // no dangling alias can resolve to a dead turn.
+        while !guard.turns.is_empty()
+            && (guard.turns.len() >= RAW_TURN_CACHE_MAX_ENTRIES
+                || self.total_bytes.saturating_add(byte_cost) > RAW_TURN_CACHE_MAX_BYTES)
+        {
+            let Some((evicted_id, evicted)) = guard.turns.pop_lru() else {
+                break;
+            };
+            for alias in &evicted.aliases {
+                if guard.alias_index.get(alias) == Some(&evicted_id) {
+                    guard.alias_index.remove(alias);
+                }
+            }
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.byte_cost);
+        }
+
+        let id = guard.next_id;
+        guard.next_id = guard.next_id.wrapping_add(1);
+        for key in &deduped {
+            guard.alias_index.insert(key.clone(), id);
+        }
+        guard.turns.put(
+            id,
+            StoredTurn {
+                entry: Arc::new(entry),
+                aliases: deduped,
+                byte_cost,
+            },
+        );
+        self.total_bytes = self.total_bytes.saturating_add(byte_cost);
     }
 
     #[cfg(test)]
     pub fn len(&self) -> usize {
-        self.inner.lock().map(|g| g.len()).unwrap_or(0)
+        self.inner.lock().map(|g| g.turns.len()).unwrap_or(0)
     }
 
     #[cfg(test)]
@@ -219,7 +335,8 @@ mod tests {
     fn xhigh_200kib_turn_is_stored_and_replayed() {
         assert_eq!(RAW_TURN_CACHE_MAX_ENTRY_BYTES, 256 * 1024);
         assert_eq!(RAW_TURN_CACHE_MAX_KEY_BYTES, 512 * 1024);
-        assert_eq!(RAW_TURN_CACHE_MAX_BYTES, 16 * 1024 * 1024);
+        assert_eq!(RAW_TURN_CACHE_MAX_ENTRIES, 512);
+        assert_eq!(RAW_TURN_CACHE_MAX_BYTES, 32 * 1024 * 1024);
         // 200 KiB reasoning + 200 KiB raw: over the old 64 KiB entry cap,
         // under the 256 KiB entry / 512 KiB key caps.
         let reasoning = "x".repeat(200 * 1024);
@@ -235,7 +352,7 @@ mod tests {
     }
 
     #[test]
-    fn total_bytes_stay_within_16mib_under_eviction() {
+    fn total_bytes_stay_within_32mib_under_eviction() {
         let mut cache = RawTurnCache::default();
         let mut keys = Vec::new();
         // 200 KiB raw each: 200 inserts would be ~40 MiB without the budget.
@@ -262,5 +379,226 @@ mod tests {
         assert_eq!(cache.total_bytes(), key_bytes + 1024);
         cache.insert(assistant_turn_key("big", "c", &[]), entry(&"b".repeat(RAW_TURN_CACHE_MAX_ENTRY_BYTES + 1)));
         assert_eq!(cache.len(), 1, "oversize entry must be rejected");
+    }
+
+    fn four_alias_keys() -> Vec<RawTurnKey> {
+        vec![
+            assistant_turn_key("r0", "c0", &[]),
+            assistant_turn_key("r0", "c1", &[]),
+            assistant_turn_key("r1", "c0", &[]),
+            assistant_turn_key("r1", "c1", &[]),
+        ]
+    }
+
+    #[test]
+    fn insert_aliases_four_aliases_counts_as_one_entry_and_one_x_bytes() {
+        let keys = four_alias_keys();
+        let raw = "p".repeat(1024);
+        let mut cache = RawTurnCache::default();
+        cache.insert_aliases(
+            &[
+                keys[0].clone(),
+                keys[1].clone(),
+                keys[0].clone(),
+                keys[2].clone(),
+                keys[3].clone(),
+            ],
+            entry(&raw),
+        );
+        assert_eq!(cache.len(), 1, "four aliases must count as one unique turn");
+        assert_eq!(
+            cache.total_bytes(),
+            keys[0].0.len() + raw.len(),
+            "charged once: first alias plus raw payload, never 4x"
+        );
+        for key in &keys {
+            let hit = cache.get(key).expect("every alias must hit the shared entry");
+            assert_eq!(hit.raw, raw);
+            assert!(hit.started_in_thinking);
+        }
+        assert_eq!(cache.total_bytes(), keys[0].0.len() + raw.len(), "get must not change bytes");
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn lookup_by_any_alias_refreshes_lru_recency() {
+        let keys = four_alias_keys();
+        let mut cache = RawTurnCache::default();
+        cache.insert_aliases(&keys, entry("alias-turn"));
+        let filler_keys: Vec<RawTurnKey> = (0..RAW_TURN_CACHE_MAX_ENTRIES - 1)
+            .map(|i| assistant_turn_key(&format!("f{i}"), "c", &[]))
+            .collect();
+        for (i, key) in filler_keys.iter().enumerate() {
+            cache.insert(key.clone(), entry(&format!("filler-{i}")));
+        }
+        assert_eq!(cache.len(), RAW_TURN_CACHE_MAX_ENTRIES);
+        let bytes_before = cache.total_bytes();
+        assert_eq!(
+            cache.get(&keys[3]).expect("last alias must hit").raw,
+            "alias-turn"
+        );
+        assert_eq!(cache.total_bytes(), bytes_before, "get must not change bytes");
+        cache.insert(assistant_turn_key("new", "c", &[]), entry("new"));
+        assert_eq!(cache.len(), RAW_TURN_CACHE_MAX_ENTRIES);
+        for key in &keys {
+            assert!(cache.get(key).is_some(), "alias turn must survive after alias refresh");
+        }
+        assert!(cache.get(&filler_keys[0]).is_none(), "oldest filler must be evicted instead");
+        assert_eq!(
+            cache.get(&filler_keys[1]).expect("second filler must survive").raw,
+            "filler-1"
+        );
+    }
+
+    #[test]
+    fn lru_eviction_removes_all_aliases_without_leaks() {
+        let keys = four_alias_keys();
+        let mut cache = RawTurnCache::default();
+        cache.insert_aliases(&keys, entry(&"a".repeat(4096)));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.total_bytes(), keys[0].0.len() + 4096);
+        let filler_keys: Vec<RawTurnKey> = (0..RAW_TURN_CACHE_MAX_ENTRIES)
+            .map(|i| assistant_turn_key(&format!("evict{i}"), "c", &[]))
+            .collect();
+        for key in &filler_keys {
+            cache.insert(key.clone(), entry("f"));
+        }
+        assert_eq!(cache.len(), RAW_TURN_CACHE_MAX_ENTRIES);
+        for key in &keys {
+            assert!(cache.get(key).is_none(), "evicted turn must leave no dangling alias");
+        }
+        let expected: usize = filler_keys.iter().map(|key| key.0.len() + 1).sum();
+        assert_eq!(cache.total_bytes(), expected, "eviction must refund exactly one byte charge");
+        let guard = cache.inner.lock().unwrap();
+        assert_eq!(guard.alias_index.len(), RAW_TURN_CACHE_MAX_ENTRIES);
+        for key in &keys {
+            assert!(!guard.alias_index.contains_key(key));
+        }
+    }
+
+    #[test]
+    fn reinserting_an_alias_moves_only_that_alias() {
+        let k1 = assistant_turn_key("shared-1", "c", &[]);
+        let k2 = assistant_turn_key("shared-2", "c", &[]);
+        let k3 = assistant_turn_key("shared-3", "c", &[]);
+        let mut cache = RawTurnCache::default();
+        cache.insert_aliases(&[k1.clone(), k2.clone()], entry("old"));
+        cache.insert_aliases(&[k2.clone(), k3.clone()], entry("new"));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get(&k1).expect("k1 must stay with old turn").raw, "old");
+        assert_eq!(cache.get(&k2).expect("k2 must move to new turn").raw, "new");
+        assert_eq!(cache.get(&k3).expect("k3 must hit new turn").raw, "new");
+        assert_eq!(
+            cache.total_bytes(),
+            k1.0.len() + 3 + k2.0.len() + 3,
+            "surviving turn re-charged from its remaining first alias"
+        );
+    }
+
+    /// Shared scenario for the stale-`byte_cost` regression: insert a
+    /// two-alias turn whose first alias is `first`, overwrite only `first`
+    /// with a new tiny turn (so the surviving turn is re-charged from
+    /// `second`), then flush the cache with `RAW_TURN_CACHE_MAX_ENTRIES`
+    /// fillers so both original turns are evicted. `total_bytes` must end
+    /// exactly at the fillers' charge: a stale stored `byte_cost` refunds
+    /// the detached first alias's length on eviction instead of the
+    /// recomputed cost, underflowing when `first` is larger than `second`
+    /// and leaking phantom bytes when it is smaller.
+    fn partial_detach_then_eviction_refunds_recomputed_cost(
+        first: &RawTurnKey,
+        second: &RawTurnKey,
+    ) {
+        assert_ne!(
+            first.0.len(),
+            second.0.len(),
+            "keys must differ in length for this regression"
+        );
+        let mut cache = RawTurnCache::default();
+        cache.insert_aliases(&[first.clone(), second.clone()], entry("old"));
+        assert_eq!(cache.total_bytes(), first.0.len() + 3);
+        cache.insert_aliases(std::slice::from_ref(first), entry("new"));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(
+            cache.get(second).expect("remaining alias must stay with old turn").raw,
+            "old"
+        );
+        assert_eq!(
+            cache.get(first).expect("overwritten alias must hit new turn").raw,
+            "new"
+        );
+        assert_eq!(
+            cache.total_bytes(),
+            second.0.len() + 3 + first.0.len() + 3,
+            "surviving turn re-charged from its remaining first alias"
+        );
+        let filler_keys: Vec<RawTurnKey> = (0..RAW_TURN_CACHE_MAX_ENTRIES)
+            .map(|i| assistant_turn_key(&format!("flush{i}"), "c", &[]))
+            .collect();
+        for key in &filler_keys {
+            cache.insert(key.clone(), entry("f"));
+        }
+        assert_eq!(cache.len(), RAW_TURN_CACHE_MAX_ENTRIES);
+        assert!(
+            cache.get(first).is_none(),
+            "overwritten turn must be flushed by the fillers"
+        );
+        assert!(
+            cache.get(second).is_none(),
+            "partially-detached turn must be flushed by the fillers"
+        );
+        let expected: usize = filler_keys.iter().map(|key| key.0.len() + 1).sum();
+        assert_eq!(
+            cache.total_bytes(),
+            expected,
+            "evicting a partially-detached turn must refund its recomputed \
+             byte_cost, not the stale first-alias cost"
+        );
+    }
+
+    #[test]
+    fn partial_alias_detach_huge_first_then_eviction_refunds_recomputed_cost() {
+        let k_huge = assistant_turn_key(&"h".repeat(4096), "c", &[]);
+        let k_small = assistant_turn_key("s", "c", &[]);
+        partial_detach_then_eviction_refunds_recomputed_cost(&k_huge, &k_small);
+    }
+
+    #[test]
+    fn partial_alias_detach_small_first_then_eviction_refunds_recomputed_cost() {
+        let k_small = assistant_turn_key("s", "c", &[]);
+        let k_huge = assistant_turn_key(&"h".repeat(4096), "c", &[]);
+        partial_detach_then_eviction_refunds_recomputed_cost(&k_small, &k_huge);
+    }
+
+    #[test]
+    fn detaching_an_alias_does_not_promote_surviving_turn_to_mru() {
+        let k1 = assistant_turn_key("detach-1", "c", &[]);
+        let k2 = assistant_turn_key("detach-2", "c", &[]);
+        let mut cache = RawTurnCache::default();
+        cache.insert_aliases(&[k1.clone(), k2.clone()], entry("old"));
+        cache.insert(assistant_turn_key("filler-a", "c", &[]), entry("filler-a"));
+        // Overwrite only k1. The surviving [k2] turn must stay LRU
+        // (peek_mut), not be promoted above filler-a.
+        cache.insert_aliases(std::slice::from_ref(&k1), entry("new"));
+        let filler_keys: Vec<RawTurnKey> = (0..RAW_TURN_CACHE_MAX_ENTRIES - 3)
+            .map(|i| assistant_turn_key(&format!("mru{i}"), "c", &[]))
+            .collect();
+        for key in &filler_keys {
+            cache.insert(key.clone(), entry("f"));
+        }
+        assert_eq!(cache.len(), RAW_TURN_CACHE_MAX_ENTRIES);
+        cache.insert(assistant_turn_key("evictor", "c", &[]), entry("evictor"));
+        assert_eq!(cache.len(), RAW_TURN_CACHE_MAX_ENTRIES);
+        assert!(
+            cache.get(&k2).is_none(),
+            "surviving turn must remain LRU and be evicted first"
+        );
+        assert!(
+            cache.get(&assistant_turn_key("filler-a", "c", &[])).is_some(),
+            "filler-a must survive if detaching did not promote the old turn"
+        );
+        assert_eq!(
+            cache.get(&k1).expect("new turn must survive").raw,
+            "new"
+        );
     }
 }

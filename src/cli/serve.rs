@@ -46,6 +46,13 @@ pub struct ServeArgs {
     pub kv_cache_dir: Option<PathBuf>,
     #[arg(long, env = "GLIMMER_KV_CACHE_DISK_GIB", default_value_t = 0)]
     pub kv_cache_disk_gib: u64,
+    /// Minimum free volume space (GiB) the disk KV tier defends. When unset,
+    /// defaults to 1/16 of the volume, clamped to [8 GiB, 32 GiB].
+    #[arg(long)]
+    pub kv_cache_disk_min_free_gib: Option<f64>,
+    /// MiB fallback for `--kv-cache-disk-min-free-gib` (env only).
+    #[arg(long, env = "GLIMMER_KV_DISK_MIN_FREE_MIB", hide = true)]
+    pub kv_cache_disk_min_free_mib: Option<u64>,
     /// Optional API key for HTTP authentication (wired into `server::build_router_with_key`).
     #[arg(long, env = "GLIMMER_API_KEY")]
     pub api_key: Option<String>,
@@ -61,6 +68,16 @@ pub struct ServeArgs {
 }
 
 impl ServeArgs {
+    /// Effective disk-KV free-space reserve in bytes: the GiB flag wins,
+    /// then the MiB env fallback, else `None` (tier default applies).
+    pub fn kv_disk_min_free_bytes(&self) -> Option<u64> {
+        if let Some(gib) = self.kv_cache_disk_min_free_gib {
+            Some((gib * (1024.0 * 1024.0 * 1024.0)).round() as u64)
+        } else {
+            self.kv_cache_disk_min_free_mib.map(|mib| mib.saturating_mul(1024 * 1024))
+        }
+    }
+
     pub fn build_video_config(&self) -> Result<VideoConfig> {
         let cfg = VideoConfig {
             ffmpeg_dir: self.video_ffmpeg_dir.clone(),
@@ -87,6 +104,11 @@ pub fn validate_serve_args(
         bail!(
             "--kv-cache-dir and --kv-cache-disk-gib (> 0) must be set together: both are required for the disk KV tier, and neither may be set alone"
         );
+    }
+    if let Some(gib) = args.kv_cache_disk_min_free_gib {
+        if !gib.is_finite() || gib < 0.0 {
+            bail!("--kv-cache-disk-min-free-gib must be a finite, non-negative number of GiB");
+        }
     }
     if !args.no_draft {
         let Some(p) = draft_path else {
@@ -255,10 +277,11 @@ pub fn run_serve(
                     "kv_disk_fingerprint required when --kv-cache-dir is set (computed in main)"
                 )
             })?;
-            let (tier, blocks, snaps) = DiskKvTier::open(
+            let (tier, blocks, snaps) = DiskKvTier::open_with_reserve(
                 dir,
                 fp,
                 args.kv_cache_disk_gib.saturating_mul(1024 * 1024 * 1024),
+                args.kv_disk_min_free_bytes(),
             )?;
             Some((tier, blocks, snaps))
         } else {

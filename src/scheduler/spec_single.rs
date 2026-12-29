@@ -39,7 +39,9 @@ pub(super) fn warmup_draft_graphs(eng: &mut GlimmerEngine, drafter: &DFlash2Draf
         for &dk in &[4usize, 8, 12, 16] {
             let _ = drafter.draft_block(eng, 1, 16, 0, 16, dk);
         }
-        let _ = eng.kv.reset_hidraft_q_slot(0, eng.stream.raw);
+        if let Err(e) = eng.kv.reset_hidraft_q_slot(0, eng.stream.raw) {
+            tracing::warn!("reset_hidraft_q_slot failed for warmup slot 0: {}", e);
+        }
         rkv.release_pages(&mut eng.kv, &wp);
     }
 }

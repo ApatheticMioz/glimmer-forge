@@ -4,6 +4,7 @@
 //! (lower for `SnapTier::System`) decides whether a checkpoint hits.
 
 use super::blocks::{hash_span, BlockLoc, RadixBlock, RadixKvManager, RADIX_SUB_ALIGN};
+use super::disk_tier::DiskRead;
 use super::snaps::{SnapTier, SwaTailSnap, SNAP_MIN_TOKENS, SNAP_SYSTEM_MIN_TOKENS};
 use crate::cuda::{
     cudaMemcpyAsync, cudaStreamSynchronize, cuda_check, CUDA_MEMCPY_DEVICE_TO_DEVICE,
@@ -20,6 +21,9 @@ use xxhash_rust::xxh3::xxh3_64;
 /// Result of a radix restore: (matched tokens, page table, used cached
 /// snapshot, snapshot bytes).
 pub type RestoreOutcome = (usize, Vec<i32>, bool, Option<Arc<Vec<u8>>>);
+
+/// Bounded `match_and_restore` checkpoint retries after a dead spilled page.
+const MAX_RESTORE_RETRIES: usize = 8;
 
 /// `find_best_match` result: (matched tokens, snap hash, full 128-token
 /// pages, partial sub-page snap), or `None` when no snapshot backs a prefix.
@@ -60,6 +64,12 @@ pub(super) struct ResolvedSnap {
     pub(super) from_disk: bool,
 }
 
+enum SnapResolution {
+    Found((ResolvedSnap, &'static str)),
+    Missing,
+    Transient,
+}
+
 /// A `find_best_match` hit whose snapshot actually loaded.
 pub(super) struct ResolvedMatch {
     pub(super) matched_len: usize,
@@ -96,7 +106,7 @@ fn emit_restore_diag(prompt_len: usize, longest_structural_tokens: usize, select
 
 impl RadixKvManager {
     /// True when a snapshot for `h` exists in any tier.
-    pub(crate) fn has_any_snap(&self, h: u64) -> bool { self.swa_snaps.contains_key(&h) || self.ram_tier.contains_snap(h) || self.disk_snaps.contains(&h) }
+    pub(crate) fn has_any_snap(&self, h: u64) -> bool { self.swa_snaps.contains_key(&h) || self.ram_tier.contains_snap(h) || self.disk_snaps.contains(&h) || self.pending_disk_snaps.contains_key(&h) }
 
     /// Pure CPU prefix lookup: finds the longest 16-token-aligned cached
     /// prefix with a snapshot in any tier, never letting a later full
@@ -108,7 +118,7 @@ impl RadixKvManager {
     /// snap-backed match means snaps were lost, not that the prompt
     /// changed.
     pub(super) fn structural_prefix_len(&mut self, tokens: &[u32]) -> usize {
-        self.reconcile_disk_drops();
+        self.reconcile_disk_acks();
         let max_match = tokens.len().saturating_sub(1);
         let max_aligned = (max_match / RADIX_SUB_ALIGN) * RADIX_SUB_ALIGN;
         if max_aligned == 0 {
@@ -142,10 +152,12 @@ impl RadixKvManager {
         longest
     }
 
-    pub(crate) fn find_best_match(&mut self, tokens: &[u32], tick: u64) -> BestMatch {
-        self.reconcile_disk_drops();
-        // Leave at least 1 token uncached for a forward pass.
-        let max_match = tokens.len().saturating_sub(1);
+    pub(crate) fn find_best_match(&mut self, tokens: &[u32], tick: u64, max_match_tokens: Option<usize>) -> BestMatch {
+        self.reconcile_disk_acks();
+        // Leave at least 1 token uncached for a forward pass; an explicit
+        // cap (restore retry) lands on the deepest checkpoint at or below it.
+        let mut max_match = tokens.len().saturating_sub(1);
+        if let Some(cap) = max_match_tokens { max_match = max_match.min(cap); }
         let max_aligned = (max_match / RADIX_SUB_ALIGN) * RADIX_SUB_ALIGN;
         if max_aligned == 0 {
             return None;
@@ -248,27 +260,21 @@ impl RadixKvManager {
 
     /// H2D one spilled (Ram/Disk) page into a fresh page and rebind it.
     fn restore_spilled_page(&mut self, kv: &mut PagedKvPool, h: u64, page_bytes: usize, stream: *mut c_void) -> Result<Option<i32>> {
+        // `read_page_ex` serves in-flight payloads first, before commit.
         let bytes = match self.blocks.get(&h).map(|b| b.loc) {
-            Some(BlockLoc::Ram(rh)) => match self.ram_tier.get_page(rh).map(|e| e.bytes.to_vec()) {
-                Some(bytes) => Some(bytes),
-                // Missing / corrupt / already-evicted: self-heal the
-                // dead block and its unreachable subtree now, so
-                // future requests stop matching it.
-                None => {
-                    self.prune_spilled_block(h);
-                    None
-                }
+            Some(BlockLoc::Ram(rh)) => match self.ram_tier.get_page_checked(rh, page_bytes) {
+                Some(bytes) if bytes.len() == page_bytes => Some(bytes),
+                _ => { self.prune_spilled_block(h); None }
             },
-            Some(BlockLoc::Disk(dh)) => match self
-                .disk_tier
-                .as_ref()
-                .and_then(|d| d.read_page(dh, page_bytes))
-                .map(|a| a.to_vec())
+            Some(BlockLoc::Disk(dh)) | Some(BlockLoc::PendingDisk { hash: dh, .. }) => match self
+                .disk_tier.as_ref().map(|d| d.read_page_ex(dh, page_bytes))
             {
-                Some(bytes) => Some(bytes),
-                None => {
-                    // Disk read Missing/Corrupt (Option::None): clear the
-                    // ghost sets... + prune below.
+                Some(DiskRead::Hit(bytes)) if bytes.len() == page_bytes => Some(bytes),
+                // Transient lock: return `None` without pruning, discarding
+                // disk state, or enqueueing a delete — the file may still
+                // be valid once the lock clears.
+                Some(DiskRead::Transient) => None,
+                _ => {
                     self.disk_persisted.remove(&h);
                     self.disk_snaps.remove(&h);
                     self.prune_spilled_block(h);
@@ -277,7 +283,7 @@ impl RadixKvManager {
             },
             _ => None,
         };
-        let Some(bytes) = bytes else { return Ok(None) };
+        let Some(bytes) = bytes else { return Ok(None) }; if bytes.len() != page_bytes { return Ok(None); }
         let dst = self.alloc_pages(kv, 1)?[0];
         let copy_res = unsafe {
             let dst_ptr = (kv.global_pool.ptr as *mut u8).add(dst as usize * page_bytes) as *mut c_void;
@@ -296,35 +302,45 @@ impl RadixKvManager {
             return Err(e);
         }
         let parent_hash = self.blocks.get(&h).map(|b| b.parent_hash);
-        if let Some(blk) = self.blocks.get_mut(&h) { blk.loc = BlockLoc::Resident(dst); }
-        self.block_refs[dst as usize] += 1;
+        // `block_refs` increments only inside the `get_mut` arm: if the
+        // block vanished during `alloc_pages`, release `dst` so VRAM
+        // never leaks on a phantom binding.
+        if let Some(blk) = self.blocks.get_mut(&h) {
+            blk.loc = BlockLoc::Resident(dst);
+            self.block_refs[dst as usize] += 1;
+        } else {
+            self.release_pages(kv, &[dst]);
+            return Ok(None);
+        }
         if let Some(ph) = parent_hash.filter(|&ph| ph != 0) {
             if let Some(par) = self.blocks.get_mut(&ph) { par.resident_children += 1; }
         }
         Ok(Some(dst))
     }
 
-    /// Resolve `snap_hash` from whichever tier holds it. On a Missing/Corrupt
-    /// disk read, drop the ghost `disk_snaps` entry; on a RAM miss, drop the
-    /// stale RAM snap entry. Returns `None` for a ghost snap.
-    fn resolve_snap(&mut self, snap_hash: u64, tick: u64, swa_slot_bytes: usize) -> Option<(ResolvedSnap, &'static str)> {
+    /// Resolve `snap_hash` from whichever tier holds it. Missing/Corrupt
+    /// drops ghost entries; a `Transient` disk read drops nothing.
+    fn resolve_snap(&mut self, snap_hash: u64, tick: u64, swa_slot_bytes: usize) -> SnapResolution {
         if let Some(snap) = self.swa_snaps.get_mut(&snap_hash) {
             snap.last_tick = tick;
-            return Some((ResolvedSnap { swa_bytes: snap.swa_bytes.clone(), dflash_k: snap.dflash_k.clone(), dflash_v: snap.dflash_v.clone(), hidraft_q8: snap.hidraft_q8.clone(), from_disk: false }, "snap_cache"));
+            return SnapResolution::Found((ResolvedSnap { swa_bytes: snap.swa_bytes.clone(), dflash_k: snap.dflash_k.clone(), dflash_v: snap.dflash_v.clone(), hidraft_q8: snap.hidraft_q8.clone(), from_disk: false }, "snap_cache"));
         }
         if self.ram_tier.contains_snap(snap_hash) {
             return match self.ram_tier.get_snap(snap_hash) {
-                Some(e) => Some((ResolvedSnap { swa_bytes: e.swa_bytes.to_vec(), dflash_k: e.dflash_k.as_deref().map(<[u8]>::to_vec), dflash_v: e.dflash_v.as_deref().map(<[u8]>::to_vec), hidraft_q8: None, from_disk: false }, "ram")),
-                None => { self.ram_tier.remove_snap(snap_hash); None }
+                Some(e) => SnapResolution::Found((ResolvedSnap { swa_bytes: e.swa_bytes.to_vec(), dflash_k: e.dflash_k.as_deref().map(<[u8]>::to_vec), dflash_v: e.dflash_v.as_deref().map(<[u8]>::to_vec), hidraft_q8: None, from_disk: false }, "ram")),
+                None => { self.ram_tier.remove_snap(snap_hash); SnapResolution::Missing }
             };
         }
-        if self.disk_snaps.contains(&snap_hash) {
-            return match self.disk_tier.as_ref().and_then(|disk| disk.read_snap(snap_hash, swa_slot_bytes)) {
-                Some(bytes) => Some((ResolvedSnap { swa_bytes: bytes.to_vec(), dflash_k: None, dflash_v: None, hidraft_q8: None, from_disk: true }, "disk")),
-                None => { self.disk_snaps.remove(&snap_hash); None }
+        if self.disk_snaps.contains(&snap_hash) || self.pending_disk_snaps.contains_key(&snap_hash) {
+            // `read_snap_ex` serves in-flight payloads first, so a pending
+            // snap is readable before its writer commit lands.
+            return match self.disk_tier.as_ref().map(|disk| disk.read_snap_ex(snap_hash, swa_slot_bytes)) {
+                Some(DiskRead::Hit(bytes)) => SnapResolution::Found((ResolvedSnap { swa_bytes: bytes, dflash_k: None, dflash_v: None, hidraft_q8: None, from_disk: true }, "disk")),
+                Some(DiskRead::Transient) => SnapResolution::Transient,
+                _ => { self.disk_snaps.remove(&snap_hash); self.pending_disk_snaps.remove(&snap_hash); SnapResolution::Missing }
             };
         }
-        None
+        SnapResolution::Missing
     }
     /// `find_best_match` + `resolve_snap`, retrying at the next earlier
     /// surviving checkpoint when a later snap is a ghost. Returns the
@@ -332,24 +348,48 @@ impl RadixKvManager {
     /// independent, from `structural_prefix_len`, never the snap-
     /// filtered match length), and the reject reason for the final
     /// attempt.
-    pub(super) fn find_and_resolve_snap(&mut self, tokens: &[u32], tick: u64, swa_slot_bytes: usize) -> (Option<ResolvedMatch>, usize, &'static str) {
+    pub(super) fn find_and_resolve_snap(&mut self, tokens: &[u32], tick: u64, swa_slot_bytes: usize, max_match_tokens: Option<usize>) -> (Option<ResolvedMatch>, usize, &'static str) {
         let mut rejected: FxHashSet<u64> = FxHashSet::default();
         let mut longest = self.structural_prefix_len(tokens);
         loop {
-            let Some((matched_len, snap_hash, full_pages, partial)) = self.find_best_match(tokens, tick) else {
+            let Some((matched_len, snap_hash, full_pages, partial)) = self.find_best_match(tokens, tick, max_match_tokens) else {
                 return (None, longest, if longest == 0 { "no_snap_match" } else { "snap_missing" });
             };
             if rejected.contains(&snap_hash) { return (None, longest, "snap_missing"); }
             longest = longest.max(matched_len);
             match self.resolve_snap(snap_hash, tick, swa_slot_bytes) {
-                Some((resolved, snap_tier)) => return (Some(ResolvedMatch { matched_len, full_pages, partial, resolved, snap_tier }), longest, "ok"),
-                None => { rejected.insert(snap_hash); self.miss_no_snap += 1; self.disk_snaps.remove(&snap_hash); }
+                SnapResolution::Found((resolved, snap_tier)) => return (Some(ResolvedMatch { matched_len, full_pages, partial, resolved, snap_tier }), longest, "ok"),
+                SnapResolution::Transient => return (None, longest, "transient"),
+                SnapResolution::Missing => { rejected.insert(snap_hash); self.miss_no_snap += 1; self.disk_snaps.remove(&snap_hash); }
             }
         }
     }
 
+    /// Pin every planned page before any `alloc_pages` call: `Resident`
+    /// via `active_refs`, `Ram` via `ram_tier.pin_page`. Returns the Ram
+    /// hashes to unpin on every exit path plus the partial Resident pin.
+    fn pin_restore_pages(&mut self, full_pages: &[(u64, BlockLoc)], partial: Option<(u64, BlockLoc)>) -> (Vec<u64>, Option<i32>) {
+        let mut ram_pins: Vec<u64> = Vec::new();
+        for (h, loc) in full_pages.iter().chain(partial.iter()) {
+            match *loc {
+                BlockLoc::Resident(p) => self.active_refs[p as usize] += 1,
+                BlockLoc::Ram(h) => { self.ram_tier.pin_page(h); ram_pins.push(h); }
+                _ => {}
+            }
+            let _ = h;
+        }
+        let pinned_partial = partial.and_then(|(_, loc)| if let BlockLoc::Resident(p) = loc { Some(p) } else { None });
+        (ram_pins, pinned_partial)
+    }
+
+    fn unpin_ram_pins(&mut self, hashes: &[u64]) {
+        for &h in hashes { self.ram_tier.unpin_page(h); }
+    }
+
     /// Match the longest cached prefix (with SWA tail snapshot), bind CoW
-    /// global pages, and restore SWA + DFlash rings.
+    /// global pages, and restore SWA + DFlash rings. A dead spilled page
+    /// retries from the deepest surviving earlier checkpoint, bounded by
+    /// `MAX_RESTORE_RETRIES`; every pin is released on exit.
     pub fn match_and_restore(
         &mut self,
         kv: &mut PagedKvPool,
@@ -365,9 +405,12 @@ impl RadixKvManager {
         let p1k = prefix_1k_hash(tokens);
         let page_bytes = kv.n_global_layers * KV_GLOBAL_LAYER_BYTES;
         let swa_slot_bytes = 33 * kv.n_swa_layers * kv.swa_layer_bytes;
+        let mut max_match_tokens: Option<usize> = None;
+        let mut retry_attempt = 0usize;
+        'restore_retry: loop {
         // Snap resolution is verified before pinning/allocating; a ghost
         // snap falls back to an earlier checkpoint inside this helper.
-        let (found, longest_structural_tokens, reject_reason) = self.find_and_resolve_snap(tokens, tick, swa_slot_bytes);
+        let (found, longest_structural_tokens, reject_reason) = self.find_and_resolve_snap(tokens, tick, swa_slot_bytes, max_match_tokens);
         let Some(found) = found else {
             emit_restore_diag(prompt_len, longest_structural_tokens, 0, "none", 0, reject_reason, p1k, reject_reason != "no_snap_match");
             return Ok((0, Vec::new(), false, None));
@@ -379,51 +422,45 @@ impl RadixKvManager {
         let snap_tier = found.snap_tier;
         let selected_ckpt_pos = matched_len;
         let diag = |restored: usize, reason: &str, failed: bool| emit_restore_diag(prompt_len, longest_structural_tokens, selected_ckpt_pos, snap_tier, restored, reason, p1k, failed);
-
-        // Pin all resident pages before any alloc_pages call.
-        for (_, loc) in &full_pages {
-            if let BlockLoc::Resident(p) = *loc {
-                self.active_refs[p as usize] += 1;
-            }
-        }
-        let pinned_partial: Option<i32> = match partial {
-            Some((_, BlockLoc::Resident(p))) => {
-                self.active_refs[p as usize] += 1;
-                Some(p)
-            }
-            _ => None,
-        };
+        let (ram_pins, pinned_partial_init) = self.pin_restore_pages(&full_pages, partial);
+        let mut pinned_partial = pinned_partial_init;
 
         // Full pages in order: resident go straight in, spilled restored.
         let mut page_tbl: Vec<i32> = Vec::with_capacity(full_pages.len() + usize::from(partial.is_some()));
         for (i, (_, loc)) in full_pages.iter().enumerate() {
             match *loc {
                 BlockLoc::Resident(p) => page_tbl.push(p),
-                BlockLoc::Ram(_) | BlockLoc::Disk(_) => {
+                BlockLoc::Ram(_) | BlockLoc::Disk(_) | BlockLoc::PendingDisk { .. } => {
                     let h = match *loc {
                         BlockLoc::Ram(h) | BlockLoc::Disk(h) => h,
+                        BlockLoc::PendingDisk { hash, .. } => hash,
                         _ => unreachable!(),
                     };
                     match self.restore_spilled_page(kv, h, page_bytes, stream) {
                         Ok(Some(dst)) => page_tbl.push(dst),
                         Ok(None) => {
-                            // All Resident pages beyond `i` were pre-pinned
-                            // upfront but are not in `page_tbl` yet.
-                            let remaining: Vec<i32> = full_pages[i + 1..]
-                                .iter()
-                                .filter_map(|(_, loc)| loc.resident_page())
-                                .collect();
+                            let planned_loc = *loc;
+                            let current_loc = self.blocks.get(&h).map(|b| b.loc);
+                            let last_drop_reason = self.disk_tier.as_ref().and_then(|d| d.last_drop_reason());
+                            let terminal = i == 0 || retry_attempt >= MAX_RESTORE_RETRIES;
+                            if terminal {
+                                tracing::warn!(missing_page_idx = i, ?planned_loc, ?current_loc, ?last_drop_reason, retry_attempt, "radix restore spilled page missing");
+                            } else {
+                                tracing::debug!(missing_page_idx = i, ?planned_loc, ?current_loc, ?last_drop_reason, retry_attempt, "radix restore spilled page missing; retrying at earlier checkpoint");
+                            }
+                            let remaining: Vec<i32> = full_pages[i + 1..].iter().filter_map(|(_, loc)| loc.resident_page()).collect();
                             self.rollback_restore(kv, &page_tbl, pinned_partial, None, &remaining);
+                            self.unpin_ram_pins(&ram_pins);
                             self.miss_no_snap += 1;
-                            diag(0, "spilled_page_missing", true);
-                            return Ok((0, Vec::new(), false, None));
+                            if terminal { diag(0, "spilled_page_missing", true); return Ok((0, Vec::new(), false, None)); }
+                            retry_attempt += 1;
+                            max_match_tokens = Some(i * KV_GLOBAL_PAGE);
+                            continue 'restore_retry;
                         }
                         Err(e) => {
-                            let remaining: Vec<i32> = full_pages[i + 1..]
-                                .iter()
-                                .filter_map(|(_, loc)| loc.resident_page())
-                                .collect();
+                            let remaining: Vec<i32> = full_pages[i + 1..].iter().filter_map(|(_, loc)| loc.resident_page()).collect();
                             self.rollback_restore(kv, &page_tbl, pinned_partial, None, &remaining);
+                            self.unpin_ram_pins(&ram_pins);
                             diag(0, "restore_error", true);
                             return Err(e);
                         }
@@ -440,6 +477,7 @@ impl RadixKvManager {
                         Ok(v) => v[0],
                         Err(e) => {
                             self.rollback_restore(kv, &page_tbl, pinned_partial, None, &[]);
+                            self.unpin_ram_pins(&ram_pins);
                             diag(0, "restore_error", true);
                             return Err(e);
                         }
@@ -452,27 +490,33 @@ impl RadixKvManager {
                             "radix CoW tail page copy",
                         )
                     };
-                    if let Some(p) = pinned_partial {
+                    if let Some(p) = pinned_partial.take() {
                         self.release_pages(kv, &[p]);
                     }
                     if let Err(e) = copy_res {
                         self.rollback_restore(kv, &page_tbl, None, Some(dst_page), &[]);
+                        self.unpin_ram_pins(&ram_pins);
                         diag(0, "restore_error", true);
                         return Err(e);
                     }
                     page_tbl.push(dst_page);
                 }
-                BlockLoc::Ram(_) | BlockLoc::Disk(_) => {
+                BlockLoc::Ram(_) | BlockLoc::Disk(_) | BlockLoc::PendingDisk { .. } => {
                     match self.restore_spilled_page(kv, ph, page_bytes, stream) {
                         Ok(Some(dst)) => page_tbl.push(dst),
                         Ok(None) => {
+                            tracing::debug!(missing_page_idx = full_pages.len(), planned_loc = ?loc, current_loc = ?self.blocks.get(&ph).map(|b| b.loc), last_drop_reason = ?self.disk_tier.as_ref().and_then(|d| d.last_drop_reason()), retry_attempt, "radix restore partial spilled page missing; retrying at full-page checkpoint");
                             self.rollback_restore(kv, &page_tbl, pinned_partial, None, &[]);
+                            self.unpin_ram_pins(&ram_pins);
                             self.miss_no_snap += 1;
-                            diag(0, "spilled_page_missing", true);
-                            return Ok((0, Vec::new(), false, None));
+                            if retry_attempt >= MAX_RESTORE_RETRIES { diag(0, "spilled_page_missing", true); return Ok((0, Vec::new(), false, None)); }
+                            retry_attempt += 1;
+                            max_match_tokens = Some(full_pages.len() * KV_GLOBAL_PAGE);
+                            continue 'restore_retry;
                         }
                         Err(e) => {
                             self.rollback_restore(kv, &page_tbl, pinned_partial, None, &[]);
+                            self.unpin_ram_pins(&ram_pins);
                             diag(0, "restore_error", true);
                             return Err(e);
                         }
@@ -481,6 +525,19 @@ impl RadixKvManager {
             }
         }
 
+        // Validate every payload length before any H2D copy; a short
+        // snap is corruption, not a retryable checkpoint gap.
+        let df_bad = if let Some(df) = drafter {
+            let n = dflash_slot_bytes(df);
+            resolved.dflash_k.as_ref().is_some_and(|dk| dk.len() != n)
+                || resolved.dflash_v.as_ref().is_some_and(|dv| dv.len() != n)
+        } else { false };
+        if resolved.swa_bytes.len() != swa_slot_bytes || df_bad {
+            self.rollback_restore(kv, &page_tbl, pinned_partial, None, &[]);
+            self.unpin_ram_pins(&ram_pins);
+            diag(0, "snap_length_mismatch", true);
+            return Ok((0, Vec::new(), false, None));
+        }
         // SWA tail (+ DFlash if present; disk snaps are SWA-only).
         let mut df_restored = false;
         let restore_res: Result<()> = unsafe {
@@ -506,19 +563,18 @@ impl RadixKvManager {
             Ok(())
         };
         if let Err(e) = restore_res {
-            self.rollback_restore(kv, &page_tbl, None, None, &[]);
+            self.rollback_restore(kv, &page_tbl, pinned_partial, None, &[]);
+            self.unpin_ram_pins(&ram_pins);
             diag(0, "restore_error", true);
             return Err(e);
         }
-        let hd_restored = if !resolved.from_disk && drafter.is_some() {
-            resolved.hidraft_q8
-        } else {
-            None
-        };
+        self.unpin_ram_pins(&ram_pins);
+        let hd_restored = if !resolved.from_disk && drafter.is_some() { resolved.hidraft_q8 } else { None };
         self.hits_tokens += matched_len as u64;
         self.hits_count += 1;
         diag(matched_len, "ok", false);
-        Ok((matched_len, page_tbl, df_restored, hd_restored))
+        return Ok((matched_len, page_tbl, df_restored, hd_restored));
+        } // end 'restore_retry loop (retries only via `continue 'restore_retry`)
     }
 
     /// Insert with an explicit tier via the engine's KV pool/stream.
@@ -597,6 +653,7 @@ impl RadixKvManager {
                         Rebind::ResidentOld(p_old)
                     }
                     BlockLoc::Ram(rh) | BlockLoc::Disk(rh) => Rebind::Spilled(rh),
+                    BlockLoc::PendingDisk { hash, .. } => Rebind::Spilled(hash),
                     _ => Rebind::None,
                 },
                 None => Rebind::None,
@@ -616,9 +673,12 @@ impl RadixKvManager {
                     self.block_refs[p_new as usize] += 1;
                 }
                 Rebind::Spilled(rh) => {
+                    // Only the Ram copy is superseded. Disk state is NOT
+                    // blindly wiped: a valid interior `disk_snaps` entry
+                    // and a durable `disk_persisted` page both stay true
+                    // after this block becomes Resident again.
                     self.ram_tier.remove_page(rh);
                     self.ram_tier.remove_snap(rh);
-                    self.disk_snaps.remove(&rh);
                     let parent_hash = self.blocks.get(&h).map(|b| b.parent_hash);
                     if let Some(existing) = self.blocks.get_mut(&h) {
                         existing.loc = BlockLoc::Resident(p_new);
@@ -662,22 +722,17 @@ impl RadixKvManager {
         }
 
         let min_tok = if tier == SnapTier::System { SNAP_SYSTEM_MIN_TOKENS } else { SNAP_MIN_TOKENS };
-        if aligned_len >= min_tok {
+        // Guard outside both arms: a short `page_tbl` must not bump an
+        // existing shorter-prefix snap or snapshot a mismatched SWA tail.
+        if aligned_len >= min_tok && off == aligned_len && cur_hash != 0 {
             if let Some(existing) = self.swa_snaps.get_mut(&cur_hash) {
-                // First-wins upgrade: a snapshot taken before any DFlash
-                // taps were seeded keeps its SWA/HiDraft bytes, but a
-                // later pass with taps available fills the ring halves.
                 let upgrade = existing.needs_dflash_upgrade(drafter.is_some());
-                if tier > existing.tier {
-                    existing.tier = tier;
-                }
+                if tier > existing.tier { existing.tier = tier; }
                 existing.last_tick = tick;
                 if upgrade {
                     if let Some(df) = drafter {
                         let (dk, dv) = capture_dflash_bytes(df, dflash_slot, stream)?;
-                        unsafe {
-                            cuda_check(cudaStreamSynchronize(stream), "radix dflash upgrade sync")?;
-                        }
+                        unsafe { cuda_check(cudaStreamSynchronize(stream), "radix dflash upgrade sync")?; }
                         let (_, evicted) = self.swa_snaps.upgrade_dflash(cur_hash, dk, dv);
                         self.spill_evicted_snaps(evicted);
                     }
@@ -742,8 +797,17 @@ impl RadixKvManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::disk_tier::{DiskKvTier, FreeSpaceProvider};
     use super::super::ram_tier::{RamKvTier, RamSnapEntry};
     use crate::engine::KV_GLOBAL_PAGE;
+    use std::time::{Duration, Instant};
+    struct GenerousSpace;
+    impl FreeSpaceProvider for GenerousSpace { fn volume_space(&self, _path: &std::path::Path) -> Option<(u64, u64)> { Some((u64::MAX / 2, 1u64 << 40)) } }
+    fn make_disk_tier(root: &std::path::Path) -> DiskKvTier { DiskKvTier::open_with_provider(root, 0x77, 1 << 30, Arc::new(GenerousSpace)).unwrap().0 }
+    fn wait_disk_writes(tier: &DiskKvTier, n: u64) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while tier.writes.load(std::sync::atomic::Ordering::SeqCst) < n { assert!(Instant::now() < deadline); std::thread::sleep(Duration::from_millis(2)); }
+    }
 
     fn blk(hash: u64, parent: u64, loc: BlockLoc, pin: u32, res: u32, idx: usize, len: usize) -> RadixBlock {
         RadixBlock { hash, parent_hash: parent, block_idx: idx, block_len: len, loc, pin_children: pin, resident_children: res, last_tick: 1 }
@@ -765,7 +829,7 @@ mod tests {
         rkv.blocks.insert(h1_full, blk(h1_full, h0, BlockLoc::Resident(1), 0, 0, 1, 128));
         let mut turn2 = turn1[..260].to_vec();
         turn2.extend(1000..1040u32);
-        assert_eq!(rkv.find_best_match(&turn2, 3),
+        assert_eq!(rkv.find_best_match(&turn2, 3, None),
             Some((240, h1_part, vec![(h0, BlockLoc::Resident(0))], Some((h1_part, BlockLoc::Resident(1))))));
     }
 
@@ -789,7 +853,7 @@ mod tests {
         let mut next = prompt[..ckpt].to_vec();
         next.extend(9000..9030u32);
         let expected: Vec<(u64, BlockLoc)> = hashes.iter().enumerate().map(|(i, &h)| (h, BlockLoc::Resident(i as i32))).collect();
-        assert_eq!(rkv.find_best_match(&next, 2), Some((ckpt, h_tail, expected, Some((h_tail, BlockLoc::Resident(4))))));
+        assert_eq!(rkv.find_best_match(&next, 2, None), Some((ckpt, h_tail, expected, Some((h_tail, BlockLoc::Resident(4))))));
     }
 
     #[test]
@@ -813,7 +877,7 @@ mod tests {
         rkv.disk_snaps.insert(h_tail);
         let mut next = toks[..160].to_vec();
         next.extend(9000..9010u32);
-        assert_eq!(rkv.find_best_match(&next, 2),
+        assert_eq!(rkv.find_best_match(&next, 2, None),
             Some((160, h_tail, vec![(h0, BlockLoc::Ram(h0))], Some((h_tail, BlockLoc::Disk(h_tail))))));
     }
 
@@ -878,7 +942,7 @@ mod tests {
         rkv.disk_snaps.insert(h_tail); // ghost: no disk tier / file behind it
         rkv.swa_snaps.insert(snap_for(h_earlier));
         let mut next = prompt; next.extend(9000..9010u32);
-        let (found, longest, reason) = rkv.find_and_resolve_snap(&next, 2, 33 * 34816);
+        let (found, longest, reason) = rkv.find_and_resolve_snap(&next, 2, 33 * 34816, None);
         assert_eq!(reason, "ok");
         let found = found.expect("earlier checkpoint must survive");
         assert_eq!((found.matched_len, found.snap_tier, longest), (240, "snap_cache", 288));
@@ -894,5 +958,41 @@ mod tests {
         let mut kv = dummy_kv();
         assert_eq!(rkv.restore_spilled_page(&mut kv, 42, 8, std::ptr::null_mut()).unwrap(), None);
         assert!(!rkv.blocks.contains_key(&42) && !rkv.disk_persisted.contains(&42) && !rkv.disk_snaps.contains(&42));
+    }
+
+    #[test]
+    fn transient_disk_page_does_not_prune_live_block() {
+        // Replacing the record with a directory makes `File::open` fail
+        // with `PermissionDenied` (transient), never corruption.
+        let dir = tempfile::tempdir().unwrap();
+        let tier = make_disk_tier(dir.path());
+        tier.enqueue_page(42, 0, 0, 128, Arc::from([5u8; 8]));
+        wait_disk_writes(&tier, 1);
+        let path = tier.namespace_dir.join(format!("blk_{:016x}.fgkv", 42u64));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let mut rkv = RadixKvManager::new(4);
+        rkv.blocks.insert(42, blk(42, 0, BlockLoc::Disk(42), 0, 0, 0, 128));
+        rkv.disk_persisted.insert(42); rkv.disk_snaps.insert(42); rkv.disk_tier = Some(tier);
+        let mut kv = dummy_kv();
+        assert_eq!(rkv.restore_spilled_page(&mut kv, 42, 8, std::ptr::null_mut()).unwrap(), None);
+        assert!(rkv.blocks.contains_key(&42) && rkv.disk_persisted.contains(&42) && rkv.disk_snaps.contains(&42) && path.is_dir());
+        assert_eq!(rkv.disk_errors(), 0, "transient read must not count as an error");
+    }
+
+    #[test]
+    fn transient_disk_snap_does_not_drop_disk_snaps() {
+        let dir = tempfile::tempdir().unwrap();
+        let tier = make_disk_tier(dir.path());
+        tier.enqueue_snap(43, Arc::from([6u8; 16]));
+        wait_disk_writes(&tier, 1);
+        let path = tier.namespace_dir.join(format!("snp_{:016x}.fgsnp", 43u64));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let mut rkv = RadixKvManager::new(4);
+        rkv.disk_tier = Some(tier); rkv.disk_snaps.insert(43); rkv.pending_disk_snaps.insert(43, 999);
+        assert!(matches!(rkv.resolve_snap(43, 1, 16), SnapResolution::Transient));
+        assert!(rkv.disk_snaps.contains(&43) && rkv.pending_disk_snaps.contains_key(&43));
+        assert_eq!(rkv.disk_errors(), 0);
     }
 }

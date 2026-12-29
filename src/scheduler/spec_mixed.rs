@@ -1,6 +1,6 @@
 //! Mixed-step decode dispatch and batched HiDraft pending flush helpers.
 
-use super::admission::finish_seq;
+use super::admission::{finish_seq, isolate_batched_decode_error};
 use super::decode_plain::step_batched_decode_plain;
 use super::spec_batch::step_batched_spec;
 use super::spec_single::step_single_spec;
@@ -166,28 +166,23 @@ pub(super) fn decode_after_prefill_mixed(
     }) {
         if let Err(e) = step_batched_spec(eng, dr, rkv, active, tok, eos, eot, eom, metrics) {
             tracing::error!("mixed batched spec error: {}", e);
-            let mut rev: Vec<usize> = active.iter().enumerate().filter(|(_, s)| s.prefill_done).map(|(i, _)| i).collect();
-            rev.sort_unstable_by(|a, b| b.cmp(a));
-            for idx in rev {
-                if idx < active.len() {
-                    let _ = active[idx].tx.send(StreamEvent::Error(format!("mixed batched spec error: {}", e)));
-                    finish_seq(eng, drafter, rkv, active, idx, free_swa, free_df, "error", metrics);
-                }
-            }
+            // Isolate a single-sequence KV OOM to its victim instead of
+            // killing every healthy peer decoder in the batch. The
+            // helper sets `errored = true` before each `finish_seq`.
+            isolate_batched_decode_error(
+                eng, drafter, rkv, active, free_swa, free_df, metrics,
+                "mixed batched spec error", &e,
+            );
         }
     } else if !dec_indices.is_empty() {
         if let Err(e) = step_batched_decode_plain(
             eng, drafter, rkv, active, &dec_indices, tok, eos, eot, eom, metrics, max_df_slots,
         ) {
             tracing::error!("mixed decode error: {}", e);
-            let mut rev = dec_indices.clone();
-            rev.sort_unstable_by(|a, b| b.cmp(a));
-            for idx in rev {
-                if idx < active.len() {
-                    let _ = active[idx].tx.send(StreamEvent::Error(format!("decode error: {}", e)));
-                    finish_seq(eng, drafter, rkv, active, idx, free_swa, free_df, "error", metrics);
-                }
-            }
+            isolate_batched_decode_error(
+                eng, drafter, rkv, active, free_swa, free_df, metrics,
+                "decode error", &e,
+            );
         }
     }
 }

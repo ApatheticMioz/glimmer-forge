@@ -39,7 +39,7 @@ fn reclaim(seq: &mut ActiveSeq, free_df: &mut Vec<usize>) {
     seq.df_ring_start = seq.pos;
     seq.df_taps_seeded = 0;
     seq.df_ring_seeded = 0;
-    seq.hidraft_staged_len = 0;
+    seq.reset_hidraft_slot_state();
     seq.df_tenure_steps = 0;
 }
 
@@ -48,6 +48,7 @@ fn grant(seq: &mut ActiveSeq, slot: usize) {
     seq.df_ring_start = seq.pos;
     seq.df_taps_seeded = 0;
     seq.df_ring_seeded = 0;
+    seq.reset_hidraft_slot_state();
     seq.df_wait_steps = 0;
     seq.df_tenure_steps = 0;
 }

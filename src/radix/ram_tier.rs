@@ -12,6 +12,7 @@
 //! to MRU, verify, and drop (returning `None`) on mismatch.
 
 use lru::LruCache;
+use rustc_hash::FxHashMap;
 use xxhash_rust::xxh3::xxh3_128;
 
 #[derive(Debug, Clone)]
@@ -38,9 +39,16 @@ pub struct RamSnapEntry {
 pub struct RamEvictions {
     pub pages: Vec<(u64, RamPageEntry)>,
     pub snaps: Vec<(u64, RamSnapEntry)>,
+    pub admitted: bool,
 }
 
 impl RamEvictions {
+    pub fn admitted(pages: Vec<(u64, RamPageEntry)>, snaps: Vec<(u64, RamSnapEntry)>) -> Self {
+        Self { pages, snaps, admitted: true }
+    }
+    pub fn rejected(pages: Vec<(u64, RamPageEntry)>, snaps: Vec<(u64, RamSnapEntry)>) -> Self {
+        Self { pages, snaps, admitted: false }
+    }
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.pages.is_empty() && self.snaps.is_empty()
@@ -77,6 +85,8 @@ pub struct RamKvTier {
     budget_bytes: usize,
     pages: LruCache<u64, RamPageEntry>,
     snaps: LruCache<u64, RamSnapEntry>,
+    used_bytes: usize,
+    pinned_pages: FxHashMap<u64, u32>,
     spills: u64,
     restores: u64,
     evictions: u64,
@@ -88,6 +98,8 @@ impl RamKvTier {
             budget_bytes,
             pages: LruCache::unbounded(),
             snaps: LruCache::unbounded(),
+            used_bytes: 0,
+            pinned_pages: FxHashMap::default(),
             spills: 0,
             restores: 0,
             evictions: 0,
@@ -103,12 +115,110 @@ impl RamKvTier {
     }
 
     pub fn used_bytes(&self) -> usize {
+        self.used_bytes
+    }
+
+    #[cfg(test)]
+    fn recomputed_used_bytes(&self) -> usize {
         self.pages.iter().map(|(_, e)| e.bytes.len()).sum::<usize>()
-            + self
-                .snaps
-                .iter()
-                .map(|(_, e)| snap_total_bytes(e))
-                .sum::<usize>()
+            + self.snaps.iter().map(|(_, e)| snap_total_bytes(e)).sum::<usize>()
+    }
+
+    #[cfg(test)]
+    fn assert_used_bytes_exact(&self) {
+        assert_eq!(self.used_bytes, self.recomputed_used_bytes());
+    }
+
+    fn drop_page(&mut self, hash: &u64) -> Option<RamPageEntry> {
+        self.pages
+            .pop_entry(hash)
+            .map(|(_, entry)| {
+                self.used_bytes = self.used_bytes.saturating_sub(entry.bytes.len());
+                entry
+            })
+    }
+
+    fn drop_snap(&mut self, hash: &u64) -> Option<RamSnapEntry> {
+        self.snaps
+            .pop_entry(hash)
+            .map(|(_, entry)| {
+                self.used_bytes = self.used_bytes.saturating_sub(snap_total_bytes(&entry));
+                entry
+            })
+    }
+
+    #[allow(dead_code)] // Wave 1B restore migration caller
+    pub fn pin_page(&mut self, hash: u64) {
+        let count = self.pinned_pages.entry(hash).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+
+    #[allow(dead_code)] // Wave 1B restore migration caller
+    pub fn unpin_page(&mut self, hash: u64) {
+        if let Some(count) = self.pinned_pages.get_mut(&hash) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.pinned_pages.remove(&hash);
+            }
+        }
+    }
+
+    #[allow(dead_code)] // Wave 1B restore migration caller
+    pub fn clear_pins(&mut self) {
+        self.pinned_pages.clear();
+    }
+
+    pub fn is_page_pinned(&self, hash: u64) -> bool {
+        self.pinned_pages.get(&hash).is_some_and(|count| *count > 0)
+    }
+
+    #[allow(dead_code)] // Wave 1B restore migration caller
+    pub fn pinned_count(&self) -> usize {
+        self.pinned_pages.len()
+    }
+
+    fn evict_unpinned_pages(&mut self, protective_exempt: Option<u64>) -> Vec<(u64, RamPageEntry)> {
+        let mut evicted = Vec::new();
+        while self.used_bytes > self.budget_bytes {
+            let mut victim = None;
+            for (hash, _) in self.pages.iter().rev() {
+                if Some(*hash) == protective_exempt || self.is_page_pinned(*hash) {
+                    continue;
+                }
+                victim = Some(*hash);
+                break;
+            }
+            let Some(hash) = victim else { break };
+            if let Some(entry) = self.drop_page(&hash) {
+                self.evictions += 1;
+                evicted.push((hash, entry));
+            } else {
+                break;
+            }
+        }
+        evicted
+    }
+
+    fn evict_unpinned_snaps(&mut self, protective_exempt: Option<u64>) -> Vec<(u64, RamSnapEntry)> {
+        let mut evicted = Vec::new();
+        while self.used_bytes > self.budget_bytes {
+            let mut victim = None;
+            for (hash, _) in self.snaps.iter().rev() {
+                if Some(*hash) == protective_exempt || self.is_page_pinned(*hash) {
+                    continue;
+                }
+                victim = Some(*hash);
+                break;
+            }
+            let Some(hash) = victim else { break };
+            if let Some(entry) = self.drop_snap(&hash) {
+                self.evictions += 1;
+                evicted.push((hash, entry));
+            } else {
+                break;
+            }
+        }
+        evicted
     }
 
     pub fn spills(&self) -> u64 {
@@ -135,8 +245,16 @@ impl RamKvTier {
         block_idx: u32,
         block_len: u16,
     ) -> RamEvictions {
-        if !self.is_enabled() || bytes.len() > self.budget_bytes {
+        if !self.is_enabled() {
             return RamEvictions::default();
+        }
+        if bytes.len() > self.budget_bytes {
+            self.drop_page(&hash);
+            self.drop_snap(&hash);
+            return RamEvictions::rejected(Vec::new(), Vec::new());
+        }
+        if let Some(old) = self.pages.peek(&hash) {
+            self.used_bytes = self.used_bytes.saturating_sub(old.bytes.len());
         }
         let checksum = xxh3_128(bytes);
         self.pages.put(
@@ -149,30 +267,37 @@ impl RamKvTier {
                 checksum,
             },
         );
+        self.used_bytes = self.used_bytes.saturating_add(bytes.len());
         self.spills += 1;
-        let mut pages = Vec::new();
-        // Just-inserted entry is MRU: stop evicting pages when it is
-        // the only one left, then free room from snaps if still over.
-        while self.used_bytes() > self.budget_bytes && self.pages.len() > 1 {
-            if let Some(entry) = self.pages.pop_lru() {
-                self.evictions += 1;
-                pages.push(entry);
-            } else {
-                break;
-            }
+        let pages = self.evict_unpinned_pages(Some(hash));
+        let snaps = self.evict_unpinned_snaps(None);
+        if self.used_bytes <= self.budget_bytes {
+            RamEvictions::admitted(pages, snaps)
+        } else {
+            RamEvictions::rejected(pages, snaps)
         }
-        RamEvictions { pages, snaps: self.evict_snaps_to_budget() }
     }
 
     pub fn get_page(&mut self, hash: u64) -> Option<&RamPageEntry> {
         let entry = self.pages.get(&hash)?;
         let valid = xxh3_128(&entry.bytes) == entry.checksum;
         if !valid {
-            self.pages.pop_entry(&hash);
+            self.drop_page(&hash);
             return None;
         }
         self.record_restore();
         self.pages.get(&hash)
+    }
+
+    #[allow(dead_code)] // Wave 1B restore migration caller
+    pub fn get_page_checked(&mut self, hash: u64, expected_len: usize) -> Option<Vec<u8>> {
+        let entry = self.pages.get(&hash)?;
+        if entry.bytes.len() != expected_len || xxh3_128(&entry.bytes) != entry.checksum {
+            self.drop_page(&hash);
+            return None;
+        }
+        self.record_restore();
+        self.pages.get(&hash).map(|e| e.bytes.to_vec())
     }
 
     pub fn contains_page(&self, hash: u64) -> bool {
@@ -180,33 +305,40 @@ impl RamKvTier {
     }
 
     pub fn remove_page(&mut self, hash: u64) -> Option<RamPageEntry> {
-        self.pages.pop_entry(&hash).map(|(_, entry)| entry)
+        self.drop_page(&hash)
     }
 
     pub fn insert_snap(&mut self, hash: u64, mut snap: RamSnapEntry) -> RamEvictions {
-        if !self.is_enabled() || snap_total_bytes(&snap) > self.budget_bytes {
+        if !self.is_enabled() {
             return RamEvictions::default();
         }
-        snap.checksum = snap_checksum(&snap);
-        self.snaps.put(hash, snap);
-        self.spills += 1;
-        let mut snaps = Vec::new();
-        while self.used_bytes() > self.budget_bytes && self.snaps.len() > 1 {
-            if let Some(entry) = self.snaps.pop_lru() {
-                self.evictions += 1;
-                snaps.push(entry);
-            } else {
-                break;
-            }
+        if snap_total_bytes(&snap) > self.budget_bytes {
+            self.drop_snap(&hash);
+            self.drop_page(&hash);
+            return RamEvictions::rejected(Vec::new(), Vec::new());
         }
-        RamEvictions { pages: self.evict_pages_to_budget(), snaps }
+        if let Some(old) = self.snaps.peek(&hash) {
+            self.used_bytes = self.used_bytes.saturating_sub(snap_total_bytes(old));
+        }
+        snap.checksum = snap_checksum(&snap);
+        let new_bytes = snap_total_bytes(&snap);
+        self.snaps.put(hash, snap);
+        self.used_bytes = self.used_bytes.saturating_add(new_bytes);
+        self.spills += 1;
+        let snaps = self.evict_unpinned_snaps(Some(hash));
+        let pages = self.evict_unpinned_pages(None);
+        if self.used_bytes <= self.budget_bytes {
+            RamEvictions::admitted(pages, snaps)
+        } else {
+            RamEvictions::rejected(pages, snaps)
+        }
     }
 
     pub fn get_snap(&mut self, hash: u64) -> Option<&RamSnapEntry> {
         let entry = self.snaps.get(&hash)?;
         let valid = snap_checksum(entry) == entry.checksum;
         if !valid {
-            self.snaps.pop_entry(&hash);
+            self.drop_snap(&hash);
             return None;
         }
         self.record_restore();
@@ -218,35 +350,24 @@ impl RamKvTier {
     }
 
     pub fn remove_snap(&mut self, hash: u64) -> Option<RamSnapEntry> {
-        self.snaps.pop_entry(&hash).map(|(_, entry)| entry)
+        self.drop_snap(&hash)
     }
 
-    fn evict_pages_to_budget(&mut self) -> Vec<(u64, RamPageEntry)> {
-        let mut evicted = Vec::new();
-        while self.used_bytes() > self.budget_bytes {
-            match self.pages.pop_lru() {
-                Some(entry) => {
-                    self.evictions += 1;
-                    evicted.push(entry);
-                }
-                None => break,
+    #[allow(dead_code)] // Wave 1B restore migration caller
+    pub fn clear_dflash_bindings(&mut self) -> usize {
+        let mut stripped = 0usize;
+        for snap in self.snaps.iter_mut().map(|(_, s)| s) {
+            if snap.dflash_k.is_some() || snap.dflash_v.is_some() {
+                let freed = snap.dflash_k.as_deref().map_or(0, |b| b.len())
+                    + snap.dflash_v.as_deref().map_or(0, |b| b.len());
+                self.used_bytes = self.used_bytes.saturating_sub(freed);
+                snap.dflash_k = None;
+                snap.dflash_v = None;
+                snap.checksum = snap_checksum(snap);
+                stripped += 1;
             }
         }
-        evicted
-    }
-
-    fn evict_snaps_to_budget(&mut self) -> Vec<(u64, RamSnapEntry)> {
-        let mut evicted = Vec::new();
-        while self.used_bytes() > self.budget_bytes {
-            match self.snaps.pop_lru() {
-                Some(entry) => {
-                    self.evictions += 1;
-                    evicted.push(entry);
-                }
-                None => break,
-            }
-        }
-        evicted
+        stripped
     }
 }
 
@@ -440,5 +561,137 @@ mod tests {
         assert_eq!(tier.used_bytes(), 60);
         assert!(tier.contains_snap(11) && !tier.contains_snap(10) && !tier.contains_page(1));
         assert_eq!(tier.evictions(), 2);
+    }
+
+    #[test]
+    fn used_bytes_exact_across_insert_replace_evict_and_remove() {
+        let mut tier = RamKvTier::new(100);
+        tier.insert_page(1, &page(1, 40), 0, 0, 40);
+        assert_eq!(tier.used_bytes(), 40);
+        tier.assert_used_bytes_exact();
+        tier.insert_snap(2, snap(30, Some(5)));
+        assert_eq!(tier.used_bytes(), 80);
+        tier.assert_used_bytes_exact();
+        tier.insert_page(1, &page(1, 20), 0, 0, 20);
+        assert_eq!(tier.used_bytes(), 60);
+        tier.assert_used_bytes_exact();
+        let evicted = tier.insert_page(3, &page(3, 60), 0, 0, 60);
+        assert!(evicted.admitted);
+        assert_eq!(tier.used_bytes(), 100);
+        tier.assert_used_bytes_exact();
+        tier.remove_page(3);
+        assert_eq!(tier.used_bytes(), 40);
+        tier.assert_used_bytes_exact();
+        tier.remove_snap(2);
+        assert_eq!(tier.used_bytes(), 0);
+        tier.assert_used_bytes_exact();
+    }
+
+    #[test]
+    fn pin_refcount_and_clear() {
+        let mut tier = RamKvTier::new(1024);
+        assert!(!tier.is_page_pinned(7) && tier.pinned_count() == 0);
+        tier.pin_page(7);
+        tier.pin_page(7);
+        tier.pin_page(8);
+        assert!(tier.is_page_pinned(7) && tier.pinned_count() == 2);
+        tier.unpin_page(7);
+        assert!(tier.is_page_pinned(7));
+        tier.unpin_page(7);
+        assert!(!tier.is_page_pinned(7) && tier.pinned_count() == 1);
+        tier.unpin_page(99);
+        assert_eq!(tier.pinned_count(), 1);
+        tier.clear_pins();
+        assert!(!tier.is_page_pinned(8) && tier.pinned_count() == 0);
+    }
+
+    #[test]
+    fn pinned_page_is_skipped_during_eviction() {
+        let mut tier = RamKvTier::new(100);
+        tier.insert_page(1, &page(1, 40), 0, 0, 40);
+        tier.insert_page(2, &page(2, 40), 0, 0, 40);
+        tier.pin_page(1);
+        let evicted = tier.insert_page(3, &page(3, 40), 0, 0, 40);
+        assert_eq!(evicted.pages.iter().map(|(h, _)| *h).collect::<Vec<_>>(), vec![2]);
+        assert!(evicted.admitted);
+        assert!(tier.contains_page(1) && tier.contains_page(3) && !tier.contains_page(2));
+    }
+
+    #[test]
+    fn all_pinned_rejects_without_spinning_and_keeps_new_entry() {
+        let mut tier = RamKvTier::new(100);
+        tier.insert_page(1, &page(1, 60), 0, 0, 60);
+        tier.pin_page(1);
+        let evicted = tier.insert_page(2, &page(2, 60), 0, 0, 60);
+        assert!(!evicted.admitted);
+        assert!(evicted.pages.is_empty());
+        assert_eq!(tier.used_bytes(), 120);
+        assert!(tier.contains_page(1) && tier.contains_page(2));
+        tier.assert_used_bytes_exact();
+    }
+
+    #[test]
+    fn oversized_insert_removes_stale_entry_keeps_peers() {
+        let mut tier = RamKvTier::new(100);
+        tier.insert_page(1, &page(1, 40), 0, 0, 40);
+        tier.insert_page(2, &page(2, 40), 0, 0, 40);
+        let evicted = tier.insert_page(1, &page(1, 101), 0, 0, 101);
+        assert!(!evicted.admitted && evicted.is_empty());
+        assert!(!tier.contains_page(1) && tier.contains_page(2));
+        assert_eq!(tier.used_bytes(), 40);
+        tier.assert_used_bytes_exact();
+        tier.insert_snap(3, snap(30, None));
+        let evicted = tier.insert_snap(3, snap(101, None));
+        assert!(!evicted.admitted);
+        assert!(!tier.contains_snap(3) && tier.contains_page(2));
+        assert_eq!(tier.used_bytes(), 40);
+    }
+
+    #[test]
+    fn replacement_snap_recounts_bytes() {
+        let mut tier = RamKvTier::new(100);
+        tier.insert_snap(5, snap(40, None));
+        tier.insert_snap(5, snap(20, Some(5)));
+        assert_eq!(tier.used_bytes(), 30);
+        tier.assert_used_bytes_exact();
+    }
+
+    #[test]
+    fn get_page_checked_length_and_checksum() {
+        let mut tier = RamKvTier::new(1024);
+        tier.insert_page(9, &page(9, 8), 0, 0, 8);
+        assert_eq!(tier.get_page_checked(9, 8).as_deref(), Some(&page(9, 8)[..]));
+        assert_eq!(tier.used_bytes(), 8);
+        tier.insert_page(10, &page(10, 8), 0, 0, 8);
+        assert!(tier.get_page_checked(10, 9).is_none());
+        assert!(!tier.contains_page(10));
+        assert_eq!(tier.used_bytes(), 8);
+        tier.pages.get_mut(&9).unwrap().bytes[0] ^= 0xFF;
+        assert!(tier.get_page_checked(9, 8).is_none());
+        assert_eq!(tier.used_bytes(), 0);
+        tier.assert_used_bytes_exact();
+    }
+
+    #[test]
+    fn clear_dflash_bindings_accounts_bytes() {
+        let mut tier = RamKvTier::new(1024);
+        tier.insert_snap(1, snap(10, Some(8)));
+        tier.insert_snap(2, snap(10, None));
+        assert_eq!(tier.used_bytes(), 36);
+        assert_eq!(tier.clear_dflash_bindings(), 1);
+        assert_eq!(tier.used_bytes(), 20);
+        tier.assert_used_bytes_exact();
+        assert!(tier.get_snap(1).is_some());
+        assert_eq!(tier.clear_dflash_bindings(), 0);
+    }
+
+    #[test]
+    fn corrupt_pop_decrements_used_bytes() {
+        let mut tier = RamKvTier::new(1024);
+        tier.insert_page(9, &page(9, 8), 0, 0, 8);
+        tier.pages.get_mut(&9).unwrap().bytes[0] ^= 0xFF;
+        assert!(tier.get_page(9).is_none());
+        assert_eq!(tier.used_bytes(), 0);
+        tier.assert_used_bytes_exact();
     }
 }

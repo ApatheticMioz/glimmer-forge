@@ -122,6 +122,17 @@ fn write_sample(out: &mut String, name: &str, mtype: &str, help: &str, label: Op
     }
 }
 
+/// Emit `# HELP` / `# TYPE` once for `name`, before a multi-sample family.
+fn write_labeled_series_header(out: &mut String, name: &str, mtype: &str, help: &str) {
+    let _ = writeln!(out, "# HELP {} {}", name, help);
+    let _ = writeln!(out, "# TYPE {} {}", name, mtype);
+}
+
+/// Emit one raw labeled sample; `labels` is already-escaped `k="v",k="v"`.
+fn write_raw_labeled_sample(out: &mut String, name: &str, labels: &str, val: impl std::fmt::Display) {
+    let _ = writeln!(out, "{}{{{}}} {}", name, labels, val);
+}
+
 pub(crate) fn render_prometheus(st: &HttpState, vram_free: usize, vram_total: usize) -> String {
     let m = &st.app.sched.metrics;
     let tel = &st.telemetry;
@@ -391,6 +402,42 @@ pub(crate) fn render_prometheus(st: &HttpState, vram_free: usize, vram_total: us
         "Total KV records dropped by the disk KV tier (writer drops and disk-cap evictions).",
         None,
         m.kv_disk_dropped_total.load(Ordering::Relaxed),
+    );
+    write_labeled_series_header(
+        &mut out,
+        "forge_kv_disk_drops_by_reason_total",
+        "counter",
+        "KV records dropped by the disk KV tier, split by reason and kind.",
+    );
+    for (reason_idx, reason) in crate::scheduler::DISK_DROP_REASON_NAMES.iter().enumerate() {
+        for (kind_idx, kind) in crate::scheduler::DISK_DROP_KIND_NAMES.iter().enumerate() {
+            write_raw_labeled_sample(
+                &mut out,
+                "forge_kv_disk_drops_by_reason_total",
+                &format!(
+                    "reason=\"{}\",kind=\"{}\"",
+                    escape_label_value(reason),
+                    escape_label_value(kind)
+                ),
+                m.kv_disk_drops_by_reason[reason_idx * 2 + kind_idx].load(Ordering::Relaxed),
+            );
+        }
+    }
+    write_sample(
+        &mut out,
+        "forge_kv_disk_free_bytes",
+        "gauge",
+        "Free bytes on the disk KV tier volume, as last reported by the writer.",
+        None,
+        m.kv_disk_free_bytes.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
+        "forge_kv_disk_reserve_bytes",
+        "gauge",
+        "Free-space reserve (bytes) the disk KV tier defends on its volume.",
+        None,
+        m.kv_disk_reserve_bytes.load(Ordering::Relaxed),
     );
     write_sample(
         &mut out,

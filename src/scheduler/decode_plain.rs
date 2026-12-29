@@ -35,6 +35,7 @@ for (idx, seq) in active.iter_mut().enumerate() {
 }
 if !oom_drop.is_empty() {
     for &idx in oom_drop.iter().rev() {
+        active[idx].errored = true;
         let _ = active[idx].tx.send(StreamEvent::Error("KV pool exhausted during decode".into()));
         finish_seq(eng, drafter, rkv, active, idx, free_swa, free_df, "error", metrics);
     }

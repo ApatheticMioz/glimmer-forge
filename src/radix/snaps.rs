@@ -190,6 +190,24 @@ impl SnapCache {
         self.entries.get_mut(hash)
     }
 
+    /// Length-checked SWA lookup: returns a clone of `swa_bytes` only
+    /// when present and its length equals `expected_swa_len`. A length
+    /// mismatch removes the stale entry (so callers do not restore
+    /// from a truncated/corrupt payload); a missing key is untouched.
+    #[allow(dead_code)] // Wave 1B restore migration caller
+    pub fn get_checked(&mut self, hash: u64, expected_swa_len: usize) -> Option<Vec<u8>> {
+        match self.entries.get(&hash) {
+            Some(snap) if snap.swa_bytes.len() == expected_swa_len => {
+                Some(snap.swa_bytes.clone())
+            }
+            Some(_) => {
+                self.entries.remove(&hash);
+                None
+            }
+            None => None,
+        }
+    }
+
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut SwaTailSnap> {
         self.entries.values_mut()
     }
@@ -235,13 +253,13 @@ impl SnapCache {
                 .entries
                 .values()
                 .filter(|s| s.tier < SnapTier::System && strippable(s))
-                .min_by_key(|s| s.last_tick)
+                .min_by(|a, b| (a.last_tick, a.hash).cmp(&(b.last_tick, b.hash)))
                 .map(|s| s.hash)
                 .or_else(|| {
                     self.entries
                         .values()
                         .filter(|s| s.tier == SnapTier::System && strippable(s))
-                        .min_by_key(|s| s.last_tick)
+                        .min_by(|a, b| (a.last_tick, a.hash).cmp(&(b.last_tick, b.hash)))
                         .map(|s| s.hash)
                 });
             match victim {
@@ -270,31 +288,33 @@ impl SnapCache {
                 match s.tier {
                     SnapTier::Reply => {
                         reply_count += 1;
-                        if oldest_reply.is_none_or(|(t, _)| s.last_tick < t) {
+                        if oldest_reply.is_none_or(|(t, h)| (s.last_tick, s.hash) < (t, h)) {
                             oldest_reply = Some((s.last_tick, s.hash));
                         }
                     }
                     SnapTier::TurnCkpt => {
                         turn_ckpt_count += 1;
-                        if oldest_turn_ckpt.is_none_or(|(t, _)| s.last_tick < t) {
+                        if oldest_turn_ckpt.is_none_or(|(t, h)| (s.last_tick, s.hash) < (t, h)) {
                             oldest_turn_ckpt = Some((s.last_tick, s.hash));
                         }
                     }
                     SnapTier::System => {
-                        if oldest_system.is_none_or(|(t, _)| s.last_tick < t) {
+                        if oldest_system.is_none_or(|(t, h)| (s.last_tick, s.hash) < (t, h)) {
                             oldest_system = Some((s.last_tick, s.hash));
                         }
                     }
                 }
             }
-            // Freshness exception: multiple TurnCkpts + a single fresher
-            // Reply -> evict the stale oldest TurnCkpt, not the Reply.
+            // Freshness exception: one fresher Reply plus a stale
+            // TurnCkpt evicts the TurnCkpt, so the Reply is not
+            // starved. Tier priority is preserved otherwise: a stale
+            // TurnCkpt never beats an older Reply (reply_tick > turn_tick).
             let victim = if reply_count > 1 {
                 oldest_reply.map(|(_, h)| h)
             } else if reply_count == 1 {
                 match (oldest_reply, oldest_turn_ckpt) {
                     (Some((reply_tick, _)), Some((turn_tick, turn_hash)))
-                        if turn_ckpt_count > 1 && reply_tick > turn_tick =>
+                        if reply_tick > turn_tick =>
                     {
                         Some(turn_hash)
                     }
@@ -342,7 +362,7 @@ impl SnapCache {
                 .entries
                 .values()
                 .filter(|s| s.hidraft_q8.is_some())
-                .min_by_key(|s| s.last_tick)
+                .min_by(|a, b| (a.last_tick, a.hash).cmp(&(b.last_tick, b.hash)))
                 .map(|s| s.hash);
             match victim {
                 Some(h) => {
@@ -589,5 +609,48 @@ mod tests {
         assert_eq!(tight.snap_evictions, 0);
         assert!(tight.get_mut(&1).unwrap().dflash_k.is_none());
         assert!(tight.get_mut(&2).unwrap().dflash_k.is_none());
+    }
+
+    #[test]
+    fn phase2_tie_breaks_by_hash_asc_on_equal_tick() {
+        let mut cache = SnapCache::new(100);
+        cache.insert(snap(30, 40, 5, SnapTier::Reply));
+        cache.insert(snap(10, 40, 5, SnapTier::Reply));
+        cache.insert(snap(20, 40, 5, SnapTier::Reply));
+        assert!(!cache.contains_key(&10));
+        assert!(cache.contains_key(&20) && cache.contains_key(&30));
+    }
+
+    #[test]
+    fn single_stale_turn_ckpt_does_not_starve_fresher_reply() {
+        // Exactly one TurnCkpt + one fresher Reply at eviction time:
+        // the TurnCkpt is evicted, not the Reply, so the Reply is
+        // not permanently churned out by the ancient checkpoint.
+        let mut cache = SnapCache::new(70);
+        cache.insert(snap(1, 40, 1, SnapTier::TurnCkpt));
+        cache.insert(snap(2, 40, 9, SnapTier::Reply));
+        assert!(!cache.contains_key(&1));
+        assert!(cache.contains_key(&2));
+    }
+
+    #[test]
+    fn stale_turn_ckpt_loses_only_to_fresher_reply() {
+        let mut cache = SnapCache::new(100);
+        cache.insert(snap(1, 40, 10, SnapTier::TurnCkpt));
+        cache.insert(snap(2, 40, 2, SnapTier::Reply));
+        cache.insert(snap(3, 40, 11, SnapTier::Reply));
+        assert!(!cache.contains_key(&2));
+        assert!(cache.contains_key(&1) && cache.contains_key(&3));
+    }
+
+    #[test]
+    fn get_checked_validates_swa_length() {
+        let mut cache = SnapCache::new(1000);
+        cache.insert(snap(1, 16, 1, SnapTier::Reply));
+        assert_eq!(cache.get_checked(1, 16).unwrap().len(), 16);
+        assert!(cache.contains_key(&1));
+        assert!(cache.get_checked(1, 8).is_none());
+        assert!(!cache.contains_key(&1));
+        assert!(cache.get_checked(99, 16).is_none());
     }
 }
