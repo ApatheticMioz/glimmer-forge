@@ -1,12 +1,12 @@
 {
   "engine": "Glimmer Forge (glimmer-forge)",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "repository": "https://github.com/ApatheticMioz/glimmer-forge",
   "hardware": "NVIDIA GeForce RTX 3090 24 GB (sm_86, 262.5 W / 350 W), Windows 11, CUDA 13.1, MSVC 19.44",
-  "release_source_commit": "5bf872412b8b0357e6975473943d2c0871e194a9",
-  "release_run": "52397228892",
-  "ci_run": "52398381384",
-  "release_archive_note": "v0.3.3 Windows release ships split CI-attested archives built by GitHub Actions (.github/workflows/release.yml, actions/attest-build-provenance@v4): slim glimmer-forge-v0.3.3-win-x64-sm86.zip (~11 MB, glimmer-forge.exe + docs), optional cuda131-runtime-dlls-win-x64.zip (cublas64_13.dll, cublasLt64_13.dll, cudart64_13.dll), and SHA256SUMS.txt.",
+  "release_source_commit": "awaiting-v0.3.4-tag (prior v0.3.3 release: 5bf872412b8b0357e6975473943d2c0871e194a9)",
+  "release_run": "awaiting-v0.3.4-release-run (prior v0.3.3: 52397228892)",
+  "ci_run": "awaiting-v0.3.4-ci-run (prior v0.3.3: 52398381384)",
+  "release_archive_note": "v0.3.4 Windows release ships split CI-attested archives built by GitHub Actions (.github/workflows/release.yml, actions/attest-build-provenance@v4): slim glimmer-forge-v0.3.4-win-x64-sm86.zip, optional cuda131-runtime-dlls-win-x64.zip (cublas64_13.dll, cublasLt64_13.dll, cudart64_13.dll), and SHA256SUMS.txt. Hashes below under locked_binary are the published v0.3.3 baseline until v0.3.4 is tagged.",
   "locked_binary": {
     "filename": "glimmer-forge.exe",
     "sha256": "DDABFCE1AC3BF52772C4278A1B9A6E6429C959ABF3C2AB6D87FC1D4D81E53A81",
@@ -21,7 +21,7 @@
     "sha256sums_sha256": "949bed4e9dba42b676a79e960a797456b478790f1d21bdeacab84ec2ac82fd3d",
     "archive_note": "Split slim binary zip + optional CUDA 13.1 runtime DLL pack, built and provenance-attested on GitHub Actions; v0.3.2 binary hashes (A5B1D430) are superseded and retained in git history.",
     "compiler_warnings": 0,
-    "unit_tests": "146/146 passed locally (--release --locked); 141 passed, 5 skipped on Windows CUDA CI CPU runner (ISTA fixture + 4 GPU-only parity tests)",
+    "unit_tests": "166/166 passed locally on v0.3.4 prep (0 clippy warnings); prior v0.3.3 CI: 141 passed, 5 skipped",
     "selftest": "v0.3.2 GPU baseline: P1/P2/P3 PASS, 16/16 exact parity including M96/M128 global_i8 parity"
   },
   "v032_benchmarks_262w": {
@@ -40,11 +40,11 @@
   "build_lineage_note": "v0.1.0 RC1 (1EE2ED85) -> RC2 (0844328F) -> RC3 (191B0409) -> RC4 (9906E753) -> v0.1.0 (8F783026) -> v0.1.1 (8CC25386) -> v0.2.0 (A16BE733) -> v0.2.1 (CEB07D2B) -> v0.2.2 (FA18842A) -> v0.2.3 (710E686A) -> v0.2.4 (C2D631C7) -> v0.2.5 (948aa35, CI-attested) -> v0.3.0 (d06ed3e, CI-attested) -> v0.3.1 (e81ef94, CI-attested bug-fix patch) -> v0.3.2 (d16e70e, CI-attested release) -> v0.3.3 (5bf8724, CI-attested release).",
   "evidence_files": [
     {
-      "file": "multiagent_n8_v033.json",
+      "file": "multiagent_v033.json",
       "binary_sha256_short": "DDABFCE1",
-      "profile": "v0.3.3 P1 1M UD-Q4_K_XL (4096 MiB SnapCache) & P2 2M ISTA IQ3_XXS (2048 MiB SnapCache)",
+      "profile": "v0.3.3 Castor concurrent coding runs: P1 n=8 (4096 MiB), P2 n=8 (2048 MiB), P1 n=16 q4_1 (4096 MiB)",
       "sampling": "Meta defaults, 262.5 W RTX 3090",
-      "summary": "Real-world 8-agent autonomous coding runs: P1 680.0 tok/s 8/8 decode (43.3 ms/step, 4.174 avg tok/step, 96.32% cache hit across 4.38M prompt / 240.0K gen tok, 0 radix evictions / 0 HiDraft strips / 0 preemptions, 0 snap evictions in 8/8 window / 345 final, 100.0 MiB WDDM shared flat, 1.72 GiB free); P2 256.3-261.3 tok/s 8/8 decode (3.194 avg tok/step, 95.19% cache hit across 2.59M prompt / 230.7K gen tok, 0 radix/HiDraft/preemptions, 225 snap evictions final, +95.8 MiB WDDM excess over pinned host token_embd, 1.26 GiB free)"
+      "summary": "Three concurrent coding runs via Castor (0 radix evictions, 0 HiDraft strips, 0 preemptions): P1 n=8 680.0 tok/s (96.32% hit, 4.38M prompt / 240.0K gen, 100.0 MiB WDDM, 8/8 games, 298/298 tests); P2 n=8 256.3-261.3 tok/s (95.19% hit, 2.59M prompt / 230.7K gen, +95.8 MiB WDDM excess, 8/8 games, 296/296 tests); P1 n=16 q4_1 889.4 tok/s peak (571.7 tok/s under 38-prefill stress, 96.05% hit, 8.15M prompt / 396.6K gen, 60.42% 1M KV, 100.0 MiB WDDM, 1.23 GiB free, 16/16 games, 583/583 tests)"
     },
     {
       "file": "suite1_core_9906.json",

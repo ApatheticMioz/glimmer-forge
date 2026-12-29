@@ -1,3 +1,33 @@
+# Glimmer Forge v0.3.4 Release Notes
+
+Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
+
+## Highlights
+
+- **Structured Outputs & Grammar Enforcement (`c2a9df8`):**
+  - Replaced `FastJsonGuard` with `llguidance` `v1.11.0` (`toktrie`) in `src/chat/json_guard.rs` and `src/scheduler/json_rows.rs`, supporting `json_object` and Draft 2020-12 `json_schema` constraints during speculative DFlash-2 decoding.
+  - Added opt-in ATEM tool-call Lark grammar generation in `src/chat/atem_grammar.rs` (`GLIMMER_ATEM_GRAMMAR=1`, default off to preserve unconstrained coding throughput).
+- **ATEM XML Parser Hardening (`f6a6c51`, `c2a9df8`):**
+  - Replaced hand-rolled XML tag scanning with `quick-xml` `v0.37.5` (`src/chat/atem_tags.rs`) and hardened opener recovery, tool-name validation, and inline block parsing in `src/chat/atem_parser.rs`.
+- **Standard-Crate Plumbing & Server/Tokenizer/GGUF Hardening (`95b4c52`):**
+  - Adopted `data-url`, `lru`, `tempfile`, `tokio::process` with bounded timeout (`GLIMMER_FFMPEG_TIMEOUT_SECS`, default `30`, range `1..=600`), `aho-corasick` + heap BPE in `src/tokenizer.rs`, and `ImageReader::limits` in `src/vision.rs`.
+  - Fixed `sse_prefix` JSON escaping, `stop`-string stripping, `thinking.budget_tokens` tier mapping, and `gguf.rs` checked arithmetic plus missing quantization type handling.
+- **Concurrent Coding Agent Runs (`v0.3.3` binary, RTX 3090 `262.5 W`, Win11 32 GB RAM, via Castor):**
+  - **P1 `n=8` (`4096 MiB` SnapCache, `16m 23s`, `162` reqs):** `680.0 tok/s` sustained 8-stream decode (`85.0 tok/s/stream`, `43.3 ms/step`), `4.38M` prompt / `4.22M` hit (`96.32%`), `240.0K` gen (`4.174 tok/step` cum.), `35.2%` KV pool, `100.0 MiB` WDDM shared flat, `0` radix evictions / HiDraft strips / preemptions (`8/8` games, `298/298` tests PASS).
+  - **P2 `n=8` (`2048 MiB` SnapCache, `18m 44s`, `107` reqs):** `256.3–261.3 tok/s` sustained 8-stream decode (`32.7–33.4 tok/s/stream`, `95.0 ms/step`), `2.59M` prompt / `2.46M` hit (`95.19%`), `230.7K` gen (`3.194 tok/step` cum.), `15.9%` of `2M` KV, `+95.8 MiB` WDDM excess over `2,570.24 MiB` host `token_embd`, `0` radix evictions / HiDraft strips / preemptions (`8/8` games, `296/296` tests PASS).
+  - **P1 `n=16` (`--swa-kv-type q4_1`, `4096 MiB` SnapCache, `15m 31s`, `279` reqs):** `889.4 tok/s` peak sustained 16-stream decode (`55.7 tok/s/stream`, `44.38 ms/step`; `571.7 tok/s` under heavy 38-prefill stress), `8.15M` prompt / `7.83M` hit (`96.05%`), `396.6K` gen (`2.974 tok/step` cum.), `60.42%` of `1M` KV (`~633.6K` tok), `100.0 MiB` WDDM shared flat, `1.23 GiB` VRAM free (`56` CUDA graphs, `0` drops), `0` radix evictions / HiDraft strips / preemptions (`16/16` games, `583/583` tests PASS).
+  - Full counters recorded in `results/multiagent_v033.json`.
+- **Hygiene & Docs:** added `STALE_HEADING_RE` and `README_PROSE_RE` checks to `scripts/check_hygiene.py`, refreshed banner SVGs to `v0.3.4`, and documented the standard-crate non-kernel plumbing invariant in `AGENTS.md` and `src/CONTEXT.md`.
+
+## Verification (v0.3.4 prep, CPU-only; GPU Tier-3 gate runs before tag)
+
+- `python -I scripts/check_hygiene.py`: `hygiene: OK`.
+- `GLIMMER_CHECK_ONLY=1 cargo clippy --all-targets -- -D warnings`: 0 warnings.
+- `cargo test`: `166/166 passed` (`c2a9df8`).
+- `v0.3.4` release archives and CI runs will be recorded after tag push.
+
+---
+
 # Glimmer Forge v0.3.3 Release Notes
 
 Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).

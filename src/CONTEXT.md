@@ -17,7 +17,15 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
 - `chat/` (via `src/chat/mod.rs` re-exports, so `crate::chat::*` is
   unchanged): `control` (control IDs, channel segmentation), `template`
   (ATEM rendering), `render_tools` (tool-block rendering), `raw_turn_cache`,
-  `schema`, `atem_parser`, `stream`, `json_guard`, plus `tests*` test suites.
+  `schema`, `atem_tags` (`quick-xml` tag parsing), `atem_parser`,
+  `atem_grammar` (opt-in `llguidance` Lark grammar via `GLIMMER_ATEM_GRAMMAR=1`),
+  `stream`, `json_guard` (`llguidance`/`toktrie` structured output enforcement),
+  plus `tests*` test suites. Crate-backed plumbing across `src/`:
+  `llguidance`/`toktrie` (JSON Schema & Lark grammars), `quick-xml` (ATEM XML),
+  `data-url` (image/video data URIs), `lru` (vision/graph caches),
+  `tempfile` + `tokio::process` (timeout-bounded `ffmpeg` extraction),
+  `aho-corasick` + heap BPE (`tokenizer.rs`), and `ImageReader::limits`
+  (`vision.rs`).
 - `server/` (via `src/server/mod.rs`): `types` (DTOs, strict validation,
   typed errors), `openai`, `anthropic`, `stream` (SSE adapters), `health`
   (Prometheus `/metrics`, `/health`, `/v1/models`), `discovery` (`/props`,
@@ -90,6 +98,10 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
 
 ## Invariants
 
+- **Custom code boundary:** hand-rolled code belongs strictly to CUDA kernels,
+  paged KV/radix/`SnapCache`, and the speculative scheduler; non-kernel
+  plumbing (grammars, XML, data URLs, LRU caches, tempfiles, subprocess
+  timeouts, multi-pattern matching, image limits) uses standard Rust crates.
 - Zero silent fallbacks: incompatible drafters, projectors, LoRA scales, or
   invalid `logprobs` requests fail loudly (see `README.md` strict contract).
   No silent CPU fallback or wrong-format acceptance.

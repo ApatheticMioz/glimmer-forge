@@ -2,11 +2,14 @@
   "engine": "glimmer-forge",
   "version": "0.3.3",
   "release_source_commit": "5bf872412b8b0357e6975473943d2c0871e194a9",
+  "orchestrator": "Castor (https://github.com/usecastor/castor)",
   "hardware": "NVIDIA GeForce RTX 3090 24 GB (sm_86, 262.5 W locked cap), Windows 11, 32 GB RAM, CUDA 13.1",
-  "workload": "8 concurrent autonomous multi-turn coding agents (real-world HTTP/SSE serving)",
-  "profiles": [
+  "workload": "Concurrent multi-turn coding agents over HTTP/SSE",
+  "runs": [
     {
       "profile": "P1 UD-Q4_K_XL",
+      "concurrency": 8,
+      "swa_kv_type": "q8_0",
       "max_ctx": 1048576,
       "max_slots": 8,
       "draft_slots": 8,
@@ -14,7 +17,9 @@
       "hidraft_snap_mib": 1024,
       "wall_duration": "16m 23s",
       "completed_requests": 162,
-      "sustained_8of8_window": {
+      "completed_tasks": "8/8",
+      "agent_unit_tests": "298/298 PASS",
+      "sustained_window": {
         "duration_s": 57.96,
         "aggregate_decode_tok_s": 680.02,
         "per_stream_decode_tok_s": 84.98,
@@ -54,6 +59,8 @@
     },
     {
       "profile": "P2 2M ISTA IQ3_XXS",
+      "concurrency": 8,
+      "swa_kv_type": "q8_0",
       "max_ctx": 2097152,
       "max_slots": 8,
       "draft_slots": 8,
@@ -61,7 +68,9 @@
       "hidraft_snap_mib": 1024,
       "wall_duration": "18m 44s",
       "completed_requests": 107,
-      "sustained_8of8_window": {
+      "completed_tasks": "8/8",
+      "agent_unit_tests": "296/296 PASS",
+      "sustained_window": {
         "early_pure_decode_tok_s": 261.26,
         "early_per_stream_tok_s": 32.69,
         "mid_multiturn_decode_tok_s": 256.27,
@@ -92,6 +101,54 @@
         "wddm_excess_mib": 95.8,
         "vram_free_mib": 1293.5,
         "vram_free_gib": 1.26
+      }
+    },
+    {
+      "profile": "P1 UD-Q4_K_XL",
+      "concurrency": 16,
+      "swa_kv_type": "q4_1",
+      "max_ctx": 1048576,
+      "max_slots": 16,
+      "draft_slots": 16,
+      "snapshot_cache_mib": 4096,
+      "hidraft_snap_mib": 1024,
+      "wall_duration": "15m 31s",
+      "completed_requests": 279,
+      "completed_tasks": "16/16",
+      "agent_unit_tests": "583/583 PASS",
+      "sustained_window": {
+        "peak_aggregate_decode_tok_s": 889.4,
+        "per_stream_decode_tok_s": 55.7,
+        "step_ms": 44.38,
+        "heavy_prefill_stress_tok_s": 571.7,
+        "cuda_graphs": 56,
+        "cuda_graph_drops": 0,
+        "radix_evictions": 0,
+        "hidraft_strips": 0,
+        "preemptions": 0
+      },
+      "cumulative": {
+        "prompt_tokens_queried": 8148799,
+        "prefix_cache_hit_tokens": 7827168,
+        "prefix_cache_hit_pct": 96.05,
+        "generated_tokens": 396590,
+        "spec_steps_total": 133376,
+        "avg_tok_per_step": 2.9735,
+        "avg_per_req_decode_tok_s": 55.6,
+        "avg_per_req_itl_tok_s": 55.7,
+        "mean_ttft_s": 2.224,
+        "ttft_le_1s_requests": "211/279",
+        "kv_cache_usage_frac": 0.604248,
+        "swa_snaps_count": 54,
+        "swa_dflash_mib": 4091.13,
+        "snap_evictions_total": 604,
+        "radix_evictions_total": 0,
+        "hidraft_strips_total": 0,
+        "radix_miss_no_snap_total": 2606,
+        "preemptions_total": 0,
+        "wddm_shared_mib": 100.0,
+        "vram_free_mib": 1258.6,
+        "vram_free_gib": 1.23
       }
     }
   ]

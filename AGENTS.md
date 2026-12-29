@@ -13,6 +13,10 @@ Route by area; do not re-derive contracts from history — read the linked file 
 
 - **Zero silent fallbacks, zero dead code/bloat.** Fail loudly with an explicit
   error; never fall back to a slow, CPU, or wrong-format path. No unused code.
+- **Standard crates for non-kernel plumbing:** hand-rolled code belongs to
+  CUDA kernels, paged KV/radix/`SnapCache`, and the speculative scheduler; use
+  maintained crates (`llguidance`, `quick-xml`, `data-url`, `lru`, `tempfile`,
+  `aho-corasick`, `ImageReader::limits`) for everything else.
 - **Calibrated modularity:** single concern per file; soft target ~500 lines,
   warn > 700 lines, hard fail > 1,000 lines unless explicitly waived with
   `WAIVE: <relpath> — <reason>` in `src/CONTEXT.md` or `cuda/CONTEXT.md`.
@@ -50,7 +54,7 @@ A release is incomplete until all 6 surfaces match:
 
 1. Version files: `Cargo.toml` / `Cargo.lock` / `results/MANIFEST.json`.
 2. `README.md` + `RELEASE_NOTES.md`: valid links, verified math/units,
-   zero internal dev noise.
+   plain prose (enforced by `check_hygiene.py`), zero internal dev noise.
 3. Prebuilt zip uploaded to the GitHub Release.
 4. Git tag + `main` pushed.
 5. Repo short description updated.
