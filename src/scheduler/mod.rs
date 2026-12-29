@@ -17,7 +17,8 @@ mod state;
 mod tests;
 
 pub(crate) use logprobs::TokenLogprob;
-pub use state::{EngineSchedulerHandle, GenRequest, ServerMetrics, StreamEvent};
+#[allow(unused_imports)]
+pub use state::{EngineSchedulerHandle, GenRequest, ServerMetrics, StreamEvent, initial_req_id};
 
 use admission::{admit_waiting, finish_seq, isolate_batched_decode_error, reap_finished, spawn_deferred_suffixes};
 use draft_pool::{age_draft_fairness, rebalance_draft_slots};
@@ -548,6 +549,6 @@ pub fn spawn_scheduler(
     EngineSchedulerHandle {
         req_tx,
         metrics,
-        next_id: AtomicU64::new(0),
+        next_req_id: AtomicU64::new(state::initial_req_id()),
     }
 }

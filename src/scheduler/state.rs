@@ -9,7 +9,7 @@ use crate::spec::{AsyncSuffixDrafter, SampleParams, SpecGovernor};
 use crate::vision::EncodedImage;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use anyhow::Result;
 use tokio::sync::mpsc;
 
@@ -216,12 +216,30 @@ pub(super) fn flush_hidraft_pending(
 pub struct EngineSchedulerHandle {
     pub req_tx: mpsc::UnboundedSender<GenRequest>,
     pub metrics: Arc<ServerMetrics>,
-    pub next_id: AtomicU64,
+    pub next_req_id: AtomicU64,
+}
+
+/// Seed for the request-id counter, sampled once at process start.
+///
+/// `EngineSchedulerHandle::submit` hands out `fetch_add(1) + 1`, so seeding
+/// the counter above every legacy low id keeps `call_<req_id>_<idx>` ids
+/// from `atem_parser` from colliding with ids minted before a server
+/// restart. The seed grows with elapsed time since 2023-01-01 and mixes in
+/// the process id, with a floor of `1_000_000`.
+pub fn initial_req_id() -> u64 {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let elapsed = secs.saturating_sub(1_700_000_000);
+    let seed = elapsed.saturating_mul(1_048_576)
+        ^ ((std::process::id() as u64 & 0xFFF) << 8);
+    seed.max(1_000_000)
 }
 
 impl EngineSchedulerHandle {
     pub fn submit(&self, mut req: GenRequest) -> u64 {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let id = self.next_req_id.fetch_add(1, Ordering::Relaxed) + 1;
         req.id = id;
         self.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
         let _ = self.req_tx.send(req);

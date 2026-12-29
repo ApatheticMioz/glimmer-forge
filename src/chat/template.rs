@@ -8,7 +8,8 @@ use super::control::{declared_tool_names, esc_attr, esc_header, esc_text, ChatMe
 use super::raw_turn_cache::{
     assistant_turn_key, canonical_assistant_turn_key, RawTurnCache,
 };
-use super::render_tools::{build_tool_id_map, render_tools_block, render_valid_recipients};
+use super::render_tools::{record_assistant_tool_ids, render_tools_block, render_valid_recipients};
+use rustc_hash::FxHashMap;
 
 #[derive(Debug, Clone)]
 pub enum PromptPart {
@@ -262,7 +263,7 @@ pub fn render_muse_chat_chunks_with_replay(
     video_cfg: Option<&crate::video::VideoConfig>,
 ) -> Result<Vec<PromptPart>, String> {
     let mut parts: Vec<PromptPart> = Vec::with_capacity(messages.len() + 2);
-    let tool_id_map = build_tool_id_map(messages);
+    let mut tool_id_map: FxHashMap<String, String> = FxHashMap::default();
     let has_tools = tools.map(|t| !t.is_empty()).unwrap_or(false);
 
     // 1. Collect system prompt(s) first (or synthesize Meta Muse Glimmer 1.5 default system prompt)
@@ -330,6 +331,12 @@ pub fn render_muse_chat_chunks_with_replay(
         .collect();
 
     for (idx, m) in non_sys.iter().enumerate() {
+        // Causal tool-id scoping: record only the assistant messages visited
+        // so far, so a later turn reusing an earlier `tool_call_id` for a
+        // different tool cannot retroactively rewrite earlier tool outputs.
+        if m.role == "assistant" {
+            record_assistant_tool_ids(m, &mut tool_id_map);
+        }
         let same_next_role = idx + 1 < non_sys.len() && non_sys[idx + 1].role == m.role;
         let end_tok = if same_next_role { "<|eom|>" } else { "<|eot|>" };
         let mut buf = String::with_capacity(256);

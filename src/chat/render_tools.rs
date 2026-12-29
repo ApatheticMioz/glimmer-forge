@@ -186,40 +186,41 @@ pub(crate) fn render_valid_recipients(tools: Option<&[Value]>) -> String {
     s
 }
 
-/// Build a `tool_call_id -> function_name` lookup across all assistant messages in the conversation
-/// so `role == "tool"` and Anthropic `tool_result` messages always render the real tool name!
-pub(crate) fn build_tool_id_map(messages: &[ChatMessage]) -> FxHashMap<String, String> {
-    let mut map = FxHashMap::default();
-    for m in messages {
-        if m.role != "assistant" {
-            continue;
+/// Record the tool names declared by one assistant message in `map`, in place.
+///
+/// Call this only when the render loop visits that assistant message, so a
+/// later assistant turn reusing an earlier `tool_call_id` for a different tool
+/// cannot retroactively rewrite already-rendered tool outputs. Handles both
+/// OpenAI `msg.tool_calls` and Anthropic `tool_use` content blocks, with the
+/// same non-empty id/name normalization as the former whole-conversation scan.
+pub(crate) fn record_assistant_tool_ids(
+    msg: &ChatMessage,
+    map: &mut FxHashMap<String, String>,
+) {
+    if let Some(ref tcs) = msg.tool_calls {
+        for tc in tcs {
+            let id = tc.get("id").and_then(|v| v.as_str());
+            let f = tc.get("function").unwrap_or(tc);
+            let name = f.get("name").and_then(|v| v.as_str());
+            if let (Some(i), Some(n)) = (id, name) {
+                if !i.is_empty() && !n.is_empty() {
+                    map.insert(i.to_string(), n.to_string());
+                }
+            }
         }
-        if let Some(ref tcs) = m.tool_calls {
-            for tc in tcs {
-                let id = tc.get("id").and_then(|v| v.as_str());
-                let f = tc.get("function").unwrap_or(tc);
-                let name = f.get("name").and_then(|v| v.as_str());
-                if let (Some(i), Some(n)) = (id, name) {
+    }
+    if let Value::Array(arr) = &msg.content {
+        for item in arr {
+            if item.get("type").and_then(|v| v.as_str()) == Some("tool_use") {
+                if let (Some(i), Some(n)) = (
+                    item.get("id").and_then(|v| v.as_str()),
+                    item.get("name").and_then(|v| v.as_str()),
+                ) {
                     if !i.is_empty() && !n.is_empty() {
                         map.insert(i.to_string(), n.to_string());
                     }
                 }
             }
         }
-        if let Value::Array(arr) = &m.content {
-            for item in arr {
-                if item.get("type").and_then(|v| v.as_str()) == Some("tool_use") {
-                    if let (Some(i), Some(n)) = (
-                        item.get("id").and_then(|v| v.as_str()),
-                        item.get("name").and_then(|v| v.as_str()),
-                    ) {
-                        if !i.is_empty() && !n.is_empty() {
-                            map.insert(i.to_string(), n.to_string());
-                        }
-                    }
-                }
-            }
-        }
     }
-    map
 }

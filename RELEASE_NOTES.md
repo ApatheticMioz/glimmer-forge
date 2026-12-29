@@ -16,6 +16,10 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
 - **Hardened release-surface checks and CLI recipe tests:**
   - `scripts/check_hygiene.py` now gates hex-hash checks behind `--allow-pending`, uses non-version-char boundary matching for release and lineage notes, and drops redundant unanchored checks.
   - Added `clap`-backed `doc_recipe_tests` verifying every `glimmer-forge` CLI snippet in `README.md` and `docs/SERVING_PROFILES.md` parses.
+- **Causal tool-id scoping in chat rendering:**
+  - `render_muse_chat_chunks_with_replay` now records tool names with `record_assistant_tool_ids` as each assistant message is visited, instead of scanning the whole conversation first. A later turn that reuses an earlier `tool_call_id` for a different tool can no longer rewrite earlier tool outputs, preserving the KV prefix.
+- **Restart-safe request ids:**
+  - `EngineSchedulerHandle::next_req_id` is now seeded by `initial_req_id()` from the wall clock and process id, with a floor of `1_000_000`, so `call_<req_id>_<idx>` ids minted after a server restart do not collide with legacy low ids on resumed sessions.
 
 **Release assets (pre-tag, `pending-ci-build`):** slim `glimmer-forge-v0.3.7-win-x64-sm86.zip` plus optional `cuda131-runtime-dlls-win-x64.zip` and `SHA256SUMS.txt`, to be built and provenance-attested by GitHub Actions after this tag. Exact CI run IDs and binary hashes will be filled in right after the GitHub Release completes.
 
@@ -25,7 +29,8 @@ Verified on RTX 3090 (`262.5 W`, Windows 11).
 
 - `python -I scripts/check_hygiene.py --allow-pending`: `hygiene: OK`.
 - `GLIMMER_CHECK_ONLY=1 cargo clippy --all-targets -- -D warnings`: 0 warnings.
-- `cargo test --release --locked`: `256/256` passed locally.
+- `cargo test --release --locked`: `258/258` passed locally.
+- `cargo test --profile dev-release --locked chat`: `52` passed; `server`: `19` passed.
 - P1 `selftest`: PASS (`16/16` exact graph parity, `max_logit_diff = 0.00000`).
 - Live OpenCode `v2.5.1` Main + Subagent disk-KV repro: `forge_radix_miss_no_snap_total` 6 to 0, 29.2K / 41.3K prefixes restored from disk in 422-468 ms.
 - `production_gate.py` `6/6` on P1/P2/P3 remains the `v0.3.5` (and `v0.3.0` Table 3) baseline, not re-run for `v0.3.7`.

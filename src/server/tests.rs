@@ -16,7 +16,9 @@ use super::{
 use crate::chat::{
     ChatMessage, MuseControlIds, ParsedAssistantOutput, ParsedToolCall, RawTurnCache,
 };
-use crate::scheduler::{EngineSchedulerHandle, GenRequest, ServerMetrics, StreamEvent};
+use crate::scheduler::{
+    initial_req_id, EngineSchedulerHandle, GenRequest, ServerMetrics, StreamEvent,
+};
 use crate::tokenizer::Tokenizer;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -69,7 +71,7 @@ fn make_test_state() -> (Arc<AppState>, mpsc::UnboundedReceiver<GenRequest>) {
         sched: EngineSchedulerHandle {
             req_tx,
             metrics: make_metrics("muse-test"),
-            next_id: AtomicU64::new(0),
+            next_req_id: AtomicU64::new(initial_req_id()),
         },
         aliases: vec!["muse-test".to_string()],
         raw_turn_cache: RwLock::new(RawTurnCache::default()),
@@ -898,4 +900,42 @@ async fn non_stream_dropped_scheduler_channel_is_error_not_200() {
     assert!(matches!(s, 500 | 503), "anthropic dropped-channel status must be 500/503, got {s}: {b}");
     assert!(b.contains("inference stream closed unexpectedly"), "anthropic body: {b}");
     handle.abort();
+}
+
+#[test]
+fn initial_req_id_is_non_legacy_and_monotonic_increments_are_distinct() {
+    let seed = initial_req_id();
+    assert!(seed >= 1_000_000, "initial_req_id() must be >= 1_000_000, got {seed}");
+    assert!(initial_req_id() >= 1_000_000);
+
+    // Mirror EngineSchedulerHandle::submit: fetch_add(1) + 1 on a counter
+    // seeded by initial_req_id().
+    let counter = AtomicU64::new(seed);
+    let ids: Vec<u64> = (0..8)
+        .map(|_| counter.fetch_add(1, Ordering::Relaxed) + 1)
+        .collect();
+    for w in ids.windows(2) {
+        assert!(w[1] > w[0], "req ids must be strictly increasing: {ids:?}");
+    }
+    let mut distinct = ids.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    assert_eq!(distinct.len(), ids.len(), "req ids must be distinct: {ids:?}");
+    assert!(ids.iter().all(|id| *id > seed && *id >= 1_000_000));
+
+    let call_ids: Vec<String> = ids.iter().map(|id| format!("call_{}_{}", id, 1)).collect();
+    let mut distinct_calls = call_ids.clone();
+    distinct_calls.sort();
+    distinct_calls.dedup();
+    assert_eq!(distinct_calls.len(), call_ids.len());
+    for call_id in &call_ids {
+        let req_id: u64 = call_id
+            .trim_start_matches("call_")
+            .split('_')
+            .next()
+            .and_then(|part| part.parse().ok())
+            .unwrap_or(0);
+        assert!(req_id >= 1_000_000, "call id {call_id} must not be a legacy low id");
+    }
+    assert!(!call_ids.iter().any(|id| id.starts_with("call_1_") || id.starts_with("call_2_")));
 }

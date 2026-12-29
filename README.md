@@ -11,7 +11,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License: MIT"></a>
   <a href="#build-from-source"><img src="https://img.shields.io/badge/CUDA-12%2F13%20sm__86-76B900.svg" alt="CUDA 12/13 sm_86"></a>
   <a href="#profiles"><img src="https://img.shields.io/badge/KV-1M%20%2F%202M-orange.svg" alt="1M / 2M KV"></a>
-  <a href="#verification"><img src="https://img.shields.io/badge/tests-256%2F256-success.svg" alt="256/256 tests"></a>
+  <a href="#verification"><img src="https://img.shields.io/badge/tests-258%2F258-success.svg" alt="258/258 tests"></a>
   <a href="#quickstart"><img src="https://img.shields.io/badge/release-CI--attested-0969DA.svg" alt="CI-attested"></a>
 </p>
 
@@ -432,15 +432,15 @@ cargo test --release
 |---|---|
 | `python -I` [`scripts/check_hygiene.py`](scripts/check_hygiene.py) | OK |
 | `GLIMMER_CHECK_ONLY=1 cargo clippy --all-targets -- -D warnings` | 0 warnings |
-| `cargo test --release --locked` (`v0.3.7`) | 256/256 passed (`0` clippy warnings) |
-| `cargo test --release --locked` Windows CUDA CI (`v0.3.7`) | 256/256 passed locally (--release --locked); CI counts filled in after the release run |
+| `cargo test --release --locked` (`v0.3.7`) | 258/258 passed (`0` clippy warnings) |
+| `cargo test --release --locked` Windows CUDA CI (`v0.3.7`) | 258/258 passed locally (--release --locked); CI counts filled in after the release run |
 | `selftest` (P1) & live GPU verification (`v0.3.7`) | P1 `selftest` PASS (`16/16` graph parity, `0.00000` max diff) plus live OpenCode `v2.5.1` Main + Subagent disk-KV repro: `forge_radix_miss_no_snap_total` fell from 6 to 0, restoring 29.2K / 41.3K prefixes from disk in 422-468 ms. `production_gate.py` `6/6` on P1/P2/P3 remains the `v0.3.5` (and `v0.3.0` Table 3) baseline, not re-run for `v0.3.7` |
 
 Release history:
 
 | Version | Commit / Binary | Summary |
 |---|---|---|
-| v0.3.7 | `pending-tag` (pre-tag, CI run pending) | `SnapCache` evictions spill SWA-only snapshots to the disk tier when `--kv-cache-dir` is enabled, preventing 20K-390K orphaned prefixes under multi-agent interleaving; true snap-independent `longest_structural_tokens` restore diagnostics with `warn!` on `>= 4096`-token snap-loss collapses; cross-state `disk_snaps` / `disk_persisted` cleanup in `evict_one_leaf` and restart-safe fallback verified by new end-to-end radix tests; hardened `check_hygiene.py` release-surface checks and `clap`-backed `doc_recipe_tests`. CI run and binary hashes to be filled in right after the GitHub Release completes. |
+| v0.3.7 | `pending-tag` (pre-tag, CI run pending) | `SnapCache` evictions spill SWA-only snapshots to the disk tier when `--kv-cache-dir` is enabled, preventing 20K-390K orphaned prefixes under multi-agent interleaving; true snap-independent `longest_structural_tokens` restore diagnostics with `warn!` on `>= 4096`-token snap-loss collapses; cross-state `disk_snaps` / `disk_persisted` cleanup in `evict_one_leaf` and restart-safe fallback verified by new end-to-end radix tests; hardened `check_hygiene.py` release-surface checks and `clap`-backed `doc_recipe_tests`; causal `record_assistant_tool_ids` tool-id scoping so a reused `tool_call_id` cannot rewrite earlier tool outputs, and restart-salted `next_req_id` seeding (`initial_req_id()`, floor `1_000_000`) so post-restart `call_<req_id>_<idx>` ids do not collide with legacy low ids. CI run and binary hashes to be filled in right after the GitHub Release completes. |
 | v0.3.6 | `eea5cff` / `5f918bd` / `C4EBCA31` (CI-attested release) | Issue #17 full-vocab `llguidance` fallback with exact pre-mask logprobs, PR #18 64-char JSON whitespace bound, PR #19 Q4TC `SpecGovernor` `1.4` break-even threshold, disk-KV recovery fixes with `forge_kv_disk_dropped_total` and restore diagnostics, and strict `json_schema` and `GLIMMER_ATEM_GRAMMAR` validation. Release run `52509856866`, CI run `52509856783`; hashes pinned in [RELEASE_NOTES.md](RELEASE_NOTES.md) and [results/MANIFEST.json](results/MANIFEST.json) |
 | v0.3.5 | `8bd2afd` / `8C432B27` (CI-attested release) | `SnapCache` tiering (`SnapTier::{Reply,TurnCkpt,System}`, DFlash-strip-before-evict expanding `384 MiB` to `8` Q8 / `15` Q4_1 snaps at 0 extra RAM), resumed multi-turn system-prompt boundary fix, `32K`-strided SWA checkpoints, ATEM closing-tag stream fix, host-first `ParkedVision` (`--vision-mode auto\|parked\|resident` + automatic DFlash-swap + batched residency), strictly opt-in host-RAM (`--kv-ram-mib`) and async NVMe disk (`--kv-cache-dir`, `--kv-cache-disk-gib`) KV tiers (`99.95%` overflow reuse across restarts), `xxhash-rust` + `lru` cleanup, and [Serving profiles](docs/SERVING_PROFILES.md). Release run `52444695518`, CI run `52445620265`; hashes pinned in [RELEASE_NOTES.md](RELEASE_NOTES.md) and [results/MANIFEST.json](results/MANIFEST.json) |
 | v0.3.4 | `e371377` / `6B5E7B78` (CI-attested release) | Replaced `FastJsonGuard` with `llguidance v1.11.0` (`json_object`, Draft 2020-12 `json_schema`, opt-in ATEM Lark grammar via `GLIMMER_ATEM_GRAMMAR=1`), `quick-xml v0.37.5` ATEM tag parsing (`atem_tags.rs`), standard-crate plumbing (`data-url`, `lru`, `tempfile`, `tokio::process` timeout `GLIMMER_FFMPEG_TIMEOUT_SECS`, `aho-corasick` + heap BPE, `ImageReader::limits`), `sse_prefix` / `stop` / `budget_tokens` / `gguf` fixes, and Castor `n=8` / `n=16` docs ([results/multiagent_v033.json](results/multiagent_v033.json)). Release run `52419659744`, CI run `52419659566`; hashes pinned in [RELEASE_NOTES.md](RELEASE_NOTES.md) and [results/MANIFEST.json](results/MANIFEST.json) |

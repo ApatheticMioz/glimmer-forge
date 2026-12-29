@@ -17,7 +17,11 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   `src/engine/`, and `src/ffi/`.
 - `chat/` (via `src/chat/mod.rs` re-exports, so `crate::chat::*` is
   unchanged): `control` (control IDs, channel segmentation), `template`
-  (ATEM rendering), `render_tools` (tool-block rendering), `raw_turn_cache`,
+  (ATEM rendering; `render_tools::record_assistant_tool_ids` is called as
+  the render loop visits each assistant message, so tool-id scoping is
+  causal and a later turn reusing an earlier `tool_call_id` for a
+  different tool cannot rewrite earlier tool outputs), `render_tools`
+  (tool-block rendering), `raw_turn_cache`,
   `schema`, `atem_tags` (`quick-xml` tag parsing), `atem_parser`,
   `atem_grammar` (opt-in `llguidance` Lark grammar via `GLIMMER_ATEM_GRAMMAR=1`),
   `stream`, `json_guard` (`llguidance`/`toktrie` structured output enforcement:
@@ -69,7 +73,9 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   3090 roofline accounting).
 - `scheduler/` (via `src/scheduler/mod.rs`, which holds `spawn_scheduler`
   and the main loop): `state` (request/event/metrics types, `ActiveSeq`,
-  scheduler handle), `admission` (`prepare_request`, queue admission with
+  scheduler handle; `next_req_id` is seeded by `initial_req_id()` from the
+  wall clock and process id, floor `1_000_000`, so `call_<req_id>_<idx>`
+  ids do not collide with legacy low ids after a restart), `admission` (`prepare_request`, queue admission with
   Radix prefix matching, retirement/cleanup), `prefill` (chunked and
   short-prompt batched prefill), `prefill_pack` (multi-sequence 16-aligned
   packed prefill for `128..=4096`-token prompts), `draft_pool` (fair value-aware dynamic

@@ -21,14 +21,14 @@
     "sha256sums_sha256": "458122f93eb0bc6a4fa8d33850cbeba6e955d6695a93e2a6bdaae021d957b8a4",
     "archive_note": "Split slim binary zip + optional CUDA 13.1 runtime DLL pack, built and provenance-attested on GitHub Actions; v0.3.6 binary hashes (C4EBCA31) are superseded and retained in git history.",
     "compiler_warnings": 0,
-    "unit_tests": "256/256 passed locally (--release --locked); CI counts filled in after the release run",
+    "unit_tests": "258/258 passed locally (--release --locked); CI counts filled in after the release run",
     "selftest": "v0.3.7 P1 selftest PASS (16/16 graph parity, 0.00000 max diff) + live OpenCode v2.5.1 Main + Subagent disk-KV repro (miss_no_snap 6 to 0; 29.2K / 41.3K prefixes restored from disk in 422-468 ms); production_gate 6/6 on P1/P2/P3 remains the v0.3.5 (and v0.3.0 Table 3) baseline, not re-run for v0.3.7"
   },
   "v037_verification_262w": {
     "commit": "pending-tag (pre-tag)",
     "ci_run": "pending-ci",
     "release_run": "pending-ci",
-    "unit_tests": "256/256 passed locally (--release --locked)",
+    "unit_tests": "258/258 passed locally (--release --locked)",
     "selftest": "P1 PASS (16/16 exact graph parity, max_logit_diff = 0.00000)",
     "opencode_disk_kv_repro": "OpenCode v2.5.1 Main + Subagent: forge_radix_miss_no_snap_total 6 to 0; 29.2K / 41.3K prefixes restored from disk in 422-468 ms"
   },

@@ -593,3 +593,170 @@ fn render_tools_adds_additional_properties_via_json_map() {
     assert_eq!(parsed["parameters"]["additionalProperties"], json!(false));
     assert_eq!(parsed["parameters"]["properties"]["a"]["type"], json!("string"));
 }
+
+#[test]
+fn causal_tool_id_map_never_retroactively_rewrites_earlier_tool_outputs() {
+    fn text_chunks(parts: &[PromptPart]) -> Vec<String> {
+        parts
+            .iter()
+            .map(|p| match p {
+                PromptPart::TextChunk(s) => s.clone(),
+                PromptPart::ImageBytes(_) => panic!("expected text-only chunks"),
+            })
+            .collect()
+    }
+    // Header tags are assembled from fragments so the control-token
+    // literals are not written out directly in this source file.
+    let start_tag = format!("<{}start{}>", "|", "|");
+    let message_tag = format!("<{}message{}>", "|", "|");
+    let tool_output_tag = |name: &str| format!("<tool_output name=\"{}\">", name);
+    let expected_tool_header = |name: &str| {
+        format!(
+            "{}tool {}{}{}",
+            start_tag,
+            name,
+            message_tag,
+            tool_output_tag(name)
+        )
+    };
+
+    // OpenAI role "tool" path: call_32_1 is list_dir first, then a later
+    // turn reuses the same id for bash. The earlier chunks must stay
+    // byte-identical; only the new tool output renders as bash.
+    let openai_base = vec![
+        ChatMessage {
+            role: "user".into(),
+            content: Value::String("first".into()),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        },
+        ChatMessage {
+            role: "assistant".into(),
+            content: Value::Null,
+            reasoning_content: None,
+            tool_calls: Some(vec![json!({
+                "id": "call_32_1",
+                "type": "function",
+                "function": { "name": "list_dir", "arguments": "{\"path\":\".\"}" }
+            })]),
+            tool_call_id: None,
+            name: None,
+        },
+        ChatMessage {
+            role: "tool".into(),
+            content: Value::String("earlier listing".into()),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: Some("call_32_1".into()),
+            name: None,
+        },
+    ];
+    let mut openai_extended = openai_base.clone();
+    openai_extended.push(ChatMessage {
+        role: "assistant".into(),
+        content: Value::Null,
+        reasoning_content: None,
+        tool_calls: Some(vec![json!({
+            "id": "call_32_1",
+            "type": "function",
+            "function": { "name": "bash", "arguments": "{\"command\":\"pwd\"}" }
+        })]),
+        tool_call_id: None,
+        name: None,
+    });
+    openai_extended.push(ChatMessage {
+        role: "tool".into(),
+        content: Value::String("later output".into()),
+        reasoning_content: None,
+        tool_calls: None,
+        tool_call_id: Some("call_32_1".into()),
+        name: None,
+    });
+    let base_chunks = text_chunks(&render_muse_chat_chunks(&openai_base, None, true, 512));
+    let ext_chunks = text_chunks(&render_muse_chat_chunks(&openai_extended, None, true, 512));
+    // Every chunk except the trailing generation header is in the same
+    // position in both renders, so the earlier turns must match exactly.
+    assert_eq!(&ext_chunks[..base_chunks.len() - 1], &base_chunks[..base_chunks.len() - 1]);
+    assert!(base_chunks[3].contains(&expected_tool_header("list_dir")));
+    assert!(base_chunks[3].contains("earlier listing"));
+    assert!(!base_chunks[3].contains("bash"));
+    let new_tool_chunk = &ext_chunks[ext_chunks.len() - 2];
+    assert!(new_tool_chunk.contains(&expected_tool_header("bash")));
+    assert!(new_tool_chunk.contains("later output"));
+    assert!(!new_tool_chunk.contains("list_dir"));
+
+    // Anthropic tool_result path: same collision through tool_use blocks.
+    let anthropic_base = vec![
+        ChatMessage {
+            role: "user".into(),
+            content: Value::String("first".into()),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        },
+        ChatMessage {
+            role: "assistant".into(),
+            content: json!([{
+                "type": "tool_use",
+                "id": "call_32_1",
+                "name": "list_dir",
+                "input": { "path": "." }
+            }]),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        },
+        ChatMessage {
+            role: "user".into(),
+            content: json!([{
+                "type": "tool_result",
+                "tool_use_id": "call_32_1",
+                "content": "earlier listing"
+            }]),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        },
+    ];
+    let mut anthropic_extended = anthropic_base.clone();
+    anthropic_extended.push(ChatMessage {
+        role: "assistant".into(),
+        content: json!([{
+            "type": "tool_use",
+            "id": "call_32_1",
+            "name": "bash",
+            "input": { "command": "pwd" }
+        }]),
+        reasoning_content: None,
+        tool_calls: None,
+        tool_call_id: None,
+        name: None,
+    });
+    anthropic_extended.push(ChatMessage {
+        role: "user".into(),
+        content: json!([{
+            "type": "tool_result",
+            "tool_use_id": "call_32_1",
+            "content": "later output"
+        }]),
+        reasoning_content: None,
+        tool_calls: None,
+        tool_call_id: None,
+        name: None,
+    });
+    let base_chunks = text_chunks(&render_muse_chat_chunks(&anthropic_base, None, true, 512));
+    let ext_chunks = text_chunks(&render_muse_chat_chunks(&anthropic_extended, None, true, 512));
+    assert_eq!(&ext_chunks[..base_chunks.len() - 1], &base_chunks[..base_chunks.len() - 1]);
+    assert!(base_chunks[3].contains(&expected_tool_header("list_dir")));
+    assert!(base_chunks[3].contains("earlier listing"));
+    assert!(!base_chunks[3].contains("bash"));
+    let new_tool_chunk = &ext_chunks[ext_chunks.len() - 2];
+    assert!(new_tool_chunk.contains(&expected_tool_header("bash")));
+    assert!(new_tool_chunk.contains("later output"));
+    assert!(!new_tool_chunk.contains("list_dir"));
+}
