@@ -808,7 +808,7 @@ fn resilience_startup_prunes_orphan_and_cyclic_chains() {
     }
     let (tier, discovered, snaps) = DiskKvTier::open_with_provider(dir.path(), DISK_FP, 1 << 30, Arc::new(GenerousSpace)).unwrap();
     assert_eq!(discovered.len(), 5);
-    let mgr = RadixKvManager::new_with_tiers(64, 16, 0, Some((tier, discovered, snaps)), std::ptr::null_mut()).unwrap();
+    let mgr = RadixKvManager::new_with_tiers(64, 0, 0, Some((tier, discovered, snaps)), std::ptr::null_mut()).unwrap();
     let mut kept: Vec<u64> = mgr.blocks.keys().copied().collect();
     kept.sort_unstable();
     assert_eq!(kept, vec![0x10, 0x11], "only the valid root+child chain survives");

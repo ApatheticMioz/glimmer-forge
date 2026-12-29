@@ -131,7 +131,7 @@ impl RadixKvManager {
         let mut mgr = Self::new(max_global_pages);
         mgr.ram_tier = RamKvTier::new(ram_budget_bytes);
         let (mut spill_ring, mut spill_stream) = (None, None);
-        if ram_budget_bytes > 0 || disk.is_some() {
+        if (ram_budget_bytes > 0 || disk.is_some()) && page_bytes > 0 {
             // Slots must hold a whole spilled page; the hardcoded
             // 532,480 B slot only matches 13 global layers.
             spill_ring = Some(PinnedRing::with_slot_bytes(page_bytes)?);

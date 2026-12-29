@@ -541,11 +541,13 @@ impl RadixKvManager {
         // SWA tail (+ DFlash if present; disk snaps are SWA-only).
         let mut df_restored = false;
         let restore_res: Result<()> = unsafe {
-            let dst = (kv.swa_pool.ptr as *mut u8).add(swa_slot * swa_slot_bytes) as *mut c_void;
-            cuda_check(
-                cudaMemcpyAsync(dst, resolved.swa_bytes.as_ptr() as *const c_void, swa_slot_bytes, CUDA_MEMCPY_HOST_TO_DEVICE, stream),
-                "radix restore SWA tail",
-            )?;
+            if swa_slot_bytes > 0 {
+                let dst = (kv.swa_pool.ptr as *mut u8).add(swa_slot * swa_slot_bytes) as *mut c_void;
+                cuda_check(
+                    cudaMemcpyAsync(dst, resolved.swa_bytes.as_ptr() as *const c_void, swa_slot_bytes, CUDA_MEMCPY_HOST_TO_DEVICE, stream),
+                    "radix restore SWA tail",
+                )?;
+            }
             if let (Some(df), Some(dk), Some(dv)) = (drafter, &resolved.dflash_k, &resolved.dflash_v) {
                 let df_slot_bytes = dflash_slot_bytes(df);
                 let dst_k = (df.ring_k.ptr as *mut u8).add(dflash_slot * df_slot_bytes) as *mut c_void;
