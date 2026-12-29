@@ -2,16 +2,16 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg">
-    <img alt="Glimmer Forge v0.3.7" src="docs/assets/banner-dark.svg" width="100%">
+    <img alt="Glimmer Forge v0.3.8" src="docs/assets/banner-dark.svg" width="100%">
   </picture>
 </p>
 
 <p align="center">
-  <a href="https://github.com/ApatheticMioz/glimmer-forge/releases/latest"><img src="https://img.shields.io/badge/release-v0.3.7-blue.svg" alt="Release v0.3.7"></a>
+  <a href="https://github.com/ApatheticMioz/glimmer-forge/releases/latest"><img src="https://img.shields.io/badge/release-v0.3.8-blue.svg" alt="Release v0.3.8"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License: MIT"></a>
   <a href="#build-from-source"><img src="https://img.shields.io/badge/CUDA-12%2F13%20sm__86-76B900.svg" alt="CUDA 12/13 sm_86"></a>
   <a href="#profiles"><img src="https://img.shields.io/badge/KV-1M%20%2F%202M-orange.svg" alt="1M / 2M KV"></a>
-  <a href="#verification"><img src="https://img.shields.io/badge/tests-258%2F258-success.svg" alt="258/258 tests"></a>
+  <a href="#verification"><img src="https://img.shields.io/badge/tests-325%2F325-success.svg" alt="325/325 tests"></a>
   <a href="#quickstart"><img src="https://img.shields.io/badge/release-CI--attested-0969DA.svg" alt="CI-attested"></a>
 </p>
 
@@ -192,13 +192,13 @@ Author-reported figures for other custom RTX 3090 engines, measured under each p
 
 Prebuilt Windows releases are built from source on GitHub Actions (`windows-2022`, CUDA 13.1, `sm_86`) and signed with GitHub build-provenance attestations via `actions/attest-build-provenance@v4`. Releases ship as two split archives plus `SHA256SUMS.txt`:
 
-- `glimmer-forge-v0.3.7-win-x64-sm86.zip` (`~11.9 MB`): `glimmer-forge.exe` + `LICENSE`, `NOTICE`, `README.md` (sufficient on its own if CUDA Toolkit 13.1 is installed).
+- `glimmer-forge-v0.3.8-win-x64-sm86.zip` (`~11.9 MB`): `glimmer-forge.exe` + `LICENSE`, `NOTICE`, `README.md` (sufficient on its own if CUDA Toolkit 13.1 is installed).
 - `cuda131-runtime-dlls-win-x64.zip` (`~404 MB`, optional): `cublas64_13.dll`, `cublasLt64_13.dll`, and `cudart64_13.dll` for machines without a local CUDA 13.1 SDK install (download once and reuse across Forge releases).
 
-1. Download `glimmer-forge-v0.3.7-win-x64-sm86.zip` (and `cuda131-runtime-dlls-win-x64.zip` if you do not have CUDA Toolkit 13.1 installed) plus `SHA256SUMS.txt` from [releases](https://github.com/ApatheticMioz/glimmer-forge/releases/latest) and verify provenance:
+1. Download `glimmer-forge-v0.3.8-win-x64-sm86.zip` (and `cuda131-runtime-dlls-win-x64.zip` if you do not have CUDA Toolkit 13.1 installed) plus `SHA256SUMS.txt` from [releases](https://github.com/ApatheticMioz/glimmer-forge/releases/latest) and verify provenance:
 
 ```bash
-gh attestation verify glimmer-forge-v0.3.7-win-x64-sm86.zip --repo ApatheticMioz/glimmer-forge
+gh attestation verify glimmer-forge-v0.3.8-win-x64-sm86.zip --repo ApatheticMioz/glimmer-forge
 # Optional, if you downloaded the CUDA 13.1 runtime pack:
 gh attestation verify cuda131-runtime-dlls-win-x64.zip --repo ApatheticMioz/glimmer-forge
 ```
@@ -227,7 +227,7 @@ The OpenAI and Anthropic streaming APIs, ATEM tool-call parsing, and the 16-toke
 | Method and Path | Purpose |
 |---|---|
 | GET /health, GET /v1/health | Status, active model, max_ctx, max_slots, active_seqs, live VRAM used / free (GB) |
-| GET /metrics | Prometheus exposition (`vllm:*` + `forge_*` metrics, including `forge_kv_disk_dropped_total`; `/metrics.json` removed in `v0.3.2`). Per-request restore diagnostics appear at `RUST_LOG=info,glimmer_forge::radix=debug` |
+| GET /metrics | Prometheus exposition (`vllm:*` + `forge_*` metrics, including `forge_kv_disk_dropped_total`, `forge_kv_disk_drops_by_reason_total{reason,kind}`, `forge_kv_disk_free_bytes`, and `forge_kv_disk_reserve_bytes`; `/metrics.json` removed in `v0.3.2`). Per-request restore diagnostics appear at `RUST_LOG=info,glimmer_forge::radix=debug` |
 | GET /props | Server properties and active model alias (`llama.cpp` shape) |
 | GET /slots | Active slot snapshots (`llama.cpp` shape) |
 | POST /tokenize, POST /detokenize | Tokenize and detokenize endpoints |
@@ -376,7 +376,10 @@ Pass `--model`, `--draft`, and `--mmproj`, or set `GLIMMER_MODEL`, `GLIMMER_DRAF
 | serve --kv-ram-mib / GLIMMER_KV_RAM_MIB | 0 | Opt-in host-RAM KV tier budget (MiB) beyond VRAM |
 | serve --kv-cache-dir / GLIMMER_KV_CACHE_DIR | unset | Opt-in disk KV tier directory |
 | serve --kv-cache-disk-gib / GLIMMER_KV_CACHE_DISK_GIB | 0 | Opt-in disk KV tier cap (GiB); must be set together with serve --kv-cache-dir |
+| serve --kv-cache-disk-min-free-gib | unset | Minimum free volume space (GiB) the disk KV tier defends; when unset, the reserve defaults to 1/16 of the volume, clamped to 8-32 GiB. `GLIMMER_KV_DISK_MIN_FREE_MIB` is the MiB env fallback when the flag is unset |
 | serve --no-draft / --no-vision | off | Disable drafter or vision |
+
+Disk KV format: `v0.3.8` writes header-authenticated format v2 files. On first start, older v1 files in the cache directory are purged automatically, and v1 files are not read.
 
 ### Environment variables
 
@@ -399,6 +402,7 @@ Pass `--model`, `--draft`, and `--mmproj`, or set `GLIMMER_MODEL`, `GLIMMER_DRAF
 | GLIMMER_ALLOW_LOCAL_FILES | 0 | Set 1 to allow file:// or local paths in image_url |
 | GLIMMER_FFMPEG_TIMEOUT_SECS | 30 | Timeout in seconds (`1..=600`) for external `ffmpeg`/`ffprobe` extraction |
 | GLIMMER_ATEM_GRAMMAR | 0 | Set 1 to enforce opt-in `llguidance` Lark grammar on declared ATEM tool calls |
+| GLIMMER_KV_DISK_MIN_FREE_MIB | unset | MiB env fallback for serve --kv-cache-disk-min-free-gib when the flag is unset |
 
 ---
 
@@ -432,14 +436,15 @@ cargo test --release
 |---|---|
 | `python -I` [`scripts/check_hygiene.py`](scripts/check_hygiene.py) | OK |
 | `GLIMMER_CHECK_ONLY=1 cargo clippy --all-targets -- -D warnings` | 0 warnings |
-| `cargo test --release --locked` (`v0.3.7`) | 258/258 passed (`0` clippy warnings) |
-| `cargo test --release --locked` Windows CUDA CI (`v0.3.7`) | 258/258 passed locally (--release --locked); Windows CUDA CI: 253 passed, 5 skipped (release run 52527709871, CI run 52526573019) |
-| `selftest` (P1) & live GPU verification (`v0.3.7`) | P1 `selftest` PASS (`16/16` graph parity, `0.00000` max diff) plus live OpenCode `v2.5.1` Main + Subagent disk-KV repro: `forge_radix_miss_no_snap_total` fell from 6 to 0, restoring 29.2K / 41.3K prefixes from disk in 422-468 ms. `production_gate.py` `6/6` on P1/P2/P3 remains the `v0.3.5` (and `v0.3.0` Table 3) baseline, not re-run for `v0.3.7` |
+| `cargo test --release --locked --bin glimmer-forge` (`v0.3.8`) | 325/325 passed (`0` clippy warnings) |
+| `cargo test --profile dev-release --locked --bin glimmer-forge` Windows CUDA CI (`v0.3.8`) | 325/325 passed locally (`--release --locked`); CI counts filled in after the release run |
+| `selftest` (P1) & live GPU verification (`v0.3.8`) | P1 `selftest` PASS (`16/16` graph parity, `0.00000` max diff) plus live above/below-reserve NTFS repro and real OpenCode `v2.5.1` alternating multi-agent verification. `production_gate.py` `6/6` on P1/P2/P3 remains the `v0.3.5` (and `v0.3.0` Table 3) baseline, not re-run for `v0.3.8` |
 
 Release history:
 
 | Version | Commit / Binary | Summary |
 |---|---|---|
+| v0.3.8 | `pending-tag` (pre-tag, CI run pending) | Issue #20 disk-tier and restore overhaul: deficit-bounded leaf-first reserve eviction, shared-volume unwinnable-deficit preservation with 60 s throttled `WARN`, `PendingDisk` commit-after-write handoff, restore-time `RamKvTier` pinning, bounded checkpoint retry on `spilled_page_missing`, header-authenticated disk format v2 (auto-purges stale v1 files on boot), `serve --kv-cache-disk-min-free-gib`, and split `/metrics` counters and gauges. Engine-wide multi-agent hardening: HiDraft slot-state reset across `draft_pool` and vision-swap, `seq.errored` gating on error terminations, `spec_mixed` KV-OOM isolation, prefill failed-checkpoint preservation, mid-burst EOS `history` / `pos` parity, vision-swap `stream.sync()` and `clear_graphs()` with 30 s throttled DFlash reload retry, deduplicated `RawTurnCache` (512 turns / 32 MiB), and contributor attribution fixes. CI run and binary hashes to be filled in right after the GitHub Release completes. |
 | v0.3.7 | `4d17874` / `274af34` / `0D8C291C` (CI-attested release) | `SnapCache` evictions spill SWA-only snapshots to the disk tier when `--kv-cache-dir` is enabled, preventing 20K-390K orphaned prefixes under multi-agent interleaving; true snap-independent `longest_structural_tokens` restore diagnostics with `warn!` on `>= 4096`-token snap-loss collapses; cross-state `disk_snaps` / `disk_persisted` cleanup in `evict_one_leaf` and restart-safe fallback verified by new end-to-end radix tests; hardened `check_hygiene.py` release-surface checks and `clap`-backed `doc_recipe_tests`; causal `record_assistant_tool_ids` tool-id scoping so a reused `tool_call_id` cannot rewrite earlier tool outputs, and restart-salted `next_req_id` seeding (`initial_req_id()`, floor `1_000_000`) so post-restart `call_<req_id>_<idx>` ids do not collide with legacy low ids. Release run `52527709871`, CI run `52526573019`; hashes pinned in [RELEASE_NOTES.md](RELEASE_NOTES.md) and [results/MANIFEST.json](results/MANIFEST.json) |
 | v0.3.6 | `eea5cff` / `5f918bd` / `C4EBCA31` (CI-attested release) | Issue #17 full-vocab `llguidance` fallback with exact pre-mask logprobs, PR #18 64-char JSON whitespace bound, PR #19 Q4TC `SpecGovernor` `1.4` break-even threshold, disk-KV recovery fixes with `forge_kv_disk_dropped_total` and restore diagnostics, and strict `json_schema` and `GLIMMER_ATEM_GRAMMAR` validation. Release run `52509856866`, CI run `52509856783`; hashes pinned in [RELEASE_NOTES.md](RELEASE_NOTES.md) and [results/MANIFEST.json](results/MANIFEST.json) |
 | v0.3.5 | `8bd2afd` / `8C432B27` (CI-attested release) | `SnapCache` tiering (`SnapTier::{Reply,TurnCkpt,System}`, DFlash-strip-before-evict expanding `384 MiB` to `8` Q8 / `15` Q4_1 snaps at 0 extra RAM), resumed multi-turn system-prompt boundary fix, `32K`-strided SWA checkpoints, ATEM closing-tag stream fix, host-first `ParkedVision` (`--vision-mode auto\|parked\|resident` + automatic DFlash-swap + batched residency), strictly opt-in host-RAM (`--kv-ram-mib`) and async NVMe disk (`--kv-cache-dir`, `--kv-cache-disk-gib`) KV tiers (`99.95%` overflow reuse across restarts), `xxhash-rust` + `lru` cleanup, and [Serving profiles](docs/SERVING_PROFILES.md). Release run `52444695518`, CI run `52445620265`; hashes pinned in [RELEASE_NOTES.md](RELEASE_NOTES.md) and [results/MANIFEST.json](results/MANIFEST.json) |

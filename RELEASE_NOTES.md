@@ -1,3 +1,44 @@
+# Glimmer Forge v0.3.8 Release Notes
+
+Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
+
+## Highlights
+
+- **Issue #20 disk-tier and restore overhaul:**
+  - When volume free space drops below the reserve while cache usage can cover the deficit, the disk writer now actively evicts oldest leaf-first files up to the deficit so writes keep flowing instead of dropping every new write with zero evictions.
+  - On a shared volume where an unwinnable deficit cannot be recovered by evicting the cache, existing disk cache is preserved and only the incoming write is dropped, with a 60 s throttled `WARN`.
+  - Disk writes use a `PendingDisk` commit-after-write handoff: a block stays pending until the writer acknowledges the commit, so a write is not promoted to `Disk` before it is durable.
+  - Restore pins planned `RamKvTier` pages for the duration of a restore and releases every pin on every exit path, so `alloc_pages` cannot evict pages still needed by the active restore.
+  - On `spilled_page_missing`, restore runs a bounded retry (up to 8 attempts) to fall back to the deepest surviving earlier checkpoint instead of rolling back straight to `0` tokens.
+  - On-disk KV files move to header-authenticated format v2, and older v1 files are purged automatically on first start.
+  - `serve --kv-cache-disk-min-free-gib` sets the free-space reserve directly; when unset, the reserve defaults to 1/16 of the volume, clamped to 8-32 GiB, with `GLIMMER_KV_DISK_MIN_FREE_MIB` as the MiB env fallback.
+  - `/metrics` now splits disk drops by `forge_kv_disk_drops_by_reason_total{reason,kind}` and reports `forge_kv_disk_free_bytes` and `forge_kv_disk_reserve_bytes` gauges.
+- **Engine-wide multi-agent hardening:**
+  - HiDraft slot-state reset now runs across `draft_pool` reclaim and grant and across vision-swap, with a pending flush before the reset.
+  - `seq.errored` is now set on all error terminations, so errored sequences are never cached into `RadixKvManager` and never emit a contradictory `Done` event after `Error`.
+  - `spec_mixed` prefiller-safe KV-OOM isolation evicts a single decoder victim instead of killing healthy peers or prefillers in the batch.
+  - A failed prefill checkpoint is preserved for the later `finish_prefill_seq` save instead of marking `turn_ckpt_saved = true` and losing it.
+  - Mid-burst EOS checks `history` and `pos` parity before caching, so post-EOS speculative rings are not cached against a shorter history.
+  - Vision-swap now calls `stream.sync()` and `clear_graphs()` before dropping the drafter, and a failed DFlash reload retries at most once every 30 s while idle.
+  - `RawTurnCache` is deduplicated via shared `Arc` alias indexing and raised to 512 unique turns / 32 MiB.
+  - Contributor attribution fixes in the README contributors table.
+
+**Release assets (pre-tag, `pending-ci-build`):** slim `glimmer-forge-v0.3.8-win-x64-sm86.zip` plus optional `cuda131-runtime-dlls-win-x64.zip` and `SHA256SUMS.txt`, to be built and provenance-attested by GitHub Actions after this tag. Exact CI run IDs and binary hashes will be filled in right after the GitHub Release completes.
+
+## Verification (v0.3.8)
+
+Verified on RTX 3090 (`262.5 W`, Windows 11).
+
+- `python -I scripts/check_hygiene.py --allow-pending`: `hygiene: OK`.
+- `cargo clippy --release --locked --all-targets -- -D warnings`: 0 warnings.
+- `cargo test --release --locked --bin glimmer-forge`: `325/325` passed.
+- P1 `selftest`: PASS (`16/16` exact graph parity, `max_logit_diff = 0.00000`).
+- Live above/below-reserve NTFS repro (`--max-slots 1`, 16 MiB RAM, 64 MiB SnapCache): above reserve `97.08%` min / `98.11%` avg hit (`0` drops/errors); feasible below-reserve deficit `99.88%` min / `99.90%` avg hit with `8` real NTFS leaf-first evictions; unwinnable +10 GiB deficit preserved 851 MiB existing cache with throttled `WARN` and `reason="low_space"` counters.
+- Real `opencode v2.5.1` alternating multi-agent verification (`main` and `worker` on `--max-slots 1`, 16 MiB RAM, 1 GiB disk): `84.17%` min / `84.80%` avg post-warmup `cache_read` hit (up to `98.77%`), every session switch restored from `snap_tier="disk"`, `0` `spilled_page_missing`, `0` post-warmup `snap_missing`.
+- `production_gate.py` `6/6` on P1/P2/P3 remains the `v0.3.5` (and `v0.3.0` Table 3) baseline, not re-run for `v0.3.8`.
+
+---
+
 # Glimmer Forge v0.3.7 Release Notes
 
 Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).

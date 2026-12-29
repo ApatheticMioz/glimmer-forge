@@ -102,6 +102,12 @@ At P1 `848K`, vision turns automatically use DFlash-swap when free VRAM
 during vision encode falls below the parked-vision weight size plus 256 MiB
 headroom, regardless of `--max-ctx`. At 1 slot, P1 fits up to `~980K`.
 
+Multi-slot on 20 GiB: `--max-slots 4 --draft-slots 4 --swa-kv-type q4_1`
+uses about `17.6 GiB` (`18,019 MiB`) at 500K context (`+25.14 MiB` per
+`q4_1` SWA slot and `+50.63 MiB` per DFlash slot; `--draft-slots 2` saves
+`101 MiB` if desktop VRAM overhead is tight while sharing the two drafters
+across all four slots).
+
 P2, 1.80M (1805056):
 
 ```sh
@@ -161,9 +167,16 @@ host RAM is limited or the working set is small. Raise
 prefixes. Use `--kv-ram-mib` for a host-RAM KV tier beyond VRAM, and
 `--kv-cache-dir` with `--kv-cache-disk-gib` for a disk KV tier, checking
 `forge_kv_ram_*` and `forge_kv_disk_*` in `/metrics` after enabling either.
+The disk tier also reports `forge_kv_disk_drops_by_reason_total{reason,kind}`,
+`forge_kv_disk_free_bytes`, and `forge_kv_disk_reserve_bytes` in `/metrics`.
+Set `serve --kv-cache-disk-min-free-gib` to defend a minimum free volume
+space (GiB) on the disk tier; when unset, the reserve defaults to 1/16 of
+the volume, clamped to 8-32 GiB, and `GLIMMER_KV_DISK_MIN_FREE_MIB` is the
+MiB env fallback when the flag is unset.
 
 | Opt-in | Use when |
 |---|---|
 | `GLIMMER_SNAPSHOT_CACHE_MIB` | Multi-agent use with many distinct prefixes and spare host RAM. |
 | `--kv-ram-mib` | KV working set exceeds VRAM and host RAM is available. |
 | `--kv-cache-dir` with `--kv-cache-disk-gib` | A disk-backed KV tier is needed beyond the host-RAM tier. |
+| `--kv-cache-disk-min-free-gib` | A fixed free-space reserve (GiB) should be defended on the disk tier volume. |

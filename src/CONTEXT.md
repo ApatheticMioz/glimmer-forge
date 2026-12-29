@@ -118,7 +118,9 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   `RadixKvManager`, `SNAP_MIN_TOKENS`, `SNAP_SYSTEM_MIN_TOKENS` (`= 128`,
   the lower minimum for `SnapTier::System` checkpoints), `SnapTier`,
   `resolve_snap_budget_bytes`): `blocks`
-  (refcounted 128-token global Q4_1 pages and 16-token sub-page radix blocks),
+  (refcounted 128-token global Q4_1 pages and 16-token sub-page radix blocks,
+  with `PendingDisk` commit-after-write state while a tracked disk write is in
+  flight),
   `snaps` (decoupled byte-budgeted LRU `SnapCache`: `SNAP_BUDGET_BYTES` /
   `GLIMMER_SNAPSHOT_CACHE_MIB` for SWA+DFlash separate from
   `GLIMMER_HIDRAFT_SNAP_MIB` HiDraft LRU-strip; `SnapCache` evictions spill SWA-only payloads to `disk_tier` when enabled, `SNAP_MIN_TOKENS = 512`, `keep`
@@ -126,12 +128,21 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   `ram_tier` (byte-budgeted host-RAM tier: `lru` caches for KV pages and
   snaps, `xxh3_128` checksums; disabled at budget 0),
   `disk_tier` (disk tier for KV pages and SWA-only snaps, never DFlash
-  K/V: `xxh3_128` record checksums and an `xxh3` layout fingerprint from
-  sampled 1 MiB GGUF start/middle/end reads plus layout fields; dropped
-  hashes are reconciled out of `disk_persisted`/`disk_snaps` via
+  K/V: header-authenticated format v2 (`KV_DISK_FORMAT_VERSION = 2`, header
+  `hash` covered by the `xxh3_128` checksum over the header prefix plus the
+  payload; files with a different header version are purged on scan, with no
+  v1 shim), deficit-bounded leaf-first reserve eviction defending
+  `serve --kv-cache-disk-min-free-gib` / `GLIMMER_KV_DISK_MIN_FREE_MIB` with
+  a default reserve of 1/16 of the volume clamped to 8-32 GiB and
+  shared-volume unwinnable-deficit preservation with 60 s throttled `WARN`,
+  `PendingDisk` promotion to `Disk` only on writer commit ack, dropped
+  hashes reconciled out of `disk_persisted`/`disk_snaps` via
   `reconcile_disk_drops`, with `disk_dropped()` counting drops), and
   `restore` (`find_best_match`, CoW restore, `insert_prefix*`, DFlash
-  upgrade, and true snap-independent `structural_prefix_len`), and `tests`
+  upgrade, true snap-independent `structural_prefix_len`, restore-time
+  `RamKvTier` pinning via `pin_page` / `unpin_page` with pins released on
+  every exit path, and bounded checkpoint retry on `spilled_page_missing`
+  (`MAX_RESTORE_RETRIES = 8`)), and `tests`
   (end-to-end radix regression: interleaved SnapCache disk-spill, structural
   prefix diag, corrupt-snap fallback, `evict_one_leaf` cleanup, and restart
   recovery).
