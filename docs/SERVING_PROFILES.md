@@ -47,8 +47,7 @@ If startup reports a VRAM budget error, reduce `--max-ctx` first, then
 P1, 1M, multi-agent:
 
 ```sh
-GLIMMER_SNAPSHOT_CACHE_MIB=4096
-./glimmer-forge.exe \
+GLIMMER_SNAPSHOT_CACHE_MIB=4096 ./glimmer-forge.exe \
   --model <model.gguf> --draft <draft.gguf> --mmproj <mmproj.gguf> \
   --max-ctx 1048576 --max-slots 64 --swa-kv-type q4_1 --max-batch 1024 \
   serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b
@@ -60,8 +59,7 @@ P1, 1.88M (1880448), max context:
 ./glimmer-forge.exe \
   --model <model.gguf> --draft <draft.gguf> --mmproj <mmproj.gguf> \
   --max-ctx 1880448 --max-slots 8 --swa-kv-type q4_1 --max-batch 1024 \
-  --vision-mode parked \
-  serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b
+  serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b --vision-mode parked
 ```
 
 At P1 `1.8M` (`1880448`), vision turns automatically use DFlash-swap when
@@ -94,12 +92,10 @@ P3, LoRA, 1M:
 P1, 848K (848000) at 8 slots:
 
 ```sh
-GLIMMER_SNAPSHOT_CACHE_MIB=2048
-./glimmer-forge.exe \
+GLIMMER_SNAPSHOT_CACHE_MIB=2048 ./glimmer-forge.exe \
   --model <model.gguf> --draft <draft.gguf> --mmproj <mmproj.gguf> \
   --max-ctx 848000 --max-slots 8 --swa-kv-type q4_1 --max-batch 1024 \
-  --vision-mode parked \
-  serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b
+  serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b --vision-mode parked
 ```
 
 At P1 `848K`, vision turns automatically use DFlash-swap when free VRAM
@@ -112,8 +108,7 @@ P2, 1.80M (1805056):
 ./glimmer-forge.exe \
   --model <model.gguf> --draft <draft.gguf> --mmproj <mmproj.gguf> \
   --max-ctx 1805056 --max-slots 8 --swa-kv-type q4_1 --max-batch 1024 \
-  --vision-mode parked \
-  serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b
+  serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b --vision-mode parked
 ```
 
 Opt-in host-RAM and disk KV tiers, when needed:
@@ -122,8 +117,7 @@ Opt-in host-RAM and disk KV tiers, when needed:
 ./glimmer-forge.exe \
   --model <model.gguf> --draft <draft.gguf> --mmproj <mmproj.gguf> \
   --max-ctx 524288 --max-slots 16 --swa-kv-type q4_1 --max-batch 1024 \
-  --kv-ram-mib 4096 --kv-cache-dir <dir> --kv-cache-disk-gib 32 \
-  serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b
+  serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b --kv-ram-mib 4096 --kv-cache-dir <dir> --kv-cache-disk-gib 32
 ```
 
 ### 16 GiB: RTX A4000
@@ -134,8 +128,7 @@ P2 (`IQ3_XXS`) with DFlash-2 and `ParkedVision`, up to 772K:
 ./glimmer-forge.exe \
   --model <model.gguf> --draft <draft.gguf> --mmproj <mmproj.gguf> \
   --max-ctx 772608 --max-slots 8 --swa-kv-type q4_1 --max-batch 1024 \
-  --vision-mode parked \
-  serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b
+  serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b --vision-mode parked
 ```
 
 P1 with DFlash-2 does not fit on 16 GiB. Engine-only
@@ -149,8 +142,7 @@ Use resident vision and larger multi-slot pools:
 ./glimmer-forge.exe \
   --model <model.gguf> --draft <draft.gguf> --mmproj <mmproj.gguf> \
   --max-ctx 2097152 --max-slots 64 --swa-kv-type q4_1 --max-batch 1024 \
-  --vision-mode auto \
-  serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b
+  serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b --vision-mode auto
 ```
 
 P1 maximum is `8.07M` (`7.2M+` with resident vision via

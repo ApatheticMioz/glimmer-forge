@@ -20,9 +20,9 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
   - `cuda/kernels/sampling_topk.cu` now matches `±Inf` handling before the transform, and `release.yml` runs pre-publish tag, hygiene, and test gates before publishing.
   - Doc and comment accuracy fixes were included across the affected modules.
 
-Credits: `@mkjplayer` (#17), `@ChriZzn` (#18, #19), and community field-report testing.
+Credits: `@mkjplayer` (#17), `@ChriZzn` (#18, #19), and `@paciox` (`tracagnotto`) for the `v0.3.5` disk-KV field report and on-disk header scan that drove the `v0.3.6` disk-KV recovery fixes.
 
-**Release asset:** `glimmer-forge-v0.3.6-win-x64-sm86.zip`.
+**Release assets (`eea5cff`, GitHub Actions release run `52509856866`, CI run `52509856783`):** slim `glimmer-forge-v0.3.6-win-x64-sm86.zip` (`11,925,302 B`, SHA-256 `a5b9c34a5d0b69a0d8949e039392ceb45308e7973e2258094b3f3dabe8f06d79`; inner `glimmer-forge.exe` `27,556,864 B`, SHA-256 `C4EBCA31534C0254A24DB2ECFB1CE6EA8BCCFF0B0A3DB91570703C25B4D8CA94`), optional `cuda131-runtime-dlls-win-x64.zip` (`403,887,915 B`, SHA-256 `3dd338d8beca1ab87cbe659363442623f2e56b436f0cfdee7677a18478672d33`), and `SHA256SUMS.txt` (`205 B`, SHA-256 `458122f93eb0bc6a4fa8d33850cbeba6e955d6695a93e2a6bdaae021d957b8a4`). Source commits: `eea5cff` (release) and `5f918bd` (CI CUDA DLL PATH fix). Release run `52509856866` is provenance-attested (`actions/attest-build-provenance@v4`) and CI run `52509856783` reported `243 passed, 5 skipped`.
 
 ## Verification (v0.3.6)
 
@@ -30,7 +30,7 @@ Verified on RTX 3090 (`262.5 W`, Windows 11).
 
 - `python -I scripts/check_hygiene.py`: `hygiene: OK`.
 - `cargo clippy --release --locked --all-targets -- -D warnings`: 0 warnings.
-- `cargo test --release --locked`: `248/248` passed locally. Windows CUDA CI CPU runner: `243` passed, `5` skipped.
+- `cargo test --release --locked`: `248/248` passed locally. Windows CUDA CI CPU runner (CI run `52509856783`): `243` passed, `5` skipped.
 - P1 `selftest`: PASS (`16/16` exact graph parity, `max_logit_diff = 0.00000`, `LOGIT_TOPK+FULL_LSE` `err = 7.89e-6`).
 - Issue #17 live suite (P1, `json_schema` without field names in prompt): `T=0.0` (`222 ms`), `T=0.4` (`194 ms`), `logprobs: true` (`27` tokens, `222 ms`, exact finite logprobs), concurrent `c=4` `json_schema` + `logprobs` (`4/4` HTTP 200 in `403-493 ms`, all exact values), and 5/5 malformed `response_format` checks returned HTTP 400.
 - 4-conversation single-slot disk-KV repro (`--max-ctx 131072 --max-slots 1 --draft-slots 1 --swa-kv-type q4_1 --kv-ram-mib 512 --kv-cache-disk-gib 4`, `GLIMMER_SNAPSHOT_CACHE_MIB=512`, 3 alternating rounds across `112.8K / 75.2K / 62.6K / 62.6K = 313K` tokens): `99.94%-99.97%` prefix reuse across all 4 conversations on rounds 2 and 3 (`112.8K` restored from NVMe disk in `914-1003 ms`), `5,735` disk writes, `4,589` disk restores, `0` disk drops, `0` disk errors, `0` `miss_no_snap`.
