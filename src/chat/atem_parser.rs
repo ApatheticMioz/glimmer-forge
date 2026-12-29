@@ -40,6 +40,43 @@ pub(crate) fn skip_ascii_ws(s: &str, mut i: usize) -> usize {
     i
 }
 
+/// True when `b` can legally terminate an ATEM tag name (`<atem:invoke` / `<atem:parameter`).
+#[inline]
+fn is_tag_boundary_byte(b: u8) -> bool {
+    b.is_ascii_whitespace() || b == b'>'
+}
+
+/// True when `s` starts with `tag` followed by ASCII whitespace or `>`.
+#[inline]
+fn starts_with_tag_boundary(s: &str, tag: &str) -> bool {
+    s.strip_prefix(tag)
+        .and_then(|rest| rest.as_bytes().first())
+        .is_some_and(|&b| is_tag_boundary_byte(b))
+}
+
+/// First occurrence of `tag` in `s[from..]` followed by ASCII whitespace or `>`.
+fn find_tag_with_boundary(s: &str, from: usize, tag: &str) -> Option<usize> {
+    let mut cursor = from.min(s.len());
+    while let Some(rel) = s[cursor..].find(tag) {
+        let pos = cursor + rel;
+        let after = pos + tag.len();
+        if after < s.len() && is_tag_boundary_byte(s.as_bytes()[after]) {
+            return Some(pos);
+        }
+        cursor = after;
+    }
+    None
+}
+
+/// Valid ATEM tool or parameter name: non-empty, no XML metacharacters, quotes, `=`, or whitespace.
+#[inline]
+fn is_valid_atem_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.bytes().any(|b| {
+            matches!(b, b'<' | b'>' | b'"' | b'\'' | b'=') || b.is_ascii_whitespace()
+        })
+}
+
 /// True when the invoke-close at byte `pos` in `s` is structural: after
 /// optional ASCII whitespace the next thing is another invoke opener, a
 /// calls-close, or end-of-block. Literal closes inside code strings (e.g.
@@ -47,7 +84,7 @@ pub(crate) fn skip_ascii_ws(s: &str, mut i: usize) -> usize {
 pub(crate) fn is_structural_invoke_close_at(s: &str, pos: usize) -> bool {
     let after = skip_ascii_ws(s, pos + ATEM_INVOKE_CLOSE.len());
     after >= s.len()
-        || s[after..].starts_with(ATEM_INVOKE_OPEN)
+        || starts_with_tag_boundary(&s[after..], ATEM_INVOKE_OPEN)
         || s[after..].starts_with(ATEM_CALLS_CLOSE)
 }
 
@@ -80,7 +117,7 @@ pub(crate) fn find_structural_param_close(inner: &str, from: usize) -> Option<us
         if after >= inner.len() {
             return Some(pos);
         }
-        if inner[after..].starts_with(ATEM_PARAM_OPEN) {
+        if starts_with_tag_boundary(&inner[after..], ATEM_PARAM_OPEN) {
             return Some(pos);
         }
         if inner[after..].starts_with(ATEM_INVOKE_CLOSE)
@@ -89,6 +126,164 @@ pub(crate) fn find_structural_param_close(inner: &str, from: usize) -> Option<us
             return Some(pos);
         }
         cursor = pos + ATEM_PARAM_CLOSE.len();
+    }
+    None
+}
+
+/// First structural `</atem:function_calls>` closing a block that started at
+/// `from`. Requires a preceding `</atem:invoke>` (modulo ASCII whitespace) and
+/// rejects closes inside an outer parameter value (where an unmatched
+/// `</atem:parameter>` or `</atem:invoke>` follows before the next
+/// `<atem:function_calls>`). Preserves prose between separate inline blocks
+/// while keeping literal `</atem:function_calls>` inside code values intact.
+fn find_structural_calls_close(seg: &str, from: usize) -> Option<usize> {
+    let mut cursor = from.min(seg.len());
+    while let Some(rel) = seg[cursor..].find(ATEM_CALLS_CLOSE) {
+        let pos = cursor + rel;
+        let after = skip_ascii_ws(seg, pos + ATEM_CALLS_CLOSE.len());
+        if seg[from..pos].trim_end().ends_with(ATEM_INVOKE_CLOSE) {
+            let tail_limit = seg[after..]
+                .find(ATEM_CALLS_OPEN)
+                .map(|r| after + r)
+                .unwrap_or(seg.len());
+            let tail = &seg[after..tail_limit];
+            let has_outer_param_close = tail.contains(ATEM_PARAM_CLOSE);
+            let has_outer_invoke_close = tail.contains(ATEM_INVOKE_CLOSE)
+                && find_tag_with_boundary(tail, 0, ATEM_INVOKE_OPEN).is_none();
+            if !has_outer_param_close && !has_outer_invoke_close {
+                return Some(pos);
+            }
+        }
+        cursor = pos + ATEM_CALLS_CLOSE.len();
+    }
+    None
+}
+
+/// Extract an unclosed attribute value (e.g. `name="web` when `">` was dropped
+/// right before `<atem:parameter`).
+fn extract_unclosed_xml_attr(tag: &str, attr: &str) -> Option<String> {
+    for quote in ['"', '\''] {
+        let needle = format!("{}={}", attr, quote);
+        if let Some(pos) = tag.find(&needle) {
+            let start = pos + needle.len();
+            let rest = tag[start..].trim_end();
+            let rest = rest.strip_suffix(quote).unwrap_or(rest).trim_end();
+            return Some(unescape_xml_attr(rest));
+        }
+    }
+    None
+}
+
+/// Parse an `<atem:invoke ...>` header starting at `inv_pos`.
+/// Returns `Ok(Some((name, inner_start)))` for a valid (or cleanly repaired)
+/// invoke, `Ok(None)` to skip a malformed invoke safely and continue at
+/// `next_cursor`, or `Err(())` when truncated with no closing delimiter.
+fn parse_invoke_header(
+    block: &str,
+    inv_pos: usize,
+    declared: &[String],
+) -> Result<(Option<String>, usize), ()> {
+    let hdr_start = inv_pos + ATEM_INVOKE_OPEN.len();
+    let next_gt = block[hdr_start..].find('>').map(|e| hdr_start + e);
+    let next_param = find_tag_with_boundary(block, hdr_start, ATEM_PARAM_OPEN);
+    let next_invoke = find_tag_with_boundary(block, hdr_start, ATEM_INVOKE_OPEN);
+    let next_inv_close = block[hdr_start..].find(ATEM_INVOKE_CLOSE).map(|e| hdr_start + e);
+
+    // Malformed opener missing `">` directly before `<atem:parameter`:
+    // e.g. `<atem:invoke name="web<atem:parameter name="query">...`
+    if let Some(p_pos) = next_param {
+        let before_gt = next_gt.is_none_or(|gt| p_pos < gt);
+        let before_inv = next_invoke.is_none_or(|ni| p_pos < ni)
+            && next_inv_close.is_none_or(|nc| p_pos < nc);
+        if before_gt && before_inv {
+            let raw_hdr = &block[hdr_start..p_pos];
+            let raw_name = extract_xml_attr(raw_hdr, "name")
+                .or_else(|| extract_unclosed_xml_attr(raw_hdr, "name"))
+                .unwrap_or_default();
+            let name = normalize_duplicated_tool_name(&raw_name, declared);
+            let allowed = is_valid_atem_name(&name)
+                && (declared.is_empty() || declared.iter().any(|d| d == &name));
+            return Ok((if allowed { Some(name) } else { None }, p_pos));
+        }
+    }
+
+    let Some(tag_end) = next_gt else {
+        return Err(());
+    };
+    if let Some(ni) = next_invoke.filter(|&ni| ni < tag_end) {
+        return Ok((None, ni));
+    }
+    if let Some(nc) = next_inv_close.filter(|&nc| nc < tag_end) {
+        return Ok((None, nc));
+    }
+
+    let tag_hdr = &block[hdr_start..tag_end];
+    let raw_name = extract_xml_attr(tag_hdr, "name").unwrap_or_default();
+    let name = normalize_duplicated_tool_name(&raw_name, declared);
+    let valid = is_valid_atem_name(&name);
+    Ok((if valid { Some(name) } else { None }, tag_end + 1))
+}
+
+/// Parse an `<atem:parameter ...>` header starting at `p_pos` inside `inner`.
+fn parse_param_header(inner: &str, p_pos: usize) -> Result<(Option<String>, usize), ()> {
+    let hdr_start = p_pos + ATEM_PARAM_OPEN.len();
+    let next_gt = inner[hdr_start..].find('>').map(|e| hdr_start + e);
+    let next_param = find_tag_with_boundary(inner, hdr_start, ATEM_PARAM_OPEN);
+    let next_close = inner[hdr_start..].find(ATEM_PARAM_CLOSE).map(|e| hdr_start + e);
+
+    // Do not swallow across a following parameter opener or close when `">` is missing.
+    if let Some(np) = next_param.filter(|&np| next_gt.is_none_or(|gt| np < gt)) {
+        return Ok((None, np));
+    }
+    if let Some(nc) = next_close.filter(|&nc| next_gt.is_none_or(|gt| nc < gt)) {
+        return Ok((None, (nc + ATEM_PARAM_CLOSE.len()).min(inner.len())));
+    }
+
+    let Some(p_tag_end) = next_gt else {
+        return Err(());
+    };
+    let pname = extract_xml_attr(&inner[hdr_start..p_tag_end], "name").unwrap_or_default();
+    let valid = is_valid_atem_name(&pname);
+    Ok((if valid { Some(pname) } else { None }, p_tag_end + 1))
+}
+
+/// Detect a line-start unclosed-parameter boundary before another declared
+/// parameter of the same tool that has not yet been populated. Only activates
+/// when `schema_map` is populated, so literal `<atem:parameter` text inside
+/// code parameters (like `write_file`) is never split.
+fn find_unclosed_param_next_opener(
+    inner: &str,
+    from: usize,
+    tool_name: &str,
+    schema_map: &FxHashMap<(String, String), ParamSchemaKind>,
+    seen: &serde_json::Map<String, Value>,
+) -> Option<usize> {
+    if schema_map.is_empty() {
+        return None;
+    }
+    let mut cursor = from.min(inner.len());
+    while let Some(np) = find_tag_with_boundary(inner, cursor, ATEM_PARAM_OPEN) {
+        let prefix = &inner[from..np];
+        // A preceding `</atem:parameter>` means the current parameter may be closed or holding code.
+        if prefix.contains(ATEM_PARAM_CLOSE) {
+            return None;
+        }
+        // Require the candidate opener to sit at the start of a new line.
+        let line_prefix_ok = if let Some(nl) = prefix.rfind('\n') {
+            prefix[nl + 1..].bytes().all(|b| b == b' ' || b == b'\t' || b == b'\r')
+        } else {
+            false
+        };
+        if line_prefix_ok {
+            if let Ok((Some(next_pname), _)) = parse_param_header(inner, np) {
+                if !seen.contains_key(&next_pname)
+                    && schema_map.contains_key(&(tool_name.to_string(), next_pname))
+                {
+                    return Some(np);
+                }
+            }
+        }
+        cursor = np + ATEM_PARAM_OPEN.len();
     }
     None
 }
@@ -113,83 +308,105 @@ pub(crate) fn extract_atem_invokes(
     out_calls: &mut Vec<ParsedToolCall>,
 ) {
     let mut cursor = 0usize;
-    while let Some(inv_rel) = block[cursor..].find(ATEM_INVOKE_OPEN) {
-        let inv_pos = cursor + inv_rel;
-        let tag_end = match block[inv_pos..].find('>') {
-            Some(e) => inv_pos + e,
-            None => break,
+    while let Some(inv_pos) = find_tag_with_boundary(block, cursor, ATEM_INVOKE_OPEN) {
+        let (maybe_name, inner_start) = match parse_invoke_header(block, inv_pos, declared) {
+            Ok(v) => v,
+            Err(()) => break,
         };
-        let tag_hdr = &block[inv_pos..tag_end];
-        let name = normalize_duplicated_tool_name(
-            &extract_xml_attr(tag_hdr, "name").unwrap_or_default(),
-            declared,
-        );
+        let Some(name) = maybe_name else {
+            // Invalid/malformed invoke name: advance past the broken opener
+            // without emitting a bogus tool call (and if `inner_start` points
+            // to a following invoke/close, let the next iteration handle it).
+            if inner_start > inv_pos + ATEM_INVOKE_OPEN.len()
+                && (starts_with_tag_boundary(&block[inner_start..], ATEM_INVOKE_OPEN)
+                    || block[inner_start..].starts_with(ATEM_INVOKE_CLOSE))
+            {
+                cursor = inner_start;
+            } else {
+                cursor = match find_structural_invoke_close(block, inner_start) {
+                    Some(pos) => (pos + ATEM_INVOKE_CLOSE.len()).min(block.len()),
+                    None => inner_start.max(inv_pos + ATEM_INVOKE_OPEN.len()),
+                };
+            }
+            continue;
+        };
         // Structural invoke-close only; literal closes inside code values
         // are skipped. Fall back to the first candidate (prose-followed
         // close) or end-of-block (truncated turn) when none is structural.
-        let close_pos = match find_structural_invoke_close(block, tag_end + 1) {
+        let close_pos = match find_structural_invoke_close(block, inner_start) {
             Some(pos) => pos,
-            None => match block[tag_end..].find(ATEM_INVOKE_CLOSE) {
-                Some(rel) => tag_end + rel,
+            None => match block[inner_start..].find(ATEM_INVOKE_CLOSE) {
+                Some(rel) => inner_start + rel,
                 None => block.len(),
             },
         };
-        let inner = &block[tag_end + 1..close_pos];
+        let inner = &block[inner_start..close_pos];
 
         let mut args_map = serde_json::Map::new();
         let mut pcur = 0usize;
-        while let Some(p_rel) = inner[pcur..].find(ATEM_PARAM_OPEN) {
-            let p_pos = pcur + p_rel;
-            let p_tag_end = match inner[p_pos..].find('>') {
-                Some(e) => p_pos + e,
-                None => break,
+        while let Some(p_pos) = find_tag_with_boundary(inner, pcur, ATEM_PARAM_OPEN) {
+            let (maybe_pname, val_start) = match parse_param_header(inner, p_pos) {
+                Ok(v) => v,
+                Err(()) => break,
             };
-            let pname = extract_xml_attr(&inner[p_pos..p_tag_end], "name").unwrap_or_default();
-            match find_structural_param_close(inner, p_tag_end + 1) {
+            let Some(pname) = maybe_pname else {
+                pcur = val_start.max(p_pos + ATEM_PARAM_OPEN.len());
+                continue;
+            };
+            if let Some(next_op) =
+                find_unclosed_param_next_opener(inner, val_start, &name, schema_map, &args_map)
+            {
+                let raw_val = inner[val_start..next_op]
+                    .strip_suffix("\r\n")
+                    .or_else(|| inner[val_start..next_op].strip_suffix('\n'))
+                    .unwrap_or(&inner[val_start..next_op]);
+                let kind = schema_map
+                    .get(&(name.clone(), pname.clone()))
+                    .copied()
+                    .unwrap_or(ParamSchemaKind::Any);
+                args_map.insert(pname, decode_atem_param_value(raw_val, kind));
+                pcur = next_op;
+                continue;
+            }
+            match find_structural_param_close(inner, val_start) {
                 Some(p_close) => {
                     // CRITICAL: do NOT trim `raw_val` - spaces preserved!
-                    let raw_val = &inner[p_tag_end + 1..p_close];
+                    let raw_val = &inner[val_start..p_close];
                     let kind = schema_map
                         .get(&(name.clone(), pname.clone()))
                         .copied()
                         .unwrap_or(ParamSchemaKind::Any);
                     let jval = decode_atem_param_value(raw_val, kind);
-                    if !pname.is_empty() {
-                        args_map.insert(pname, jval);
-                    }
+                    args_map.insert(pname, jval);
                     pcur = (p_close + ATEM_PARAM_CLOSE.len()).min(inner.len());
                 }
                 None => {
                     // Truncated: last parameter has no closing tag before
                     // invoke-close / end-of-block. Recover its value.
-                    let raw_val = &inner[p_tag_end + 1..];
+                    let raw_val = &inner[val_start..];
                     let kind = schema_map
                         .get(&(name.clone(), pname.clone()))
                         .copied()
                         .unwrap_or(ParamSchemaKind::Any);
                     let jval = decode_atem_param_value(raw_val, kind);
-                    if !pname.is_empty() {
-                        args_map.insert(pname, jval);
-                    }
+                    args_map.insert(pname, jval);
                     break;
                 }
             }
         }
 
-        if !name.is_empty() {
-            *call_idx += 1;
-            let id = if req_id > 0 {
-                format!("call_{}_{}", req_id, *call_idx)
-            } else {
-                format!("call_{}", *call_idx)
-            };
-            out_calls.push(ParsedToolCall {
-                id,
-                name,
-                arguments: serde_json::to_string(&Value::Object(args_map))
-                    .unwrap_or_else(|_| "{}".to_string()),
-            });
-        }
+        *call_idx += 1;
+        let id = if req_id > 0 {
+            format!("call_{}_{}", req_id, *call_idx)
+        } else {
+            format!("call_{}", *call_idx)
+        };
+        out_calls.push(ParsedToolCall {
+            id,
+            name,
+            arguments: serde_json::to_string(&Value::Object(args_map))
+                .unwrap_or_else(|_| "{}".to_string()),
+        });
         cursor = if close_pos < block.len() && block[close_pos..].starts_with(ATEM_INVOKE_CLOSE) {
             (close_pos + ATEM_INVOKE_CLOSE.len()).min(block.len())
         } else {
@@ -218,17 +435,19 @@ pub(crate) fn split_inline_atem_blocks(
         let start = cursor + rel;
         let after_open = start + ATEM_CALLS_OPEN.len();
         let trimmed_after = body[after_open..].trim_start_matches([' ', '\t', '\r', '\n']);
-        if trimmed_after.starts_with(ATEM_INVOKE_OPEN) {
+        if starts_with_tag_boundary(trimmed_after, ATEM_INVOKE_OPEN) {
             clean.push_str(&body[cursor..start]);
-            // Outer block runs to the LAST calls-close in the segment, so a
-            // literal calls-close inside a code/markdown parameter value
-            // cannot truncate the block; end-of-segment if truncated.
-            let (end_content, next_cur) = match body[after_open..].rfind(ATEM_CALLS_CLOSE) {
-                Some(close_rel) => (
-                    after_open + close_rel,
-                    after_open + close_rel + ATEM_CALLS_CLOSE.len(),
-                ),
-                None => (body.len(), body.len()),
+            // Structural close preserves prose between separate inline blocks
+            // while skipping literal `</atem:function_calls>` inside code values.
+            let (end_content, next_cur) = match find_structural_calls_close(body, after_open) {
+                Some(close_pos) => (close_pos, close_pos + ATEM_CALLS_CLOSE.len()),
+                None => match body[after_open..].rfind(ATEM_CALLS_CLOSE) {
+                    Some(close_rel) => (
+                        after_open + close_rel,
+                        after_open + close_rel + ATEM_CALLS_CLOSE.len(),
+                    ),
+                    None => (body.len(), body.len()),
+                },
             };
             extract_atem_invokes(&body[start..end_content], schema_map, declared, req_id, call_idx, out_calls);
             cursor = next_cur;
@@ -270,7 +489,7 @@ pub(crate) fn parse_segments(
             "self" => {
                 let cleaned = split_inline_atem_blocks(
                     seg,
-                    has_tools || seg.contains(ATEM_INVOKE_OPEN),
+                    has_tools,
                     schema_map,
                     declared,
                     req_id,
@@ -285,7 +504,7 @@ pub(crate) fn parse_segments(
             "commentary" | "user" => {
                 let cleaned = split_inline_atem_blocks(
                     seg,
-                    has_tools || seg.contains(ATEM_INVOKE_OPEN),
+                    has_tools,
                     schema_map,
                     declared,
                     req_id,
@@ -298,20 +517,26 @@ pub(crate) fn parse_segments(
                 }
             }
             _tool_recipient => {
-                // Dedicated tool recipient -> NEVER emit to content. Bound
-                // the calls block from its first open to its LAST close
-                // (or end-of-segment when truncated).
-                if seg.contains(ATEM_INVOKE_OPEN) {
-                    let (from, to) = if let Some(open_rel) = seg.find(ATEM_CALLS_OPEN) {
-                        let end = seg[open_rel..]
-                            .rfind(ATEM_CALLS_CLOSE)
-                            .map(|r| open_rel + r)
-                            .unwrap_or(seg.len());
-                        (open_rel, end)
+                // Dedicated tool recipient -> NEVER emit to content. Match
+                // structurally across one or more calls blocks in the segment.
+                let mut cur = 0usize;
+                while let Some(inv_pos) = find_tag_with_boundary(seg, cur, ATEM_INVOKE_OPEN) {
+                    if let Some(open_rel) = seg[cur..inv_pos].find(ATEM_CALLS_OPEN) {
+                        let open_pos = cur + open_rel;
+                        let after_open = open_pos + ATEM_CALLS_OPEN.len();
+                        let (end, next_cur) = match find_structural_calls_close(seg, after_open) {
+                            Some(pos) => (pos, pos + ATEM_CALLS_CLOSE.len()),
+                            None => match seg[after_open..].rfind(ATEM_CALLS_CLOSE) {
+                                Some(r) => (after_open + r, after_open + r + ATEM_CALLS_CLOSE.len()),
+                                None => (seg.len(), seg.len()),
+                            },
+                        };
+                        extract_atem_invokes(&seg[open_pos..end], schema_map, declared, req_id, &mut call_idx, &mut tool_calls);
+                        cur = next_cur;
                     } else {
-                        (0, seg.len())
-                    };
-                    extract_atem_invokes(&seg[from..to], schema_map, declared, req_id, &mut call_idx, &mut tool_calls);
+                        extract_atem_invokes(&seg[inv_pos..], schema_map, declared, req_id, &mut call_idx, &mut tool_calls);
+                        break;
+                    }
                 }
             }
         }
@@ -461,21 +686,22 @@ pub fn parse_assistant_tokens_ex(
 }
 
 
+fn unescape_xml_attr(raw: &str) -> String {
+    raw.replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
 pub(crate) fn extract_xml_attr(tag: &str, attr: &str) -> Option<String> {
     for quote in ['"', '\''] {
         let needle = format!("{}={}", attr, quote);
         if let Some(pos) = tag.find(&needle) {
             let start = pos + needle.len();
             if let Some(end) = tag[start..].find(quote) {
-                return Some(
-                    tag[start..start + end]
-                        .replace("&quot;", "\"")
-                        .replace("&apos;", "'")
-                        .replace("&#39;", "'")
-                        .replace("&lt;", "<")
-                        .replace("&gt;", ">")
-                        .replace("&amp;", "&"),
-                );
+                return Some(unescape_xml_attr(&tag[start..start + end]));
             }
         }
     }

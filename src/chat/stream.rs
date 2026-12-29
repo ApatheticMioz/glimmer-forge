@@ -330,10 +330,6 @@ impl MuseStreamParser {
                     "</atem:function_calls>",
                 ];
                 if let Some(tag) = STRAY_ATEM_TAGS.iter().find(|t| self.pending.starts_with(*t)) {
-                    if *tag == "<atem:invoke" {
-                        self.in_inline_atem = true;
-                        continue;
-                    }
                     self.pending.drain(..tag.len());
                     continue;
                 }
