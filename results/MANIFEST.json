@@ -1,28 +1,36 @@
 {
   "engine": "Glimmer Forge (glimmer-forge)",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "repository": "https://github.com/ApatheticMioz/glimmer-forge",
   "hardware": "NVIDIA GeForce RTX 3090 24 GB (sm_86, 262.5 W / 350 W), Windows 11, CUDA 13.1, MSVC 19.44",
-  "release_source_commit": "5f918bd2d962e289419c35787dd399f14c793cd8",
-  "release_run": "52509856866",
-  "ci_run": "52509856783",
-  "release_archive_note": "v0.3.6 Windows release (eea5cff release, 5f918bd CI CUDA DLL PATH fix) ships split CI-attested archives built by GitHub Actions (.github/workflows/release.yml, actions/attest-build-provenance@v4): slim glimmer-forge-v0.3.6-win-x64-sm86.zip (~11.9 MB, glimmer-forge.exe + docs), optional cuda131-runtime-dlls-win-x64.zip (~404 MB, cublas64_13.dll, cublasLt64_13.dll, cudart64_13.dll), and SHA256SUMS.txt.",
+  "release_source_commit": "pending-tag",
+  "release_run": "pending-ci",
+  "ci_run": "pending-ci",
+  "release_archive_note": "v0.3.7 Windows release (pre-tag) ships split CI-attested archives built by GitHub Actions (.github/workflows/release.yml, actions/attest-build-provenance@v4): slim glimmer-forge-v0.3.7-win-x64-sm86.zip (~11.9 MB, glimmer-forge.exe + docs), optional cuda131-runtime-dlls-win-x64.zip (~404 MB, cublas64_13.dll, cublasLt64_13.dll, cudart64_13.dll), and SHA256SUMS.txt. Exact CI run IDs and hashes to be filled in right after the GitHub Release completes.",
   "locked_binary": {
     "filename": "glimmer-forge.exe",
-    "sha256": "C4EBCA31534C0254A24DB2ECFB1CE6EA8BCCFF0B0A3DB91570703C25B4D8CA94",
+    "sha256": "pending-release-build",
     "size_bytes": 27556864,
-    "archive": "glimmer-forge-v0.3.6-win-x64-sm86.zip",
-    "archive_sha256": "a5b9c34a5d0b69a0d8949e039392ceb45308e7973e2258094b3f3dabe8f06d79",
+    "archive": "glimmer-forge-v0.3.7-win-x64-sm86.zip",
+    "archive_sha256": "published-in-SHA256SUMS",
     "archive_bytes": 11925302,
     "cuda_runtime_archive": "cuda131-runtime-dlls-win-x64.zip",
     "cuda_runtime_archive_sha256": "3dd338d8beca1ab87cbe659363442623f2e56b436f0cfdee7677a18478672d33",
     "cuda_runtime_archive_bytes": 403887915,
     "sha256sums_bytes": 205,
     "sha256sums_sha256": "458122f93eb0bc6a4fa8d33850cbeba6e955d6695a93e2a6bdaae021d957b8a4",
-    "archive_note": "Split slim binary zip + optional CUDA 13.1 runtime DLL pack, built and provenance-attested on GitHub Actions; v0.3.5 binary hashes (8C432B27) are superseded and retained in git history.",
+    "archive_note": "Split slim binary zip + optional CUDA 13.1 runtime DLL pack, built and provenance-attested on GitHub Actions; v0.3.6 binary hashes (C4EBCA31) are superseded and retained in git history.",
     "compiler_warnings": 0,
-    "unit_tests": "248/248 passed locally (--release --locked); 243 passed, 5 skipped on Windows CUDA CI CPU runner (ISTA fixture + 4 GPU-only parity tests)",
-    "selftest": "v0.3.6 P1 selftest PASS (16/16 graph parity, 0.00000 max diff) + live json_schema and disk-KV GPU verification; production_gate 6/6 on P1/P2/P3 remains the v0.3.5 (and v0.3.0 Table 3) baseline, not re-run for v0.3.6"
+    "unit_tests": "256/256 passed locally (--release --locked); CI counts filled in after the release run",
+    "selftest": "v0.3.7 P1 selftest PASS (16/16 graph parity, 0.00000 max diff) + live OpenCode v2.5.1 Main + Subagent disk-KV repro (miss_no_snap 6 to 0; 29.2K / 41.3K prefixes restored from disk in 422-468 ms); production_gate 6/6 on P1/P2/P3 remains the v0.3.5 (and v0.3.0 Table 3) baseline, not re-run for v0.3.7"
+  },
+  "v037_verification_262w": {
+    "commit": "pending-tag (pre-tag)",
+    "ci_run": "pending-ci",
+    "release_run": "pending-ci",
+    "unit_tests": "256/256 passed locally (--release --locked)",
+    "selftest": "P1 PASS (16/16 exact graph parity, max_logit_diff = 0.00000)",
+    "opencode_disk_kv_repro": "OpenCode v2.5.1 Main + Subagent: forge_radix_miss_no_snap_total 6 to 0; 29.2K / 41.3K prefixes restored from disk in 422-468 ms"
   },
   "v036_verification_262w": {
     "commit": "eea5cff (release) / 5f918bd (CI CUDA DLL PATH fix)",
@@ -54,7 +62,7 @@
     "production_gate": "P1 6/6, P2 6/6, P3 6/6 (soak RSS delta +144 MiB via 384 MiB SnapCache, 0 errors, 0 leaks)",
     "qengine_v271_h2h": "Narrative 3-0 sweep (164.3/177.1/169.6 vs 161.8/153.4/141.1), 480K/900K warm TTFT 74.4/328.7 vs 92.3/352.5 ms, N=8 peak 2s 767.9 vs 764.7 tok/s, multi-turn cache hit 99.22%/99.93%, WDDM process_shared 98.0 MiB flat (P1) vs 6724-7748 MiB (68.6-79.1x less), post-N=8 WorkingSet 1034.8 vs 7743.5 MiB (7.48x less), free VRAM @900K 1486-1510 vs 301 MiB (5.0x); QEngine v2.7.1 leads Code 208.3-218.7 vs 150.7-169.5, 480K decode 82.7/85.2 vs 74.5/74.6, 900K decode 64.5/74.2 vs 54.5/53.8, N=8 steady 742.1 vs 473.0 tok/s"
   },
-  "build_lineage_note": "v0.1.0 RC1 (1EE2ED85) -> RC2 (0844328F) -> RC3 (191B0409) -> RC4 (9906E753) -> v0.1.0 (8F783026) -> v0.1.1 (8CC25386) -> v0.2.0 (A16BE733) -> v0.2.1 (CEB07D2B) -> v0.2.2 (FA18842A) -> v0.2.3 (710E686A) -> v0.2.4 (C2D631C7) -> v0.2.5 (948aa35, CI-attested) -> v0.3.0 (d06ed3e, CI-attested) -> v0.3.1 (e81ef94, CI-attested bug-fix patch) -> v0.3.2 (d16e70e, CI-attested release) -> v0.3.3 (5bf8724, CI-attested release) -> v0.3.4 (e371377, CI-attested release) -> v0.3.5 (8bd2afd, CI-attested release) -> v0.3.6 (eea5cff / 5f918bd, CI-attested release).",
+  "build_lineage_note": "v0.1.0 RC1 (1EE2ED85) -> RC2 (0844328F) -> RC3 (191B0409) -> RC4 (9906E753) -> v0.1.0 (8F783026) -> v0.1.1 (8CC25386) -> v0.2.0 (A16BE733) -> v0.2.1 (CEB07D2B) -> v0.2.2 (FA18842A) -> v0.2.3 (710E686A) -> v0.2.4 (C2D631C7) -> v0.2.5 (948aa35, CI-attested) -> v0.3.0 (d06ed3e, CI-attested) -> v0.3.1 (e81ef94, CI-attested bug-fix patch) -> v0.3.2 (d16e70e, CI-attested release) -> v0.3.3 (5bf8724, CI-attested release) -> v0.3.4 (e371377, CI-attested release) -> v0.3.5 (8bd2afd, CI-attested release) -> v0.3.6 (eea5cff / 5f918bd, CI-attested release) -> v0.3.7 (pending CI release).",
   "evidence_files": [
     {
       "file": "multiagent_v033.json",

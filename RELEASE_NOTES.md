@@ -1,3 +1,37 @@
+# Glimmer Forge v0.3.7 Release Notes
+
+Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
+
+## Highlights
+
+- **SnapCache evictions spill SWA-only snapshots to the disk tier:**
+  - When `--kv-cache-dir` is enabled, evicted `SwaTailSnap` entries are now handed back to `RadixKvManager` and spilled as SWA-only payloads to `disk_tier` instead of being dropped, so a subagent's new snaps no longer orphan Main's `Reply`/`TurnCkpt` prefixes before its global KV pages spill.
+  - Verified with the live OpenCode `v2.5.1` Main + Subagent repro: `forge_radix_miss_no_snap_total` dropped from 6 to 0, restoring 29.2K / 41.3K prefixes from disk in 422-468 ms, instead of losing 20K-390K tokens of valid global KV prefix.
+- **True structural prefix diagnostics:**
+  - `longest_structural_tokens` in `radix prefix restore` logs now reports the snap-independent structural KV page match length (pages present in VRAM, RAM, or disk), instead of the snap-filtered match length.
+  - The `warn!` level now triggers on restore failures and on `>= 4096`-token snap-loss collapses (for example 29K to 6.8K), not only when nothing at all was restored.
+- **Cross-state cleanup and restart safety:**
+  - `evict_one_leaf` now clears `disk_snaps` / `disk_persisted` ghost entries for both `Ram` descendants and the resident victim, and `reconcile_disk_drops()` runs before snap spill, so evicted or dropped hashes are re-enqueued cleanly instead of lingering.
+  - New end-to-end radix tests cover restart recovery from a `DiskTier` reopen, including graceful fallback to the deepest checkpoint whose parent `.fgkv` chain is complete on disk when a deeper `.fgsnp` lacks on-disk parent pages.
+- **Hardened release-surface checks and CLI recipe tests:**
+  - `scripts/check_hygiene.py` now gates hex-hash checks behind `--allow-pending`, uses non-version-char boundary matching for release and lineage notes, and drops redundant unanchored checks.
+  - Added `clap`-backed `doc_recipe_tests` verifying every `glimmer-forge` CLI snippet in `README.md` and `docs/SERVING_PROFILES.md` parses.
+
+**Release assets (pre-tag, `pending-ci-build`):** slim `glimmer-forge-v0.3.7-win-x64-sm86.zip` plus optional `cuda131-runtime-dlls-win-x64.zip` and `SHA256SUMS.txt`, to be built and provenance-attested by GitHub Actions after this tag. Exact CI run IDs and binary hashes will be filled in right after the GitHub Release completes.
+
+## Verification (v0.3.7)
+
+Verified on RTX 3090 (`262.5 W`, Windows 11).
+
+- `python -I scripts/check_hygiene.py --allow-pending`: `hygiene: OK`.
+- `GLIMMER_CHECK_ONLY=1 cargo clippy --all-targets -- -D warnings`: 0 warnings.
+- `cargo test --release --locked`: `256/256` passed locally.
+- P1 `selftest`: PASS (`16/16` exact graph parity, `max_logit_diff = 0.00000`).
+- Live OpenCode `v2.5.1` Main + Subagent disk-KV repro: `forge_radix_miss_no_snap_total` 6 to 0, 29.2K / 41.3K prefixes restored from disk in 422-468 ms.
+- `production_gate.py` `6/6` on P1/P2/P3 remains the `v0.3.5` (and `v0.3.0` Table 3) baseline, not re-run for `v0.3.7`.
+
+---
+
 # Glimmer Forge v0.3.6 Release Notes
 
 Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).

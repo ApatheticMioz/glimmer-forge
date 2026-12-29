@@ -40,6 +40,14 @@ Route by area; do not re-derive contracts from history — read the linked file 
   user approval. Merge clean contributor PRs directly via GitHub; for adapted
   PRs, push adapted commits to the PR branch when maintainer edits are enabled
   and merge, or always include `Co-authored-by:` and release-note credit.
+- **Cross-state invariant audit and real-client verification:** when a change
+  expands which states can own an entry in a tracked index or set (for example
+  `disk_snaps`, `disk_persisted`, or `blocks`), audit every read, eviction,
+  prune, and drop site of that collection in the same pass; test all CLI and
+  flag modes (including `check_hygiene.py --allow-pending` and
+  `doc_recipe_tests`); reproduce client-reported bugs against the real client
+  before tagging; and always build the release binary after the release
+  commit (or rebuild post-commit) so its mtime passes the stale-binary guard.
 - `build.rs` compiles every `cuda/**/*.cu` (recursive, sorted) in parallel;
   `GLIMMER_CHECK_ONLY=1` must keep working without a CUDA toolkit.
 - No stray `*.log` files (`*.log` is gitignored; delete strays, do not commit).

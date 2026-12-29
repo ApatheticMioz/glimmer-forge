@@ -101,7 +101,7 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   `run_spec_generate`): `generate` (`run_generate`), `spec_bench`
   (`run_spec_bench`), `long_ctx` (`run_long_ctx_bench`), `vision`
   (`run_vision_test`), `serve` (`run_serve`), plus `tests.rs` and `qe_tests.rs`
-  parity suites. The `Bench` subcommand is a one-line `run_fast_roi_bench`
+  parity suites and `doc_recipe_tests.rs` (clap parsing of all `README.md` and `docs/SERVING_PROFILES.md` CLI snippets). The `Bench` subcommand is a one-line `run_fast_roi_bench`
   dispatch in `main.rs`.
 - `selftest/` (via `src/selftest/mod.rs`, which holds `run_selftest` and the
   shared helpers): `gemm_q4tc` (Q4TC/Q4TC_QE GEMM parity, sections 1A-1D),
@@ -115,7 +115,7 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   (refcounted 128-token global Q4_1 pages and 16-token sub-page radix blocks),
   `snaps` (decoupled byte-budgeted LRU `SnapCache`: `SNAP_BUDGET_BYTES` /
   `GLIMMER_SNAPSHOT_CACHE_MIB` for SWA+DFlash separate from
-  `GLIMMER_HIDRAFT_SNAP_MIB` HiDraft LRU-strip, `SNAP_MIN_TOKENS = 512`, `keep`
+  `GLIMMER_HIDRAFT_SNAP_MIB` HiDraft LRU-strip; `SnapCache` evictions spill SWA-only payloads to `disk_tier` when enabled, `SNAP_MIN_TOKENS = 512`, `keep`
   priority for turn checkpoints and system-prompt boundaries with fairness),
   `ram_tier` (byte-budgeted host-RAM tier: `lru` caches for KV pages and
   snaps, `xxh3_128` checksums; disabled at budget 0),
@@ -124,8 +124,11 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   sampled 1 MiB GGUF start/middle/end reads plus layout fields; dropped
   hashes are reconciled out of `disk_persisted`/`disk_snaps` via
   `reconcile_disk_drops`, with `disk_dropped()` counting drops), and
-  `restore` (`find_best_match`, CoW restore, `insert_prefix*`, and DFlash
-  upgrade).
+  `restore` (`find_best_match`, CoW restore, `insert_prefix*`, DFlash
+  upgrade, and true snap-independent `structural_prefix_len`), and `tests`
+  (end-to-end radix regression: interleaved SnapCache disk-spill, structural
+  prefix diag, corrupt-snap fallback, `evict_one_leaf` cleanup, and restart
+  recovery).
 - `spec.rs`: `SpecGovernor::new(is_mixed)` pauses at `1.4` tokens/step for
   Q4TC and `1.75` for MixedIq.
 - `cuda.rs` owns CUDA runtime/stream handling; `engine/` (`GlimmerEngine`)
@@ -134,6 +137,7 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
 
 ## Invariants
 
+- **Cross-state index consistency:** any change that expands which block states can own an entry in `disk_snaps` or `disk_persisted` must audit every read, eviction, prune, and drop site (`evict_one_leaf`, `prune_spilled_block`, `reconcile_disk_drops`) in the same pass.
 - **Custom code boundary:** hand-rolled code belongs strictly to CUDA kernels,
   paged KV/radix/`SnapCache`, and the speculative scheduler; non-kernel
   plumbing (grammars, XML, data URLs, LRU caches, tempfiles, subprocess

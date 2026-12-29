@@ -518,7 +518,7 @@ impl RadixKvManager {
         true
     }
 
-    fn evict_one_leaf(&mut self, kv: &mut PagedKvPool) -> bool {
+    pub(super) fn evict_one_leaf(&mut self, kv: &mut PagedKvPool) -> bool {
         let Some(victim_hash) = self
             .blocks
             .values()

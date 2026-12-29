@@ -7,11 +7,11 @@
 //! tests) and snap payloads are small fixed-size markers.
 
 use super::blocks::{hash_span, BlockLoc, RadixBlock, RadixKvManager};
-use super::disk_tier::{DiskKvTier, FreeSpaceProvider, HEADER_LEN};
+use super::disk_tier::{DiskKvTier, DiscoveredBlock, FreeSpaceProvider, HEADER_LEN};
 use super::ram_tier::RamKvTier;
 use super::restore::restore_diag_is_warn;
 use super::snaps::{SnapCache, SnapTier, SwaTailSnap};
-use crate::engine::KV_GLOBAL_PAGE;
+use crate::engine::{KV_GLOBAL_PAGE, PagedKvPool};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,10 +23,74 @@ impl FreeSpaceProvider for GenerousSpace {
     }
 }
 
+const DISK_FP: u128 = 0x9e37_79b9_79b9_79b9;
+
 fn make_disk_tier(root: &Path) -> DiskKvTier {
-    DiskKvTier::open_with_provider(root, 0x9e37_79b9_79b9_79b9, 1 << 30, Arc::new(GenerousSpace))
+    DiskKvTier::open_with_provider(root, DISK_FP, 1 << 30, Arc::new(GenerousSpace))
         .unwrap()
         .0
+}
+
+fn dummy_kv() -> PagedKvPool {
+    use crate::cuda::DevBuf;
+    use crate::engine::SwaKvType;
+    let null = || DevBuf { ptr: std::ptr::null_mut(), bytes: 0 };
+    PagedKvPool {
+        n_global_layers: 1,
+        n_swa_layers: 1,
+        swa_kv_type: SwaKvType::Q8_0,
+        swa_layer_bytes: 34816,
+        max_global_pages: 8,
+        max_swa_slots: 1,
+        global_pool: null(),
+        swa_pool: null(),
+        hidraft_q_ring: null(),
+        hidraft_q_pos: null(),
+        hidraft_q_tmp: null(),
+        free_pages: Vec::new(),
+        layer_to_pool_idx: Vec::new(),
+    }
+}
+
+/// Reopen the disk tier on `root` and populate a fresh manager from
+/// what `DiskTier::open` rediscovered, mirroring the discovery
+/// population in `RadixKvManager::new_with_tiers` (Disk blocks,
+/// `disk_persisted`, second-pass `pin_children`, `disk_snaps`).
+fn restart_manager(root: &Path) -> (RadixKvManager, Vec<DiscoveredBlock>, Vec<u64>) {
+    let (tier, discovered, snaps) = DiskKvTier::open_with_provider(
+        root,
+        DISK_FP,
+        1 << 30,
+        Arc::new(GenerousSpace),
+    )
+    .unwrap();
+    let mut rkv = RadixKvManager::new(64);
+    rkv.disk_tier = Some(tier);
+    rkv.disk_snaps.extend(snaps.clone());
+    for d in &discovered {
+        rkv.disk_persisted.insert(d.hash);
+        rkv.blocks.insert(
+            d.hash,
+            RadixBlock {
+                hash: d.hash,
+                parent_hash: d.parent_hash,
+                block_idx: d.block_idx as usize,
+                block_len: d.block_len as usize,
+                loc: BlockLoc::Disk(d.hash),
+                pin_children: 0,
+                resident_children: 0,
+                last_tick: 0,
+            },
+        );
+    }
+    for d in &discovered {
+        if d.parent_hash != 0 {
+            if let Some(par) = rkv.blocks.get_mut(&d.parent_hash) {
+                par.pin_children += 1;
+            }
+        }
+    }
+    (rkv, discovered, snaps)
 }
 
 fn wait_disk_writes(rkv: &RadixKvManager, n: u64) {
@@ -193,4 +257,108 @@ fn test_disk_snap_corrupt_or_missing_falls_back_to_earlier_ckpt_and_clears_ghost
     assert!(rkv.disk_errors() >= 1, "corrupt read must count a disk error");
     assert!(rkv.miss_no_snap > miss_before);
     assert!(!snap_path.exists(), "corrupt record must be quarantined");
+}
+
+#[test]
+fn test_evict_one_leaf_clears_disk_spilled_snap_for_resident_and_ram_blocks() {
+    // Resident victim: its snap was spilled to disk by SnapCache eviction.
+    let dir = tempfile::tempdir().unwrap();
+    let mut rkv = RadixKvManager::new(8);
+    rkv.swa_snaps = SnapCache::new(16); // holds exactly one 16-byte snap
+    rkv.disk_tier = Some(make_disk_tier(dir.path()));
+    let hashes = insert_resident_chain(&mut rkv, &(1..=128u32).collect::<Vec<_>>());
+    let h_res = hashes[0];
+    rkv.insert_snap_with_disk_spill(snap(h_res, 0xAA, 1, SnapTier::Reply));
+    rkv.insert_snap_with_disk_spill(snap(0xBEEF, 0xBB, 2, SnapTier::Reply)); // evicts h_res
+    assert!(rkv.disk_snaps.contains(&h_res), "snap must be spilled to disk first");
+    rkv.disk_persisted.insert(h_res); // page was persisted earlier
+    wait_disk_writes(&rkv, 1);
+    rkv.block_refs[0] = 1;
+    let mut kv = dummy_kv();
+    assert!(rkv.evict_one_leaf(&mut kv), "resident leaf must be evictable");
+    assert!(!rkv.blocks.contains_key(&h_res));
+    assert!(!rkv.disk_snaps.contains(&h_res), "stale disk_snaps orphan for resident victim");
+    assert!(!rkv.disk_persisted.contains(&h_res), "stale disk_persisted orphan for resident victim");
+    assert!(!rkv.swa_snaps.contains_key(&h_res));
+    assert_eq!(rkv.evictions, 1);
+
+    // Ram descendant: evicting its Resident parent removes the Ram
+    // child and must clear the child's disk-tier ghost entries too.
+    let mut rkv = RadixKvManager::new(8);
+    rkv.swa_snaps = SnapCache::new(16);
+    rkv.ram_tier = RamKvTier::new(1024);
+    rkv.disk_tier = Some(make_disk_tier(dir.path()));
+    let tokens: Vec<u32> = (1..=256).collect();
+    let hashes = insert_resident_chain(&mut rkv, &tokens);
+    let (h_root, h_child) = (hashes[0], hashes[1]);
+    rkv.blocks.insert(
+        h_root,
+        RadixBlock { hash: h_root, parent_hash: 0, block_idx: 0, block_len: KV_GLOBAL_PAGE, loc: BlockLoc::Resident(0), pin_children: 1, resident_children: 0, last_tick: 1 },
+    );
+    rkv.blocks.insert(
+        h_child,
+        RadixBlock { hash: h_child, parent_hash: h_root, block_idx: 1, block_len: KV_GLOBAL_PAGE, loc: BlockLoc::Ram(h_child), pin_children: 0, resident_children: 0, last_tick: 2 },
+    );
+    rkv.ram_tier.insert_page(h_child, &[0x55; 8], h_root, 1, KV_GLOBAL_PAGE as u16);
+    rkv.insert_snap_with_disk_spill(snap(h_child, 0xCC, 1, SnapTier::Reply));
+    rkv.insert_snap_with_disk_spill(snap(0xBEEF, 0xDD, 2, SnapTier::Reply)); // evicts child snap
+    assert!(rkv.disk_snaps.contains(&h_child), "child snap must be spilled to disk first");
+    rkv.disk_persisted.insert(h_child);
+    wait_disk_writes(&rkv, 1);
+    rkv.block_refs[0] = 1;
+    let mut kv = dummy_kv();
+    assert!(rkv.evict_one_leaf(&mut kv), "resident root must be evictable");
+    assert!(!rkv.blocks.contains_key(&h_root) && !rkv.blocks.contains_key(&h_child));
+    assert!(!rkv.disk_snaps.contains(&h_child), "stale disk_snaps orphan for Ram descendant");
+    assert!(!rkv.disk_persisted.contains(&h_child), "stale disk_persisted orphan for Ram descendant");
+    assert!(!rkv.ram_tier.contains_page(h_child));
+    assert_eq!(rkv.evictions, 1);
+}
+
+#[test]
+fn test_disk_tier_restart_recovers_spilled_snaps_and_falls_back_on_partial_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let tokens: Vec<u32> = (1..=512).collect();
+    // Pre-shutdown: pages are Resident; only the first two pages are
+    // persisted to disk, while SnapCache evictions spill all three
+    // snaps (128, 256 and 512) to disk. The 512 snap's parent pages
+    // (256, 384) never reach disk before shutdown.
+    let hashes = {
+        let mut rkv = RadixKvManager::new(64);
+        rkv.swa_snaps = SnapCache::new(16);
+        rkv.disk_tier = Some(make_disk_tier(dir.path()));
+        let hashes = insert_resident_chain(&mut rkv, &tokens);
+        let disk = rkv.disk_tier.as_ref().unwrap();
+        assert!(disk.enqueue_page(hashes[0], 0, 0, KV_GLOBAL_PAGE as u16, Arc::from(vec![0x11u8; 8])));
+        assert!(disk.enqueue_page(hashes[1], hashes[0], 1, KV_GLOBAL_PAGE as u16, Arc::from(vec![0x22u8; 8])));
+        rkv.disk_persisted.insert(hashes[0]);
+        rkv.disk_persisted.insert(hashes[1]);
+        rkv.insert_snap_with_disk_spill(snap(hashes[0], 0x11, 1, SnapTier::Reply));
+        rkv.insert_snap_with_disk_spill(snap(hashes[1], 0x22, 2, SnapTier::Reply)); // evicts 128 snap
+        rkv.insert_snap_with_disk_spill(snap(hashes[3], 0x33, 3, SnapTier::Reply)); // evicts 256 snap
+        rkv.insert_snap_with_disk_spill(snap(0xBEEF, 0xFF, 4, SnapTier::Reply)); // evicts 512 snap
+        assert_eq!(rkv.swa_snaps.snap_evictions, 3);
+        assert!(rkv.disk_snaps.contains(&hashes[3]), "512 snap must spill to disk pre-shutdown");
+        wait_disk_writes(&rkv, 5); // 2 pages + 3 snaps
+        hashes
+    }; // RadixKvManager + DiskKvTier dropped: clean shutdown
+
+    // Restart on the same tempdir: only the complete chain is
+    // rediscovered; the orphan 512 snap is recorded but unreachable.
+    let (mut rkv, discovered, snaps) = restart_manager(dir.path());
+    let mut found_blocks: Vec<u64> = discovered.iter().map(|d| d.hash).collect();
+    found_blocks.sort_unstable();
+    let mut expected: Vec<u64> = vec![hashes[0], hashes[1]];
+    expected.sort_unstable();
+    assert_eq!(found_blocks, expected, "only persisted pages rediscover");
+    assert!(snaps.contains(&hashes[3]), "orphan 512 snap is rediscovered");
+
+    let mut resume = tokens;
+    resume.extend(9000..9010);
+    let (found, longest, reason) = rkv.find_and_resolve_snap(&resume, 2, 16);
+    assert_eq!(reason, "ok", "restart must fall back, not return 0 or loop");
+    let found = found.expect("complete-chain checkpoint must restore after restart");
+    assert_eq!((found.matched_len, found.snap_tier, longest), (256, "disk", 256));
+    assert_eq!(found.resolved.swa_bytes, vec![0x22; 16], "deepest complete-chain snap, not the orphan 512");
+    assert_eq!(rkv.miss_no_snap, 0);
 }
