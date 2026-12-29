@@ -342,6 +342,66 @@ __global__ void quant_half_to_qe_kernel(
     }
 }
 
+__global__ void quant_half_to_q4kqe_kernel(
+    const half* __restrict__ X,
+    uint2* __restrict__ xq,
+    int16_t* __restrict__ xs32,
+    float* __restrict__ sx,
+    int M, int K, int m_pad
+) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int kc = lane >> 2;
+    const int c  = lane & 3;
+    const int total_nt = m_pad >> 3;
+    const int n_groups = K >> 8;
+
+    if (t >= M) {
+        zero_tail_token_q4kqe(t, n_groups, total_nt, m_pad, M, xq, xs32, sx);
+        return;
+    }
+
+    const half* xt = X + (size_t)t * K;
+    __shared__ float s_max[8];
+    __shared__ float s_inv;
+
+    float am = 0.0f;
+    for (int g = warp; g < n_groups; g += 8) {
+        const int k0 = g * 256 + kc * 32 + c * 4;
+        const int k1 = k0 + 16;
+        float v[8];
+        load_half4(xt + k0, v[0], v[1], v[2], v[3]);
+        load_half4(xt + k1, v[4], v[5], v[6], v[7]);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) am = fmaxf(am, fabsf(v[i]));
+    }
+    am = warp_reduce_max(am);
+    if (lane == 0) s_max[warp] = am;
+    __syncthreads();
+
+    if (tid < 32) {
+        float m = (tid < 8) ? s_max[tid] : 0.0f;
+        m = warp_reduce_max(m);
+        if (tid == 0) {
+            sx[t] = m * (1.0f / 127.0f);
+            s_inv = (m > 0.0f) ? (127.0f / m) : 0.0f;
+        }
+    }
+    __syncthreads();
+
+    const float inv = s_inv;
+    for (int g = warp; g < n_groups; g += 8) {
+        const int k0 = g * 256 + kc * 32 + c * 4;
+        const int k1 = k0 + 16;
+        float v[8];
+        load_half4(xt + k0, v[0], v[1], v[2], v[3]);
+        load_half4(xt + k1, v[4], v[5], v[6], v[7]);
+        warp_quant_store_group_q4kqe(v, inv, g, t, M, total_nt, m_pad, lane, xq, xs32);
+    }
+}
+
 // WRITE_LORA_X (Slice 2.2b): when true, also store the normalized F16
 // values to lora_x_out [M, GL_N_EMBD] (tight row stride) from registers,
 // right before QE quantization, so LoRA A-projections read the same values
@@ -449,6 +509,108 @@ __global__ void rmsnorm_to_qe_kernel(
     }
 }
 
+// WRITE_LORA_X (Slice 2.2b): Q4K-QE mirror of rmsnorm_to_qe_kernel.
+template <bool WRITE_LORA_X>
+__global__ void rmsnorm_to_q4kqe_kernel(
+    const half* __restrict__ X,
+    const half* __restrict__ weight_f16,
+    uint2* __restrict__ xq,
+    int16_t* __restrict__ xs32,
+    float* __restrict__ sx,
+    int M, int m_pad, float eps,
+    half* __restrict__ lora_x_out
+) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int kc = lane >> 2;
+    const int c  = lane & 3;
+    const int total_nt = m_pad >> 3;
+    constexpr int GPS = 26;
+
+    if (t >= M) {
+        zero_tail_token_q4kqe(t, GPS, total_nt, m_pad, M, xq, xs32, sx);
+        return;
+    }
+
+    const half* xt = X + (size_t)t * GL_N_EMBD;
+    __shared__ float s_sum[8];
+    __shared__ float s_inv;
+
+    float v[4][8];
+    float ss = 0.0f;
+    #pragma unroll
+    for (int it = 0; it < 4; ++it) {
+        const int g = warp + it * 8;
+        if (g < GPS) {
+            const int k0 = g * 256 + kc * 32 + c * 4;
+            const int k1 = k0 + 16;
+            load_half4(xt + k0, v[it][0], v[it][1], v[it][2], v[it][3]);
+            load_half4(xt + k1, v[it][4], v[it][5], v[it][6], v[it][7]);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) ss = fmaf(v[it][i], v[it][i], ss);
+        }
+    }
+    ss = warp_reduce_sum(ss);
+    if (lane == 0) s_sum[warp] = ss;
+    __syncthreads();
+
+    if (tid < 32) {
+        float tot = (tid < 8) ? s_sum[tid] : 0.0f;
+        tot = warp_reduce_sum(tot);
+        if (tid == 0) s_inv = rsqrtf(tot / (float)GL_N_EMBD + eps);
+    }
+    __syncthreads();
+    const float inv_rms = s_inv;
+
+    float am = 0.0f;
+    #pragma unroll
+    for (int it = 0; it < 4; ++it) {
+        const int g = warp + it * 8;
+        if (g < GPS) {
+            const int k0 = g * 256 + kc * 32 + c * 4;
+            const int k1 = k0 + 16;
+            float w0, w1, w2, w3, w4, w5, w6, w7;
+            load_half4(weight_f16 + k0, w0, w1, w2, w3);
+            load_half4(weight_f16 + k1, w4, w5, w6, w7);
+            v[it][0] *= inv_rms * w0; v[it][1] *= inv_rms * w1;
+            v[it][2] *= inv_rms * w2; v[it][3] *= inv_rms * w3;
+            v[it][4] *= inv_rms * w4; v[it][5] *= inv_rms * w5;
+            v[it][6] *= inv_rms * w6; v[it][7] *= inv_rms * w7;
+            if constexpr (WRITE_LORA_X) {
+                half* xo = lora_x_out + (size_t)t * GL_N_EMBD;
+                store_half4(xo + k0, v[it][0], v[it][1], v[it][2], v[it][3]);
+                store_half4(xo + k1, v[it][4], v[it][5], v[it][6], v[it][7]);
+            }
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) am = fmaxf(am, fabsf(v[it][i]));
+        }
+    }
+    am = warp_reduce_max(am);
+    if (lane == 0) s_sum[warp] = am;
+    __syncthreads();
+
+    if (tid < 32) {
+        float m = (tid < 8) ? s_sum[tid] : 0.0f;
+        m = warp_reduce_max(m);
+        if (tid == 0) {
+            sx[t] = m * (1.0f / 127.0f);
+            s_inv = (m > 0.0f) ? (127.0f / m) : 0.0f;
+        }
+    }
+    __syncthreads();
+
+    const float inv = s_inv;
+    #pragma unroll
+    for (int it = 0; it < 4; ++it) {
+        const int g = warp + it * 8;
+        if (g < GPS) {
+            warp_quant_store_group_q4kqe(v[it], inv, g, t, M, total_nt, m_pad, lane, xq, xs32);
+        }
+    }
+}
+
 extern "C" void glimmer_embd_lookup_rmsnorm(
     const void* qs, const void* sm, const int32_t* tokens, const void* vis_embds, void* out,
     int M, float eps, cudaStream_t stream
@@ -505,5 +667,29 @@ extern "C" void glimmer_rmsnorm_to_qe(
             (const half*)x, (const half*)weight_f16, (uint2*)xq, (float*)xs, sx, M, m_pad, eps,
             nullptr
         );
+    }
+}
+
+extern "C" void glimmer_quant_half_to_q4kqe(
+    const void* x, void* xq, int16_t* xs32, float* sx,
+    int M, int K, int m_pad, cudaStream_t stream
+) {
+    const int gx = (M == 1) ? 1 : m_pad;
+    quant_half_to_q4kqe_kernel<<<gx, 256, 0, stream>>>(
+        (const half*)x, (uint2*)xq, xs32, sx, M, K, m_pad
+    );
+}
+
+extern "C" void glimmer_rmsnorm_to_q4kqe(
+    const void* x, const void* weight_f16, void* xq, int16_t* xs32, float* sx,
+    int M, int m_pad, float eps, void* lora_x_out, cudaStream_t stream
+) {
+    const int gx = (M == 1) ? 1 : m_pad;
+    if (lora_x_out != nullptr) {
+        rmsnorm_to_q4kqe_kernel<true><<<gx, 256, 0, stream>>>(
+            (const half*)x, (const half*)weight_f16, (uint2*)xq, xs32, sx, M, m_pad, eps, (half*)lora_x_out);
+    } else {
+        rmsnorm_to_q4kqe_kernel<false><<<gx, 256, 0, stream>>>(
+            (const half*)x, (const half*)weight_f16, (uint2*)xq, xs32, sx, M, m_pad, eps, nullptr);
     }
 }

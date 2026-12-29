@@ -1,17 +1,14 @@
 //! Draft-block execution: tap injection, weight-matrix launch dispatch, and
 //! the public `draft_block*` entry points. Graph enqueue lives in `graph`.
 
-use super::{
-    DFLASH_N_EMBD, DF_TOP_K, DF_MAX_BLOCK, HD_TOK_Q8_BYTES, DraftLattice, DraftStdQ4kScratch,
-    DraftWeightMat, DFlash2Drafter,
-};
+use super::{DF_MAX_BLOCK, DF_TOP_K, HD_TOK_Q8_BYTES, DraftLattice, DraftWeightMat, DFlash2Drafter};
 use crate::cuda::{
     cudaMemcpyAsync, cudaStreamSynchronize, cuda_check, DevBuf, Event, GraphExec,
     CUDA_MEMCPY_DEVICE_TO_HOST,
 };
 use crate::engine::GlimmerEngine;
 use crate::ffi::*;
-use crate::weights::{Q4TcMatrix, Q4TcQeMatrix, WeightMat};
+use crate::weights::{Q4kQeMatrix, Q4TcMatrix, Q4TcQeMatrix, WeightMat};
 use anyhow::{bail, Result};
 use lru::LruCache;
 use std::collections::HashMap;
@@ -56,69 +53,29 @@ impl DFlash2Drafter {
         }
     }
 
+
     #[inline]
-    pub(super) fn std_scratch(&self) -> &DraftStdQ4kScratch {
-        self.std_scratch
+    pub(super) fn xs32_ptr(&self) -> *mut c_void {
+        self.xs32_buf
             .as_ref()
-            .expect("StdQ4K DFlash scratch must be allocated when at least one matrix is StdQ4K")
+            .expect("Q4kQe xs32_buf must be allocated when at least one matrix is Q4kQe")
+            .ptr
     }
 
-    #[inline]
-    pub(super) fn quant_std_iq_half(&self, x: *const c_void, cols: usize, m: usize, m_pad: usize, stream: *mut c_void) {
-        let s = self.std_scratch();
+    pub(super) fn launch_q4kqe(&self, mat: &Q4kQeMatrix, y_ptr: *mut c_void, m: usize, m_pad: usize, stream: *mut c_void) {
         unsafe {
-            glimmer_iq_quant_half(
-                x,
-                s.iq_xq.ptr,
-                s.iq_sx32.as_mut_ptr(),
-                s.iq_xsum16.ptr,
-                m as i32,
-                cols as i32,
-                m_pad as i32,
-                stream,
-            );
-        }
-    }
-
-    #[inline]
-    pub(super) fn quant_std_iq_rmsnorm(
-        &self,
-        x: *const c_void,
-        weight: *const f32,
-        cols: usize,
-        m: usize,
-        m_pad: usize,
-        eps: f32,
-        stream: *mut c_void,
-    ) {
-        let s = self.std_scratch();
-        unsafe {
-            glimmer_iq_rmsnorm_only(
-                x,
-                weight,
-                s.iq_xq.ptr,
-                s.iq_sx32.as_mut_ptr(),
-                s.iq_xsum16.ptr,
-                m as i32,
-                cols as i32,
-                m_pad as i32,
-                eps,
-                stream,
-            );
-        }
-    }
-
-    #[inline]
-    pub(super) fn swiglu_std_iq(&self, gu: *const c_void, m: usize, m_pad: usize, stream: *mut c_void) {
-        let s = self.std_scratch();
-        unsafe {
-            glimmer_iq_swiglu(
-                gu,
-                s.iq_xq.ptr,
-                s.iq_sx32.as_mut_ptr(),
-                s.iq_xsum16.ptr,
+            glimmer_q4kqe_matmul(
+                mat.w.ptr,
+                mat.h.ptr,
+                self.act_xq.ptr,
+                self.xs32_ptr(),
+                self.act_scales.as_ptr(),
+                y_ptr,
+                mat.rows as i32,
+                mat.cols as i32,
                 m as i32,
                 m_pad as i32,
+                mat.rows as i32,
                 stream,
             );
         }
@@ -126,10 +83,11 @@ impl DFlash2Drafter {
 
     /// Conv-side0 for the matrix that consumes its output. Uniform matrices
     /// take the fused Q4TC_QE path (`glimmer_dflash_conv_side0_to_qe`) or
-    /// the legacy Q8G256 path (`glimmer_dflash_conv_side0_to_q8`); `StdQ4K`
-    /// matrices take the single fused IQ8 path
-    /// (`glimmer_dflash_conv_side0_to_iq8`: conv + f16 rounding + IQ8 quant in
-    /// one launch, no intermediate f16 buffer and no memset).
+    /// the legacy Q8G256 path (`glimmer_dflash_conv_side0_to_q8`); `Q4kQe`
+    /// matrices take the fused Q4kQe path
+    /// (`glimmer_dflash_conv_side0_to_q4kqe[_h]`), quantizing conv side 0
+    /// directly into `act_xq` / `xs32_buf` / `act_scales` with no
+    /// intermediate buffer.
     pub(super) fn conv_side0_to_activations_ex(
         &self,
         mat: &DraftWeightMat,
@@ -166,20 +124,17 @@ impl DFlash2Drafter {
                         m as i32, m_pad as i32, block_len as i32, stream,
                     );
                 }
-                DraftWeightMat::StdQ4K(_) => {
-                    let s = self.std_scratch();
+                DraftWeightMat::Q4kQe(_) => {
                     if dyn_is_f16 {
-                        // `ConvProjWeights::Qe` writes half dyn (see graph.rs);
-                        // the float iq8 entry would bit-cast half pairs as f32.
-                        glimmer_dflash_conv_side0_to_iq8_h(
+                        glimmer_dflash_conv_side0_to_q4kqe_h(
                             h_in, self.dyn_buf.ptr, conv_base.ptr as *const f32,
-                            s.iq_xq.ptr, s.iq_sx32.as_mut_ptr(), s.iq_xsum16.ptr,
+                            self.act_xq.ptr, self.xs32_ptr(), self.act_scales.as_mut_ptr(),
                             m as i32, m_pad as i32, block_len as i32, stream,
                         );
                     } else {
-                        glimmer_dflash_conv_side0_to_iq8(
+                        glimmer_dflash_conv_side0_to_q4kqe(
                             h_in, self.dyn_buf.ptr as *const f32, conv_base.ptr as *const f32,
-                            s.iq_xq.ptr, s.iq_sx32.as_mut_ptr(), s.iq_xsum16.ptr,
+                            self.act_xq.ptr, self.xs32_ptr(), self.act_scales.as_mut_ptr(),
                             m as i32, m_pad as i32, block_len as i32, stream,
                         );
                     }
@@ -200,25 +155,7 @@ impl DFlash2Drafter {
         match mat {
             DraftWeightMat::Uniform(WeightMat::Qe(q)) => self.launch_q4tc_qe(q, y_ptr, m, m_pad, stream),
             DraftWeightMat::Uniform(WeightMat::Legacy(tc)) => self.launch_q4tc(tc, y_ptr, m, m_pad, stream),
-            DraftWeightMat::StdQ4K(mix) => {
-                let s = self.std_scratch();
-                unsafe {
-                    glimmer_iq_matmul(
-                        mix.data.ptr,
-                        mix.rows as i32,
-                        mix.cols as i32,
-                        mix.kind as i32,
-                        s.iq_xq.ptr,
-                        s.iq_sx32.as_ptr(),
-                        s.iq_xsum16.ptr,
-                        y_ptr,
-                        mix.rows as i32,
-                        m as i32,
-                        m_pad as i32,
-                        stream,
-                    );
-                }
-            }
+            DraftWeightMat::Q4kQe(q) => self.launch_q4kqe(q, y_ptr, m, m_pad, stream),
         }
     }
 
@@ -270,8 +207,12 @@ impl DFlash2Drafter {
                         );
                         self.launch_q4tc(tc, self.hidden.ptr, chunk, m_pad, stream);
                     }
-                    DraftWeightMat::StdQ4K(_) => {
-                        self.quant_std_iq_half(src, 33280, chunk, m_pad, stream);
+                    DraftWeightMat::Q4kQe(_) => {
+                        glimmer_quant_half_to_q4kqe(
+                            src, self.act_xq.ptr, self.xs32_ptr(),
+                            self.act_scales.as_mut_ptr(),
+                            chunk as i32, 33280, m_pad as i32, stream,
+                        );
                         self.launch_draft_mat(&self.fc, self.hidden.ptr, chunk, m_pad, stream);
                     }
                 }
@@ -297,10 +238,13 @@ impl DFlash2Drafter {
                         // ONE GEMM for ALL 5 draft layers!
                         self.launch_q4tc(tc, self.qkv_buf.ptr, chunk, m_pad, stream);
                     }
-                    DraftWeightMat::StdQ4K(_) => {
-                        self.quant_std_iq_rmsnorm(
-                            self.hidden.ptr, self.enc_output_norm.as_ptr(),
-                            DFLASH_N_EMBD, chunk, m_pad, self.cfg.rms_eps, stream,
+                    DraftWeightMat::Q4kQe(_) => {
+                        glimmer_rmsnorm_to_q4kqe(
+                            self.hidden.ptr, self.enc_output_norm_f16.as_ptr(),
+                            self.act_xq.ptr, self.xs32_ptr(),
+                            self.act_scales.as_mut_ptr(),
+                            chunk as i32, m_pad as i32, self.cfg.rms_eps,
+                            std::ptr::null_mut(), stream,
                         );
                         // ONE GEMM for ALL 5 draft layers!
                         self.launch_draft_mat(&self.kv_ctx_all5, self.qkv_buf.ptr, chunk, m_pad, stream);

@@ -593,8 +593,11 @@ pub fn render_muse_chat_chunks_with_replay(
                     esc_attr(tname)
                 ));
                 extract_content_parts(&m.content, &mut parts, &mut buf, video_cfg)?;
-                buf.push_str("\n</tool_output>");
-                buf.push_str(end_tok);
+                // Tool outputs always end with `<|eot|>` (matching the
+                // Anthropic `tool_result` path above), even when the next
+                // message is also a tool output: `end_tok` would emit
+                // `<|eom|>` for adjacent `tool` messages.
+                buf.push_str("\n</tool_output><|eot|>");
                 parts.push(PromptPart::TextChunk(buf));
             }
             other => {
@@ -613,4 +616,46 @@ pub fn render_muse_chat_chunks_with_replay(
         parts.push(PromptPart::TextChunk("<|start|>assistant to=user<|message|>".to_string()));
     }
     Ok(parts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn consecutive_openai_tool_messages_both_end_with_eot() {
+        let tool_msg = |id: &str, body: &str| ChatMessage {
+            role: "tool".into(),
+            content: Value::String(body.into()),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: Some(id.into()),
+            name: None,
+        };
+        // Two adjacent `tool` messages: the first must not take the
+        // same-next-role `<|eom|>` terminator.
+        let msgs = vec![tool_msg("call_1", "first result"), tool_msg("call_2", "second result")];
+        let parts = render_muse_chat_chunks(&msgs, None, true, 512);
+        let chunks: Vec<&str> = parts
+            .iter()
+            .filter_map(|p| match p {
+                PromptPart::TextChunk(s) => Some(s.as_str()),
+                PromptPart::ImageBytes(_) => None,
+            })
+            .collect();
+        // chunks[0] is the system prompt; chunks[1..=2] are the tool outputs.
+        assert_eq!(chunks.len(), 4, "system + 2 tool chunks + generation header");
+        assert!(
+            chunks[1].ends_with("\n</tool_output><|eot|>"),
+            "first tool chunk must end with eot, got: {}",
+            chunks[1]
+        );
+        assert!(
+            chunks[2].ends_with("\n</tool_output><|eot|>"),
+            "second tool chunk must end with eot, got: {}",
+            chunks[2]
+        );
+        assert!(!chunks[1].contains("<|eom|>"), "first tool chunk leaked eom: {}", chunks[1]);
+        assert!(!chunks[2].contains("<|eom|>"), "second tool chunk leaked eom: {}", chunks[2]);
+    }
 }

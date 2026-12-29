@@ -251,7 +251,10 @@ impl DFlash2Drafter {
                         m as i32, 4096, 1, 16, m_pad as i32, stream,
                     );
                 } else {
-                    self.quant_std_iq_half(self.attn_out.ptr, 4096, m, m_pad, stream);
+                    glimmer_quant_half_to_q4kqe(
+                        self.attn_out.ptr, self.act_xq.ptr, self.xs32_ptr(),
+                        self.act_scales.as_mut_ptr(), m as i32, 4096, m_pad as i32, stream,
+                    );
                 }
                 self.launch_draft_mat(&layer.wo, self.proj_out.ptr, m, m_pad, stream);
                 pmark!("L_attn_quant_wo");
@@ -305,7 +308,11 @@ impl DFlash2Drafter {
                         self.act_scales.as_mut_ptr(), self.act_sums.ptr, m as i32, m_pad as i32, stream,
                     );
                 } else {
-                    self.swiglu_std_iq(self.ffn_gu.ptr, m, m_pad, stream);
+                    glimmer_swiglu_to_q4kqe(
+                        self.ffn_gu.ptr, self.act_xq.ptr, self.xs32_ptr(),
+                        self.act_scales.as_mut_ptr(), m as i32, m_pad as i32,
+                        std::ptr::null_mut(), stream,
+                    );
                 }
                 self.launch_draft_mat(&layer.ffn_down, self.proj_out.ptr, m, m_pad, stream);
                 pmark!("L_ffn_down");

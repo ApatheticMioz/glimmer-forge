@@ -128,10 +128,11 @@ pub fn run_selftest(eng: &mut GlimmerEngine) -> Result<()> {
         (rng >> 32) as u32
     };
 
-    // Kernel unit parity first: LORA_X / LORA-STACKED, DF_CONV_SIDE0_TO_IQ8,
-    // and the SWA Q4_1 store/read/commit parity must all run (and fail loudly
-    // on their own) before the end-to-end M=72 lm_head chunk section, so a
-    // Check B divergence can never mask a unit-kernel bug -- and vice versa.
+    // Kernel unit parity first: Q4TC, IQ, DFlash conv / Q4K_QE, activation
+    // LoRA, global-i8, attention-logprobs, and SWA Q4 sections must all run
+    // (and fail loudly on their own) before the end-to-end M=72 lm_head
+    // chunk section, so a Check B divergence can never mask a unit-kernel
+    // bug -- and vice versa.
     gemm_q4tc::run_q4tc_section(eng, &mut next_u32)?;
     gemm_iq::run_iq_section(eng, &mut next_u32)?;
     dflash_conv::run_dflash_conv_section(eng, &mut next_u32)?;

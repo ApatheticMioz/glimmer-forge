@@ -6,7 +6,7 @@ mod graph;
 mod hidraft;
 mod weights;
 
-pub use weights::{ConvProjWeights, DraftLayerWeights, DraftLattice, DraftStdQ4kScratch, DraftWeightMat};
+pub use weights::{ConvProjWeights, DraftLayerWeights, DraftLattice, DraftWeightMat};
 
 use crate::config::DraftConfig;
 use crate::cuda::{DevBuf, GraphExec, PinnedBuf};
@@ -46,9 +46,9 @@ pub struct LmHeadScreen {
 
 pub struct DFlash2Drafter {
     pub cfg: DraftConfig,
-    // `Some` iff at least one packed matrix is StdQ4K; every matrix keeps its
-    // own `DraftWeightMat` variant, so activation quantization is per-matrix.
-    pub std_scratch: Option<DraftStdQ4kScratch>,
+    // `Some` iff at least one packed matrix is Q4kQe; int16 sub-block sums
+    // [130][max_m_pad][8] (260 KiB). `act_xq` / `act_scales` are reused.
+    pub xs32_buf: Option<DevBuf>,
     pub fc: DraftWeightMat,         // [6656, 33280]
     pub enc_output_norm: DevBuf,    // [6656] f32
     pub enc_output_norm_f16: DevBuf, // [6656] fp16 (for `glimmer_rmsnorm_to_qe` on `kv_ctx_all5`)

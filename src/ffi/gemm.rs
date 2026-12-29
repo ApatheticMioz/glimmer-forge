@@ -92,6 +92,53 @@ extern "C" {
         m_pad: c_int,
         stream: CudaStream,
     );
+    pub fn glimmer_q4kqe_init(stream: CudaStream);
+    pub fn glimmer_q4kqe_matmul(
+        w: *const c_void,
+        h: *const c_void,
+        xq: *const c_void,
+        xs32: *const c_void,
+        sx: *const f32,
+        y: *mut c_void,
+        rows: c_int,
+        cols: c_int,
+        m: c_int,
+        m_pad: c_int,
+        y_stride: c_int,
+        stream: CudaStream,
+    );
+    pub fn glimmer_quant_half_to_q4kqe(
+        x: *const c_void,
+        xq: *mut c_void,
+        xs32: *mut c_void,
+        sx: *mut f32,
+        m: c_int,
+        k: c_int,
+        m_pad: c_int,
+        stream: CudaStream,
+    );
+    pub fn glimmer_rmsnorm_to_q4kqe(
+        x: *const c_void,
+        weight_f16: *const c_void,
+        xq: *mut c_void,
+        xs32: *mut c_void,
+        sx: *mut f32,
+        m: c_int,
+        m_pad: c_int,
+        eps: f32,
+        lora_x_out: *mut c_void,
+        stream: CudaStream,
+    );
+    pub fn glimmer_swiglu_to_q4kqe(
+        gu: *const c_void,
+        xq: *mut c_void,
+        xs32: *mut c_void,
+        sx: *mut f32,
+        m: c_int,
+        m_pad: c_int,
+        lora_x_out: *mut c_void,
+        stream: CudaStream,
+    );
     pub fn glimmer_w8a8_init() -> c_int;
     pub fn glimmer_w8a8_quant_act(
         x0: *const c_void,

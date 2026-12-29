@@ -3,6 +3,7 @@
 //! `q4tc`, `qe_repack`, and `lora`.
 
 mod lora;
+mod q4k_qe;
 mod q4tc;
 mod qe_repack;
 
@@ -11,6 +12,8 @@ pub use lora::{
     compute_lora_eff_scale, map_lora_module_name, LayerLora, LoraGroup, LoraModuleMapping,
     LoraSlice, LoraSpec, LoraTarget, TargetLora,
 };
+#[allow(unused_imports)]
+pub use q4k_qe::{pack_q4k_qe_host, pack_q4k_qe_stacked, Q4kQeMatrix};
 #[allow(unused_imports)]
 pub use q4tc::{pack_q4k_stacked_to_tc, pack_q4k_to_row};
 #[allow(unused_imports)]

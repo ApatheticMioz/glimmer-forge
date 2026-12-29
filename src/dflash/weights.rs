@@ -4,8 +4,7 @@ use super::{DFLASH_N_EMBD, DF_RING_CAP, DF_TOP_K, HD_MAX_SCORE_PAGES, HD_STAGE_C
 use crate::config::DraftConfig;
 use crate::cuda::{vram_info, DevBuf, PinnedBuf};
 use crate::gguf::{ggml_type_name, GgufFile};
-use crate::iq::{BlockKind, MixedMatrix};
-use crate::weights::{f32_to_f16_devbuf, pack_q4k_stacked_to_mat, pack_q4k_stacked_to_qe, qe_enabled, Q4TcQeMatrix, WeightMat};
+use crate::weights::{f32_to_f16_devbuf, pack_q4k_qe_stacked, pack_q4k_stacked_to_mat, pack_q4k_stacked_to_qe, qe_enabled, Q4kQeMatrix, Q4TcQeMatrix, WeightMat};
 use anyhow::{anyhow, bail, Result};
 use half::f16;
 use std::collections::HashMap;
@@ -16,22 +15,13 @@ pub enum DraftWeightMat {
     /// Uniform Q4_K Tensor Core path: `WeightMat::Qe` (Q4TC_QE) when
     /// `qe_enabled()`, `WeightMat::Legacy` when `GLIMMER_QE=0`.
     Uniform(WeightMat),
-    StdQ4K(MixedMatrix),
+    Q4kQe(Q4kQeMatrix),
 }
 
 impl DraftWeightMat {
-    #[inline]
-    pub fn cols(&self) -> usize {
-        match self {
-            Self::Uniform(WeightMat::Qe(q)) => q.cols,
-            Self::Uniform(WeightMat::Legacy(t)) => t.cols,
-            Self::StdQ4K(m) => m.cols,
-        }
-    }
-
-    /// True for the Tensor Core uniform-Q4_K path, false for the standard
-    /// non-uniform `Q4_K` IQ path. Per-matrix: the activation quantizer that
-    /// feeds a matmul is chosen from this, never from a global drafter flag.
+    /// True for the Tensor Core uniform-Q4_K path, false for the
+    /// non-uniform `Q4_K` Q4kQe path. Per-matrix: the activation quantizer
+    /// that feeds a matmul is chosen from this, never from a global flag.
     #[inline]
     pub fn is_q4tc(&self) -> bool {
         matches!(self, Self::Uniform(_))
@@ -43,16 +33,6 @@ impl DraftWeightMat {
     pub fn is_qe(&self) -> bool {
         matches!(self, Self::Uniform(WeightMat::Qe(_)))
     }
-}
-
-/// Drafter-owned IQ8 activation scratch, allocated iff at least one packed
-/// matrix is `StdQ4K` (zero extra VRAM when every matrix is `Q4Tc`).
-/// Conv-side0 outputs are quantized by the fused `glimmer_dflash_conv_side0_to_iq8`
-/// kernel directly into these buffers; there is no intermediate f16 buffer.
-pub struct DraftStdQ4kScratch {
-    pub iq_xq: DevBuf,    // [max_m_pad * max_k] bytes (uint2 IQ8 activation layout)
-    pub iq_sx32: DevBuf,  // [max_m_pad * (max_k / 32)] f32
-    pub iq_xsum16: DevBuf,// [max_m_pad * (max_k / 32)] short4
 }
 
 pub enum ConvProjWeights {
@@ -171,21 +151,21 @@ fn read_q4k_draft_bytes(g: &GgufFile, name: &str) -> Result<(Vec<u8>, bool)> {
 /// every constituent tensor is uniform across all of its blocks;
 /// `pack_q4k_stacked_to_mat` re-checks every block while packing, so a
 /// non-uniform block can never slip into `Q4Tc`. Otherwise the whole group
-/// stays on the standard `StdQ4K` IQ path. Counters are updated per group.
+/// is packed unconditionally as `Q4kQe`. Counters are updated per group.
 fn pack_draft_q4k_group(
     parts: &[(&[u8], usize, bool)],
     cols: usize,
     use_qe: bool,
     n_q4tc: &mut usize,
-    n_std: &mut usize,
+    n_q4kqe: &mut usize,
 ) -> Result<DraftWeightMat> {
     let refs: Vec<(&[u8], usize)> = parts.iter().map(|(b, r, _)| (*b, *r)).collect();
     if parts.iter().all(|(_, _, u)| *u) {
         *n_q4tc += 1;
         Ok(DraftWeightMat::Uniform(pack_q4k_stacked_to_mat(&refs, cols, use_qe)?))
     } else {
-        *n_std += 1;
-        Ok(DraftWeightMat::StdQ4K(MixedMatrix::from_raw_parts(&refs, cols, BlockKind::Q4K)?))
+        *n_q4kqe += 1;
+        Ok(DraftWeightMat::Q4kQe(pack_q4k_qe_stacked(&refs, cols)?))
     }
 }
 
@@ -216,7 +196,7 @@ fn load_conv_base(g: &GgufFile, name: &str) -> Result<DevBuf> {
             vals.len()
         );
     }
-    // Unpadded: `conv_side0_to_q8` / `conv_side0_to_qe` / `conv_side0_to_iq8` / `conv_side1_add`
+    // Unpadded: `conv_side0_to_q8` / `conv_side0_to_qe` / `conv_side0_to_q4kqe` / `conv_side1_add`
     // all read side 0/1 from their own fixed offsets into this buffer.
     DevBuf::from_slice(&vals)
 }
@@ -231,7 +211,7 @@ impl DFlash2Drafter {
         let cfg = DraftConfig::from_gguf(&g)?;
         let use_qe = qe_enabled()?;
         let mut n_q4tc = 0usize;
-        let mut n_std = 0usize;
+        let mut n_q4kqe = 0usize;
         let mut any_qe = false;
         let mut any_conv_qe = false;
 
@@ -241,7 +221,7 @@ impl DFlash2Drafter {
             cfg.target_layers.len() * cfg.n_embd,
             use_qe,
             &mut n_q4tc,
-            &mut n_std,
+            &mut n_q4kqe,
         )?;
         any_qe |= fc.is_qe();
         drop(fc_bytes);
@@ -281,7 +261,7 @@ impl DFlash2Drafter {
                 cfg.n_embd,
                 use_qe,
                 &mut n_q4tc,
-                &mut n_std,
+                &mut n_q4kqe,
             )?;
             any_qe |= qkv.is_qe();
             drop(wq);
@@ -289,7 +269,7 @@ impl DFlash2Drafter {
             kv_all5_owned.push((wv, kv_dim, wv_uniform));
 
             let (wo_b, wo_uniform) = read_q4k_draft_bytes(&g, &format!("{}.attn_output.weight", p))?;
-            let wo = pack_draft_q4k_group(&[(wo_b.as_slice(), cfg.n_embd, wo_uniform)], q_dim, use_qe, &mut n_q4tc, &mut n_std)?;
+            let wo = pack_draft_q4k_group(&[(wo_b.as_slice(), cfg.n_embd, wo_uniform)], q_dim, use_qe, &mut n_q4tc, &mut n_q4kqe)?;
             any_qe |= wo.is_qe();
             drop(wo_b);
 
@@ -300,13 +280,13 @@ impl DFlash2Drafter {
                 cfg.n_embd,
                 use_qe,
                 &mut n_q4tc,
-                &mut n_std,
+                &mut n_q4kqe,
             )?;
             any_qe |= ffn_gu.is_qe();
             drop((fg, fu));
 
             let (fd, fd_uniform) = read_q4k_draft_bytes(&g, &format!("{}.ffn_down.weight", p))?;
-            let ffn_down = pack_draft_q4k_group(&[(fd.as_slice(), cfg.n_embd, fd_uniform)], cfg.n_ff, use_qe, &mut n_q4tc, &mut n_std)?;
+            let ffn_down = pack_draft_q4k_group(&[(fd.as_slice(), cfg.n_embd, fd_uniform)], cfg.n_ff, use_qe, &mut n_q4tc, &mut n_q4kqe)?;
             any_qe |= ffn_down.is_qe();
             drop(fd);
 
@@ -337,12 +317,12 @@ impl DFlash2Drafter {
         }
         let kv_all5_parts: Vec<(&[u8], usize, bool)> =
             kv_all5_owned.iter().map(|(v, r, u)| (v.as_slice(), *r, *u)).collect();
-        let kv_ctx_all5 = pack_draft_q4k_group(&kv_all5_parts, cfg.n_embd, use_qe, &mut n_q4tc, &mut n_std)?;
+        let kv_ctx_all5 = pack_draft_q4k_group(&kv_all5_parts, cfg.n_embd, use_qe, &mut n_q4tc, &mut n_q4kqe)?;
         any_qe |= kv_ctx_all5.is_qe();
         drop(kv_all5_owned);
         tracing::info!(
-            "DFlash-2 drafter packed: {} Q4Tc mats, {} StdQ4K mats",
-            n_q4tc, n_std
+            "DFlash-2 drafter packed: {} Q4Tc mats, {} Q4kQe mats",
+            n_q4tc, n_q4kqe
         );
         let k_norms_all5 = DevBuf::from_slice(&k_norms_flat)?;
         drop(g);
@@ -355,14 +335,12 @@ impl DFlash2Drafter {
         let max_m_pad = 128usize;
         let max_nt = max_m_pad / 8;
 
-        // Allocate IQ8 activation scratch iff ANY matrix packed as StdQ4K.
-        let std_scratch = if n_std > 0 {
-            let max_k = fc.cols().max(cfg.n_ff).max(cfg.n_embd);
-            Some(DraftStdQ4kScratch {
-                iq_xq: DevBuf::alloc(max_m_pad * max_k)?,
-                iq_sx32: DevBuf::alloc(max_m_pad * (max_k / 32) * 4)?,
-                iq_xsum16: DevBuf::alloc(max_m_pad * (max_k / 32) * 8)?,
-            })
+        // Q4kQe activation sums: int16 sub-block sums, [130 groups][max_m_pad][8]
+        // = 130 * 128 * 8 * 2 = 260 KiB, iff ANY matrix packed as Q4kQe.
+        // `act_xq` and `act_scales` are reused directly.
+        let any_q4kqe = n_q4kqe > 0;
+        let xs32_buf = if any_q4kqe {
+            Some(DevBuf::alloc(130 * max_m_pad * 8 * 2)?)
         } else {
             None
         };
@@ -373,7 +351,7 @@ impl DFlash2Drafter {
 
         let drafter = Self {
             cfg,
-            std_scratch,
+            xs32_buf,
             fc,
             enc_output_norm,
             enc_output_norm_f16,
@@ -430,9 +408,12 @@ impl DFlash2Drafter {
             draft_graphs: Mutex::new(HashMap::new()),
         };
 
-        // Pre-initialize the static Q4TC_QE workspace (idempotent; guarded
-        // in dispatch.cu) before the headroom check so that allocation is
-        // counted in the free-VRAM guard below.
+        // Pre-initialize the Q4kQe and Q4TC_QE workspaces (idempotent;
+        // guarded in dispatch.cu) before the headroom check so that
+        // allocation is counted in the free-VRAM guard below.
+        if any_q4kqe {
+            unsafe { crate::ffi::glimmer_q4kqe_init(std::ptr::null_mut()); }
+        }
         if any_qe {
             unsafe { crate::ffi::glimmer_q4tcqe_init(std::ptr::null_mut()); }
         }
@@ -448,12 +429,12 @@ impl DFlash2Drafter {
         tracing::info!(
             "Loaded DFlash2Drafter (5L, {} ring slots, {}, fused 5L ctx KV, {}) in {:.2}s | VRAM used {:.2}/{:.2} GiB (free {:.2} GiB, >= 0.75 GiB WDDM guard OK)",
             max_slots,
-            if n_std == 0 {
+            if n_q4kqe == 0 {
                 "Uniform Q4TC"
             } else if n_q4tc == 0 {
-                "StdQ4K IQ MatMul"
+                "Q4kQe MatMul"
             } else {
-                "Mixed Q4Tc/StdQ4K"
+                "Mixed Q4Tc/Q4kQe"
             },
             if any_conv_qe { "Q4TC_QE conv" } else { "FP16 TC conv" },
             t0.elapsed().as_secs_f64(),

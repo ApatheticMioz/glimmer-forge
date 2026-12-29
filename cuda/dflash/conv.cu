@@ -1,6 +1,6 @@
 #include "dflash/common.cuh"
 
-// Fused DFlash dynamic grouped conv kernels (side 0 -> Q8G256 / QE / IQ8,
+// Fused DFlash dynamic grouped conv kernels (side 0 -> Q8G256 / QE / Q4K-QE,
 // and side 1 + residual add). Merged from conv_norm.cu and conv_qe.cu.
 
 __device__ __forceinline__ void df_load_half4(const half* ptr, float& f0, float& f1, float& f2, float& f3) {
@@ -254,68 +254,14 @@ __global__ void dflash_conv_side0_to_qe_kernel(
     }
 }
 
-__device__ __forceinline__ void df_quantize_32_to_iq8(
-    const float v[8], int g, int tok, int M, int m_pad,
-    uint2* __restrict__ xq, float* __restrict__ sx32, short4* __restrict__ xsum16
-) {
-    const int lane = threadIdx.x & 31;
-    const int kc = lane >> 2;
-    const int c = lane & 3;
-    const int g32 = g * 8 + kc;
-
-    float amax = fmaxf(fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))),
-                       fmaxf(fmaxf(fabsf(v[4]), fabsf(v[5])), fmaxf(fabsf(v[6]), fabsf(v[7]))));
-    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
-    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
-
-    const float sx = amax * (1.0f / 127.0f);
-    const float inv_sx = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-
-    const int q0 = (int)clamp_s8(__float2int_rn(v[0] * inv_sx));
-    const int q1 = (int)clamp_s8(__float2int_rn(v[1] * inv_sx));
-    const int q2 = (int)clamp_s8(__float2int_rn(v[2] * inv_sx));
-    const int q3 = (int)clamp_s8(__float2int_rn(v[3] * inv_sx));
-    const int q4 = (int)clamp_s8(__float2int_rn(v[4] * inv_sx));
-    const int q5 = (int)clamp_s8(__float2int_rn(v[5] * inv_sx));
-    const int q6 = (int)clamp_s8(__float2int_rn(v[6] * inv_sx));
-    const int q7 = (int)clamp_s8(__float2int_rn(v[7] * inv_sx));
-
-    const uint32_t b0 = ((uint32_t)(uint8_t)q0)       | ((uint32_t)(uint8_t)q1 << 8)  |
-                        ((uint32_t)(uint8_t)q2 << 16) | ((uint32_t)(uint8_t)q3 << 24);
-    const uint32_t b1 = ((uint32_t)(uint8_t)q4)       | ((uint32_t)(uint8_t)q5 << 8)  |
-                        ((uint32_t)(uint8_t)q6 << 16) | ((uint32_t)(uint8_t)q7 << 24);
-
-    const int sum_lo4 = q0 + q1 + q2 + q3;
-    const int sum_hi4 = q4 + q5 + q6 + q7;
-    const int sum_lo8 = sum_lo4 + __shfl_xor_sync(0xFFFFFFFFu, sum_lo4, 1);
-    const int sum_hi8 = sum_hi4 + __shfl_xor_sync(0xFFFFFFFFu, sum_hi4, 1);
-    const int s1 = __shfl_xor_sync(0xFFFFFFFFu, sum_lo8, 2);
-    const int s3 = __shfl_xor_sync(0xFFFFFFFFu, sum_hi8, 2);
-
-    if (M == 1) {
-        xq[(size_t)g32 * 4 + c] = make_uint2(b0, b1);
-    } else {
-        const int total_nt = (m_pad + 7) >> 3;
-        const int nt = tok >> 3;
-        const int ti = tok & 7;
-        xq[((size_t)g32 * total_nt + nt) * 32 + ((ti << 2) | c)] = make_uint2(b0, b1);
-    }
-    if (c == 0) {
-        sx32[(size_t)g32 * m_pad + tok] = sx;
-        xsum16[(size_t)g32 * m_pad + tok] = make_short4(
-            static_cast<short>(sum_lo8), static_cast<short>(s1),
-            static_cast<short>(sum_hi8), static_cast<short>(s3));
-    }
-}
-
 template <typename DynT>
-__global__ void dflash_conv_side0_to_iq8_kernel(
+__global__ void dflash_conv_side0_to_q4kqe_kernel(
     const half* __restrict__ h_in,
     const DynT* __restrict__ dyn,
     const float* __restrict__ base,
     uint2* __restrict__ xq,
-    float* __restrict__ sx32,
-    short4* __restrict__ xsum16,
+    int16_t* __restrict__ xs32,
+    float* __restrict__ sx,
     int M, int m_pad, int block_len
 ) {
     const int t = blockIdx.x;
@@ -323,25 +269,12 @@ __global__ void dflash_conv_side0_to_iq8_kernel(
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int kc = lane >> 2;
-    const int c = lane & 3;
+    const int c  = lane & 3;
     const int total_nt = m_pad >> 3;
     constexpr int GPS = 26;
 
     if (t >= M) {
-        const int nt = t >> 3, r = t & 7;
-        #pragma unroll
-        for (int it = 0; it < 4; ++it) {
-            const int g = warp + it * 8;
-            if (g < GPS) {
-                const int g32 = g * 8 + kc;
-                if (lane == 0) {
-                    sx32[(size_t)g32 * m_pad + t] = 0.0f;
-                    xsum16[(size_t)g32 * m_pad + t] = make_short4(0, 0, 0, 0);
-                }
-                if (M == 1) xq[(size_t)g32 * 4 + c] = make_uint2(0, 0);
-                else xq[((size_t)g32 * total_nt + nt) * 32 + ((r << 2) | c)] = make_uint2(0, 0);
-            }
-        }
+        zero_tail_token_q4kqe(t, GPS, total_nt, m_pad, M, xq, xs32, sx);
         return;
     }
 
@@ -353,20 +286,41 @@ __global__ void dflash_conv_side0_to_iq8_kernel(
     const float* b0 = base;
     const float* b1 = base + GL_N_EMBD;
 
+    __shared__ float gamax[32];
+    __shared__ float s_inv;
+
+    float v[4][8];
     #pragma unroll
     for (int it = 0; it < 4; ++it) {
         const int g = warp + it * 8;
         if (g < GPS) {
-            float v[8];
-            df_eval_conv_side0_group(h0, h1, d0, d1, b0, b1, g, kc, c, v);
-            // Match unfused f16 rounding before IQ8 quantization.
-            float2 r0 = __half22float2(__floats2half2_rn(v[0], v[1]));
-            float2 r1 = __half22float2(__floats2half2_rn(v[2], v[3]));
-            float2 r2 = __half22float2(__floats2half2_rn(v[4], v[5]));
-            float2 r3 = __half22float2(__floats2half2_rn(v[6], v[7]));
-            v[0] = r0.x; v[1] = r0.y; v[2] = r1.x; v[3] = r1.y;
-            v[4] = r2.x; v[5] = r2.y; v[6] = r3.x; v[7] = r3.y;
-            df_quantize_32_to_iq8(v, g, t, M, m_pad, xq, sx32, xsum16);
+            df_eval_conv_side0_group(h0, h1, d0, d1, b0, b1, g, kc, c, v[it]);
+            float am = fmaxf(
+                fmaxf(fmaxf(fabsf(v[it][0]), fabsf(v[it][1])), fmaxf(fabsf(v[it][2]), fabsf(v[it][3]))),
+                fmaxf(fmaxf(fabsf(v[it][4]), fabsf(v[it][5])), fmaxf(fabsf(v[it][6]), fabsf(v[it][7])))
+            );
+            am = warp_reduce_max(am);
+            if (lane == 0) gamax[g] = am;
+        }
+    }
+    __syncthreads();
+
+    if (tid < 32) {
+        float m = (tid < GPS) ? gamax[tid] : 0.0f;
+        m = warp_reduce_max(m);
+        if (tid == 0) {
+            sx[t] = m * (1.0f / 127.0f);
+            s_inv = (m > 0.0f) ? (127.0f / m) : 0.0f;
+        }
+    }
+    __syncthreads();
+
+    const float inv = s_inv;
+    #pragma unroll
+    for (int it = 0; it < 4; ++it) {
+        const int g = warp + it * 8;
+        if (g < GPS) {
+            warp_quant_store_group_q4kqe(v[it], inv, g, t, M, total_nt, m_pad, lane, xq, xs32);
         }
     }
 }
@@ -447,25 +401,25 @@ extern "C" void glimmer_dflash_conv_side0_to_qe_h(
     );
 }
 
-extern "C" void glimmer_dflash_conv_side0_to_iq8(
+extern "C" void glimmer_dflash_conv_side0_to_q4kqe(
     const void* h_in, const float* dyn, const float* base,
-    void* xq, float* sx32, void* xsum16,
+    void* xq, int16_t* xs32, float* sx,
     int M, int m_pad, int block_len, cudaStream_t stream
 ) {
     const int gx = (M == 1) ? 1 : m_pad;
-    dflash_conv_side0_to_iq8_kernel<float><<<gx, 256, 0, stream>>>(
-        (const half*)h_in, dyn, base, (uint2*)xq, sx32, (short4*)xsum16, M, m_pad, block_len
+    dflash_conv_side0_to_q4kqe_kernel<float><<<gx, 256, 0, stream>>>(
+        (const half*)h_in, dyn, base, (uint2*)xq, xs32, sx, M, m_pad, block_len
     );
 }
 
-extern "C" void glimmer_dflash_conv_side0_to_iq8_h(
+extern "C" void glimmer_dflash_conv_side0_to_q4kqe_h(
     const void* h_in, const void* dyn_h, const float* base,
-    void* xq, float* sx32, void* xsum16,
+    void* xq, int16_t* xs32, float* sx,
     int M, int m_pad, int block_len, cudaStream_t stream
 ) {
     const int gx = (M == 1) ? 1 : m_pad;
-    dflash_conv_side0_to_iq8_kernel<half><<<gx, 256, 0, stream>>>(
-        (const half*)h_in, (const half*)dyn_h, base, (uint2*)xq, sx32, (short4*)xsum16, M, m_pad, block_len
+    dflash_conv_side0_to_q4kqe_kernel<half><<<gx, 256, 0, stream>>>(
+        (const half*)h_in, (const half*)dyn_h, base, (uint2*)xq, xs32, sx, M, m_pad, block_len
     );
 }
 

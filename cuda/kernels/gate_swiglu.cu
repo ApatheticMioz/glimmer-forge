@@ -282,7 +282,7 @@ __global__ void swiglu_to_qe_kernel(
     constexpr int GPS = 78;
 
     if (t >= M) {
-        if (tid < 256) zero_tail_token_qe(t, GPS, total_nt, m_pad, M, xq, xs, sx);
+        zero_tail_token_qe(t, GPS, total_nt, m_pad, M, xq, xs, sx);
         return;
     }
 
@@ -346,6 +346,90 @@ __global__ void swiglu_to_qe_kernel(
     }
 }
 
+// WRITE_LORA_X: Q4K-QE mirror of swiglu_to_qe_kernel.
+template <bool WRITE_LORA_X>
+__global__ void swiglu_to_q4kqe_kernel(
+    const half* __restrict__ gu,
+    uint2* __restrict__ xq,
+    int16_t* __restrict__ xs32,
+    float* __restrict__ sx,
+    int M, int m_pad,
+    half* __restrict__ lora_x_out
+) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int kc = lane >> 2;
+    const int c  = lane & 3;
+    const int total_nt = m_pad >> 3;
+    constexpr int GPS = 78;
+
+    if (t >= M) {
+        zero_tail_token_q4kqe(t, GPS, total_nt, m_pad, M, xq, xs32, sx);
+        return;
+    }
+
+    extern __shared__ half s_swiglu[];
+    __shared__ float s_max[16];
+    __shared__ float s_inv;
+
+    const half* g_ptr = gu + (size_t)t * GL_GU_DIM;
+    const half* u_ptr = g_ptr + GL_N_FF;
+    half* xo = WRITE_LORA_X ? (lora_x_out + (size_t)t * GL_N_FF) : nullptr;
+
+    float am = 0.0f;
+    for (int g = warp; g < GPS; g += 16) {
+        const int k0 = g * 256 + kc * 32 + c * 4;
+        const int k1 = k0 + 16;
+        float g0, g1, g2, g3, g4, g5, g6, g7;
+        float u0, u1, u2, u3, u4, u5, u6, u7;
+        load_half4(g_ptr + k0, g0, g1, g2, g3);
+        load_half4(g_ptr + k1, g4, g5, g6, g7);
+        load_half4(u_ptr + k0, u0, u1, u2, u3);
+        load_half4(u_ptr + k1, u4, u5, u6, u7);
+        float y0 = (g0 / (1.0f + __expf(-g0))) * u0;
+        float y1 = (g1 / (1.0f + __expf(-g1))) * u1;
+        float y2 = (g2 / (1.0f + __expf(-g2))) * u2;
+        float y3 = (g3 / (1.0f + __expf(-g3))) * u3;
+        float y4 = (g4 / (1.0f + __expf(-g4))) * u4;
+        float y5 = (g5 / (1.0f + __expf(-g5))) * u5;
+        float y6 = (g6 / (1.0f + __expf(-g6))) * u6;
+        float y7 = (g7 / (1.0f + __expf(-g7))) * u7;
+        store_half4(s_swiglu + k0, y0, y1, y2, y3);
+        store_half4(s_swiglu + k1, y4, y5, y6, y7);
+        if constexpr (WRITE_LORA_X) {
+            store_half4(xo + k0, y0, y1, y2, y3);
+            store_half4(xo + k1, y4, y5, y6, y7);
+        }
+        am = fmaxf(am, fmaxf(fmaxf(fabsf(y0), fabsf(y1)), fmaxf(fabsf(y2), fabsf(y3))));
+        am = fmaxf(am, fmaxf(fmaxf(fabsf(y4), fabsf(y5)), fmaxf(fabsf(y6), fabsf(y7))));
+    }
+    am = warp_reduce_max(am);
+    if (lane == 0) s_max[warp] = am;
+    __syncthreads();
+
+    if (tid < 32) {
+        float m = (tid < 16) ? s_max[tid] : 0.0f;
+        m = warp_reduce_max(m);
+        if (tid == 0) {
+            sx[t] = m * (1.0f / 127.0f);
+            s_inv = (m > 0.0f) ? (127.0f / m) : 0.0f;
+        }
+    }
+    __syncthreads();
+
+    const float inv = s_inv;
+    for (int g = warp; g < GPS; g += 16) {
+        const int k0 = g * 256 + kc * 32 + c * 4;
+        const int k1 = k0 + 16;
+        float v[8];
+        load_half4(s_swiglu + k0, v[0], v[1], v[2], v[3]);
+        load_half4(s_swiglu + k1, v[4], v[5], v[6], v[7]);
+        warp_quant_store_group_q4kqe(v, inv, g, t, M, total_nt, m_pad, lane, xq, xs32);
+    }
+}
+
 template <bool WRITE_LORA_X>
 __global__ void gated_to_qe_kernel(
     const half* __restrict__ gated,
@@ -365,7 +449,7 @@ __global__ void gated_to_qe_kernel(
     constexpr int GPS = 78;
 
     if (t >= M) {
-        if (tid < 256) zero_tail_token_qe(t, GPS, total_nt, m_pad, M, xq, xs, sx);
+        zero_tail_token_qe(t, GPS, total_nt, m_pad, M, xq, xs, sx);
         return;
     }
 
@@ -470,6 +554,23 @@ extern "C" void glimmer_swiglu_to_qe(
     } else {
         swiglu_to_qe_kernel<false><<<gx, 512, smem, stream>>>(
             (const half*)gu, (uint2*)xq, (float*)xs, sx, M, m_pad, nullptr
+        );
+    }
+}
+
+extern "C" void glimmer_swiglu_to_q4kqe(
+    const void* gu, void* xq, int16_t* xs32, float* sx,
+    int M, int m_pad, void* lora_x_out, cudaStream_t stream
+) {
+    const int gx = (M == 1) ? 1 : m_pad;
+    const size_t smem = (size_t)GL_N_FF * sizeof(half);
+    if (lora_x_out != nullptr) {
+        swiglu_to_q4kqe_kernel<true><<<gx, 512, smem, stream>>>(
+            (const half*)gu, (uint2*)xq, xs32, sx, M, m_pad, (half*)lora_x_out
+        );
+    } else {
+        swiglu_to_q4kqe_kernel<false><<<gx, 512, smem, stream>>>(
+            (const half*)gu, (uint2*)xq, xs32, sx, M, m_pad, nullptr
         );
     }
 }
