@@ -7,12 +7,16 @@
 //!   - `snaps`: byte-budgeted LRU `SnapCache` of SWA-2048 / DFlash-2 /
 //!     HiDraft tail host snapshots (0 WDDM Shared GPU bloat).
 //!   - `restore`: `find_best_match`, CoW restore, and `insert_prefix`.
+//!   - `ram_tier` / `disk_tier`: opt-in RAM spill and disk spill tiers.
 //!   - In-flight prefix deduplication for multi-agent swarms sharing a
 //!     system prompt (see `blocks::InFlightPrefix`).
 
 mod blocks;
+mod disk_tier;
+mod ram_tier;
 mod restore;
 mod snaps;
 
 pub use blocks::{hash_span, InFlightPrefix, RadixKvManager};
-pub use snaps::{resolve_snap_budget_bytes, SNAP_MIN_TOKENS};
+pub use disk_tier::{compute_layout_fingerprint, DiscoveredBlock, DiskKvTier, LayoutFingerprintInputs};
+pub use snaps::{resolve_snap_budget_bytes, SnapTier, SNAP_MIN_TOKENS, SNAP_SYSTEM_MIN_TOKENS};

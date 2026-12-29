@@ -23,6 +23,7 @@ fn test_seq(prompt_tokens: Vec<u32>, pos: usize) -> (ActiveSeq, mpsc::UnboundedR
         dflash_slot: None,
         df_ring_start: 0,
         df_taps_seeded: 0,
+        df_ring_seeded: 0,
         df_wait_steps: 0,
         df_tenure_steps: 0,
         df_ema: 2.5,

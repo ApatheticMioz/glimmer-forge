@@ -314,6 +314,86 @@ pub(crate) fn render_prometheus(st: &HttpState, vram_free: usize, vram_total: us
     );
     write_sample(
         &mut out,
+        "forge_dflash_strips_total",
+        "counter",
+        "Total DFlash strips from snapshots.",
+        None,
+        m.dflash_strips_total.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
+        "forge_kv_ram_spills_total",
+        "counter",
+        "Total KV blocks spilled to host RAM.",
+        None,
+        m.kv_ram_spills_total.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
+        "forge_kv_ram_restores_total",
+        "counter",
+        "Total KV blocks restored from host RAM.",
+        None,
+        m.kv_ram_restores_total.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
+        "forge_kv_ram_evictions_total",
+        "counter",
+        "Total KV blocks evicted from the host RAM tier.",
+        None,
+        m.kv_ram_evictions_total.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
+        "forge_kv_ram_bytes",
+        "gauge",
+        "Current bytes held in the host RAM KV tier.",
+        None,
+        m.kv_ram_bytes.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
+        "forge_kv_disk_writes_total",
+        "counter",
+        "Total KV blocks written to the disk KV tier.",
+        None,
+        m.kv_disk_writes_total.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
+        "forge_kv_disk_restores_total",
+        "counter",
+        "Total KV blocks restored from the disk KV tier.",
+        None,
+        m.kv_disk_restores_total.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
+        "forge_kv_disk_errors_total",
+        "counter",
+        "Total KV disk tier errors.",
+        None,
+        m.kv_disk_errors_total.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
+        "forge_kv_disk_evictions_total",
+        "counter",
+        "Total KV records evicted from the disk KV tier.",
+        None,
+        m.kv_disk_evictions_total.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
+        "forge_kv_disk_bytes",
+        "gauge",
+        "Current bytes held in the disk KV tier.",
+        None,
+        m.kv_disk_bytes.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
         "forge_spec_steps_total",
         "counter",
         "Total speculative decoding verification steps.",

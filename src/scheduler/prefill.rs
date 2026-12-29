@@ -7,7 +7,7 @@ use crate::chat::FastJsonGuard;
 use crate::dflash::{DFlash2Drafter, DF_RING_CAP, HD_TOK_Q8_BYTES};
 use crate::engine::{GlimmerEngine, KV_GLOBAL_PAGE};
 use crate::ffi::TokenMeta;
-use crate::radix::{RadixKvManager, SNAP_MIN_TOKENS};
+use crate::radix::{RadixKvManager, SnapTier, SNAP_MIN_TOKENS, SNAP_SYSTEM_MIN_TOKENS};
 use crate::spec::{exp_race_draw, target_dist, SampleParams};
 use crate::tokenizer::Tokenizer;
 use anyhow::Result;
@@ -89,7 +89,14 @@ pub(super) struct PrefillBoundary {
     pub is_turn_ckpt: bool,
     /// The boundary ends the first message (the system prompt), which other conversations share.
     pub is_system_end: bool,
+    /// A thinned intermediate checkpoint for a long prompt: SWA-only, no drafter/HiDraft capture.
+    pub is_thin_ckpt: bool,
 }
+
+/// Stride (in tokens) between thinned intermediate checkpoints on long prompts.
+pub(super) const THIN_CKPT_STRIDE: usize = 32_768;
+/// Minimum prompt length that earns thinned intermediate checkpoints (48K).
+pub(super) const THIN_CKPT_MIN_PROMPT: usize = 49_152; // 48K
 
 /// Compute the safe chunk cap stopping at 16-aligned vision-end, shared `<|eot|>`,
 /// or pre-assistant-header turn-checkpoint boundaries for Radix reuse.
@@ -98,13 +105,16 @@ pub(super) fn prefill_boundary_cap(seq: &ActiveSeq, max_len: usize, eot: u32) ->
     let mut is_boundary = false;
     let mut is_turn_ckpt = false;
     let mut is_system_end = false;
+    let mut is_thin_ckpt = false;
     let mut save_turn_ckpt_now = false;
+    let mut vision_boundary = false;
     if !seq.vis_images.is_empty() {
         for (vstart, enc) in &seq.vis_images {
             let vend_aligned = ((*vstart + enc.n_tokens + 1) / 16) * 16;
             if vend_aligned > seq.pos && vend_aligned <= seq.pos + eff_chunk && vend_aligned < seq.prompt_len {
                 eff_chunk = vend_aligned - seq.pos;
                 is_boundary = true;
+                vision_boundary = true;
                 // `vend_aligned == eot` edge: the image is the last
                 // content and the token at `vend_aligned` is the closing
                 // `< |eot|>` (its index is already 16-aligned). The
@@ -122,6 +132,24 @@ pub(super) fn prefill_boundary_cap(seq: &ActiveSeq, max_len: usize, eot: u32) ->
             }
         }
     }
+    // First `< |eot|>` ends the system prompt. On a resumed multi-turn
+    // prompt the penultimate-message search below only sees later EOTs,
+    // so check the first EOT explicitly. A vision cap earlier in the
+    // chunk has already shrunk `eff_chunk`, preserving vision precedence
+    // (an earlier vision cap excludes the first EOT; a coincident one
+    // co-fires `is_system_end` on the same cap).
+    if let Some(first_eot) = seq.prompt_tokens.iter().position(|&t| t == eot) {
+        let first_aligned = ((first_eot + 1) / 16) * 16;
+        if first_aligned >= SNAP_SYSTEM_MIN_TOKENS
+            && seq.pos < first_aligned
+            && first_aligned <= seq.pos + eff_chunk
+            && first_aligned < seq.prompt_len
+        {
+            eff_chunk = first_aligned - seq.pos;
+            is_boundary = true;
+            is_system_end = true;
+        }
+    }
     if !is_boundary && seq.prompt_len >= SNAP_MIN_TOKENS {
         // Search up to the last message end, even when the last user message is short (< 16 tokens).
         let search_end = last_message_end(&seq.prompt_tokens, eot);
@@ -130,7 +158,9 @@ pub(super) fn prefill_boundary_cap(seq: &ActiveSeq, max_len: usize, eot: u32) ->
             if eot_aligned >= SNAP_MIN_TOKENS && eot_aligned > seq.pos && eot_aligned <= seq.pos + eff_chunk && eot_aligned < seq.prompt_len {
                 eff_chunk = eot_aligned - seq.pos;
                 is_boundary = true;
-                is_system_end = !seq.prompt_tokens[..last_eot].contains(&eot);
+                // Non-first EOTs end a single conversation's message;
+                // the first-EOT (system) case was handled above.
+                is_system_end = false;
             }
         }
     }
@@ -138,21 +168,66 @@ pub(super) fn prefill_boundary_cap(seq: &ActiveSeq, max_len: usize, eot: u32) ->
         if let Some(turn_ckpt) = turn_ckpt_target(&seq.prompt_tokens, eot, seq.cached_len) {
             if turn_ckpt == seq.pos {
                 save_turn_ckpt_now = true;
-            } else if (!is_boundary || turn_ckpt == seq.pos + eff_chunk)
+            } else if (!is_boundary || !vision_boundary || turn_ckpt == seq.pos + eff_chunk)
                 && turn_ckpt > seq.pos
                 && turn_ckpt <= seq.pos + eff_chunk
                 && turn_ckpt < seq.prompt_len
             {
                 // After a short last message this can be the shared
                 // `< |eot|>` boundary itself: save it once, as the turn
-                // checkpoint, so it keeps the HiDraft tail.
+                // checkpoint, so it keeps the HiDraft tail. A turn
+                // checkpoint strictly earlier than an `< |eot|>` boundary
+                // pre-empts it (`turn_ckpt_pos` sits 1..=16 tokens before
+                // the aligned EOT); a vision boundary is never pre-empted,
+                // since its `vend_aligned == eot` case is handled above.
+                if turn_ckpt < seq.pos + eff_chunk {
+                    is_system_end = false;
+                }
                 eff_chunk = turn_ckpt - seq.pos;
                 is_boundary = true;
                 is_turn_ckpt = true;
             }
         }
     }
-    PrefillBoundary { cap: eff_chunk, save_turn_ckpt_now, is_boundary, is_turn_ckpt, is_system_end }
+    // Thinned intermediate checkpoints for long prompts: SWA-only
+    // snapshots at stride multiples, taken only when the stride boundary
+    // is strictly earlier than any higher-precedence boundary
+    // (vision/system/EOT/turn_ckpt) capped this chunk, or when no such
+    // boundary fired.
+    if seq.prompt_len >= THIN_CKPT_MIN_PROMPT && !save_turn_ckpt_now {
+        let next_thin = ((seq.pos / THIN_CKPT_STRIDE) + 1) * THIN_CKPT_STRIDE;
+        let before_boundary = match is_boundary.then_some(seq.pos + eff_chunk) {
+            Some(boundary_pos) => next_thin < boundary_pos,
+            None => next_thin <= seq.pos + eff_chunk,
+        };
+        if next_thin >= SNAP_MIN_TOKENS
+            && next_thin > seq.cached_len
+            && next_thin < seq.prompt_len
+            && before_boundary
+        {
+            eff_chunk = next_thin - seq.pos;
+            is_boundary = true;
+            is_turn_ckpt = false;
+            is_system_end = false;
+            is_thin_ckpt = true;
+        }
+    }
+    PrefillBoundary { cap: eff_chunk, save_turn_ckpt_now, is_boundary, is_turn_ckpt, is_system_end, is_thin_ckpt }
+}
+
+/// Snapshot tier for a prefill checkpoint, or `None` when the prompt is
+/// not being cached. A system-end boundary outranks a turn checkpoint
+/// when both land on the same cap.
+pub(super) fn checkpoint_tier(is_turn_ckpt: bool, is_system_end: bool, cache_prompt: bool) -> Option<SnapTier> {
+    if !cache_prompt {
+        None
+    } else if is_system_end {
+        Some(SnapTier::System)
+    } else if is_turn_ckpt {
+        Some(SnapTier::TurnCkpt)
+    } else {
+        Some(SnapTier::Reply)
+    }
 }
 
 pub(super) fn save_prefill_checkpoint(
@@ -162,14 +237,19 @@ pub(super) fn save_prefill_checkpoint(
     seq: &mut ActiveSeq,
     is_turn_ckpt: bool,
     is_system_end: bool,
+    is_thin_ckpt: bool,
 ) {
-    if !seq.cache_prompt {
+    let Some(tier) = checkpoint_tier(is_turn_ckpt, is_system_end, seq.cache_prompt) else {
         rkv.in_flight.retain(|inf| inf.req_id != seq.req_id);
         return;
-    }
+    };
+    // Thinned checkpoints are SWA-only: no drafter capture, no HiDraft
+    // tail, and they never satisfy the turn-checkpoint obligation.
+    let thin_only = is_thin_ckpt && !is_turn_ckpt && !is_system_end;
     let aligned = (seq.pos / 16) * 16;
     // Zero-copy Arc wrap ONLY at final turn checkpoint (never consume hidraft_tail early at a system <|eot|>!)
-    let hd_snap = if is_turn_ckpt
+    let hd_snap = if !thin_only
+        && is_turn_ckpt
         && seq.hidraft_enabled
         && seq.hidraft_base.is_none()
         && seq.hidraft_tail.len() == aligned * HD_TOK_Q8_BYTES
@@ -180,31 +260,21 @@ pub(super) fn save_prefill_checkpoint(
     } else {
         None
     };
-    let insert = if is_turn_ckpt || is_system_end {
-        rkv.insert_prefix_kept(
-            &mut eng.kv,
-            if seq.dflash_slot.is_some() && seq.df_taps_seeded > 0 { drafter } else { None },
-            &seq.prompt_tokens[..seq.pos],
-            &seq.page_tbl,
-            seq.swa_slot,
-            seq.dflash_slot.unwrap_or(0),
-            hd_snap,
-            eng.stream.raw,
-        )
-    } else {
-        rkv.insert_prefix(
-            &mut eng.kv,
-            if seq.dflash_slot.is_some() && seq.df_taps_seeded > 0 { drafter } else { None },
-            &seq.prompt_tokens[..seq.pos],
-            &seq.page_tbl,
-            seq.swa_slot,
-            seq.dflash_slot.unwrap_or(0),
-            hd_snap,
-            eng.stream.raw,
-        )
-    };
-    let _ = insert;
-    if is_turn_ckpt {
+    let _ = rkv.insert_prefix_with_tier(
+        eng,
+        if thin_only || !(seq.dflash_slot.is_some() && seq.df_ring_seeded > 0) {
+            None
+        } else {
+            drafter
+        },
+        &seq.prompt_tokens[..seq.pos],
+        &seq.page_tbl,
+        seq.swa_slot,
+        seq.dflash_slot,
+        if thin_only { None } else { hd_snap },
+        tier,
+    );
+    if is_turn_ckpt && !thin_only {
         seq.turn_ckpt_saved = true;
     }
     // Release in-flight hold immediately once shared prefix boundary is cached so Swarm workers wake up!
@@ -237,7 +307,7 @@ pub(super) fn finish_prefill_seq(
     if seq.cache_prompt && seq.prompt_len >= SNAP_MIN_TOKENS && !seq.turn_ckpt_saved {
         let _ = rkv.insert_prefix(
             &mut eng.kv,
-            if seq.dflash_slot.is_some() && seq.df_taps_seeded > 0 { drafter } else { None },
+            if seq.dflash_slot.is_some() && seq.df_ring_seeded > 0 { drafter } else { None },
             &seq.prompt_tokens,
             &seq.page_tbl,
             seq.swa_slot,
@@ -247,6 +317,28 @@ pub(super) fn finish_prefill_seq(
         );
     }
     Ok(())
+}
+
+/// Whether a prefill chunk's taps are stored into `df.ring_k`/`df.ring_v`
+/// (the last `DF_RING_CAP` prompt positions). HiDraft capture-only chunks
+/// before this point still run `inject_taps_ex`, but with `write_ring`
+/// false the ring is untouched.
+fn chunk_writes_ring(pos: usize, chunk: usize, prompt_len: usize) -> bool {
+    pos + chunk + DF_RING_CAP > prompt_len
+}
+
+/// Record taps injected for one prefill chunk. `df_taps_seeded` counts
+/// every injected tap row; `df_ring_seeded` counts only rows actually
+/// stored into `df.ring_k`/`df.ring_v`, so non-tail HiDraft chunks
+/// (`write_ring == false`) never make a checkpoint capture stale ring
+/// bytes. The non-HiDraft branch calls `inject_taps` (always
+/// `write_ring == true`) and `capture_taps` restricts it to tail chunks,
+/// so `write_ring` is true there.
+fn note_chunk_taps(seq: &mut ActiveSeq, chunk: usize, write_ring: bool) {
+    seq.df_taps_seeded += chunk;
+    if write_ring {
+        seq.df_ring_seeded += chunk;
+    }
 }
 
 pub(super) fn step_prefill_chunk(
@@ -262,12 +354,12 @@ pub(super) fn step_prefill_chunk(
 ) -> Result<()> {
     let pb = prefill_boundary_cap(seq, chunk_budget, eot);
     if pb.save_turn_ckpt_now {
-        save_prefill_checkpoint(eng, drafter, rkv, seq, true, false);
+        save_prefill_checkpoint(eng, drafter, rkv, seq, true, false, false);
     }
     let chunk = pb.cap;
     let is_last = seq.pos + chunk == seq.prompt_len;
     // Capture taps for ALL chunks when HiDraft is enabled (prompt > 2K), or trailing DF_RING_CAP tokens otherwise!
-    let in_tail_ring = seq.pos + chunk + DF_RING_CAP > seq.prompt_len;
+    let in_tail_ring = chunk_writes_ring(seq.pos, chunk, seq.prompt_len);
     let capture_taps = drafter.is_some()
         && seq.dflash_slot.is_some()
         && (seq.hidraft_enabled || in_tail_ring);
@@ -345,7 +437,7 @@ pub(super) fn step_prefill_chunk(
                 let slots = vec![dslot as i32; keep];
                 df.inject_taps(eng.scratch.taps_buf.ptr, &positions, &slots, eng.stream.raw)?;
             }
-            seq.df_taps_seeded += chunk;
+            note_chunk_taps(seq, chunk, write_ring);
         }
     }
 
@@ -359,7 +451,7 @@ pub(super) fn step_prefill_chunk(
         });
     }
     if pb.is_boundary && !is_last {
-        save_prefill_checkpoint(eng, drafter, rkv, seq, pb.is_turn_ckpt, pb.is_system_end);
+        save_prefill_checkpoint(eng, drafter, rkv, seq, pb.is_turn_ckpt, pb.is_system_end, pb.is_thin_ckpt);
     }
     if is_last {
         let lse_val = if need_lse { Some(eng.last_topk_lse[0]) } else { None };
@@ -380,7 +472,73 @@ pub(super) fn ensure_seq_pages(eng: &mut GlimmerEngine, rkv: &mut RadixKvManager
 
 #[cfg(test)]
 mod tests {
-    use super::{turn_ckpt_pos, turn_ckpt_target, SNAP_MIN_TOKENS};
+    use super::{checkpoint_tier, chunk_writes_ring, note_chunk_taps, prefill_boundary_cap, turn_ckpt_pos, turn_ckpt_target, SNAP_MIN_TOKENS, SNAP_SYSTEM_MIN_TOKENS, THIN_CKPT_MIN_PROMPT, THIN_CKPT_STRIDE};
+    use super::super::state::ActiveSeq;
+    use crate::chat::FastJsonGuard;
+    use crate::planner::HybridDraftPlanner;
+    use crate::radix::SnapTier;
+    use crate::spec::{SampleParams, SpecGovernor};
+    use std::time::Instant;
+    use tokio::sync::mpsc;
+
+    fn seq_at(prompt_tokens: Vec<u32>, pos: usize) -> ActiveSeq {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let prompt_len = prompt_tokens.len();
+        ActiveSeq {
+            req_id: 1,
+            swa_slot: 0,
+            dflash_slot: None,
+            df_ring_start: 0,
+            df_taps_seeded: 0,
+            df_ring_seeded: 0,
+            df_wait_steps: 0,
+            df_tenure_steps: 0,
+            df_ema: 2.5,
+            hidraft_enabled: false,
+            hidraft_base: None,
+            hidraft_tail: Vec::new(),
+            hidraft_pending_bytes: 0,
+            hidraft_pending_off: 0,
+            hidraft_staged_len: 0,
+            hidraft_planned_pages: Vec::new(),
+            hidraft_far_staged: false,
+            turn_ckpt_saved: false,
+            page_tbl: Vec::new(),
+            prompt_tokens,
+            vis_images: Vec::new(),
+            prompt_len,
+            cached_len: 0,
+            pos,
+            prefill_done: false,
+            anchor: 0,
+            gen_tokens: Vec::new(),
+            decode_steps: 0,
+            logprobs_top_n: None,
+            logprobs: Vec::new(),
+            history: Vec::new(),
+            gen_text: String::new(),
+            utf8_pending: Vec::new(),
+            max_tokens: 4,
+            params: SampleParams { temperature: 0.0, top_p: 1.0, top_k: 64, min_p: 0.0, seed: 1 },
+            stop_strings: Vec::new(),
+            json_guard: FastJsonGuard::new(false),
+            suffix: None,
+            planner: HybridDraftPlanner::new(1),
+            gov: SpecGovernor::default(),
+            tx,
+            t_submit: Instant::now(),
+            prefill_start: Instant::now(),
+            return_progress: false,
+            ignore_eos: false,
+            cache_prompt: true,
+            t_first_tok: None,
+            seen_thinking_switch: false,
+            started_in_thinking: false,
+            stopped_by_emit: false,
+            errored: false,
+            first_emitted: false,
+        }
+    }
 
     const EOT: u32 = 999;
     /// Real generation header: `< |eot|>< |start|>assistant to=self< |message|>`
@@ -440,5 +598,113 @@ mod tests {
         assert_eq!(turn_ckpt_target(&vec![10; 512], EOT, 0), None, "ckpt 496 < SNAP_MIN_TOKENS");
         assert_eq!(turn_ckpt_target(&vec![10; 513], EOT, 0), Some(512), "ckpt >= SNAP_MIN_TOKENS");
         assert_eq!(SNAP_MIN_TOKENS, 512);
+    }
+
+    #[test]
+    fn resumed_three_message_prompt_fires_system_end_at_first_eot() {
+        // System (287 tokens) + EOT at 287, then two more messages with
+        // EOTs at 488 and 689. The penultimate-message search sees the
+        // EOT at 488, not the system end, so only the first-EOT check
+        // can fire `is_system_end`.
+        let mut prompt = vec![10u32; 287];
+        prompt.push(EOT);
+        prompt.extend_from_slice(&vec![20; 200]);
+        prompt.push(EOT);
+        prompt.extend_from_slice(&vec![30; 200]);
+        prompt.push(EOT);
+        prompt.extend_from_slice(&[1, 2, 3, 4, 5]);
+        let mut seq = seq_at(prompt, 0);
+        let pb = prefill_boundary_cap(&seq, 4096, EOT);
+        assert_eq!(pb.cap, 288, "first_aligned = ((287 + 1) / 16) * 16");
+        assert!(pb.is_boundary && pb.is_system_end);
+        assert!(!pb.is_turn_ckpt && !pb.is_thin_ckpt);
+        // Past the system end, the next boundary is the turn checkpoint.
+        seq.pos += pb.cap;
+        let pb2 = prefill_boundary_cap(&seq, 4096, EOT);
+        assert_eq!(pb2.cap, 688 - 288);
+        assert!(pb2.is_boundary && pb2.is_turn_ckpt && !pb2.is_system_end);
+    }
+
+    #[test]
+    fn system_prompt_of_128_tokens_fires_system_end() {
+        assert_eq!(SNAP_SYSTEM_MIN_TOKENS, 128);
+        // First EOT at 127 -> first_aligned 128, below the 512-token
+        // turn-checkpoint floor but at the system minimum.
+        let mut prompt = vec![10u32; 127];
+        prompt.push(EOT);
+        prompt.extend_from_slice(&vec![20; 100]);
+        prompt.push(EOT);
+        prompt.extend_from_slice(&[1, 2, 3, 4, 5]);
+        let pb = prefill_boundary_cap(&seq_at(prompt, 0), 4096, EOT);
+        assert_eq!(pb.cap, 128);
+        assert!(pb.is_boundary && pb.is_system_end && !pb.is_turn_ckpt && !pb.is_thin_ckpt);
+    }
+
+    #[test]
+    fn long_prompt_emits_thin_checkpoints_at_stride_multiples() {
+        assert_eq!(THIN_CKPT_STRIDE, 32_768);
+        assert_eq!(THIN_CKPT_MIN_PROMPT, 49_152);
+        let mut seq = seq_at(vec![10u32; 120_000], 0);
+        let mut thin_at = Vec::new();
+        while seq.pos < seq.prompt_len {
+            let pb = prefill_boundary_cap(&seq, 4096, EOT);
+            seq.turn_ckpt_saved |= pb.save_turn_ckpt_now;
+            seq.pos += pb.cap;
+            if pb.is_thin_ckpt {
+                assert!(pb.is_boundary && !pb.is_turn_ckpt && !pb.is_system_end);
+                thin_at.push(seq.pos);
+            }
+            seq.turn_ckpt_saved |= pb.is_turn_ckpt;
+        }
+        assert_eq!(thin_at, vec![32_768, 65_536, 98_304]);
+        assert!(seq.turn_ckpt_saved);
+    }
+
+    #[test]
+    fn checkpoint_tier_maps_all_flag_combos() {
+        // No caching: never a tier.
+        assert_eq!(checkpoint_tier(false, false, false), None);
+        assert_eq!(checkpoint_tier(true, false, false), None);
+        assert_eq!(checkpoint_tier(false, true, false), None);
+        assert_eq!(checkpoint_tier(true, true, false), None);
+        // Cached: system end outranks turn checkpoint when both fire.
+        assert_eq!(checkpoint_tier(false, false, true), Some(SnapTier::Reply));
+        assert_eq!(checkpoint_tier(true, false, true), Some(SnapTier::TurnCkpt));
+        assert_eq!(checkpoint_tier(false, true, true), Some(SnapTier::System));
+        assert_eq!(checkpoint_tier(true, true, true), Some(SnapTier::System));
+    }
+
+    #[test]
+    fn df_ring_seeded_stays_zero_until_write_ring_chunk() {
+        // Bug #6: long HiDraft prompts capture taps on every chunk, but
+        // only tail chunks (`write_ring == true`) populate `df.ring_k/v`.
+        // `df_taps_seeded` grows on every chunk; `df_ring_seeded` must
+        // stay 0 until the first tail chunk, or non-tail checkpoints
+        // (e.g. `is_system_end` at 128) capture stale/zeroed ring bytes.
+        let prompt_len = 20_000usize;
+        let mut seq = seq_at(vec![10u32; prompt_len], 0);
+        seq.hidraft_enabled = true;
+        seq.dflash_slot = Some(0);
+        let mut taps = 0usize;
+        while seq.pos + 4096 < prompt_len {
+            let write_ring = chunk_writes_ring(seq.pos, 4096, prompt_len);
+            assert!(!write_ring, "pos={} must be a non-tail chunk", seq.pos);
+            note_chunk_taps(&mut seq, 4096, write_ring);
+            taps += 4096;
+            seq.pos += 4096;
+            assert_eq!(seq.df_taps_seeded, taps);
+            assert_eq!(seq.df_ring_seeded, 0, "pos={} non-tail chunk seeded the ring", seq.pos);
+        }
+        // Remaining tail chunk: first (and only) ring-writing chunk.
+        let chunk = prompt_len - seq.pos;
+        assert!(chunk_writes_ring(seq.pos, chunk, prompt_len));
+        note_chunk_taps(&mut seq, chunk, true);
+        seq.pos += chunk;
+        assert_eq!(seq.df_taps_seeded, taps + chunk);
+        assert_eq!(seq.df_ring_seeded, chunk);
+        assert!(seq.df_ring_seeded > 0);
+        // A zero-length chunk never seeds anything.
+        note_chunk_taps(&mut seq, 0, true);
+        assert_eq!(seq.df_ring_seeded, chunk);
     }
 }

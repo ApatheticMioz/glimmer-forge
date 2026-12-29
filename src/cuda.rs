@@ -237,6 +237,64 @@ impl PinnedBuf {
         }
         Ok(())
     }
+
+    /// Async device-to-host copy into this pinned buffer, mirroring
+    /// `DevBuf::copy_from_pinned_async` in the opposite direction.
+    /// Bounds-checked against `self.bytes`; the caller must keep the
+    /// source device range live until `stream` (or an `Event` recorded
+    /// on it) is synchronized before the buffer is reused.
+    pub fn copy_to_pinned_async(
+        &mut self,
+        src: *const c_void,
+        bytes: usize,
+        stream: CudaStream,
+    ) -> Result<()> {
+        if bytes > self.bytes {
+            bail!("D2H pinned async overflow: {} > {}", bytes, self.bytes);
+        }
+        cuda_check(
+            unsafe {
+                cudaMemcpyAsync(
+                    self.ptr as *mut c_void,
+                    src,
+                    bytes,
+                    CUDA_MEMCPY_DEVICE_TO_HOST,
+                    stream,
+                )
+            },
+            "cudaMemcpyAsync D2H pinned",
+        )
+    }
+}
+
+/// Number of slots in a `PinnedRing` for the RAM-tier D2H staging path.
+pub const PINNED_RING_SLOTS: usize = 8;
+
+/// Round-robin ring of pinned staging buffers so async D2H copies can be
+/// issued into distinct slots while earlier copies are still in flight;
+/// a slot is only reused after an `Event` recorded on the same stream
+/// has been synchronized. Allocation of the ring itself is the caller's
+/// decision (Wave 2 allocates it only when `kv_ram_mib > 0`).
+pub struct PinnedRing {
+    slots: Vec<PinnedBuf>,
+    next: usize,
+}
+
+impl PinnedRing {
+    pub fn with_slot_bytes(slot_bytes: usize) -> Result<Self> {
+        let mut slots = Vec::with_capacity(PINNED_RING_SLOTS);
+        for _ in 0..PINNED_RING_SLOTS {
+            slots.push(PinnedBuf::alloc(slot_bytes)?);
+        }
+        Ok(Self { slots, next: 0 })
+    }
+
+    /// Next slot in round-robin order (advances the cursor).
+    pub fn next_slot(&mut self) -> &mut PinnedBuf {
+        let slot = &mut self.slots[self.next];
+        self.next = (self.next + 1) % PINNED_RING_SLOTS;
+        slot
+    }
 }
 
 impl Drop for PinnedBuf {

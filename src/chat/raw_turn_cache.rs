@@ -15,8 +15,11 @@ use super::control::normalize_duplicated_tool_name;
 /// vs `to=<func_name>`, `<|eot|>` vs `<|eom|>` after `to=self`, whitespace
 /// trimming, or JSON formatting differences).
 pub const RAW_TURN_CACHE_MAX_ENTRIES: usize = 256;
-pub const RAW_TURN_CACHE_MAX_ENTRY_BYTES: usize = 64 * 1024;
-pub const RAW_TURN_CACHE_MAX_KEY_BYTES: usize = RAW_TURN_CACHE_MAX_ENTRY_BYTES * 2;
+pub const RAW_TURN_CACHE_MAX_ENTRY_BYTES: usize = 256 * 1024;
+pub const RAW_TURN_CACHE_MAX_KEY_BYTES: usize = RAW_TURN_CACHE_MAX_ENTRY_BYTES * 2; // 512 KiB
+/// Strict total byte budget: `256 * 64 KiB` worst case, so raising the
+/// per-entry cap to 256 KiB does not raise the RAM ceiling.
+pub const RAW_TURN_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 /// Exact length-prefixed serialized turn key (`(reasoning, content, calls)`).
 /// Avoids silent wrong-turn replay from 64-bit hash collisions.
@@ -32,6 +35,9 @@ pub struct RawTurnEntry {
 #[derive(Debug)]
 pub struct RawTurnCache {
     inner: Mutex<LruCache<RawTurnKey, RawTurnEntry>>,
+    /// Sum of `key.len() + entry.raw.len()` over live entries. Maintained
+    /// only in `insert` (the sole mutator); `get` changes recency, not bytes.
+    total_bytes: usize,
 }
 
 impl Default for RawTurnCache {
@@ -39,6 +45,7 @@ impl Default for RawTurnCache {
         let cap = NonZeroUsize::new(RAW_TURN_CACHE_MAX_ENTRIES).expect("non-zero cache capacity");
         Self {
             inner: Mutex::new(LruCache::new(cap)),
+            total_bytes: 0,
         }
     }
 }
@@ -49,6 +56,11 @@ impl RawTurnCache {
         guard.get(key).cloned()
     }
 
+    #[inline]
+    fn entry_bytes(key: &RawTurnKey, entry: &RawTurnEntry) -> usize {
+        key.0.len().saturating_add(entry.raw.len())
+    }
+
     pub fn insert(&mut self, key: RawTurnKey, entry: RawTurnEntry) {
         if entry.raw.is_empty()
             || entry.raw.len() > RAW_TURN_CACHE_MAX_ENTRY_BYTES
@@ -56,7 +68,26 @@ impl RawTurnCache {
         {
             return;
         }
+        let entry_bytes = Self::entry_bytes(&key, &entry);
+        if entry_bytes > RAW_TURN_CACHE_MAX_BYTES {
+            return;
+        }
         if let Ok(mut guard) = self.inner.lock() {
+            if let Some(old) = guard.pop(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(Self::entry_bytes(&key, &old));
+            }
+            while !guard.is_empty()
+                && (guard.len() >= RAW_TURN_CACHE_MAX_ENTRIES
+                    || self.total_bytes.saturating_add(entry_bytes) > RAW_TURN_CACHE_MAX_BYTES)
+            {
+                if let Some((evicted_key, evicted)) = guard.pop_lru() {
+                    self.total_bytes = self.total_bytes
+                        .saturating_sub(Self::entry_bytes(&evicted_key, &evicted));
+                } else {
+                    break;
+                }
+            }
+            self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
             guard.put(key, entry);
         }
     }
@@ -64,6 +95,11 @@ impl RawTurnCache {
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.inner.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
     }
 }
 
@@ -169,4 +205,62 @@ pub fn canonical_assistant_turn_key(
 ) -> RawTurnKey {
     let (reasoning, content, calls) = canonicalize_assistant_turn(reasoning, content, calls, declared);
     assistant_turn_key(&reasoning, &content, &calls)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(raw: &str) -> RawTurnEntry {
+        RawTurnEntry { started_in_thinking: true, raw: raw.to_string() }
+    }
+
+    #[test]
+    fn xhigh_200kib_turn_is_stored_and_replayed() {
+        assert_eq!(RAW_TURN_CACHE_MAX_ENTRY_BYTES, 256 * 1024);
+        assert_eq!(RAW_TURN_CACHE_MAX_KEY_BYTES, 512 * 1024);
+        assert_eq!(RAW_TURN_CACHE_MAX_BYTES, 16 * 1024 * 1024);
+        // 200 KiB reasoning + 200 KiB raw: over the old 64 KiB entry cap,
+        // under the 256 KiB entry / 512 KiB key caps.
+        let reasoning = "x".repeat(200 * 1024);
+        let raw = "y".repeat(200 * 1024);
+        let key = assistant_turn_key(&reasoning, "answer", &[]);
+        let mut cache = RawTurnCache::default();
+        cache.insert(key.clone(), entry(&raw));
+        assert_eq!(cache.len(), 1);
+        let hit = cache.get(&key).expect("200 KiB XHigh turn must be stored");
+        assert_eq!(hit.raw, raw);
+        assert!(hit.started_in_thinking);
+        assert!(cache.total_bytes() <= RAW_TURN_CACHE_MAX_BYTES);
+    }
+
+    #[test]
+    fn total_bytes_stay_within_16mib_under_eviction() {
+        let mut cache = RawTurnCache::default();
+        let mut keys = Vec::new();
+        // 200 KiB raw each: 200 inserts would be ~40 MiB without the budget.
+        for i in 0..200 {
+            let key = assistant_turn_key(&format!("r{i}"), "c", &[]);
+            keys.push(key.clone());
+            cache.insert(key, entry(&"z".repeat(200 * 1024)));
+            assert!(cache.total_bytes() <= RAW_TURN_CACHE_MAX_BYTES, "insert {i}");
+            assert!(cache.len() <= RAW_TURN_CACHE_MAX_ENTRIES);
+        }
+        assert!(cache.total_bytes() <= RAW_TURN_CACHE_MAX_BYTES);
+        assert!(cache.get(&keys[0]).is_none(), "oldest LRU entry must be evicted");
+        assert!(cache.get(keys.last().unwrap()).is_some(), "newest entry must remain");
+    }
+
+    #[test]
+    fn replacement_and_oversize_do_not_corrupt_total_bytes() {
+        let mut cache = RawTurnCache::default();
+        let key = assistant_turn_key("r", "c", &[]);
+        let key_bytes = key.0.len();
+        cache.insert(key.clone(), entry("small"));
+        cache.insert(key, entry(&"a".repeat(1024)));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.total_bytes(), key_bytes + 1024);
+        cache.insert(assistant_turn_key("big", "c", &[]), entry(&"b".repeat(RAW_TURN_CACHE_MAX_ENTRY_BYTES + 1)));
+        assert_eq!(cache.len(), 1, "oversize entry must be rejected");
+    }
 }

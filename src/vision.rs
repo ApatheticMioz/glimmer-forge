@@ -26,6 +26,18 @@ pub const VIT_CELL: usize = VIT_PATCH * VIT_MERGE; // 28 px
 pub const VIT_PATCH_K_PAD: usize = 608; // 588 padded to multiple of 32 (19 * 32 = 608)
 const MAX_IMAGE_DIM: u32 = 16_384;
 const MAX_IMAGE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
+/// Host-buffer stride alignment for every staged weight.
+pub const HOST_ALIGN: usize = 256;
+/// Free-VRAM guard required on top of `weight_bytes()` before an upload.
+pub const ON_GPU_GUARD_BYTES: usize = 256 * 1024 * 1024;
+#[inline]
+fn align_up(n: usize) -> usize {
+    n.next_multiple_of(HOST_ALIGN)
+}
+#[inline]
+fn empty_devbuf() -> DevBuf {
+    DevBuf { ptr: std::ptr::null_mut(), bytes: 0 }
+}
 
 fn decode_image_checked(raw_bytes: &[u8]) -> Result<image::DynamicImage> {
     let mut limits = image::Limits::default();
@@ -47,44 +59,84 @@ fn wt_code(t: GgmlType) -> Result<i32> {
     }
 }
 
-fn load_vit_weight(g: &GgufFile, name: &str) -> Result<(DevBuf, i32)> {
+/// F32 tensor staged as host bytes (byte-identical to `DevBuf::from_slice` input).
+fn host_f32_bytes(g: &GgufFile, name: &str) -> Result<Vec<u8>> {
+    Ok(bytemuck::cast_slice(&g.tensor_f32(name)?).to_vec())
+}
+/// Quantized/BF16 tensor staged as host bytes; BF16 is converted to FP16 here,
+/// exactly as the old GPU loader did before uploading.
+fn host_weight_bytes(g: &GgufFile, name: &str) -> Result<(Vec<u8>, i32)> {
     let (info, bytes) = g.tensor_bytes(name)?;
     let wt = wt_code(info.ggml_type)?;
     if info.ggml_type == GgmlType::BF16 {
         let src: &[u16] = bytemuck::cast_slice(&bytes);
-        let dst: Vec<u16> = src
-            .iter()
-            .map(|&b| f16::from_f32(f32::from_bits((b as u32) << 16)).to_bits())
-            .collect();
-        Ok((DevBuf::from_slice(&dst)?, 2))
+        let dst: Vec<u16> = src.iter().map(|&b| f16::from_f32(f32::from_bits((b as u32) << 16)).to_bits()).collect();
+        Ok((bytemuck::cast_slice(&dst).to_vec(), 2))
     } else {
-        Ok((DevBuf::from_slice(&bytes)?, wt))
+        Ok((bytes, wt))
     }
+}
+/// Fold temporal Conv3d (.weight + .weight.1, 588 -> 608 padded) to FP16 host bytes.
+fn patch_w_f16_bytes(g: &GgufFile) -> Result<Vec<u8>> {
+    let pw0 = g.tensor_f32("v.patch_embd.weight")?;
+    let pw1 = g.tensor_f32("v.patch_embd.weight.1").ok();
+    let mut pw_pad = vec![0u16; VIT_D * VIT_PATCH_K_PAD];
+    for r in 0..VIT_D {
+        for k in 0..588 {
+            let mut v = pw0[r * 588 + k];
+            if let Some(p1) = &pw1 { v += p1[r * 588 + k]; }
+            pw_pad[r * VIT_PATCH_K_PAD + k] = f16::from_f32(v).to_bits();
+        }
+    }
+    Ok(bytemuck::cast_slice(&pw_pad).to_vec())
+}
+struct StagedLayer {
+    ln1_w: Vec<u8>, ln1_b: Vec<u8>, q_w: Vec<u8>, q_wt: i32, q_b: Vec<u8>,
+    k_w: Vec<u8>, k_wt: i32, k_b: Vec<u8>, v_w: Vec<u8>, v_wt: i32, v_b: Vec<u8>,
+    out_w: Vec<u8>, out_wt: i32, out_b: Vec<u8>, ln2_w: Vec<u8>, ln2_b: Vec<u8>,
+    up_w: Vec<u8>, up_wt: i32, up_b: Vec<u8>, dn_w: Vec<u8>, dn_wt: i32, dn_b: Vec<u8>,
+}
+struct StagedVision {
+    patch: Vec<u8>, pos: Vec<f32>, pre_w: Vec<u8>, pre_b: Vec<u8>, post_w: Vec<u8>, post_b: Vec<u8>,
+    layers: Vec<StagedLayer>, mm0: Vec<u8>, mm1: Vec<u8>, mm2: Vec<u8>,
+}
+/// Stage every GPU weight from the GGUF into host bytes only: no `DevBuf` is
+/// allocated. Shared by `VisionEncoder::load` (uploads immediately) and
+/// `ParkedVision::load_host_first` (packs into one aligned host buffer).
+fn stage_vision(g: &GgufFile) -> Result<StagedVision> {
+    let mut layers = Vec::with_capacity(VIT_N_LAYER);
+    for il in 0..VIT_N_LAYER {
+        let p = format!("v.blk.{}", il);
+        let f = |s: &str| host_f32_bytes(g, &format!("{}.{}", p, s));
+        let (q_w, q_wt) = host_weight_bytes(g, &format!("{}.attn_q.weight", p))?;
+        let (k_w, k_wt) = host_weight_bytes(g, &format!("{}.attn_k.weight", p))?;
+        let (v_w, v_wt) = host_weight_bytes(g, &format!("{}.attn_v.weight", p))?;
+        let (out_w, out_wt) = host_weight_bytes(g, &format!("{}.attn_out.weight", p))?;
+        let (up_w, up_wt) = host_weight_bytes(g, &format!("{}.ffn_up.weight", p))?;
+        let (dn_w, dn_wt) = host_weight_bytes(g, &format!("{}.ffn_down.weight", p))?;
+        layers.push(StagedLayer {
+            ln1_w: f("ln1.weight")?, ln1_b: f("ln1.bias")?, q_w, q_wt, q_b: f("attn_q.bias")?,
+            k_w, k_wt, k_b: f("attn_k.bias")?, v_w, v_wt, v_b: f("attn_v.bias")?,
+            out_w, out_wt, out_b: f("attn_out.bias")?, ln2_w: f("ln2.weight")?, ln2_b: f("ln2.bias")?,
+            up_w, up_wt, up_b: f("ffn_up.bias")?, dn_w, dn_wt, dn_b: f("ffn_down.bias")?,
+        });
+    }
+    let (mm0, _) = host_weight_bytes(g, "mm.0.weight")?;
+    let (mm1, _) = host_weight_bytes(g, "mm.1.weight")?;
+    let (mm2, _) = host_weight_bytes(g, "mm.2.weight")?;
+    Ok(StagedVision {
+        patch: patch_w_f16_bytes(g)?, pos: g.tensor_f32("v.position_embd.weight")?,
+        pre_w: host_f32_bytes(g, "v.pre_ln.weight")?, pre_b: host_f32_bytes(g, "v.pre_ln.bias")?,
+        post_w: host_f32_bytes(g, "v.post_ln.weight")?, post_b: host_f32_bytes(g, "v.post_ln.bias")?,
+        layers, mm0, mm1, mm2,
+    })
 }
 
 pub struct VitLayerWeights {
-    pub ln1_w: DevBuf,
-    pub ln1_b: DevBuf,
-    pub q_w: DevBuf,
-    pub q_wt: i32,
-    pub q_b: DevBuf,
-    pub k_w: DevBuf,
-    pub k_wt: i32,
-    pub k_b: DevBuf,
-    pub v_w: DevBuf,
-    pub v_wt: i32,
-    pub v_b: DevBuf,
-    pub out_w: DevBuf,
-    pub out_wt: i32,
-    pub out_b: DevBuf,
-    pub ln2_w: DevBuf,
-    pub ln2_b: DevBuf,
-    pub up_w: DevBuf,
-    pub up_wt: i32,
-    pub up_b: DevBuf,
-    pub dn_w: DevBuf,
-    pub dn_wt: i32,
-    pub dn_b: DevBuf,
+    pub ln1_w: DevBuf, pub ln1_b: DevBuf, pub q_w: DevBuf, pub q_wt: i32, pub q_b: DevBuf,
+    pub k_w: DevBuf, pub k_wt: i32, pub k_b: DevBuf, pub v_w: DevBuf, pub v_wt: i32, pub v_b: DevBuf,
+    pub out_w: DevBuf, pub out_wt: i32, pub out_b: DevBuf, pub ln2_w: DevBuf, pub ln2_b: DevBuf,
+    pub up_w: DevBuf, pub up_wt: i32, pub up_b: DevBuf, pub dn_w: DevBuf, pub dn_wt: i32, pub dn_b: DevBuf,
 }
 
 pub struct EncodedImage {
@@ -97,16 +149,11 @@ pub struct EncodedImage {
 }
 
 pub struct VisionEncoder {
-    pub patch_w_f16: DevBuf,   // [1536, 608] FP16 (sum of .weight + .weight.1, zero-padded 588->608)
+    pub patch_w_f16: DevBuf, // [1536, 608] FP16 (sum of .weight + .weight.1, zero-padded 588->608)
     pub pos_embd_host: Vec<f32>, // [1024, 1536] F32 (32x32 learned grid)
-    pub pre_ln_w: DevBuf,
-    pub pre_ln_b: DevBuf,
-    pub post_ln_w: DevBuf,
-    pub post_ln_b: DevBuf,
+    pub pre_ln_w: DevBuf, pub pre_ln_b: DevBuf, pub post_ln_w: DevBuf, pub post_ln_b: DevBuf,
     pub layers: Vec<VitLayerWeights>,
-    pub mm0_w: DevBuf, // [4096, 6144] FP16
-    pub mm1_w: DevBuf, // [4096, 4096] FP16
-    pub mm2_w: DevBuf, // [6656, 4096] FP16
+    pub mm0_w: DevBuf, pub mm1_w: DevBuf, pub mm2_w: DevBuf, // FP16 projectors
     pub stream: Stream,
 }
 
@@ -121,11 +168,7 @@ pub(crate) fn compute_vit_dims(orig_w: u32, orig_h: u32, max_pixels: usize) -> (
     let cell_f64 = VIT_CELL as f64;
     let max_px = (max_pixels as u64).max(cell_u64 * cell_u64);
     let area = (w as f64) * (h as f64);
-    let scale = if area > max_px as f64 {
-        (max_px as f64 / area).sqrt()
-    } else {
-        1.0
-    };
+    let scale = if area > max_px as f64 { (max_px as f64 / area).sqrt() } else { 1.0 };
     let mut rw = ((w as f64 * scale) / cell_f64).round().max(1.0) as u32 * cell_u32;
     let mut rh = ((h as f64 * scale) / cell_f64).round().max(1.0) as u32 * cell_u32;
     while (rw as u64) * (rh as u64) > max_px {
@@ -163,78 +206,154 @@ fn composite_onto_white(img: &image::DynamicImage) -> image::RgbImage {
     out
 }
 
+/// GPU-free `Parked | OnGpu` state machine for `ParkedVision`. Pure and
+/// unit-tested without CUDA; `ParkedVision` drives it from `on_gpu`/`release`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParkedVisionState {
+    Parked,
+    OnGpu,
+}
+
+impl ParkedVisionState {
+    pub const fn new() -> Self { Self::Parked }
+    pub fn is_on_gpu(self) -> bool { matches!(self, Self::OnGpu) }
+    /// `Parked -> OnGpu` (`true` = upload required); already `OnGpu` is idempotent (`false`).
+    pub fn mark_on_gpu(&mut self) -> bool { if self.is_on_gpu() { false } else { *self = Self::OnGpu; true } }
+    /// `OnGpu -> Parked` (`true` = buffers were resident); already `Parked` is idempotent (`false`).
+    /// This is also the rollback after a failed `mark_on_gpu` upload.
+    pub fn release(&mut self) -> bool { if self.is_on_gpu() { *self = Self::Parked; true } else { false } }
+}
+
+/// One staged weight in the single host buffer: `host[offset..offset + len]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostTensorEntry {
+    pub offset: usize,
+    pub len: usize,
+}
+
+impl HostTensorEntry {
+    pub fn end(&self) -> usize { self.offset + self.len }
+}
+
+/// Pack staged buffers (in `weight_bufs` order) into one host `Vec<u8>`, each
+/// at a `HOST_ALIGN`-aligned offset; inter-buffer padding stays zeroed.
+fn pack_host(bufs: &[Vec<u8>]) -> (Vec<u8>, Vec<HostTensorEntry>) {
+    let mut host = vec![0u8; bufs.iter().map(|b| align_up(b.len())).sum()];
+    let mut table = Vec::with_capacity(bufs.len());
+    let mut off = 0usize;
+    for b in bufs {
+        table.push(HostTensorEntry { offset: off, len: b.len() });
+        host[off..off + b.len()].copy_from_slice(b);
+        off += align_up(b.len());
+    }
+    (host, table)
+}
+
+/// Layer skeleton with all weight `DevBuf`s null/empty, keeping only weight-type codes.
+fn empty_layer(q_wt: i32, k_wt: i32, v_wt: i32, out_wt: i32, up_wt: i32, dn_wt: i32) -> VitLayerWeights {
+    VitLayerWeights {
+        ln1_w: empty_devbuf(), ln1_b: empty_devbuf(), q_w: empty_devbuf(), q_wt, q_b: empty_devbuf(),
+        k_w: empty_devbuf(), k_wt, k_b: empty_devbuf(), v_w: empty_devbuf(), v_wt, v_b: empty_devbuf(),
+        out_w: empty_devbuf(), out_wt, out_b: empty_devbuf(), ln2_w: empty_devbuf(), ln2_b: empty_devbuf(),
+        up_w: empty_devbuf(), up_wt, up_b: empty_devbuf(), dn_w: empty_devbuf(), dn_wt, dn_b: empty_devbuf(),
+    }
+}
+
 /// Vision encoder whose weights wait in pageable host RAM (`Vec<u8>`, 0 MiB
 /// WDDM shared GPU memory on Windows) and occupy VRAM only while images are
-/// encoded.
+/// encoded. Loaded host-first: startup allocates no GPU `DevBuf` at all.
 pub struct ParkedVision {
     enc: VisionEncoder,
     host: Vec<u8>,
-    on_gpu: bool,
+    table: Vec<HostTensorEntry>,
+    state: ParkedVisionState,
 }
 
 impl ParkedVision {
-    pub fn load(path: &Path) -> Result<Self> {
-        let mut enc = VisionEncoder::load(path)?;
-        let total: usize = enc
-            .weight_bufs_mut()
-            .iter()
-            .map(|b| b.bytes.next_multiple_of(256))
-            .sum();
-        let mut host = vec![0u8; total];
-        let mut off = 0usize;
-        for b in enc.weight_bufs_mut() {
-            b.copy_to_host(&mut host[off..off + b.bytes])?;
-            off += b.bytes.next_multiple_of(256);
-        }
-        let mut parked = Self { enc, host, on_gpu: true };
-        parked.release();
-        Ok(parked)
+    /// Parse the mmproj GGUF directly into a single 256-byte-aligned pageable
+    /// host `Vec<u8>` plus a tensor offset/length table. Allocates no GPU
+    /// `DevBuf` (only a `Stream` handle, which reserves no VRAM), so startup
+    /// needs no 2,250 MiB peak; GPU buffers are created lazily by `on_gpu`.
+    pub fn load_host_first(path: &Path) -> Result<Self> {
+        let g = GgufFile::open(path, false)?;
+        crate::iq::validate_mmproj_compat(&g)?;
+        let staged = stage_vision(&g)?;
+        drop(g);
+        let pv = Self::from_staged(staged, Stream::new()?);
+        tracing::info!("vision weights parked in host RAM ({} MiB, pageable, 0 GPU DevBufs)", pv.host.len() >> 20);
+        Ok(pv)
     }
 
-    /// VRAM the weights need while loaded.
-    pub fn weight_bytes(&self) -> usize {
-        self.host.len()
+    /// Build the parked encoder: all weight `DevBuf`s null/empty (`bytes: 0`)
+    /// and the staged bytes packed in `weight_bufs` order.
+    fn from_staged(s: StagedVision, stream: Stream) -> Self {
+        let StagedVision { patch, pos, pre_w, pre_b, post_w, post_b, layers, mm0, mm1, mm2 } = s;
+        let mut bufs = vec![patch, pre_w, pre_b, post_w, post_b, mm0, mm1, mm2];
+        let empty_layers: Vec<VitLayerWeights> = layers.into_iter().map(|l| {
+            bufs.extend([l.ln1_w, l.ln1_b, l.q_w, l.q_b, l.k_w, l.k_b, l.v_w, l.v_b, l.out_w, l.out_b, l.ln2_w, l.ln2_b, l.up_w, l.up_b, l.dn_w, l.dn_b]);
+            empty_layer(l.q_wt, l.k_wt, l.v_wt, l.out_wt, l.up_wt, l.dn_wt)
+        }).collect();
+        let (host, table) = pack_host(&bufs);
+        Self {
+            enc: VisionEncoder {
+                patch_w_f16: empty_devbuf(), pos_embd_host: pos,
+                pre_ln_w: empty_devbuf(), pre_ln_b: empty_devbuf(),
+                post_ln_w: empty_devbuf(), post_ln_b: empty_devbuf(),
+                layers: empty_layers,
+                mm0_w: empty_devbuf(), mm1_w: empty_devbuf(), mm2_w: empty_devbuf(),
+                stream,
+            },
+            host,
+            table,
+            state: ParkedVisionState::new(),
+        }
     }
 
-    /// Encoder with its weights on the GPU. Call `release` once all waiting images are encoded.
-    pub fn on_gpu(&mut self) -> Result<&VisionEncoder> {
-        if !self.on_gpu {
-            let t0 = std::time::Instant::now();
-            self.on_gpu = true; // ensure partial uploads are released on error
-            if let Err(e) = self.upload() {
-                self.release();
-                return Err(e);
-            }
-            tracing::info!(
-                "vision weights: {} MiB copied from host RAM in {:.0} ms, free VRAM {} MiB",
-                self.host.len() >> 20,
-                t0.elapsed().as_secs_f64() * 1e3,
-                vram_info()?.0 >> 20
-            );
+    /// Padded host bytes (= VRAM the weights need while loaded).
+    pub fn weight_bytes(&self) -> usize { self.host.len() }
+
+    /// Encoder with its weights on the GPU, uploaded asynchronously on
+    /// `stream`. Idempotent when already on GPU. Call `release` once all
+    /// waiting images are encoded. Refuses (without mutating state) when free
+    /// VRAM is below `weight_bytes() + ON_GPU_GUARD_BYTES`; callers must trim
+    /// graphs / swap the DFlash drafter out and retry.
+    pub fn on_gpu(&mut self, stream: &Stream) -> Result<&VisionEncoder> {
+        if self.state.is_on_gpu() {
+            return Ok(&self.enc);
         }
+        let (free, total) = vram_info()?;
+        let required = self.weight_bytes().saturating_add(ON_GPU_GUARD_BYTES);
+        if free < required {
+            bail!("insufficient VRAM for vision upload: only {:.2}/{:.2} GiB free (< {:.2} GiB required: weight_bytes + 256 MiB guard); trim graphs / swap DFlash out before retrying",
+                free as f64 / 1024.0f64.powi(3), total as f64 / 1024.0f64.powi(3), required as f64 / 1024.0f64.powi(3));
+        }
+        let t0 = std::time::Instant::now();
+        self.state.mark_on_gpu(); // tentative: `release()` frees partial buffers on error
+        if let Err(e) = self.upload(stream) {
+            let _ = stream.sync(); // drain async H2D before freeing partial buffers
+            self.release();
+            return Err(e);
+        }
+        tracing::info!("vision weights: {} MiB copied from host RAM in {:.0} ms, free VRAM {} MiB",
+            self.host.len() >> 20, t0.elapsed().as_secs_f64() * 1e3, vram_info()?.0 >> 20);
         Ok(&self.enc)
     }
 
-    fn upload(&mut self) -> Result<()> {
-        let stream = self.enc.stream.raw;
-        let host = &self.host;
-        let mut off = 0usize;
-        for b in self.enc.weight_bufs_mut() {
-            *b = DevBuf::alloc(b.bytes)?;
-            b.copy_from_host_async(&host[off..off + b.bytes], stream)?;
-            off += b.bytes.next_multiple_of(256);
+    fn upload(&mut self, stream: &Stream) -> Result<()> {
+        let bufs = self.enc.weight_bufs_mut();
+        if bufs.len() != self.table.len() { bail!("vision host table mismatch: {} buffers vs {} entries", bufs.len(), self.table.len()); }
+        for (b, e) in bufs.into_iter().zip(&self.table) {
+            *b = DevBuf::alloc(e.len)?;
+            b.copy_from_host_async(&self.host[e.offset..e.end()], stream.raw)?;
         }
-        self.enc.stream.sync()
+        stream.sync()
     }
 
-    /// Free the GPU buffers; the copy in host RAM stays.
+    /// Free the GPU buffers (idempotent, to 0 VRAM); the host copy stays.
     pub fn release(&mut self) {
-        if self.on_gpu {
+        if self.state.release() {
             let _ = self.enc.stream.sync();
-            for b in self.enc.weight_bufs_mut() {
-                *b = DevBuf { ptr: std::ptr::null_mut(), bytes: b.bytes };
-            }
-            self.on_gpu = false;
+            self.enc.weight_bufs_mut().into_iter().for_each(|b| *b = empty_devbuf());
         }
     }
 }
@@ -242,16 +361,8 @@ impl ParkedVision {
 impl VisionEncoder {
     /// Every weight buffer on the GPU, always in the same order.
     fn weight_bufs_mut(&mut self) -> Vec<&mut DevBuf> {
-        let mut v = vec![
-            &mut self.patch_w_f16,
-            &mut self.pre_ln_w,
-            &mut self.pre_ln_b,
-            &mut self.post_ln_w,
-            &mut self.post_ln_b,
-            &mut self.mm0_w,
-            &mut self.mm1_w,
-            &mut self.mm2_w,
-        ];
+        let mut v = vec![&mut self.patch_w_f16, &mut self.pre_ln_w, &mut self.pre_ln_b, &mut self.post_ln_w,
+            &mut self.post_ln_b, &mut self.mm0_w, &mut self.mm1_w, &mut self.mm2_w];
         for l in &mut self.layers {
             v.extend([
                 &mut l.ln1_w, &mut l.ln1_b, &mut l.q_w, &mut l.q_b, &mut l.k_w, &mut l.k_b,
@@ -262,111 +373,47 @@ impl VisionEncoder {
         v
     }
 
+    /// Upload staged host bytes into GPU buffers (synchronous, resident path).
+    fn from_staged(s: StagedVision, stream: Stream) -> Result<Self> {
+        let d = |b: Vec<u8>| DevBuf::from_slice(&b);
+        Ok(Self {
+            patch_w_f16: d(s.patch)?, pos_embd_host: s.pos,
+            pre_ln_w: d(s.pre_w)?, pre_ln_b: d(s.pre_b)?,
+            post_ln_w: d(s.post_w)?, post_ln_b: d(s.post_b)?,
+            layers: s.layers.into_iter().map(|l| Ok(VitLayerWeights {
+                ln1_w: d(l.ln1_w)?, ln1_b: d(l.ln1_b)?, q_w: d(l.q_w)?, q_wt: l.q_wt, q_b: d(l.q_b)?,
+                k_w: d(l.k_w)?, k_wt: l.k_wt, k_b: d(l.k_b)?, v_w: d(l.v_w)?, v_wt: l.v_wt, v_b: d(l.v_b)?,
+                out_w: d(l.out_w)?, out_wt: l.out_wt, out_b: d(l.out_b)?, ln2_w: d(l.ln2_w)?, ln2_b: d(l.ln2_b)?,
+                up_w: d(l.up_w)?, up_wt: l.up_wt, up_b: d(l.up_b)?, dn_w: d(l.dn_w)?, dn_wt: l.dn_wt, dn_b: d(l.dn_b)?,
+            })).collect::<Result<Vec<_>>>()?,
+            mm0_w: d(s.mm0)?, mm1_w: d(s.mm1)?, mm2_w: d(s.mm2)?,
+            stream,
+        })
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let t0 = std::time::Instant::now();
-        // Fail fast BEFORE allocating the ~350 CUDA buffers (~1.87 GiB) if headroom is already
-        // too tight, so a rejected swap never leaves WDDM driver tracking leaks behind!
+        // Fail fast BEFORE staging/uploading ~1.87 GiB of weights if headroom is too tight.
         let (free_pre, total_pre) = vram_info()?;
         const MIN_FREE_BEFORE_VIT: usize = 2_250 * 1024 * 1024;
         if free_pre < MIN_FREE_BEFORE_VIT {
-            bail!(
-                "insufficient VRAM headroom before VisionEncoder load: only {:.2}/{:.2} GiB free (< 2.20 GiB required before allocating vision encoder weights; free VRAM or swap the DFlash drafter out first)",
-                free_pre as f64 / (1024.0 * 1024.0 * 1024.0),
-                total_pre as f64 / (1024.0 * 1024.0 * 1024.0),
-            );
+            bail!("insufficient VRAM headroom before VisionEncoder load: only {:.2}/{:.2} GiB free (< 2.20 GiB required before allocating vision encoder weights; free VRAM or swap the DFlash drafter out first)",
+                free_pre as f64 / 1024.0f64.powi(3), total_pre as f64 / 1024.0f64.powi(3));
         }
         let g = GgufFile::open(path, false)?;
         crate::iq::validate_mmproj_compat(&g)?;
-
-        // Fold temporal Conv3d (v.patch_embd.weight + v.patch_embd.weight.1) for still images!
-        // GGUF tensor shape is [14, 14, 3, 1536] -> 1536 rows of 588 F32 values (channel-major: c, py, px)
-        let pw0 = g.tensor_f32("v.patch_embd.weight")?;
-        let pw1 = g.tensor_f32("v.patch_embd.weight.1").ok();
-        let mut pw_pad = vec![0u16; VIT_D * VIT_PATCH_K_PAD];
-        for r in 0..VIT_D {
-            for k in 0..588 {
-                let mut v = pw0[r * 588 + k];
-                if let Some(ref p1) = pw1 {
-                    v += p1[r * 588 + k];
-                }
-                pw_pad[r * VIT_PATCH_K_PAD + k] = f16::from_f32(v).to_bits();
-            }
-        }
-        let patch_w_f16 = DevBuf::from_slice(&pw_pad)?;
-        drop((pw0, pw1, pw_pad));
-
-        let pos_embd_host = g.tensor_f32("v.position_embd.weight")?;
-        let pre_ln_w = DevBuf::from_slice(&g.tensor_f32("v.pre_ln.weight")?)?;
-        let pre_ln_b = DevBuf::from_slice(&g.tensor_f32("v.pre_ln.bias")?)?;
-        let post_ln_w = DevBuf::from_slice(&g.tensor_f32("v.post_ln.weight")?)?;
-        let post_ln_b = DevBuf::from_slice(&g.tensor_f32("v.post_ln.bias")?)?;
-
-        let mut layers = Vec::with_capacity(VIT_N_LAYER);
-        for il in 0..VIT_N_LAYER {
-            let p = format!("v.blk.{}", il);
-            let (q_w, q_wt) = load_vit_weight(&g, &format!("{}.attn_q.weight", p))?;
-            let (k_w, k_wt) = load_vit_weight(&g, &format!("{}.attn_k.weight", p))?;
-            let (v_w, v_wt) = load_vit_weight(&g, &format!("{}.attn_v.weight", p))?;
-            let (out_w, out_wt) = load_vit_weight(&g, &format!("{}.attn_out.weight", p))?;
-            let (up_w, up_wt) = load_vit_weight(&g, &format!("{}.ffn_up.weight", p))?;
-            let (dn_w, dn_wt) = load_vit_weight(&g, &format!("{}.ffn_down.weight", p))?;
-
-            layers.push(VitLayerWeights {
-                ln1_w: DevBuf::from_slice(&g.tensor_f32(&format!("{}.ln1.weight", p))?)?,
-                ln1_b: DevBuf::from_slice(&g.tensor_f32(&format!("{}.ln1.bias", p))?)?,
-                q_w, q_wt,
-                q_b: DevBuf::from_slice(&g.tensor_f32(&format!("{}.attn_q.bias", p))?)?,
-                k_w, k_wt,
-                k_b: DevBuf::from_slice(&g.tensor_f32(&format!("{}.attn_k.bias", p))?)?,
-                v_w, v_wt,
-                v_b: DevBuf::from_slice(&g.tensor_f32(&format!("{}.attn_v.bias", p))?)?,
-                out_w, out_wt,
-                out_b: DevBuf::from_slice(&g.tensor_f32(&format!("{}.attn_out.bias", p))?)?,
-                ln2_w: DevBuf::from_slice(&g.tensor_f32(&format!("{}.ln2.weight", p))?)?,
-                ln2_b: DevBuf::from_slice(&g.tensor_f32(&format!("{}.ln2.bias", p))?)?,
-                up_w, up_wt,
-                up_b: DevBuf::from_slice(&g.tensor_f32(&format!("{}.ffn_up.bias", p))?)?,
-                dn_w, dn_wt,
-                dn_b: DevBuf::from_slice(&g.tensor_f32(&format!("{}.ffn_down.bias", p))?)?,
-            });
-        }
-
-        let (mm0_w, _) = load_vit_weight(&g, "mm.0.weight")?;
-        let (mm1_w, _) = load_vit_weight(&g, "mm.1.weight")?;
-        let (mm2_w, _) = load_vit_weight(&g, "mm.2.weight")?;
+        let staged = stage_vision(&g)?;
         drop(g);
-
-        let stream = Stream::new()?;
+        let enc = Self::from_staged(staged, Stream::new()?)?;
         let (free, total) = vram_info()?;
         const MIN_FREE_AFTER_VIT: usize = 512 * 1024 * 1024;
         if free < MIN_FREE_AFTER_VIT {
-            bail!(
-                "insufficient VRAM headroom after VisionEncoder load: only {:.2}/{:.2} GiB free (< 0.50 GiB dedicated VRAM guard to prevent WDDM shared-VRAM spillover); free VRAM before loading the vision encoder",
-                free as f64 / (1024.0 * 1024.0 * 1024.0),
-                total as f64 / (1024.0 * 1024.0 * 1024.0),
-            );
+            bail!("insufficient VRAM headroom after VisionEncoder load: only {:.2}/{:.2} GiB free (< 0.50 GiB dedicated VRAM guard to prevent WDDM shared-VRAM spillover); free VRAM before loading the vision encoder",
+                free as f64 / 1024.0f64.powi(3), total as f64 / 1024.0f64.powi(3));
         }
-        tracing::info!(
-            "Loaded VisionEncoder (50L ViT-G/14 Q4_1/Q8_0/FP16) in {:.2}s | VRAM used {:.2}/{:.2} GiB (free {:.2} GiB, >= 0.50 GiB WDDM guard OK)",
-            t0.elapsed().as_secs_f64(),
-            (total - free) as f64 / (1024.0 * 1024.0 * 1024.0),
-            total as f64 / (1024.0 * 1024.0 * 1024.0),
-            free as f64 / (1024.0 * 1024.0 * 1024.0),
-        );
-
-        Ok(Self {
-            patch_w_f16,
-            pos_embd_host,
-            pre_ln_w,
-            pre_ln_b,
-            post_ln_w,
-            post_ln_b,
-            layers,
-            mm0_w,
-            mm1_w,
-            mm2_w,
-            stream,
-        })
+        tracing::info!("Loaded VisionEncoder (50L ViT-G/14 Q4_1/Q8_0/FP16) in {:.2}s | VRAM used {:.2}/{:.2} GiB (free {:.2} GiB, >= 0.50 GiB WDDM guard OK)",
+            t0.elapsed().as_secs_f64(), (total - free) as f64 / 1024.0f64.powi(3), total as f64 / 1024.0f64.powi(3), free as f64 / 1024.0f64.powi(3));
+        Ok(enc)
     }
 
     /// Encode raw image bytes (PNG/JPEG/WebP/BMP) into [n_tokens, 6656] FP16 embeddings
@@ -422,16 +469,9 @@ impl VisionEncoder {
             .for_each(|(p_idx, dst)| {
                 let py = p_idx / grid_w;
                 let px = p_idx % grid_w;
-                for c in 0..3 {
-                    for dy in 0..VIT_PATCH {
-                        let y = py * VIT_PATCH + dy;
-                        for dx in 0..VIT_PATCH {
-                            let x = px * VIT_PATCH + dx;
-                            let v = raw[(y * rw_us + x) * 3 + c] as f32 * norm_scale - 1.0f32;
-                            dst[c * 196 + dy * VIT_PATCH + dx] = f16::from_f32(v).to_bits();
-                        }
-                    }
-                }
+                for c in 0..3 { for dy in 0..VIT_PATCH { let y = py * VIT_PATCH + dy;
+                    for dx in 0..VIT_PATCH { let x = px * VIT_PATCH + dx;
+                        dst[c * 196 + dy * VIT_PATCH + dx] = f16::from_f32(raw[(y * rw_us + x) * 3 + c] as f32 * norm_scale - 1.0f32).to_bits(); } } }
             });
 
         // 2. Parallel Rayon bilinear interpolation of 32x32 learned pos_embd to (grid_w, grid_h)
@@ -454,10 +494,7 @@ impl VisionEncoder {
                 let wx1 = fx - x0 as f32;
                 let wx0 = 1.0 - wx1;
 
-                let w00 = wy0 * wx0;
-                let w01 = wy0 * wx1;
-                let w10 = wy1 * wx0;
-                let w11 = wy1 * wx1;
+                let (w00, w01, w10, w11) = (wy0 * wx0, wy0 * wx1, wy1 * wx0, wy1 * wx1);
                 let p00 = &pos_host[(y0 * 32 + x0) * VIT_D..];
                 let p01 = &pos_host[(y0 * 32 + x1) * VIT_D..];
                 let p10 = &pos_host[(y1 * 32 + x0) * VIT_D..];
@@ -479,10 +516,7 @@ impl VisionEncoder {
         for wy in 0..n_wy {
             for wx in 0..n_wx {
                 let beg = sp_perm.len() as i32;
-                let y_lo = wy * VIT_WIN;
-                let y_hi = (y_lo + VIT_WIN).min(grid_h);
-                let x_lo = wx * VIT_WIN;
-                let x_hi = (x_lo + VIT_WIN).min(grid_w);
+                let (y_lo, y_hi, x_lo, x_hi) = (wy * VIT_WIN, (wy * VIT_WIN + VIT_WIN).min(grid_h), wx * VIT_WIN, (wx * VIT_WIN + VIT_WIN).min(grid_w));
                 for py in y_lo..y_hi {
                     for px in x_lo..x_hi {
                         let raster_idx = py * grid_w + px;
@@ -505,33 +539,19 @@ impl VisionEncoder {
         let mut ds_perm = Vec::with_capacity(n_patches);
         for my in 0..(grid_h / VIT_MERGE) {
             for mx in 0..(grid_w / VIT_MERGE) {
-                for dy in 0..VIT_MERGE {
-                    for dx in 0..VIT_MERGE {
-                        let py = my * VIT_MERGE + dy;
-                        let px = mx * VIT_MERGE + dx;
-                        ds_perm.push((py * grid_w + px) as i32);
-                    }
-                }
+                for dy in 0..VIT_MERGE { for dx in 0..VIT_MERGE { ds_perm.push(((my * VIT_MERGE + dy) * grid_w + mx * VIT_MERGE + dx) as i32); } }
             }
         }
 
         // 4. Allocate transient per-image GPU scratch (dropped right after encode -> ZERO VRAM leak!)
-        let patch_in_dev = DevBuf::from_slice(&patch_in)?;
-        let pos_embd_dev = DevBuf::from_slice(&pos_interp)?;
-        let sp_perm_dev = DevBuf::from_slice(&sp_perm)?;
-        let inv_perm_dev = DevBuf::from_slice(&inv_perm)?;
-        let ds_perm_dev = DevBuf::from_slice(&ds_perm)?;
-        let pos_w_dev = DevBuf::from_slice(&pos_w)?;
-        let pos_h_dev = DevBuf::from_slice(&pos_h)?;
-        let win_bounds_dev = DevBuf::from_slice(&win_bounds)?;
-
+        let patch_in_dev = DevBuf::from_slice(&patch_in)?; let pos_embd_dev = DevBuf::from_slice(&pos_interp)?;
+        let sp_perm_dev = DevBuf::from_slice(&sp_perm)?; let inv_perm_dev = DevBuf::from_slice(&inv_perm)?;
+        let ds_perm_dev = DevBuf::from_slice(&ds_perm)?; let pos_w_dev = DevBuf::from_slice(&pos_w)?;
+        let pos_h_dev = DevBuf::from_slice(&pos_h)?; let win_bounds_dev = DevBuf::from_slice(&win_bounds)?;
         let patch_proj_dev = DevBuf::alloc(n_patches * VIT_D * 4)?; // FP32
-        let h_dev = DevBuf::alloc(n_patches * VIT_D * 4)?;          // FP32 residual
-        let x_f16 = DevBuf::alloc(n_patches * VIT_D * 2)?;          // FP16 norm input
-        let q_dev = DevBuf::alloc(n_patches * VIT_D * 2)?;
-        let k_dev = DevBuf::alloc(n_patches * VIT_D * 2)?;
-        let v_dev = DevBuf::alloc(n_patches * VIT_D * 2)?;
-        let attn_dev = DevBuf::alloc(n_patches * VIT_D * 2)?;
+        let h_dev = DevBuf::alloc(n_patches * VIT_D * 4)?; let x_f16 = DevBuf::alloc(n_patches * VIT_D * 2)?;
+        let q_dev = DevBuf::alloc(n_patches * VIT_D * 2)?; let k_dev = DevBuf::alloc(n_patches * VIT_D * 2)?;
+        let v_dev = DevBuf::alloc(n_patches * VIT_D * 2)?; let attn_dev = DevBuf::alloc(n_patches * VIT_D * 2)?;
         // Slice FFN to <= 4096 patches to cap transient VRAM even at 1080p/4K!
         let ffn_slice = n_patches.min(4096);
         let ffn_mid = DevBuf::alloc(ffn_slice * VIT_FF * 2)?;
@@ -700,5 +720,44 @@ mod tests {
         // Mutate IHDR width to MAX_IMAGE_DIM + 1 -> rejected by ImageReader::limits.
         buf[16..20].copy_from_slice(&(MAX_IMAGE_DIM + 1).to_be_bytes());
         assert!(decode_image_checked(&buf).is_err());
+    }
+
+    #[test]
+    fn parked_vision_state_transitions_are_idempotent_and_roll_back() {
+        let mut s = ParkedVisionState::new();
+        assert_eq!(s, ParkedVisionState::Parked);
+        assert!(!s.is_on_gpu());
+        assert!(s.mark_on_gpu()); // Parked -> OnGpu (upload required)
+        assert!(!s.mark_on_gpu()); // idempotent on_gpu: no re-upload
+        assert_eq!(s, ParkedVisionState::OnGpu);
+        assert!(s.release()); // OnGpu -> Parked
+        assert!(!s.release()); // idempotent release
+        assert_eq!(s, ParkedVisionState::Parked);
+        assert!(s.mark_on_gpu());
+        assert!(s.release()); // upload error rolls back to Parked
+        assert_eq!(s, ParkedVisionState::Parked);
+        assert!(!s.release()); // rollback from Parked is a no-op
+        assert!(s.mark_on_gpu());
+        assert!(s.release()); // tentative mark still releases to Parked
+        assert_eq!(s, ParkedVisionState::Parked);
+    }
+
+    #[test]
+    fn host_packing_uses_256_byte_aligned_offsets() {
+        for (n, want) in [(0, 0), (1, 256), (255, 256), (256, 256), (257, 512), (1024, 1024)] {
+            assert_eq!(align_up(n), want, "align_up({n})");
+        }
+        let (host, table) = pack_host(&[vec![1u8; 3], vec![2u8; 256], vec![3u8; 257]]);
+        assert_eq!(table, [
+            HostTensorEntry { offset: 0, len: 3 },
+            HostTensorEntry { offset: 256, len: 256 },
+            HostTensorEntry { offset: 512, len: 257 },
+        ]);
+        assert_eq!(host.len(), 1024);
+        assert_eq!(table[2].end(), 769);
+        assert!(host[3..256].iter().all(|&b| b == 0), "padding must stay zeroed");
+        assert_eq!(&host[..3], &[1, 1, 1]);
+        assert_eq!(&host[256..257], &[2]);
+        assert_eq!(&host[512..513], &[3]);
     }
 }

@@ -4,6 +4,7 @@
 use crate::cuda::{cudaMemcpyAsync, cuda_check, vram_info, DevBuf, Event, GraphExec, CUDA_MEMCPY_DEVICE_TO_HOST};
 use crate::ffi::*;
 use anyhow::{bail, Result};
+use lru::LruCache;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
@@ -18,15 +19,22 @@ type GraphKey = (usize, usize, bool, i32, bool);
 const GRAPH_MIN_FREE_BYTES: usize = 512 * 1024 * 1024;
 
 struct GraphLruState {
-    used: HashMap<GraphKey, u64>,
-    tick: u64,
+    /// Order-only sidecar: LRU (front) -> MRU (back), `()` values. Capacity
+    /// is unbounded: `put` must never evict tracking while
+    /// `self.graphs` still holds the graph. Eviction is explicit in
+    /// `drop_lru_graphs` / `graph_room`, so the two never diverge.
+    order: LruCache<GraphKey, ()>,
     cap: usize,
     min_free: usize,
 }
 
 impl GraphLruState {
     fn new() -> Self {
-        Self { used: HashMap::new(), tick: 0, cap: max_graphs(), min_free: GRAPH_MIN_FREE_BYTES }
+        Self {
+            order: LruCache::unbounded(),
+            cap: max_graphs(),
+            min_free: GRAPH_MIN_FREE_BYTES,
+        }
     }
 }
 
@@ -53,8 +61,7 @@ impl GlimmerEngine {
     fn touch_graph_lru(&self, key: GraphKey) {
         let mut map = graph_lru_map().lock().unwrap();
         let st = map.entry(self.stream.raw as usize).or_insert_with(GraphLruState::new);
-        st.tick += 1;
-        st.used.insert(key, st.tick);
+        st.order.put(key, ());
     }
 
     /// Drop the least recently used decode graphs until `keep` remain.
@@ -65,19 +72,49 @@ impl GlimmerEngine {
         }
         self.stream.sync()?;
         let before = vram_info()?.0;
-        let mut map = graph_lru_map().lock().unwrap();
-        let st = map.entry(self.stream.raw as usize).or_insert_with(GraphLruState::new);
-        st.used.retain(|k, _| self.graphs.contains_key(k));
-        let mut order: Vec<(u64, GraphKey)> = self.graphs.keys().map(|k| (st.used.get(k).copied().unwrap_or(0), *k)).collect();
-        order.sort_unstable();
-        for (_, k) in order.into_iter().take(n - keep) {
-            self.graphs.remove(&k);
-            st.used.remove(&k);
+        {
+            let mut map = graph_lru_map().lock().unwrap();
+            let st = map.entry(self.stream.raw as usize).or_insert_with(GraphLruState::new);
+            // Drain LRU-first via `pop_lru`, dropping stale entries for
+            // graphs no longer cached. Untracked graphs (never touched)
+            // go last, in ascending `GraphKey` order, matching the prior
+            // `tick == 0` tie-break. Survivors are re-`put` in order.
+            let mut order: Vec<GraphKey> = Vec::with_capacity(st.order.len());
+            while let Some((key, ())) = st.order.pop_lru() {
+                order.push(key);
+            }
+            order.retain(|k| self.graphs.contains_key(k));
+            let mut untracked: Vec<GraphKey> = self
+                .graphs
+                .keys()
+                .copied()
+                .filter(|k| !order.contains(k))
+                .collect();
+            untracked.sort_unstable();
+            order.extend(untracked);
+            let (dropped, kept) = order.split_at(n - keep);
+            for k in dropped {
+                self.graphs.remove(k);
+            }
+            for k in kept {
+                st.order.put(*k, ());
+            }
         }
-        drop(map);
         let after = vram_info()?.0;
         tracing::info!("graph cache: dropped {} of {} graphs, free VRAM {} -> {} MiB", n - keep, n, before >> 20, after >> 20);
         Ok(())
+    }
+
+    /// Drop every cached decode graph and its LRU tracking (e.g. before
+    /// uploading parked vision weights). `cap` / `min_free` policy is
+    /// preserved, so a `set_graph_min_free` reservation survives the trim.
+    pub fn clear_graphs(&mut self) {
+        let _ = self.stream.sync();
+        self.graphs.clear();
+        let mut map = graph_lru_map().lock().unwrap();
+        if let Some(st) = map.get_mut(&(self.stream.raw as usize)) {
+            st.order.clear();
+        }
     }
 
     /// Make room for one more graph. The driver keeps the memory of dropped graphs for new ones

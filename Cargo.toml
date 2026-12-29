@@ -33,6 +33,7 @@ aho-corasick = "1.1"
 base64 = "0.22"
 data-url = "0.3"
 lru = "0.12"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 tempfile = "3"
 llguidance = { version = "1", default-features = false, features = ["lark"] }
 quick-xml = "0.37"

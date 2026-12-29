@@ -205,6 +205,41 @@ fn main() -> Result<()> {
     for s in &cli.lora_scaled {
         lora_specs.push(parse_lora_scaled(s)?);
     }
+    // Disk-KV fingerprint: only when --kv-cache-dir is set (zero extra file
+    // I/O otherwise). Computed before TargetLora::load, from the GGUF
+    // layout fields available pre-engine: global/SWA layer counts derive
+    // from cfg.swa_pattern exactly as PagedKvPool::new counts them.
+    let kv_disk_fingerprint: Option<u128> = match &cli.cmd {
+        Cmd::Serve(args) if args.kv_cache_dir.is_some() => {
+            let swa_kv_type_str = match cli.swa_kv_type {
+                SwaKvType::Q8_0 => "q8_0",
+                SwaKvType::Q4_1 => "q4_1",
+            };
+            let lora_fingerprints: Vec<(String, f32)> = lora_specs
+                .iter()
+                .map(|spec| {
+                    (
+                        spec.path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| spec.path.to_string_lossy().into_owned()),
+                        spec.scale,
+                    )
+                })
+                .collect();
+            Some(crate::radix::compute_layout_fingerprint(
+                &crate::radix::LayoutFingerprintInputs {
+                    model_path: &model_path,
+                    n_global_layers: cfg.swa_pattern.iter().filter(|&&is_swa| !is_swa).count(),
+                    n_swa_layers: cfg.swa_pattern.iter().filter(|&&is_swa| is_swa).count(),
+                    swa_kv_type: swa_kv_type_str,
+                    swa_window: cfg.swa_window,
+                    loras: &lora_fingerprints,
+                },
+            )?)
+        }
+        _ => None,
+    };
     let lora = TargetLora::load(&lora_specs, &cfg, cli.max_batch)?;
     let mut eng = GlimmerEngine::new_with_lora(
         backend, lora, cli.max_ctx, cli.max_slots, cli.max_batch, cli.swa_kv_type,
@@ -243,6 +278,7 @@ fn main() -> Result<()> {
                 serve_mmproj,
                 serve_max_slots,
                 args,
+                kv_disk_fingerprint,
             )?;
         }
     }

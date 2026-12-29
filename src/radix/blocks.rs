@@ -1,9 +1,20 @@
 //! Refcounted global KV pages and 16-token sub-page radix blocks.
+//!
+//! A block's KV payload lives in exactly one tier: `Resident` on GPU, `Ram`
+//! in the host-RAM tier, or `Disk` in the disk tier. `pin_children` counts
+//! every structural child regardless of tier; `resident_children` counts
+//! only children whose `loc` is `Resident`, so a parent can spill to RAM
+//! once its leaves have left the GPU while the tree stays intact.
 
+use super::disk_tier::{DiskKvTier, DiscoveredBlock};
+use super::ram_tier::{RamEvictions, RamKvTier, RamSnapEntry};
 use super::snaps::SnapCache;
-use crate::engine::{PagedKvPool, KV_GLOBAL_PAGE};
+use crate::cuda::{cudaStreamSynchronize, cuda_check, CudaStream, PinnedRing};
+use crate::engine::{PagedKvPool, KV_GLOBAL_LAYER_BYTES, KV_GLOBAL_PAGE};
 use anyhow::{bail, Result};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 pub const RADIX_SUB_ALIGN: usize = 16;
 
@@ -18,14 +29,33 @@ pub fn hash_span(prev_hash: u64, tokens: &[u32]) -> u64 {
     h
 }
 
+/// Where a radix block's KV payload currently lives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockLoc {
+    Resident(i32),
+    Ram(u64),
+    Disk(u64),
+}
+
+impl BlockLoc {
+    /// GPU page index iff this block is resident on GPU.
+    pub fn resident_page(self) -> Option<i32> {
+        match self {
+            BlockLoc::Resident(p) => Some(p),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct RadixBlock {
     pub hash: u64,
     pub parent_hash: u64,
     pub block_idx: usize,
     pub block_len: usize, // 128 for full page, or 16..112 for tail sub-page
-    pub phys_page: i32,
-    pub pin_children: u32,
+    pub loc: BlockLoc,
+    pub pin_children: u32,      // structural children in any tier
+    pub resident_children: u32, // children whose loc is Resident(_)
     pub last_tick: u64,
 }
 
@@ -46,6 +76,15 @@ pub struct RadixKvManager {
     pub hits_count: u64,
     pub evictions: u64,
     pub miss_no_snap: u64,
+    pub(super) ram_tier: RamKvTier,
+    pub(super) disk_tier: Option<DiskKvTier>,
+    /// Hashes known to have an SWA-only snap on disk (discovery + enqueue).
+    pub(super) disk_snaps: FxHashSet<u64>,
+    /// Hashes already persisted (or queued) as page files on disk; ensures
+    /// shared root ancestors are written once so disk branches survive restarts.
+    pub(super) disk_persisted: FxHashSet<u64>,
+    pub(super) spill_ring: Option<PinnedRing>,
+    pub(super) spill_stream: Option<CudaStream>,
 }
 
 impl RadixKvManager {
@@ -61,12 +100,73 @@ impl RadixKvManager {
             hits_count: 0,
             evictions: 0,
             miss_no_snap: 0,
+            ram_tier: RamKvTier::new(0),
+            disk_tier: None,
+            disk_snaps: FxHashSet::default(),
+            disk_persisted: FxHashSet::default(),
+            spill_ring: None,
+            spill_stream: None,
         }
+    }
+
+    pub fn new_with_tiers(
+        max_global_pages: usize,
+        page_bytes: usize,
+        ram_budget_bytes: usize,
+        disk: Option<(DiskKvTier, Vec<DiscoveredBlock>, Vec<u64>)>,
+        stream: CudaStream,
+    ) -> Result<Self> {
+        let mut mgr = Self::new(max_global_pages);
+        mgr.ram_tier = RamKvTier::new(ram_budget_bytes);
+        let (mut spill_ring, mut spill_stream) = (None, None);
+        if ram_budget_bytes > 0 || disk.is_some() {
+            // Slots must hold a whole spilled page; the hardcoded
+            // 532,480 B slot only matches 13 global layers.
+            spill_ring = Some(PinnedRing::with_slot_bytes(page_bytes)?);
+            spill_stream = Some(stream);
+        }
+        if let Some((tier, discovered, snaps)) = disk {
+            mgr.disk_tier = Some(tier);
+            mgr.disk_snaps.extend(snaps);
+            for d in &discovered {
+                mgr.disk_persisted.insert(d.hash);
+                mgr.blocks.insert(
+                    d.hash,
+                    RadixBlock {
+                        hash: d.hash,
+                        parent_hash: d.parent_hash,
+                        block_idx: d.block_idx as usize,
+                        block_len: d.block_len as usize,
+                        loc: BlockLoc::Disk(d.hash),
+                        pin_children: 0,
+                        resident_children: 0,
+                        last_tick: 0,
+                    },
+                );
+            }
+            // Second pass: every discovered child's parent (if it was
+            // itself discovered) gains one structural child. Discovered
+            // children are never resident, so resident_children stays 0.
+            for d in &discovered {
+                if d.parent_hash != 0 {
+                    if let Some(par) = mgr.blocks.get_mut(&d.parent_hash) {
+                        par.pin_children += 1;
+                    }
+                }
+            }
+        }
+        mgr.spill_ring = spill_ring;
+        mgr.spill_stream = spill_stream;
+        Ok(mgr)
     }
 
     pub fn alloc_pages(&mut self, kv: &mut PagedKvPool, n: usize) -> Result<Vec<i32>> {
         while kv.free_pages.len() < n {
-            if !self.evict_one_leaf(kv) {
+            if self.ram_tier.is_enabled() || self.disk_tier.is_some() {
+                if !self.spill_one_leaf(kv) && !self.evict_one_leaf(kv) {
+                    bail!("KV OOM even after radix eviction: need {}, free {}", n, kv.free_pages.len());
+                }
+            } else if !self.evict_one_leaf(kv) {
                 bail!("KV OOM even after radix eviction: need {}, free {}", n, kv.free_pages.len());
             }
         }
@@ -89,58 +189,387 @@ impl RadixKvManager {
         }
     }
 
-    fn evict_one_leaf(&mut self, kv: &mut PagedKvPool) -> bool {
-        // Any leaf block whose physical page has no active sequence
-        // (`active_refs == 0`) is evictable, even if partial + full Radix
-        // blocks share the same physical page (`block_refs >= 2`).
-        let victim_hash = self
-            .blocks
-            .values()
-            .filter(|b| b.pin_children == 0 && self.active_refs[b.phys_page as usize] == 0)
-            .min_by_key(|b| b.last_tick)
-            .map(|b| b.hash);
-        if let Some(h) = victim_hash {
-            if let Some(blk) = self.blocks.remove(&h) {
-                self.swa_snaps.remove(&h);
-                if blk.parent_hash != 0 {
-                    if let Some(par) = self.blocks.get_mut(&blk.parent_hash) {
-                        par.pin_children = par.pin_children.saturating_sub(1);
+    /// Remove a non-resident (`Ram`/`Disk`) block and its entire
+    /// non-resident descendant subtree, self-healing ghost entries
+    /// whose tier copy has vanished. No-op for missing or `Resident`
+    /// blocks. Only `parent.pin_children` is decremented for removed
+    /// nodes (they were never counted in `resident_children`); the
+    /// `parent_hash` of each removed node is recorded first so parents
+    /// still present after removal get exactly one decrement per
+    /// removed child.
+    pub(super) fn prune_spilled_block(&mut self, h: u64) -> bool {
+        match self.blocks.get(&h).map(|b| b.loc) {
+            Some(BlockLoc::Ram(_)) | Some(BlockLoc::Disk(_)) => {}
+            _ => return false,
+        }
+        // Collect the subtree by `parent_hash`, walking through any
+        // loc the same way `evict_one_leaf` does; only non-resident
+        // nodes are removed below.
+        let mut to_remove: Vec<u64> = vec![h];
+        let mut cursor = 0usize;
+        while cursor < to_remove.len() {
+            let cur = to_remove[cursor];
+            cursor += 1;
+            for b in self.blocks.values() {
+                if b.parent_hash == cur && !to_remove.contains(&b.hash) {
+                    to_remove.push(b.hash);
+                }
+            }
+        }
+        let mut removed: Vec<(u64, u64, BlockLoc)> = Vec::new();
+        for &desc in &to_remove {
+            if let Some(blk) = self.blocks.get(&desc) {
+                match blk.loc {
+                    BlockLoc::Ram(_) | BlockLoc::Disk(_) => {
+                        removed.push((desc, blk.parent_hash, blk.loc));
+                    }
+                    BlockLoc::Resident(_) => {}
+                }
+            }
+        }
+        // Descendants first (they reference their parent).
+        for &(desc, _, loc) in removed.iter().rev() {
+            if self.blocks.remove(&desc).is_some() {
+                match loc {
+                    BlockLoc::Ram(rh) => {
+                        self.ram_tier.remove_page(rh);
+                        self.ram_tier.remove_snap(rh);
+                    }
+                    BlockLoc::Disk(dh) => {
+                        self.disk_snaps.remove(&dh);
+                    }
+                    BlockLoc::Resident(_) => unreachable!("resident descendants are not pruned"),
+                }
+                self.swa_snaps.remove(&desc);
+            }
+        }
+        let removed_set: std::collections::HashSet<u64> = removed.iter().map(|&(d, _, _)| d).collect();
+        for &(_, parent_hash, _) in &removed {
+            if parent_hash != 0 && !removed_set.contains(&parent_hash) {
+                if let Some(par) = self.blocks.get_mut(&parent_hash) {
+                    par.pin_children = par.pin_children.saturating_sub(1);
+                }
+            }
+        }
+        true
+    }
+
+    /// Forward RAM page evictions (from `insert_page`) to disk, flipping
+    /// accepted blocks `Ram` -> `Disk`. Any non-acceptance — no disk
+    /// tier, or a full disk queue — prunes the block (and its spilled
+    /// subtree) instead of leaving a ghost `Ram` entry behind. Evicted
+    /// snaps riding along in `evicted` are forwarded to disk as well.
+    /// Persist any un-persisted ancestors (`parent_hash` chain up to root 0)
+    /// to disk once so every disk-spilled branch is self-contained across
+    /// server restarts without modifying resident GPU state.
+    fn ensure_ancestors_on_disk(&mut self, kv: Option<&PagedKvPool>, start_parent: u64) {
+        if self.disk_tier.is_none() || start_parent == 0 {
+            return;
+        }
+        let mut chain = Vec::new();
+        let mut cur = start_parent;
+        while cur != 0 && !self.disk_persisted.contains(&cur) {
+            let Some(b) = self.blocks.get(&cur) else { break };
+            chain.push((b.hash, b.parent_hash, b.block_idx, b.block_len, b.loc));
+            cur = b.parent_hash;
+        }
+        // Write root -> leaf order so partial crashes still keep valid prefixes.
+        for (ah, par, bidx, blen, loc) in chain.into_iter().rev() {
+            let bytes: Option<Arc<[u8]>> = match loc {
+                BlockLoc::Disk(_) => {
+                    self.disk_persisted.insert(ah);
+                    continue;
+                }
+                BlockLoc::Ram(rh) => self.ram_tier.get_page(rh).map(|e| Arc::from(e.bytes.as_ref())),
+                BlockLoc::Resident(pg) => kv.and_then(|pool| {
+                    let stream = self.spill_stream?;
+                    let ring = self.spill_ring.as_mut()?;
+                    let page_bytes = pool.n_global_layers * KV_GLOBAL_LAYER_BYTES;
+                    let src = unsafe { (pool.global_pool.ptr as *const u8).add(pg as usize * page_bytes) } as *const std::ffi::c_void;
+                    let slot = ring.next_slot();
+                    slot.copy_to_pinned_async(src, page_bytes, stream).ok()?;
+                    cuda_check(unsafe { cudaStreamSynchronize(stream) }, "radix ancestor D2H sync").ok()?;
+                    Some(Arc::from(&slot.as_slice()[..page_bytes]))
+                }),
+            };
+            if let (Some(disk), Some(payload)) = (self.disk_tier.as_ref(), bytes) {
+                if disk.enqueue_page(ah, par, bidx as u32, blen.min(u16::MAX as usize) as u16, payload) {
+                    self.disk_persisted.insert(ah);
+                }
+            }
+            if !self.disk_snaps.contains(&ah) {
+                let swa_opt: Option<Arc<[u8]>> = self
+                    .swa_snaps
+                    .get_mut(&ah)
+                    .map(|s| Arc::from(s.swa_bytes.as_slice()))
+                    .or_else(|| self.ram_tier.get_snap(ah).map(|s| Arc::from(s.swa_bytes.as_ref())));
+                if let (Some(disk), Some(swa)) = (self.disk_tier.as_ref(), swa_opt) {
+                    if disk.enqueue_snap(ah, swa) {
+                        self.disk_snaps.insert(ah);
                     }
                 }
-                let p = blk.phys_page;
+            }
+        }
+    }
+
+    fn forward_page_evictions(&mut self, kv: Option<&PagedKvPool>, evicted: RamEvictions) {
+        let mut disk_parents = Vec::new();
+        for (h, entry) in evicted.pages {
+            // Never touch a block already restored to GPU: its stale
+            // RAM copy may have been evicted after the restore.
+            if !self.blocks.get(&h).is_some_and(|b| b.loc == BlockLoc::Ram(h)) {
+                continue;
+            }
+            let accepted = self
+                .disk_tier
+                .as_ref()
+                .map(|disk| disk.enqueue_page(h, entry.parent_hash, entry.block_idx, entry.block_len, Arc::from(entry.bytes)))
+                .unwrap_or(false);
+            if accepted {
+                self.disk_persisted.insert(h);
+                disk_parents.push(entry.parent_hash);
+                if let Some(blk) = self.blocks.get_mut(&h) {
+                    if blk.loc == BlockLoc::Ram(h) {
+                        blk.loc = BlockLoc::Disk(h);
+                    }
+                }
+            } else {
+                self.prune_spilled_block(h);
+            }
+        }
+        for par in disk_parents {
+            self.ensure_ancestors_on_disk(kv, par);
+        }
+        self.forward_snap_evictions(evicted.snaps);
+    }
+
+    /// Forward RAM snap evictions (from `insert_snap`) to disk as
+    /// SWA-only payloads; record accepted hashes in `disk_snaps`.
+    fn forward_snap_evictions(&mut self, evicted: Vec<(u64, RamSnapEntry)>) {
+        for (h, entry) in evicted {
+            if let Some(disk) = self.disk_tier.as_ref() {
+                if disk.enqueue_snap(h, Arc::from(entry.swa_bytes)) {
+                    self.disk_snaps.insert(h);
+                }
+            }
+        }
+    }
+
+    fn spill_one_leaf(&mut self, kv: &mut PagedKvPool) -> bool {
+        if self.spill_ring.is_none() || self.spill_stream.is_none() {
+            return false;
+        }
+        // LRU Resident block with no resident children and no active
+        // sequence using its page (spillable; Ram/Disk blocks excluded).
+        let Some((h, p, parent_hash, block_idx, block_len)) = self
+            .blocks
+            .values()
+            .filter(|b| b.resident_children == 0 && b.loc.resident_page().is_some_and(|pg| self.active_refs[pg as usize] == 0))
+            .min_by_key(|b| b.last_tick)
+            .map(|b| (b.hash, b.loc.resident_page().unwrap(), b.parent_hash, b.block_idx, b.block_len))
+        else {
+            return false;
+        };        let page_bytes = kv.n_global_layers * KV_GLOBAL_LAYER_BYTES;
+        let bytes: Vec<u8> = {
+            let Some(stream) = self.spill_stream else { return false };
+            let Some(ring) = self.spill_ring.as_mut() else { return false };
+            let src = unsafe { (kv.global_pool.ptr as *const u8).add(p as usize * page_bytes) } as *const std::ffi::c_void;
+            let slot = ring.next_slot();
+            if slot.copy_to_pinned_async(src, page_bytes, stream).is_err() {
+                return false;
+            }
+            if cuda_check(unsafe { cudaStreamSynchronize(stream) }, "radix spill D2H sync").is_err() {
+                return false;
+            }
+            slot.as_slice()[..page_bytes].to_vec()
+        };
+
+        let mut to_ram = false;
+        if self.ram_tier.is_enabled() && page_bytes <= self.ram_tier.budget_bytes() {
+            // Borrow `bytes` (no clone): `insert_page` copies into its
+            // boxed entry, and the just-inserted page is MRU and
+            // retained whenever `page_bytes <= budget`, so a
+            // `contains_page` miss means the bytes are gone and the
+            // block stays Resident for a later retry.
+            let evicted = self.ram_tier.insert_page(h, &bytes, parent_hash, block_idx as u32, block_len.min(u16::MAX as usize) as u16);
+            if self.ram_tier.contains_page(h) {
+                self.forward_page_evictions(Some(kv), evicted);
+                to_ram = true;
+                if let Some(blk) = self.blocks.get_mut(&h) {
+                    blk.loc = BlockLoc::Ram(h);
+                }
+            } else {
+                return false;
+            }
+        }
+        if !to_ram {
+            // Disk-only (or RAM could not hold the page): go straight to disk.
+            let accepted = self
+                .disk_tier
+                .as_ref()
+                .map(|disk| disk.enqueue_page(h, parent_hash, block_idx as u32, block_len.min(u16::MAX as usize) as u16, Arc::from(bytes.as_slice())))
+                .unwrap_or(false);
+            if !accepted {
+                return false;
+            }
+            self.disk_persisted.insert(h);
+            self.ensure_ancestors_on_disk(Some(kv), parent_hash);
+            if let Some(blk) = self.blocks.get_mut(&h) {
+                blk.loc = BlockLoc::Disk(h);
+            }
+        }
+
+        // Snapshot companion: move an SWA snap out of `swa_snaps` so the
+        // SnapCache does not evict it independently of the spilled page.
+        if to_ram {
+            if let Some(snap) = self.swa_snaps.remove(&h) {
+                if let Some(disk) = self.disk_tier.as_ref() {
+                    if !self.disk_snaps.contains(&h) && disk.enqueue_snap(h, Arc::from(snap.swa_bytes.as_slice())) {
+                        self.disk_snaps.insert(h);
+                    }
+                }
+                let total = snap.swa_bytes.len()
+                    + snap.dflash_k.as_ref().map_or(0, Vec::len)
+                    + snap.dflash_v.as_ref().map_or(0, Vec::len);
+                if total <= self.ram_tier.budget_bytes() {
+                    let evicted = self.ram_tier.insert_snap(
+                        h,
+                        RamSnapEntry {
+                            swa_bytes: snap.swa_bytes.into_boxed_slice(),
+                            dflash_k: snap.dflash_k.map(|v| v.into_boxed_slice()),
+                            dflash_v: snap.dflash_v.map(|v| v.into_boxed_slice()),
+                            checksum: 0,
+                        },
+                    );
+                    // insert_snap can evict pages cross-kind too: forward
+                    // both kinds, dropping neither silently.
+                    self.forward_page_evictions(Some(kv), RamEvictions { pages: evicted.pages, snaps: Vec::new() });
+                    self.forward_snap_evictions(evicted.snaps);
+                } else {
+                    // Oversized for RAM: keep it in swa_snaps rather than lose it.
+                    self.swa_snaps.insert(snap);
+                }
+            }
+        } else if let Some(snap) = self.swa_snaps.remove(&h) {
+            // Disk holds SWA bytes only.
+            if let Some(disk) = self.disk_tier.as_ref() {
+                if disk.enqueue_snap(h, Arc::from(snap.swa_bytes)) {
+                    self.disk_snaps.insert(h);
+                }
+            }
+        }
+
+        if parent_hash != 0 {
+            if let Some(par) = self.blocks.get_mut(&parent_hash) {
+                par.resident_children = par.resident_children.saturating_sub(1);
+            }
+        }
+        let idx = p as usize;
+        self.block_refs[idx] = self.block_refs[idx].saturating_sub(1);
+        if self.active_refs[idx] == 0 && self.block_refs[idx] == 0 {
+            kv.free_pages.push(p);
+        }
+        true
+    }
+
+    fn evict_one_leaf(&mut self, kv: &mut PagedKvPool) -> bool {
+        let Some(victim_hash) = self
+            .blocks
+            .values()
+            .filter(|b| b.resident_children == 0 && b.loc.resident_page().is_some_and(|p| self.active_refs[p as usize] == 0))
+            .min_by_key(|b| b.last_tick)
+            .map(|b| b.hash)
+        else {
+            return false;
+        };
+        // Collect the spilled subtree rooted at the victim: with
+        // resident_children == 0 none of its descendants can be resident
+        // (a resident child would count), so removing them frees no page
+        // but keeps parent pointers / pin counts airtight.
+        let mut to_remove: Vec<u64> = vec![victim_hash];
+        let mut cursor = 0usize;
+        while cursor < to_remove.len() {
+            let cur = to_remove[cursor];
+            cursor += 1;
+            for b in self.blocks.values() {
+                if b.parent_hash == cur && !to_remove.contains(&b.hash) {
+                    to_remove.push(b.hash);
+                }
+            }
+        }
+        // Descendants first (they reference the victim as parent).
+        for &h in to_remove.iter().rev() {
+            if h == victim_hash {
+                continue;
+            }
+            if let Some(blk) = self.blocks.remove(&h) {
+                match blk.loc {
+                    BlockLoc::Ram(rh) => {
+                        self.ram_tier.remove_page(rh);
+                        self.ram_tier.remove_snap(rh);
+                    }
+                    BlockLoc::Disk(dh) => {
+                        self.disk_snaps.remove(&dh);
+                    }
+                    BlockLoc::Resident(p) => {
+                        // Defensive: not reachable under the
+                        // resident_children == 0 invariant.
+                        let idx = p as usize;
+                        self.block_refs[idx] = self.block_refs[idx].saturating_sub(1);
+                        if self.active_refs[idx] == 0 && self.block_refs[idx] == 0 {
+                            kv.free_pages.push(p);
+                        }
+                    }
+                }
+                self.swa_snaps.remove(&h);
+            }
+        }
+        if let Some(blk) = self.blocks.remove(&victim_hash) {
+            self.swa_snaps.remove(&victim_hash);
+            if blk.parent_hash != 0 {
+                if let Some(par) = self.blocks.get_mut(&blk.parent_hash) {
+                    par.pin_children = par.pin_children.saturating_sub(1);
+                    par.resident_children = par.resident_children.saturating_sub(1);
+                }
+            }
+            if let BlockLoc::Resident(p) = blk.loc {
                 let idx = p as usize;
                 self.block_refs[idx] = self.block_refs[idx].saturating_sub(1);
                 if self.active_refs[idx] == 0 && self.block_refs[idx] == 0 {
                     kv.free_pages.push(p);
                 }
-                self.evictions += 1;
-                return true;
             }
+            self.evictions += 1;
+            return true;
         }
         false
     }
 
-    /// Count how many physical KV pages could actually be freed by repeated
-    /// `evict_one_leaf()` calls without mutating `blocks` (peels only leaves
-    /// whose `active_refs == 0`, so interior pages pinned by active descendants
-    /// are never overcounted).
+    /// Count how many physical KV pages could actually be freed by
+    /// repeated `evict_one_leaf()` / `spill_one_leaf()` calls without
+    /// mutating `blocks`: peel Resident leaves with no resident children
+    /// and inactive pages; `Ram`/`Disk` blocks never count and never
+    /// block peeling (their parent's `resident_children` excludes them).
     pub fn count_evictable_pages(&self) -> usize {
-        let mut sim_children: FxHashMap<u64, u32> =
+        let mut sim_res_children: FxHashMap<u64, u32> =
             FxHashMap::with_capacity_and_hasher(self.blocks.len(), Default::default());
         let mut sim_block_refs = self.block_refs.clone();
         let mut queue: Vec<u64> = Vec::new();
         for b in self.blocks.values() {
-            sim_children.insert(b.hash, b.pin_children);
-            if b.pin_children == 0 && self.active_refs[b.phys_page as usize] == 0 {
-                queue.push(b.hash);
+            sim_res_children.insert(b.hash, b.resident_children);
+            if b.resident_children == 0 {
+                if let Some(p) = b.loc.resident_page() {
+                    if self.active_refs[p as usize] == 0 {
+                        queue.push(b.hash);
+                    }
+                }
             }
         }
         let mut evictable = 0usize;
         while let Some(h) = queue.pop() {
-            let Some(blk) = self.blocks.get(&h) else {
-                continue;
-            };
-            let idx = blk.phys_page as usize;
+            let Some(blk) = self.blocks.get(&h) else { continue };
+            let Some(p) = blk.loc.resident_page() else { continue };
+            let idx = p as usize;
             if sim_block_refs[idx] > 0 {
                 sim_block_refs[idx] -= 1;
                 if sim_block_refs[idx] == 0 && self.active_refs[idx] == 0 {
@@ -148,12 +577,14 @@ impl RadixKvManager {
                 }
             }
             if blk.parent_hash != 0 {
-                if let Some(c) = sim_children.get_mut(&blk.parent_hash) {
+                if let Some(c) = sim_res_children.get_mut(&blk.parent_hash) {
                     *c = c.saturating_sub(1);
                     if *c == 0 {
                         if let Some(par) = self.blocks.get(&blk.parent_hash) {
-                            if self.active_refs[par.phys_page as usize] == 0 {
-                                queue.push(blk.parent_hash);
+                            if let Some(pp) = par.loc.resident_page() {
+                                if self.active_refs[pp as usize] == 0 {
+                                    queue.push(blk.parent_hash);
+                                }
                             }
                         }
                     }
@@ -200,11 +631,58 @@ impl RadixKvManager {
         }
         false
     }
+
+    // ---- Telemetry ----
+
+    pub fn dflash_strips(&self) -> u64 {
+        self.swa_snaps.dflash_strips()
+    }
+    pub fn ram_spills(&self) -> u64 {
+        self.ram_tier.spills()
+    }
+    pub fn ram_restores(&self) -> u64 {
+        self.ram_tier.restores()
+    }
+    pub fn ram_evictions(&self) -> u64 {
+        self.ram_tier.evictions()
+    }
+    pub fn ram_used_bytes(&self) -> usize {
+        self.ram_tier.used_bytes()
+    }
+    pub fn disk_writes(&self) -> u64 {
+        self.disk_tier.as_ref().map_or(0, |t| t.writes.load(Ordering::SeqCst))
+    }
+    pub fn disk_restores(&self) -> u64 {
+        self.disk_tier.as_ref().map_or(0, |t| t.restores.load(Ordering::SeqCst))
+    }
+    pub fn disk_errors(&self) -> u64 {
+        self.disk_tier.as_ref().map_or(0, |t| t.errors.load(Ordering::SeqCst))
+    }
+    pub fn disk_evictions(&self) -> u64 {
+        self.disk_tier.as_ref().map_or(0, |t| t.evictions.load(Ordering::SeqCst))
+    }
+    pub fn disk_used_bytes(&self) -> u64 {
+        self.disk_tier.as_ref().map_or(0, |t| t.used_bytes.load(Ordering::SeqCst))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::ram_tier::RamPageEntry;
+
+    fn blk(hash: u64, parent_hash: u64, loc: BlockLoc, pin_children: u32, resident_children: u32) -> RadixBlock {
+        RadixBlock {
+            hash,
+            parent_hash,
+            block_idx: 0,
+            block_len: KV_GLOBAL_PAGE,
+            loc,
+            pin_children,
+            resident_children,
+            last_tick: hash,
+        }
+    }
 
     #[test]
     fn hash_span_deterministic() {
@@ -216,6 +694,13 @@ mod tests {
     }
 
     #[test]
+    fn block_loc_resident_page_only_for_resident() {
+        assert_eq!(BlockLoc::Resident(7).resident_page(), Some(7));
+        assert_eq!(BlockLoc::Ram(42).resident_page(), None);
+        assert_eq!(BlockLoc::Disk(42).resident_page(), None);
+    }
+
+    #[test]
     fn rebind_releases_stale_duplicate_pages() {
         // Simulates the exact 875K cold -> miss -> 875K warm overlap on a
         // 100-page pool.
@@ -224,7 +709,7 @@ mod tests {
         let alloc_sim = |rkv: &mut RadixKvManager, fp: &mut Vec<i32>, n: usize| -> Vec<i32> {
             while fp.len() < n {
                 let vh = rkv.blocks.values()
-                    .filter(|b| b.pin_children == 0 && rkv.active_refs[b.phys_page as usize] == 0)
+                    .filter(|b| b.resident_children == 0 && b.loc.resident_page().is_some_and(|p| rkv.active_refs[p as usize] == 0))
                     .min_by_key(|b| b.last_tick)
                     .map(|b| b.hash)
                     .expect("must find evictable leaf");
@@ -232,12 +717,14 @@ mod tests {
                 if blk.parent_hash != 0 {
                     if let Some(par) = rkv.blocks.get_mut(&blk.parent_hash) {
                         par.pin_children = par.pin_children.saturating_sub(1);
+                        par.resident_children = par.resident_children.saturating_sub(1);
                     }
                 }
-                let p = blk.phys_page;
-                rkv.block_refs[p as usize] -= 1;
-                if rkv.active_refs[p as usize] == 0 && rkv.block_refs[p as usize] == 0 {
-                    fp.push(p);
+                if let BlockLoc::Resident(p) = blk.loc {
+                    rkv.block_refs[p as usize] -= 1;
+                    if rkv.active_refs[p as usize] == 0 && rkv.block_refs[p as usize] == 0 {
+                        fp.push(p);
+                    }
                 }
             }
             let mut out = Vec::with_capacity(n);
@@ -257,23 +744,27 @@ mod tests {
                 let p_new = ptbl[bidx];
                 if let Some(ex) = rkv.blocks.get_mut(&h) {
                     ex.last_tick = tick;
-                    let p_old = ex.phys_page;
-                    if p_old != p_new && rkv.active_refs[p_old as usize] == 0 {
-                        rkv.block_refs[p_old as usize] -= 1;
-                        if rkv.active_refs[p_old as usize] == 0 && rkv.block_refs[p_old as usize] == 0 {
-                            fp.push(p_old);
+                    if let BlockLoc::Resident(p_old) = ex.loc {
+                        if p_old != p_new && rkv.active_refs[p_old as usize] == 0 {
+                            rkv.block_refs[p_old as usize] -= 1;
+                            if rkv.active_refs[p_old as usize] == 0 && rkv.block_refs[p_old as usize] == 0 {
+                                fp.push(p_old);
+                            }
+                            ex.loc = BlockLoc::Resident(p_new);
+                            rkv.block_refs[p_new as usize] += 1;
                         }
-                        ex.phys_page = p_new;
-                        rkv.block_refs[p_new as usize] += 1;
                     }
                 } else {
                     rkv.block_refs[p_new as usize] += 1;
                     if cur != 0 {
-                        if let Some(par) = rkv.blocks.get_mut(&cur) { par.pin_children += 1; }
+                        if let Some(par) = rkv.blocks.get_mut(&cur) {
+                            par.pin_children += 1;
+                            par.resident_children += 1;
+                        }
                     }
                     rkv.blocks.insert(h, RadixBlock {
                         hash: h, parent_hash: cur, block_idx: bidx, block_len: KV_GLOBAL_PAGE,
-                        phys_page: p_new, pin_children: 0, last_tick: tick,
+                        loc: BlockLoc::Resident(p_new), pin_children: 0, resident_children: 0, last_tick: tick,
                     });
                 }
                 cur = h;
@@ -299,18 +790,10 @@ mod tests {
         let mut rkv = RadixKvManager::new(8);
         // Root (page 0, inactive) -> Mid (page 1, inactive) -> Active leaf (page 2, active)
         //                                                    \-> Inactive leaf (page 3, inactive)
-        rkv.blocks.insert(1, RadixBlock {
-            hash: 1, parent_hash: 0, block_idx: 0, block_len: 128, phys_page: 0, pin_children: 1, last_tick: 1,
-        });
-        rkv.blocks.insert(2, RadixBlock {
-            hash: 2, parent_hash: 1, block_idx: 1, block_len: 128, phys_page: 1, pin_children: 2, last_tick: 2,
-        });
-        rkv.blocks.insert(3, RadixBlock {
-            hash: 3, parent_hash: 2, block_idx: 2, block_len: 128, phys_page: 2, pin_children: 0, last_tick: 3,
-        });
-        rkv.blocks.insert(4, RadixBlock {
-            hash: 4, parent_hash: 2, block_idx: 2, block_len: 128, phys_page: 3, pin_children: 0, last_tick: 4,
-        });
+        rkv.blocks.insert(1, blk(1, 0, BlockLoc::Resident(0), 1, 1));
+        rkv.blocks.insert(2, blk(2, 1, BlockLoc::Resident(1), 2, 2));
+        rkv.blocks.insert(3, blk(3, 2, BlockLoc::Resident(2), 0, 0));
+        rkv.blocks.insert(4, blk(4, 2, BlockLoc::Resident(3), 0, 0));
         rkv.block_refs[0] = 1;
         rkv.block_refs[1] = 1;
         rkv.block_refs[2] = 1;
@@ -323,5 +806,120 @@ mod tests {
         // Once child 3 finishes, peeling unblocks pages 2, 1, and 0 -> all 4 evictable.
         rkv.active_refs[2] = 0;
         assert_eq!(rkv.count_evictable_pages(), 4);
+    }
+
+    #[test]
+    fn count_evictable_pages_peels_resident_children_only() {
+        let mut rkv = RadixKvManager::new(8);
+        // Root Resident(0) -> Mid Resident(1) -> Leaf Resident(2)
+        // Mid also has a spilled Ram child: resident_children stays 1.
+        rkv.blocks.insert(1, blk(1, 0, BlockLoc::Resident(0), 1, 1));
+        rkv.blocks.insert(2, blk(2, 1, BlockLoc::Resident(1), 2, 1));
+        rkv.blocks.insert(3, blk(3, 2, BlockLoc::Resident(2), 0, 0));
+        rkv.blocks.insert(4, blk(4, 2, BlockLoc::Ram(4), 0, 0));
+        rkv.block_refs[..3].fill(1);
+        // Peel leaf, then mid, then root: Ram child never counts.
+        assert_eq!(rkv.count_evictable_pages(), 3);
+    }
+
+    #[test]
+    fn count_evictable_pages_excludes_ram_and_disk_blocks() {
+        let mut rkv = RadixKvManager::new(4);
+        // Root Resident(0) with a Ram child and a Disk child: resident_children == 0.
+        rkv.blocks.insert(1, blk(1, 0, BlockLoc::Resident(0), 2, 0));
+        rkv.blocks.insert(2, blk(2, 1, BlockLoc::Ram(2), 0, 0));
+        rkv.blocks.insert(3, blk(3, 1, BlockLoc::Disk(3), 0, 0));
+        rkv.block_refs[0] = 1;
+        assert_eq!(rkv.count_evictable_pages(), 1);
+        rkv.active_refs[0] = 1;
+        assert_eq!(rkv.count_evictable_pages(), 0);
+    }
+
+    #[test]
+    fn telemetry_getters_default_to_zero() {
+        let rkv = RadixKvManager::new(4);
+        assert_eq!(
+            (rkv.dflash_strips(), rkv.ram_spills(), rkv.ram_restores(), rkv.ram_evictions(),
+             rkv.ram_used_bytes(), rkv.disk_writes(), rkv.disk_restores(), rkv.disk_errors(), rkv.disk_evictions(), rkv.disk_used_bytes()),
+            (0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        );
+    }
+
+    fn ram_entry(bytes_len: usize) -> RamPageEntry {
+        RamPageEntry {
+            bytes: vec![1u8; bytes_len].into_boxed_slice(),
+            parent_hash: 0,
+            block_idx: 0,
+            block_len: KV_GLOBAL_PAGE as u16,
+            checksum: 0,
+        }
+    }
+
+    fn swa_snap(hash: u64) -> super::super::snaps::SwaTailSnap {
+        super::super::snaps::SwaTailSnap {
+            hash,
+            swa_bytes: vec![1u8; 4],
+            dflash_k: None,
+            dflash_v: None,
+            hidraft_q8: None,
+            last_tick: 1,
+            tier: super::super::snaps::SnapTier::Reply,
+        }
+    }
+
+    #[test]
+    fn forward_page_evictions_keeps_resident_block_on_stale_ram_eviction() {
+        let mut rkv = RadixKvManager::new(8);
+        // Block restored to GPU; a stale RAM copy is then evicted.
+        rkv.blocks.insert(10, blk(10, 0, BlockLoc::Resident(3), 0, 0));
+        rkv.block_refs[3] = 1;
+        rkv.active_refs[3] = 1;
+        rkv.forward_page_evictions(None, RamEvictions { pages: vec![(10, ram_entry(8))], snaps: Vec::new() });
+        assert_eq!(rkv.blocks.get(&10).map(|b| b.loc), Some(BlockLoc::Resident(3)));
+        assert_eq!((rkv.block_refs[3], rkv.active_refs[3]), (1, 1));
+    }
+
+    #[test]
+    fn forward_page_evictions_without_disk_prunes_ram_block() {
+        let mut rkv = RadixKvManager::new(8);
+        rkv.blocks.insert(1, blk(1, 0, BlockLoc::Resident(0), 1, 0));
+        rkv.blocks.insert(10, blk(10, 1, BlockLoc::Ram(10), 0, 0));
+        rkv.ram_tier = RamKvTier::new(1024);
+        rkv.forward_page_evictions(None, RamEvictions { pages: vec![(10, ram_entry(8))], snaps: Vec::new() });
+        assert!(!rkv.blocks.contains_key(&10));
+        assert_eq!(rkv.blocks.get(&1).map(|b| (b.pin_children, b.resident_children)), Some((0, 0)));
+    }
+
+    #[test]
+    fn prune_spilled_block_removes_subtree_and_only_pin_children() {
+        let mut rkv = RadixKvManager::new(8);
+        // Ancestor has one Resident child (resident_children == 1)
+        // plus the spilled child being pruned (pin_children == 2).
+        rkv.blocks.insert(1, blk(1, 0, BlockLoc::Resident(0), 2, 1));
+        rkv.blocks.insert(2, blk(2, 1, BlockLoc::Ram(2), 2, 0));
+        rkv.blocks.insert(3, blk(3, 2, BlockLoc::Disk(3), 0, 0));
+        rkv.blocks.insert(4, blk(4, 2, BlockLoc::Ram(4), 0, 0));
+        rkv.ram_tier = RamKvTier::new(1024);
+        rkv.ram_tier.insert_page(2, &[1u8; 8], 1, 0, 128);
+        rkv.ram_tier.insert_page(4, &[1u8; 8], 2, 1, 128);
+        rkv.disk_snaps.insert(3);
+        for h in [2u64, 3, 4] {
+            rkv.swa_snaps.insert(swa_snap(h));
+        }
+        assert!(rkv.prune_spilled_block(2));
+        assert!(rkv.blocks.contains_key(&1));
+        assert!(!rkv.blocks.contains_key(&2));
+        assert!(!rkv.blocks.contains_key(&3));
+        assert!(!rkv.blocks.contains_key(&4));
+        assert!(!rkv.ram_tier.contains_page(2) && !rkv.ram_tier.contains_page(4));
+        assert!(!rkv.disk_snaps.contains(&3));
+        for h in [2u64, 3, 4] {
+            assert!(!rkv.swa_snaps.contains_key(&h));
+        }
+        assert_eq!(rkv.blocks.get(&1).map(|b| (b.pin_children, b.resident_children)), Some((1, 1)));
+        // Resident / missing roots are no-ops.
+        assert!(!rkv.prune_spilled_block(1));
+        assert!(!rkv.prune_spilled_block(999));
+        assert!(rkv.blocks.contains_key(&1));
     }
 }

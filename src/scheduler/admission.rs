@@ -83,6 +83,7 @@ impl VisCache {
 }
 
 pub(super) fn prepare_request(
+    eng: &mut GlimmerEngine,
     req: &GenRequest,
     tok: &Tokenizer,
     vision: Option<&VisionEncoder>,
@@ -101,6 +102,9 @@ pub(super) fn prepare_request(
     let mut all_tokens: Vec<u32> = Vec::new();
     let mut vis_images = Vec::new();
     let mut first_chunk = true;
+    // Set once a non-swapped `on_gpu()` has left parked vision resident in
+    // this call, so a second image does not re-evaluate a swap it does not need.
+    let mut pv_on_gpu = false;
 
     for part in &req.prompt_parts {
         match part {
@@ -114,11 +118,7 @@ pub(super) fn prepare_request(
                     all_tokens.extend_from_slice(&ids);
                     text_chunks.clear();
                 }
-                let mut h = 0xcbf2_9ce4_8422_2325u64;
-                for &b in bytes {
-                    h ^= b as u64;
-                    h = h.wrapping_mul(0x0000_0100_0000_01b3);
-                }
+                let h = xxhash_rust::xxh3::xxh3_64(bytes);
                 let enc = if let Some(cached) = vis_cache.get(h) {
                     cached
                 } else if let Some(vis) = vision {
@@ -126,7 +126,68 @@ pub(super) fn prepare_request(
                     vis_cache.insert(h, e.clone());
                     e
                 } else if let Some(pv) = parked_vision.as_mut() {
-                    let e = Arc::new(pv.on_gpu()?.encode_image_bytes(bytes, 896 * 896)?);
+                    // DFlash-swap fallback: if `free < weight_bytes() +
+                    // 256 MiB`, first clear cached decode graphs and
+                    // re-check; only if still tight, with a resident
+                    // drafter and a draft path, drop DFlash exactly as
+                    // the mmproj branch below does, encode, then release
+                    // pv and reload DFlash before returning the encode
+                    // result. Non-swapped encodes stay on GPU for
+                    // admit_waiting's pv.release() as before.
+                    let need_bytes = pv.weight_bytes().saturating_add(256 * 1024 * 1024);
+                    let free_vram = || crate::cuda::vram_info().map(|(f, _)| f).unwrap_or(0);
+                    let mut tight = !pv_on_gpu && free_vram() < need_bytes;
+                    if tight {
+                        eng.clear_graphs();
+                        tight = free_vram() < need_bytes;
+                    }
+                    let dflash_swap = if tight {
+                        draft_swap_cfg.filter(|_| drafter.is_some())
+                    } else {
+                        None
+                    };
+                    if let Some((_, dslots)) = dflash_swap {
+                        drop(drafter.take());
+                        for s in active.iter_mut() {
+                            if s.dflash_slot.is_some() {
+                                s.dflash_slot = None;
+                                s.df_ring_start = s.pos;
+                                s.df_taps_seeded = 0;
+                                s.df_ring_seeded = 0;
+                            }
+                            s.hidraft_staged_len = 0;
+                            s.hidraft_pending_off = 0;
+                            s.hidraft_pending_bytes = 0;
+                        }
+                        // Keep slots out of `free_df` until the drafter is
+                        // successfully reloaded below; a failed load must
+                        // not hand out slots for a `None` drafter.
+                        free_df.clear();
+                        rkv.clear_dflash_bindings();
+                        tracing::info!(
+                            "ParkedVisionSwap: temporarily dropped DFlash drafter ({} slots) to load parked vision with headroom",
+                            dslots
+                        );
+                    }
+                    let encoded = (|| -> Result<Arc<EncodedImage>> {
+                        let e = Arc::new(pv.on_gpu(&eng.stream)?.encode_image_bytes(bytes, 896 * 896)?);
+                        Ok(e)
+                    })();
+                    if let Some((dpath, dslots)) = dflash_swap {
+                        // Release before reloading so the DFlash allocation
+                        // does not collide with vision weights still on GPU.
+                        // release() is idempotent and on_gpu() already
+                        // releases on upload error, so this is safe even
+                        // when `encoded` is Err; reload before propagating it.
+                        pv.release();
+                        let reloaded = DFlash2Drafter::load(dpath, dslots)?;
+                        *drafter = Some(reloaded);
+                        free_df.extend((0..dslots).rev());
+                        tracing::info!("ParkedVisionSwap: reloaded DFlash drafter ({} slots) after parked vision encode", dslots);
+                    } else {
+                        pv_on_gpu = true;
+                    }
+                    let e = encoded?;
                     vis_cache.insert(h, e.clone());
                     e
                 } else if let Some(mp) = mmproj_swap_path {
@@ -142,13 +203,15 @@ pub(super) fn prepare_request(
                                 s.dflash_slot = None;
                                 s.df_ring_start = s.pos;
                                 s.df_taps_seeded = 0;
+                                s.df_ring_seeded = 0;
                             }
                             s.hidraft_staged_len = 0;
                             s.hidraft_pending_off = 0;
                             s.hidraft_pending_bytes = 0;
                         }
+                        // Same invariant as ParkedVisionSwap: slots return
+                        // to `free_df` only after a successful reload.
                         free_df.clear();
-                        free_df.extend((0..dslots).rev());
                         rkv.clear_dflash_bindings();
                         tracing::info!(
                             "VisionSwap: temporarily dropped DFlash drafter ({} slots) to load mmproj with headroom",
@@ -162,7 +225,9 @@ pub(super) fn prepare_request(
                         Ok(e)
                     })();
                     if let Some((dpath, dslots)) = dflash_swap {
-                        *drafter = Some(DFlash2Drafter::load(dpath, dslots)?);
+                        let reloaded = DFlash2Drafter::load(dpath, dslots)?;
+                        *drafter = Some(reloaded);
+                        free_df.extend((0..dslots).rev());
                         tracing::info!("VisionSwap: reloaded DFlash drafter ({} slots) after vision encode", dslots);
                     }
                     let e = encoded?;
@@ -281,10 +346,11 @@ pub(super) fn finish_seq(
     metrics: &ServerMetrics,
 ) {
     let mut seq = active.swap_remove(idx);
-    if seq.hidraft_pending_bytes > 0 {
-        if let Some(df) = drafter {
-            let _ = flush_hidraft_pending(eng, df, &mut seq, true);
-        }
+    // Flush pending HiDraft BEFORE any `hidraft_staged_len` check below
+    // (`needs_final_stop_tap_flush` and the insert gate). The flush itself
+    // no-ops when `hidraft_pending_bytes == 0`.
+    if let Some(df) = drafter {
+        let _ = flush_hidraft_pending(eng, df, &mut seq, true);
     }
     rkv.in_flight.retain(|inf| inf.req_id != seq.req_id);
 
@@ -314,6 +380,8 @@ pub(super) fn finish_seq(
                     seq.history.push(seq.anchor);
                     seq.pos += 1;
                     seq.df_taps_seeded += 1;
+                    // `inject_taps` always writes `df.ring_k`/`df.ring_v`.
+                    seq.df_ring_seeded += 1;
                 }
             }
         }
@@ -322,10 +390,16 @@ pub(super) fn finish_seq(
     // Cache full multi-turn history (including the generated assistant reply)
     // >= SNAP_MIN_TOKENS as a non-kept snapshot so it sits alongside any
     // pre-`<|eot|>` turn checkpoint or system-prompt boundary without clearing `keep`.
-    if seq.cache_prompt && seq.prefill_done && !seq.errored && seq.history.len() >= SNAP_MIN_TOKENS {
+    // Skip a degraded snap when no drafter was passed and the history barely
+    // exceeds the prompt: a turn checkpoint already holds this prefix, and a
+    // drafter-less insert would only shadow that DFlash/HiDraft checkpoint.
+    let skip_degraded_snap = seq.turn_ckpt_saved
+        && drafter.is_none()
+        && seq.history.len() <= seq.prompt_len + 16;
+    if !skip_degraded_snap && seq.cache_prompt && seq.prefill_done && !seq.errored && seq.history.len() >= SNAP_MIN_TOKENS {
         let _ = rkv.insert_prefix(
             &mut eng.kv,
-            if seq.dflash_slot.is_some() && seq.df_taps_seeded > 0 && seq.hidraft_staged_len == 0 { drafter } else { None },
+            if seq.dflash_slot.is_some() && seq.df_ring_seeded > 0 && seq.hidraft_staged_len == 0 { drafter } else { None },
             &seq.history,
             &seq.page_tbl,
             seq.swa_slot,
@@ -404,7 +478,7 @@ pub(super) fn admit_waiting(
             Some(req) => {
                 if !req.tx.is_closed() {
                     let t_sub = Instant::now();
-                    match prepare_request(&req, tok, vision, parked_vision, mmproj_swap_path, draft_swap_ref, drafter, active, free_df, rkv, vis_cache, img_start_id, img_end_id) {
+                    match prepare_request(&mut *eng, &req, tok, vision, parked_vision, mmproj_swap_path, draft_swap_ref, drafter, active, free_df, rkv, vis_cache, img_start_id, img_end_id) {
                         Ok((ptoks, vimgs)) => waiting.push_back((req, ptoks, vimgs, t_sub)),
                         Err(e) => { let _ = req.tx.send(StreamEvent::Error(format!("{}", e))); }
                     }
@@ -418,7 +492,7 @@ pub(super) fn admit_waiting(
             continue;
         }
         let t_sub = Instant::now();
-        match prepare_request(&req, tok, vision, parked_vision, mmproj_swap_path, draft_swap_ref, drafter, active, free_df, rkv, vis_cache, img_start_id, img_end_id) {
+        match prepare_request(&mut *eng, &req, tok, vision, parked_vision, mmproj_swap_path, draft_swap_ref, drafter, active, free_df, rkv, vis_cache, img_start_id, img_end_id) {
             Ok((ptoks, vimgs)) => waiting.push_back((req, ptoks, vimgs, t_sub)),
             Err(e) => { let _ = req.tx.send(StreamEvent::Error(format!("{}", e))); }
         }
@@ -549,6 +623,7 @@ pub(super) fn admit_waiting(
         let hidraft_allow = std::env::var("GLIMMER_HIDRAFT").ok().as_deref() != Some("0");
         let cur_hd_bytes: usize = active.iter().map(|s| s.hidraft_tail.capacity()).sum();
         let need_hd_bytes = prompt_len.saturating_add(1024).saturating_mul(HD_TOK_Q8_BYTES);
+        let hd_cap = rkv.swa_snaps.hidraft_budget_bytes();
         let (hidraft_enabled, hidraft_base, hidraft_tail) = if let Some(hd_arc) = hd_restored {
             if hidraft_allow && drafter.is_some() && df_slot.is_some() && hd_arc.len() == matched * HD_TOK_Q8_BYTES && prompt_len > DF_RING_CAP {
                 let tail_cap = (prompt_len.saturating_sub(matched) + 512) * HD_TOK_Q8_BYTES;
@@ -561,6 +636,10 @@ pub(super) fn admit_waiting(
             && df_slot.is_some()
             && matched == 0
             && prompt_len > DF_RING_CAP
+            // Fresh cold tail must fit the HiDraft snap budget on its own,
+            // not just the 12 GiB aggregate: `snapshot_tail` drops a tail
+            // over `hd_cap`, so allocating one here would be wasted.
+            && need_hd_bytes <= hd_cap
             && cur_hd_bytes.saturating_add(need_hd_bytes) <= 12usize * 1024 * 1024 * 1024
         {
             (true, None, Vec::with_capacity(need_hd_bytes))
@@ -590,6 +669,7 @@ pub(super) fn admit_waiting(
             dflash_slot: df_slot,
             df_ring_start: if df_restored { matched.saturating_sub(DF_RING_CAP) } else { matched },
             df_taps_seeded: if df_restored { matched.min(DF_RING_CAP) } else { 0 },
+            df_ring_seeded: if df_restored { matched.min(DF_RING_CAP) } else { 0 },
             df_wait_steps: 0,
             df_tenure_steps: 0,
             df_ema: 2.5,

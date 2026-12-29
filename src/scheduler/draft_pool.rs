@@ -38,6 +38,7 @@ fn reclaim(seq: &mut ActiveSeq, free_df: &mut Vec<usize>) {
     }
     seq.df_ring_start = seq.pos;
     seq.df_taps_seeded = 0;
+    seq.df_ring_seeded = 0;
     seq.hidraft_staged_len = 0;
     seq.df_tenure_steps = 0;
 }
@@ -46,6 +47,7 @@ fn grant(seq: &mut ActiveSeq, slot: usize) {
     seq.dflash_slot = Some(slot);
     seq.df_ring_start = seq.pos;
     seq.df_taps_seeded = 0;
+    seq.df_ring_seeded = 0;
     seq.df_wait_steps = 0;
     seq.df_tenure_steps = 0;
 }
@@ -194,6 +196,7 @@ mod tests {
             dflash_slot: slot,
             df_ring_start: 0,
             df_taps_seeded: 0,
+            df_ring_seeded: 0,
             df_wait_steps: 0,
             df_tenure_steps: 0,
             df_ema: 2.5,
@@ -251,6 +254,7 @@ mod tests {
             seq(2, true, false, None, 30, 40),
         ];
         active[0].df_taps_seeded = 7;
+        active[0].df_ring_seeded = 7;
         active[0].hidraft_staged_len = 99;
         active[0].df_tenure_steps = 9;
         active[0].df_ring_start = 999;
@@ -258,6 +262,7 @@ mod tests {
         rebalance_draft_slots(&mut active, &mut free, 1);
         assert_eq!(active[0].dflash_slot, None);
         assert_eq!(active[0].df_taps_seeded, 0);
+        assert_eq!(active[0].df_ring_seeded, 0);
         assert_eq!(active[0].hidraft_staged_len, 0);
         assert_eq!(active[0].df_ring_start, 10);
         assert_eq!(active[0].df_tenure_steps, 0);

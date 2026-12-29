@@ -45,6 +45,8 @@ Profile 2 requires the Meta INT4 `mmproj` file (`mmproj-Muse-Glimmer-1.5-30B-INT
 
 `--swa-kv-type q8_0|q4_1` selects the sliding-window attention KV quantization, with `q8_0` as the default. `q4_1` uses 25.11 MiB/slot and `q8_0` uses 42.73 MiB/slot, saving 2.20 GiB at N=128 concurrent slots. `SuffixDrafterV5` runs separately from the DFlash-2 slot cap. The LM head runs as a single-pass M=128+ chunked decode.
 
+Per-GPU maxima and recipes: [Serving profiles](docs/SERVING_PROFILES.md). `GLIMMER_SNAPSHOT_CACHE_MIB=2048`/`4096` is for multi-agent full-DFlash caching vs. the lean `384 MiB` default holding 8 Q8 / 15 Q4_1 snaps via DFlash-stripping.
+
 ```powershell
 # Profile 1: 1M unified pool (Meta INT4 or Unsloth UD-Q4_K_XL)
 .\glimmer-forge.exe `
@@ -364,6 +366,10 @@ Pass `--model`, `--draft`, and `--mmproj`, or set `GLIMMER_MODEL`, `GLIMMER_DRAF
 | serve --draft-slots | 8 | Concurrent DFlash-2 ring slots |
 | serve --mixed-batch | 512 | Prefill token budget while other slots decode |
 | serve --mmproj-vram-swap | off | Park vision weights in pageable host RAM and copy them to the GPU only while images are encoded (automatic when less than 2.93 GiB is free) |
+| serve --vision-mode | auto | Vision placement: `auto` (resident or host-first parked by free VRAM), `parked` (host-first `ParkedVision`), or `resident` (keep vision on GPU) — use with `--max-batch 1024` for the maxima in [Serving profiles](docs/SERVING_PROFILES.md) |
+| --kv-ram-mib / GLIMMER_KV_RAM_MIB | 0 | Opt-in host-RAM KV tier budget (MiB) beyond VRAM |
+| --kv-cache-dir / GLIMMER_KV_CACHE_DIR | unset | Opt-in disk KV tier directory |
+| --kv-cache-disk-gib / GLIMMER_KV_CACHE_DISK_GIB | 0 | Opt-in disk KV tier cap (GiB); must be set together with --kv-cache-dir |
 | serve --no-draft / --no-vision | off | Disable drafter or vision |
 
 ### Environment variables

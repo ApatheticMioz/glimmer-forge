@@ -8,12 +8,9 @@
 //!   tracks ONLY `hidraft_q8` and evicts strictly by LRU-stripping
 //!   `hidraft_q8 = None`, never evicting the parent `SwaTailSnap`.
 //!
-//! Eviction fairness: non-kept snapshots are evicted LRU-first, except that
-//! when multiple kept snapshots (`keep = true`: pre-`<|eot|>` turn checkpoints
-//! and ends of system prompts) exist and only one non-kept snapshot remains
-//! (e.g., a full assistant reply), a stale kept snapshot
-//! (`kept.last_tick < non_kept.last_tick`) is evicted first so it cannot
-//! permanently starve fresher non-kept snapshots.
+//! Eviction fairness: DFlash halves are stripped before any whole snapshot
+//! is evicted, then whole snapshots go in tier order (Reply, TurnCkpt,
+//! System last), except that a stale TurnCkpt cannot starve a fresher Reply.
 
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
@@ -22,6 +19,11 @@ use std::sync::Arc;
 /// Single source of truth: prefill turn checkpoints, the shared-`< |eot|>`
 /// boundary, packed-prefill finishes and `finish_seq` all key off this.
 pub const SNAP_MIN_TOKENS: usize = 512;
+
+/// Minimum aligned prefix length that earns an SWA/DFlash tail snapshot for
+/// a system prompt. Lower than `SNAP_MIN_TOKENS` because system prompts are
+/// reused across requests and are protected as `SnapTier::System`.
+pub const SNAP_SYSTEM_MIN_TOKENS: usize = 128;
 
 /// Default host-RAM budget for all SWA/DFlash tail snapshots combined (excludes `hidraft_q8`).
 /// Overridable via `GLIMMER_SNAPSHOT_CACHE_MIB`.
@@ -73,6 +75,14 @@ pub fn hidraft_snap_budget_bytes() -> usize {
     }
 }
 
+/// Eviction priority for a tail snapshot: lower tiers are evicted first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SnapTier {
+    Reply = 0,
+    TurnCkpt = 1,
+    System = 2,
+}
+
 pub struct SwaTailSnap {
     pub hash: u64,
     pub swa_bytes: Vec<u8>, // ~42.7 MiB Q8_0 / ~25.1 MiB Q4_1 host RAM (0 WDDM Shared GPU bloat)
@@ -80,10 +90,8 @@ pub struct SwaTailSnap {
     pub dflash_v: Option<Vec<u8>>, // ~25.3 MiB host RAM (5 * 2592 * 1024 * 2 B FP16)
     pub hidraft_q8: Option<Arc<Vec<u8>>>, // Zero-copy Arc Q8_G32 HiDraft pages (separate budget)
     pub last_tick: u64,
-    /// Saved at a pre-`<|eot|>` turn checkpoint or at the end of a system
-    /// prompt rather than at a full prompt / generation header: prioritized
-    /// over older/redundant non-kept snapshots.
-    pub keep: bool,
+    /// Eviction priority: Reply first, then TurnCkpt, then System strictly last.
+    pub tier: SnapTier,
 }
 
 impl SwaTailSnap {
@@ -129,6 +137,7 @@ pub struct SnapCache {
     hidraft_budget_bytes: usize,
     pub snap_evictions: u64,
     pub hidraft_strips: u64,
+    dflash_strips: u64,
 }
 
 impl SnapCache {
@@ -140,6 +149,7 @@ impl SnapCache {
             hidraft_budget_bytes: MAX_HIDRAFT_SNAP_BYTES,
             snap_evictions: 0,
             hidraft_strips: 0,
+            dflash_strips: 0,
         }
     }
 
@@ -154,6 +164,7 @@ impl SnapCache {
             hidraft_budget_bytes: hidraft_snap_budget_bytes(),
             snap_evictions: 0,
             hidraft_strips: 0,
+            dflash_strips: 0,
         }
     }
 
@@ -163,6 +174,12 @@ impl SnapCache {
 
     pub fn hidraft_budget_bytes(&self) -> usize {
         self.hidraft_budget_bytes
+    }
+
+    /// Number of snapshots whose DFlash K/V halves were stripped to make
+    /// room before any whole snapshot was evicted.
+    pub fn dflash_strips(&self) -> u64 {
+        self.dflash_strips
     }
 
     pub fn contains_key(&self, hash: &u64) -> bool {
@@ -203,37 +220,83 @@ impl SnapCache {
     }
 
     pub fn evict_to_budget(&mut self) {
-        while self.entries.len() > 1 && self.swa_dflash_total_bytes() > self.budget_bytes {
-            let mut non_kept_count = 0usize;
-            let mut kept_count = 0usize;
-            let mut oldest_non_kept: Option<(u64, u64)> = None; // (last_tick, hash)
-            let mut oldest_kept: Option<(u64, u64)> = None;
-            for s in self.entries.values() {
-                if s.keep {
-                    kept_count += 1;
-                    if oldest_kept.is_none_or(|(t, _)| s.last_tick < t) {
-                        oldest_kept = Some((s.last_tick, s.hash));
+        // Phase 1: DFlash-strip-before-evict (LRU, non-System first,
+        // System only if no non-System strippable remains). Recomputing
+        // the total drops stripped bytes; SWA bytes and entry survive.
+        while self.swa_dflash_total_bytes() > self.budget_bytes {
+            let strippable = |s: &SwaTailSnap| s.dflash_k.is_some() || s.dflash_v.is_some();
+            let victim = self
+                .entries
+                .values()
+                .filter(|s| s.tier < SnapTier::System && strippable(s))
+                .min_by_key(|s| s.last_tick)
+                .map(|s| s.hash)
+                .or_else(|| {
+                    self.entries
+                        .values()
+                        .filter(|s| s.tier == SnapTier::System && strippable(s))
+                        .min_by_key(|s| s.last_tick)
+                        .map(|s| s.hash)
+                });
+            match victim {
+                Some(h) => {
+                    if let Some(snap) = self.entries.get_mut(&h) {
+                        snap.dflash_k = None;
+                        snap.dflash_v = None;
+                        self.dflash_strips += 1;
+                    } else {
+                        break;
                     }
-                } else {
-                    non_kept_count += 1;
-                    if oldest_non_kept.is_none_or(|(t, _)| s.last_tick < t) {
-                        oldest_non_kept = Some((s.last_tick, s.hash));
+                }
+                None => break,
+            }
+        }
+        // Phase 2: whole-entry eviction (still over budget, len > 1):
+        // Reply LRU, then TurnCkpt LRU, then System strictly last.
+        while self.entries.len() > 1 && self.swa_dflash_total_bytes() > self.budget_bytes {
+            let mut reply_count = 0usize;
+            let mut turn_ckpt_count = 0usize;
+            let mut oldest_reply: Option<(u64, u64)> = None;
+            let mut oldest_turn_ckpt: Option<(u64, u64)> = None;
+            let mut oldest_system: Option<(u64, u64)> = None;
+            for s in self.entries.values() {
+                match s.tier {
+                    SnapTier::Reply => {
+                        reply_count += 1;
+                        if oldest_reply.is_none_or(|(t, _)| s.last_tick < t) {
+                            oldest_reply = Some((s.last_tick, s.hash));
+                        }
+                    }
+                    SnapTier::TurnCkpt => {
+                        turn_ckpt_count += 1;
+                        if oldest_turn_ckpt.is_none_or(|(t, _)| s.last_tick < t) {
+                            oldest_turn_ckpt = Some((s.last_tick, s.hash));
+                        }
+                    }
+                    SnapTier::System => {
+                        if oldest_system.is_none_or(|(t, _)| s.last_tick < t) {
+                            oldest_system = Some((s.last_tick, s.hash));
+                        }
                     }
                 }
             }
-            // Prefer evicting non-kept snapshots LRU-first while keeping up to 1
-            // non-kept snapshot alive if it is fresher than the oldest of multiple
-            // kept snapshots (prevents stale kept entries starving fresh replies).
-            let victim = if non_kept_count > 1 {
-                oldest_non_kept.map(|(_, h)| h)
-            } else if let (Some((nk_tick, _)), Some((k_tick, k_hash))) = (oldest_non_kept, oldest_kept) {
-                if kept_count > 1 && nk_tick > k_tick {
-                    Some(k_hash)
-                } else {
-                    oldest_non_kept.map(|(_, h)| h)
+            // Freshness exception: multiple TurnCkpts + a single fresher
+            // Reply -> evict the stale oldest TurnCkpt, not the Reply.
+            let victim = if reply_count > 1 {
+                oldest_reply.map(|(_, h)| h)
+            } else if reply_count == 1 {
+                match (oldest_reply, oldest_turn_ckpt) {
+                    (Some((reply_tick, _)), Some((turn_tick, turn_hash)))
+                        if turn_ckpt_count > 1 && reply_tick > turn_tick =>
+                    {
+                        Some(turn_hash)
+                    }
+                    _ => oldest_reply.map(|(_, h)| h),
                 }
+            } else if turn_ckpt_count > 0 {
+                oldest_turn_ckpt.map(|(_, h)| h)
             } else {
-                oldest_non_kept.or(oldest_kept).map(|(_, h)| h)
+                oldest_system.map(|(_, h)| h)
             };
             match victim {
                 Some(h) => {
@@ -247,7 +310,7 @@ impl SnapCache {
     }
 
     /// Upgrade an existing snapshot's missing DFlash halves in place,
-    /// preserving SWA/HiDraft bytes and the `keep` protection flag,
+    /// preserving SWA/HiDraft bytes and the `tier` protection class,
     /// then enforce the SWA/DFlash byte budget if new DFlash bytes were added.
     pub fn upgrade_dflash(&mut self, hash: u64, k: Vec<u8>, v: Vec<u8>) -> bool {
         let changed = match self.entries.get_mut(&hash) {
@@ -289,7 +352,7 @@ impl SnapCache {
 mod tests {
     use super::*;
 
-    fn snap(hash: u64, bytes: usize, tick: u64, keep: bool) -> SwaTailSnap {
+    fn snap(hash: u64, bytes: usize, tick: u64, tier: SnapTier) -> SwaTailSnap {
         SwaTailSnap {
             hash,
             swa_bytes: vec![0u8; bytes],
@@ -297,16 +360,16 @@ mod tests {
             dflash_v: None,
             hidraft_q8: None,
             last_tick: tick,
-            keep,
+            tier,
         }
     }
 
     #[test]
     fn snap_cache_evicts_lru_by_bytes_not_count() {
         let mut cache = SnapCache::new(100);
-        cache.insert(snap(1, 40, 1, false));
-        cache.insert(snap(2, 40, 2, false));
-        cache.insert(snap(3, 40, 3, false)); // 120 > 100 -> evict tick 1
+        cache.insert(snap(1, 40, 1, SnapTier::Reply));
+        cache.insert(snap(2, 40, 2, SnapTier::Reply));
+        cache.insert(snap(3, 40, 3, SnapTier::Reply)); // 120 > 100 -> evict tick 1
         assert!(!cache.contains_key(&1));
         assert!(cache.contains_key(&2) && cache.contains_key(&3));
         assert_eq!(cache.total_bytes(), 80);
@@ -314,31 +377,31 @@ mod tests {
     }
 
     #[test]
-    fn snap_cache_never_evicts_kept_before_non_kept() {
-        // Kept snapshot is the oldest entry, yet must survive while any
-        // non-kept snapshot is present, however fresh.
+    fn snap_cache_never_evicts_turn_ckpt_before_reply() {
+        // TurnCkpt snapshot is the oldest entry, yet must survive while
+        // any Reply snapshot is present, however fresh.
         let mut cache = SnapCache::new(100);
-        cache.insert(snap(1, 40, 1, true)); // kept, oldest
-        cache.insert(snap(2, 40, 2, false));
-        cache.insert(snap(3, 40, 3, false)); // over budget: evict 2, keep 1
-        assert!(cache.contains_key(&1), "kept snapshot evicted by full-prompt snaps");
+        cache.insert(snap(1, 40, 1, SnapTier::TurnCkpt)); // TurnCkpt, oldest
+        cache.insert(snap(2, 40, 2, SnapTier::Reply));
+        cache.insert(snap(3, 40, 3, SnapTier::Reply)); // over budget: evict 2, retain TurnCkpt 1
+        assert!(cache.contains_key(&1), "TurnCkpt snapshot evicted by Reply snaps");
         assert!(!cache.contains_key(&2));
         assert!(cache.contains_key(&3));
-        // With only kept snapshots left, LRU eviction resumes.
-        let mut only_kept = SnapCache::new(100);
-        only_kept.insert(snap(1, 60, 1, true));
-        only_kept.insert(snap(2, 60, 2, true));
-        assert!(!only_kept.contains_key(&1));
-        assert!(only_kept.contains_key(&2));
+        // With only TurnCkpt snapshots left, LRU eviction resumes.
+        let mut only_turn = SnapCache::new(100);
+        only_turn.insert(snap(1, 60, 1, SnapTier::TurnCkpt));
+        only_turn.insert(snap(2, 60, 2, SnapTier::TurnCkpt));
+        assert!(!only_turn.contains_key(&1));
+        assert!(only_turn.contains_key(&2));
     }
 
     #[test]
     fn a_reused_kept_snapshot_survives_one_off_prompts() {
         let mut cache = SnapCache::new(200);
-        cache.insert(snap(1, 40, 1, true)); // shared system prompt
+        cache.insert(snap(1, 40, 1, SnapTier::System)); // shared system prompt
         for i in 1..50u64 {
-            cache.insert(snap(100 + i, 40, i * 3, true)); // turn checkpoint of a one-off prompt
-            cache.insert(snap(200 + i, 40, i * 3 + 1, false));
+            cache.insert(snap(100 + i, 40, i * 3, SnapTier::TurnCkpt)); // turn checkpoint of a one-off prompt
+            cache.insert(snap(200 + i, 40, i * 3 + 1, SnapTier::Reply));
             assert!(cache.contains_key(&1), "round {i}");
             cache.get_mut(&1).unwrap().last_tick = i * 3 + 2; // restored by next request
         }
@@ -359,11 +422,16 @@ mod tests {
     fn snap_cache_default_budget_is_384_mib() {
         assert_eq!(SNAP_BUDGET_BYTES, 384 * 1024 * 1024);
         assert_eq!(SNAP_MIN_TOKENS, 512);
+        assert_eq!(SNAP_SYSTEM_MIN_TOKENS, 128);
+        assert!(SnapTier::Reply < SnapTier::TurnCkpt && SnapTier::TurnCkpt < SnapTier::System);
+        assert_eq!(snap(1, 0, 1, SnapTier::Reply).tier, SnapTier::Reply);
+        assert_eq!(snap(1, 0, 1, SnapTier::TurnCkpt).tier, SnapTier::TurnCkpt);
+        assert_eq!(snap(1, 0, 1, SnapTier::System).tier, SnapTier::System);
     }
 
     #[test]
     fn upgrade_dflash_fills_only_missing_halves() {
-        let mut s = snap(7, 10, 1, true);
+        let mut s = snap(7, 10, 1, SnapTier::TurnCkpt);
         s.dflash_k = Some(vec![1u8; 4]);
         assert!(s.needs_dflash_upgrade(true));
         assert!(!s.needs_dflash_upgrade(false));
@@ -376,9 +444,9 @@ mod tests {
     #[test]
     fn make_room_for_hidraft_strips_lru_first() {
         let mut cache = SnapCache::new(10_000);
-        let mut a = snap(1, 0, 1, false);
+        let mut a = snap(1, 0, 1, SnapTier::Reply);
         a.hidraft_q8 = Some(Arc::new(vec![0u8; 50]));
-        let mut b = snap(2, 0, 2, false);
+        let mut b = snap(2, 0, 2, SnapTier::Reply);
         b.hidraft_q8 = Some(Arc::new(vec![0u8; 50]));
         cache.insert(a);
         cache.insert(b);
@@ -395,9 +463,9 @@ mod tests {
     #[test]
     fn hidraft_never_evicts_parent_swa_snap() {
         let mut cache = SnapCache::new(100);
-        let mut s1 = snap(1, 50, 1, true);
+        let mut s1 = snap(1, 50, 1, SnapTier::TurnCkpt);
         s1.hidraft_q8 = Some(Arc::new(vec![0u8; 500]));
-        let mut s2 = snap(2, 50, 2, true);
+        let mut s2 = snap(2, 50, 2, SnapTier::TurnCkpt);
         s2.hidraft_q8 = Some(Arc::new(vec![0u8; 500]));
         cache.insert(s1);
         cache.insert(s2);
@@ -410,11 +478,88 @@ mod tests {
     #[test]
     fn stale_turn_ckpts_do_not_starve_fresh_non_turn() {
         let mut cache = SnapCache::new(100);
-        cache.insert(snap(1, 40, 1, true));
-        cache.insert(snap(2, 40, 2, true));
-        cache.insert(snap(3, 40, 3, false)); // fresher non-turn evicts oldest turn ckpt
+        cache.insert(snap(1, 40, 1, SnapTier::TurnCkpt));
+        cache.insert(snap(2, 40, 2, SnapTier::TurnCkpt));
+        cache.insert(snap(3, 40, 3, SnapTier::Reply)); // fresher Reply evicts oldest turn ckpt
         assert!(!cache.contains_key(&1));
         assert!(cache.contains_key(&2) && cache.contains_key(&3));
         assert_eq!(cache.snap_evictions, 1);
+    }
+
+    fn snap_dflash(hash: u64, swa: usize, half: usize, tick: u64, tier: SnapTier) -> SwaTailSnap {
+        let mut s = snap(hash, swa, tick, tier);
+        s.dflash_k = Some(vec![0u8; half]);
+        s.dflash_v = Some(vec![0u8; half]);
+        s
+    }
+
+    #[test]
+    fn dflash_strip_before_evict_expands_384_mib_capacity() {
+        const MIB: usize = 1024 * 1024;
+        // (snaps after stripping, SWA MiB): Q8_0 43 MiB + 2x25 MiB DFlash
+        // fits 4 full (372) -> 8 stripped (344); Q4_1 25 MiB + 2x25 MiB
+        // fits 5 full (375) -> 15 stripped (375).
+        for (expected, swa_mib) in [(8usize, 43usize), (15, 25)] {
+            let mut cache = SnapCache::new(SNAP_BUDGET_BYTES);
+            for i in 1..=expected as u64 {
+                cache.insert(snap_dflash(i, swa_mib * MIB, 25 * MIB, i, SnapTier::Reply));
+            }
+            assert_eq!(cache.len(), expected, "swa_mib={swa_mib}");
+            assert_eq!(cache.snap_evictions, 0, "swa_mib={swa_mib}");
+            assert!(cache.dflash_strips() > 0, "swa_mib={swa_mib}");
+            assert!(cache.swa_dflash_total_bytes() <= SNAP_BUDGET_BYTES);
+            for i in 1..=expected as u64 {
+                assert_eq!(cache.get_mut(&i).unwrap().swa_bytes.len(), swa_mib * MIB, "SWA bytes lost for {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn system_tier_survives_reply_and_turn_ckpt_bursts() {
+        let mut cache = SnapCache::new(100);
+        cache.insert(snap(1, 30, 1, SnapTier::System));
+        for i in 1..20u64 {
+            cache.insert(snap(100 + i, 30, i * 2, SnapTier::TurnCkpt));
+            assert!(cache.contains_key(&1), "System evicted by TurnCkpt round {i}");
+            cache.insert(snap(200 + i, 30, i * 2 + 1, SnapTier::Reply));
+            assert!(cache.contains_key(&1), "System evicted by Reply round {i}");
+        }
+        assert!(cache.total_bytes() <= 100);
+        assert_eq!(cache.get_mut(&1).unwrap().tier, SnapTier::System);
+        // System is LRU-evictable only when no Reply/TurnCkpt remains.
+        let mut only = SnapCache::new(100);
+        only.insert(snap(1, 40, 1, SnapTier::System));
+        only.insert(snap(2, 40, 2, SnapTier::System));
+        only.insert(snap(3, 40, 3, SnapTier::System));
+        assert!(!only.contains_key(&1) && only.contains_key(&2) && only.contains_key(&3));
+        // With no Reply present, TurnCkpt is evicted before System.
+        let mut turn_first = SnapCache::new(100);
+        turn_first.insert(snap(1, 30, 1, SnapTier::System));
+        turn_first.insert(snap(2, 30, 2, SnapTier::TurnCkpt));
+        turn_first.insert(snap(3, 30, 3, SnapTier::TurnCkpt));
+        turn_first.insert(snap(4, 30, 4, SnapTier::TurnCkpt));
+        assert!(turn_first.contains_key(&1) && !turn_first.contains_key(&2));
+    }
+
+    #[test]
+    fn dflash_strip_prefers_non_system_then_strips_system() {
+        // Budget 110: stripping the Reply alone restores fit.
+        let mut cache = SnapCache::new(110);
+        cache.insert(snap_dflash(1, 30, 25, 1, SnapTier::System));
+        cache.insert(snap_dflash(2, 30, 25, 2, SnapTier::Reply));
+        assert_eq!(cache.dflash_strips(), 1);
+        assert_eq!(cache.snap_evictions, 0);
+        assert!(cache.get_mut(&1).unwrap().dflash_k.is_some(), "System stripped first");
+        assert!(cache.get_mut(&2).unwrap().dflash_k.is_none());
+        assert_eq!(cache.hidraft_budget_bytes(), MAX_HIDRAFT_SNAP_BYTES);
+        // Budget 100: Reply stripped first, then System when no
+        // non-System strippable entry remains.
+        let mut tight = SnapCache::new(100);
+        tight.insert(snap_dflash(1, 30, 25, 1, SnapTier::System));
+        tight.insert(snap_dflash(2, 30, 25, 2, SnapTier::Reply));
+        assert_eq!(tight.dflash_strips(), 2);
+        assert_eq!(tight.snap_evictions, 0);
+        assert!(tight.get_mut(&1).unwrap().dflash_k.is_none());
+        assert!(tight.get_mut(&2).unwrap().dflash_k.is_none());
     }
 }

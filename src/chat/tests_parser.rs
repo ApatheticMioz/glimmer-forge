@@ -99,8 +99,10 @@ fn duplicate_atem_in_self_and_tool_segment_emits_once_no_stray_leaks() {
     let stray = "Thinking.<atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Tokyo</atem:parameter></atem:invoke></atem:function_calls><|eot|>";
     for step in [1, 3, 7] {
         let (r, c) = run_stream_chunked(stray, true, true, step);
-        assert!(!r.contains("<atem:"), "step={} leaked in reasoning: {:?}", step, r);
-        assert!(!c.contains("<atem:"), "step={} leaked in content: {:?}", step, c);
+        assert!(!r.contains("<atem:"), "step={} leaked open tag in reasoning: {:?}", step, r);
+        assert!(!c.contains("<atem:"), "step={} leaked open tag in content: {:?}", step, c);
+        assert!(!r.contains("</atem:"), "step={} leaked close tag in reasoning: {:?}", step, r);
+        assert!(!c.contains("</atem:"), "step={} leaked close tag in content: {:?}", step, c);
     }
 }
 
@@ -661,5 +663,50 @@ fn tag_prefix_boundary_ignores_invoker_and_parameters() {
     assert!(p.tool_calls.is_empty(), "prefix tags must not parse as calls: {:?}", p.tool_calls);
     assert!(p.content.contains("<atem:invoker"));
     assert!(p.content.contains("<atem:parameters"));
+}
+
+#[test]
+fn stream_split_closing_atem_tags_never_leak_and_preserve_html() {
+    let chunks = [
+        "Keep </a> and </div> ",
+        "</", "atem", ":parameter", ">",
+        " mid ",
+        "</atem:invoke", ">",
+        " tail ",
+        "</a", "tem:function_calls>",
+        " end",
+    ];
+    let mut sp = MuseStreamParser::new(true, true);
+    let mut r = String::new();
+    let mut c = String::new();
+    for ch in chunks {
+        for ev in sp.push(ch) {
+            match ev {
+                StreamDelta::Reasoning(s) => r.push_str(&s),
+                StreamDelta::Content(s) => c.push_str(&s),
+            }
+        }
+    }
+    for ev in sp.finish() {
+        match ev {
+            StreamDelta::Reasoning(s) => r.push_str(&s),
+            StreamDelta::Content(s) => c.push_str(&s),
+        }
+    }
+    assert!(!r.contains("</atem:") && !r.contains("<atem:"), "leaked in reasoning: {r:?}");
+    assert!(c.is_empty());
+    assert!(r.contains("Keep </a> and </div>"), "ordinary HTML lost: {r:?}");
+    assert!(r.contains("mid") && r.contains("tail") && r.contains("end"), "prose lost: {r:?}");
+
+    // Truncated closing ATEM tag at EOF must be dropped, while short `</` prose is preserved.
+    let mut sp2 = MuseStreamParser::new(true, true);
+    let mut r2 = String::new();
+    for ev in sp2.push("Draft </atem:param") {
+        if let StreamDelta::Reasoning(s) = ev { r2.push_str(&s); }
+    }
+    for ev in sp2.finish() {
+        if let StreamDelta::Reasoning(s) = ev { r2.push_str(&s); }
+    }
+    assert!(!r2.contains("</atem:"), "truncated close tag leaked: {r2:?}");
 }
 

@@ -5,7 +5,7 @@
 
 use crate::chat::{
     assistant_turn_key, canonical_assistant_turn_key, declared_tool_names, GrammarEngine,
-    MuseControlIds, RawTurnCache, RawTurnEntry, RawTurnKey,
+    MuseControlIds, RawTurnCache, RawTurnEntry, RawTurnKey, RAW_TURN_CACHE_MAX_ENTRY_BYTES,
 };
 use crate::scheduler::EngineSchedulerHandle;
 use crate::tokenizer::Tokenizer;
@@ -181,7 +181,9 @@ pub(crate) fn record_raw_turn(
         .trim_end_matches("<|eot|>")
         .trim_end_matches("<|eom|>")
         .trim_end_matches("<|end_of_text|>");
-    if raw_clean.is_empty() || raw_clean.len() > crate::chat::RAW_TURN_CACHE_MAX_ENTRY_BYTES {
+    // Single source of truth: the 256 KiB RawTurnCache entry cap (not a
+    // local duplicate); RawTurnCache::insert enforces it again on write.
+    if raw_clean.is_empty() || raw_clean.len() > RAW_TURN_CACHE_MAX_ENTRY_BYTES {
         return;
     }
     let fp_calls: Vec<(String, String)> = parsed

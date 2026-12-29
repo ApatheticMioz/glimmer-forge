@@ -1,0 +1,175 @@
+# Serving profiles
+
+Profiles for `sm_86` GPUs. P1 is `UD-Q4_K_XL` or Meta-INT4 Q4_K, P2 is
+`IQ3_XXS`, and P3 is the LoRA profile on a Q4_K base. Recipes use the
+`--draft` DFlash-2 drafter and `--mmproj` unless a recipe states otherwise.
+
+## 1. VRAM and max context
+
+Common settings for the table: `--max-batch 1024`, `--swa-kv-type q4_1`,
+host-first `ParkedVision` with `--vision-mode auto`, and 8 slots unless a
+note states otherwise.
+
+| GPU | VRAM | P1 max `--max-ctx` | P2 max `--max-ctx` |
+|---|---|---|---|
+| RTX A4000 | 16 GiB | Does not fit with DFlash-2 (147K engine-only) | 772608 (772K) |
+| RTX A4500 | 20 GiB | 848000 (848K) at 8 slots (~980K at 1 slot) | 1805056 (1.80M) |
+| RTX 3090 / 3090 Ti / A5000 | 24 GiB | 1880448 (1.88M) | 2837376 (2.84M) |
+| RTX A6000 / A40 | 48 GiB | 8.07M | 9.03M |
+
+Notes:
+
+- RTX A4000, P1: with DFlash-2 it does not fit. Engine-only
+  `--no-draft --no-vision` fits up to `147K`. P2 `772608` (772K) fits with
+  DFlash-2 and `ParkedVision`.
+- RTX 3090 / 3090 Ti / A5000: P1 `1048576` (1M) is the standard
+  multi-agent context and `1880448` (1.88M) is the dedicated-VRAM ceiling
+  (~1.45M–1.5M on a Windows 11 desktop with ~1.2 GiB display overhead);
+  P2 `2097152` (2M) is the standard context and `2837376` (2.84M) is the
+  dedicated-VRAM ceiling.
+- Table values use full card VRAM (`cudaMemGetInfo` total); subtract
+  desktop/display usage at ~4,160 B/token (~258K tokens per GiB) when
+  sharing the GPU with a GUI desktop.
+- RTX A6000 / A40: P1 fits up to `8.07M`; with resident vision via
+  `--vision-mode auto` it fits up to `7.2M+`. P2 fits up to `9.03M`.
+
+With `--vision-mode auto`, vision loads resident only when at least
+4,300 MiB of VRAM is free at startup; below that threshold it stays
+host-first parked and copies to the GPU per image.
+
+If startup reports a VRAM budget error, reduce `--max-ctx` first, then
+`--max-slots`.
+
+## 2. Serving recipes
+
+### 24 GiB: RTX 3090 / A5000
+
+P1, 1M, multi-agent:
+
+```sh
+GLIMMER_SNAPSHOT_CACHE_MIB=4096
+./glimmer-forge.exe \
+  --model <model.gguf> --draft <draft.gguf> --mmproj <mmproj.gguf> \
+  --max-ctx 1048576 --max-slots 64 --swa-kv-type q4_1 --max-batch 1024 \
+  serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b
+```
+
+P1, 1.88M (1880448), max context:
+
+```sh
+./glimmer-forge.exe \
+  --model <model.gguf> --draft <draft.gguf> --mmproj <mmproj.gguf> \
+  --max-ctx 1880448 --max-slots 8 --swa-kv-type q4_1 --max-batch 1024 \
+  --vision-mode parked \
+  serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b
+```
+
+Pushed P1 `1.8M` (`1880448`) automatically uses DFlash-swap for vision
+turns.
+
+P2, 2M (standard):
+
+```sh
+./glimmer-forge.exe \
+  --model <model.gguf> --draft <draft.gguf> --mmproj <mmproj.gguf> \
+  --max-ctx 2097152 --max-slots 8 --swa-kv-type q4_1 --max-batch 1024 \
+  serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b
+```
+
+P2 maximum is `2837376` (2.84M).
+
+P3, LoRA, 1M:
+
+```sh
+./glimmer-forge.exe \
+  --model <model.gguf> --draft <draft.gguf> --mmproj <mmproj.gguf> \
+  --lora-scaled "<lora.gguf>:1.0" \
+  --max-ctx 1048576 --max-slots 8 --swa-kv-type q4_1 --max-batch 1024 \
+  serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b
+```
+
+### 20 GiB: RTX A4500 (OpenCode multi-agent)
+
+P1, 848K (848000) at 8 slots:
+
+```sh
+GLIMMER_SNAPSHOT_CACHE_MIB=2048
+./glimmer-forge.exe \
+  --model <model.gguf> --draft <draft.gguf> --mmproj <mmproj.gguf> \
+  --max-ctx 848000 --max-slots 8 --swa-kv-type q4_1 --max-batch 1024 \
+  --vision-mode parked \
+  serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b
+```
+
+Pushed P1 `848K` automatically uses DFlash-swap for vision turns. At
+1 slot, P1 fits up to `~980K`.
+
+P2, 1.80M (1805056):
+
+```sh
+./glimmer-forge.exe \
+  --model <model.gguf> --draft <draft.gguf> --mmproj <mmproj.gguf> \
+  --max-ctx 1805056 --max-slots 8 --swa-kv-type q4_1 --max-batch 1024 \
+  --vision-mode parked \
+  serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b
+```
+
+Opt-in host-RAM and disk KV tiers, when needed:
+
+```sh
+./glimmer-forge.exe \
+  --model <model.gguf> --draft <draft.gguf> --mmproj <mmproj.gguf> \
+  --max-ctx 524288 --max-slots 16 --swa-kv-type q4_1 --max-batch 1024 \
+  --kv-ram-mib 4096 --kv-cache-dir <dir> --kv-cache-disk-gib 32 \
+  serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b
+```
+
+### 16 GiB: RTX A4000
+
+P2 (`IQ3_XXS`) with DFlash-2 and `ParkedVision`, up to 772K:
+
+```sh
+./glimmer-forge.exe \
+  --model <model.gguf> --draft <draft.gguf> --mmproj <mmproj.gguf> \
+  --max-ctx 772608 --max-slots 8 --swa-kv-type q4_1 --max-batch 1024 \
+  --vision-mode parked \
+  serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b
+```
+
+P1 with DFlash-2 does not fit on 16 GiB. Engine-only
+`--no-draft --no-vision` fits up to `147K`.
+
+### 48 GiB: RTX A6000 / A40
+
+Use resident vision and larger multi-slot pools:
+
+```sh
+./glimmer-forge.exe \
+  --model <model.gguf> --draft <draft.gguf> --mmproj <mmproj.gguf> \
+  --max-ctx 2097152 --max-slots 64 --swa-kv-type q4_1 --max-batch 1024 \
+  --vision-mode auto \
+  serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b
+```
+
+P1 maximum is `8.07M` (`7.2M+` with resident vision via
+`--vision-mode auto`); P2 maximum is `9.03M`. Use `--vision-mode
+resident` to keep vision on the GPU.
+
+## 3. Snapshot cache and tiered KV
+
+The default `SnapCache` budget is 384 MiB of host RAM. Stripping the DFlash
+K/V halves (~25.3 MiB each) from a snapshot leaves only the SWA part, so a
+Q8_0 snapshot is about 42.7 MiB and a Q4_1 snapshot about 25.1 MiB. That
+fits 8 Q8_0 snapshots (9 would exceed 384 MiB) or 15 Q4_1 snapshots, instead
+of the 4 or 5 that unstripped snapshots would allow. Keep the default when
+host RAM is limited or the working set is small. Raise
+`GLIMMER_SNAPSHOT_CACHE_MIB` for multi-agent serving with many distinct
+prefixes. Use `--kv-ram-mib` for a host-RAM KV tier beyond VRAM, and
+`--kv-cache-dir` with `--kv-cache-disk-gib` for a disk KV tier, checking
+`forge_kv_ram_*` and `forge_kv_disk_*` in `/metrics` after enabling either.
+
+| Opt-in | Use when |
+|---|---|
+| `GLIMMER_SNAPSHOT_CACHE_MIB` | Multi-agent use with many distinct prefixes and spare host RAM. |
+| `--kv-ram-mib` | KV working set exceeds VRAM and host RAM is available. |
+| `--kv-cache-dir` with `--kv-cache-disk-gib` | A disk-backed KV tier is needed beyond the host-RAM tier. |

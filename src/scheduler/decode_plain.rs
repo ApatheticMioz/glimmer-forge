@@ -134,6 +134,8 @@ pub(super) fn step_batched_decode_plain(
                     }
                     tslots.push(ds as i32);
                     seq.df_taps_seeded += 1;
+                    // The shared `inject_taps` below always writes the ring.
+                    seq.df_ring_seeded += 1;
                 } else {
                     tslots.push(-1);
                 }
@@ -148,6 +150,7 @@ pub(super) fn step_batched_decode_plain(
             if !need_taps && seq.dflash_slot.is_some() {
                 // High-concurrency plain step skipped tap injection -> invalidate pre-gap ring so resume never reads stale holes!
                 seq.df_taps_seeded = 0;
+                seq.df_ring_seeded = 0;
                 seq.df_ring_start = seq.pos + 1;
             }
             seq.history.push(seq.anchor);

@@ -4,6 +4,7 @@ use crate::chat;
 use crate::cuda;
 use crate::dflash::DFlash2Drafter;
 use crate::engine::GlimmerEngine;
+use crate::radix::{DiscoveredBlock, DiskKvTier};
 use crate::scheduler;
 use crate::server;
 use crate::tokenizer::Tokenizer;
@@ -11,6 +12,13 @@ use crate::video::{self, VideoConfig};
 use crate::vision;
 use anyhow::{bail, Result};
 use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum VisionMode {
+    Auto,
+    Parked,
+    Resident,
+}
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct ServeArgs {
@@ -30,6 +38,14 @@ pub struct ServeArgs {
     pub draft_slots: usize,
     #[arg(long, default_value_t = 512)]
     pub mixed_batch: usize,
+    #[arg(long, value_enum, default_value_t = VisionMode::Auto)]
+    pub vision_mode: VisionMode,
+    #[arg(long, env = "GLIMMER_KV_RAM_MIB", default_value_t = 0)]
+    pub kv_ram_mib: usize,
+    #[arg(long, env = "GLIMMER_KV_CACHE_DIR")]
+    pub kv_cache_dir: Option<PathBuf>,
+    #[arg(long, env = "GLIMMER_KV_CACHE_DISK_GIB", default_value_t = 0)]
+    pub kv_cache_disk_gib: u64,
     /// Optional API key for HTTP authentication (wired into `server::build_router_with_key`).
     #[arg(long, env = "GLIMMER_API_KEY")]
     pub api_key: Option<String>,
@@ -67,6 +83,11 @@ pub fn validate_serve_args(
     draft_path: Option<&Path>,
     mmproj_path: Option<&Path>,
 ) -> Result<()> {
+    if args.kv_cache_dir.is_some() != (args.kv_cache_disk_gib > 0) {
+        bail!(
+            "--kv-cache-dir and --kv-cache-disk-gib (> 0) must be set together: both are required for the disk KV tier, and neither may be set alone"
+        );
+    }
     if !args.no_draft {
         let Some(p) = draft_path else {
             bail!(
@@ -104,6 +125,9 @@ pub fn validate_serve_args(
     Ok(())
 }
 
+const VISION_AUTO_RESIDENT_MIN_FREE_MIB: usize = 4_300;
+const VISION_RESIDENT_MIN_FREE_MIB: usize = 3_000;
+
 pub fn run_serve(
     eng: GlimmerEngine,
     tok: Tokenizer,
@@ -111,6 +135,7 @@ pub fn run_serve(
     mmproj_path: Option<PathBuf>,
     max_slots: usize,
     args: ServeArgs,
+    kv_disk_fingerprint: Option<u128>,
 ) -> Result<()> {
     validate_serve_args(&args, draft_path.as_deref(), mmproj_path.as_deref())?;
     let video_cfg = args.build_video_config()?;
@@ -138,31 +163,14 @@ pub fn run_serve(
         None => None,
     };
 
-    let vision = if !args.no_vision && !args.mmproj_vram_swap {
-        let mm_path = mmproj_path
-            .as_ref()
-            .expect("validated by validate_serve_args");
-        let (free, _) = cuda::vram_info()?;
-        if free >= 3_000 * 1024 * 1024 {
-            Some(vision::VisionEncoder::load(mm_path)?)
-        } else {
-            tracing::info!(
-                "Auto-selecting On-Demand Vision VRAM-Swap ({:.2} GiB free < 2.93 GiB resident threshold; preserves >= 2 GiB headroom)",
-                free as f64 / (1024.0 * 1024.0 * 1024.0)
-            );
-            None
-        }
+    // `--mmproj-vram-swap` is a backwards-compatible alias for Parked.
+    let effective_vision_mode = if args.mmproj_vram_swap {
+        VisionMode::Parked
     } else {
-        None
+        args.vision_mode
     };
-
-    let default_reasoning_strength =
-        server::resolve_default_reasoning_effort().map_err(|e| anyhow::anyhow!(e))?;
-    let parked_vision = if vision.is_none() && !args.no_vision {
-        let mm_path = mmproj_path
-            .as_ref()
-            .expect("validated by validate_serve_args");
-        match vision::ParkedVision::load(mm_path) {
+    let load_parked = |mm_path: &Path| -> Option<vision::ParkedVision> {
+        match vision::ParkedVision::load_host_first(mm_path) {
             Ok(pv) => {
                 tracing::info!(
                     "vision weights parked in host RAM ({} MiB, pageable), copied to GPU per image",
@@ -178,9 +186,46 @@ pub fn run_serve(
                 None
             }
         }
-    } else {
-        None
     };
+    let mut vision: Option<vision::VisionEncoder> = None;
+    let mut parked_vision: Option<vision::ParkedVision> = None;
+    if !args.no_vision {
+        let mm_path = mmproj_path
+            .as_ref()
+            .expect("validated by validate_serve_args");
+        match effective_vision_mode {
+            VisionMode::Auto => {
+                let (free, _) = cuda::vram_info()?;
+                let free_mib = free / (1024 * 1024);
+                if free_mib >= VISION_AUTO_RESIDENT_MIN_FREE_MIB {
+                    vision = Some(vision::VisionEncoder::load(mm_path)?);
+                } else {
+                    tracing::info!(
+                        "Auto-selecting host-first parked vision ({free_mib} MiB free < {VISION_AUTO_RESIDENT_MIN_FREE_MIB} MiB resident threshold; 0 startup VRAM spike)"
+                    );
+                    parked_vision = load_parked(mm_path);
+                }
+            }
+            VisionMode::Parked => {
+                parked_vision = load_parked(mm_path);
+            }
+            VisionMode::Resident => {
+                let (free, _) = cuda::vram_info()?;
+                let free_mib = free / (1024 * 1024);
+                if free_mib >= VISION_RESIDENT_MIN_FREE_MIB {
+                    vision = Some(vision::VisionEncoder::load(mm_path)?);
+                } else {
+                    tracing::warn!(
+                        "VisionMode::Resident requested but only {free_mib} MiB free (< {VISION_RESIDENT_MIN_FREE_MIB} MiB resident threshold); falling back to host-first parked vision"
+                    );
+                    parked_vision = load_parked(mm_path);
+                }
+            }
+        }
+    }
+
+    let default_reasoning_strength =
+        server::resolve_default_reasoning_effort().map_err(|e| anyhow::anyhow!(e))?;
 
     let mmproj_swap_path = if vision.is_none() && parked_vision.is_none() && !args.no_vision {
         let mm_path = mmproj_path.expect("validated by validate_serve_args");
@@ -200,6 +245,25 @@ pub fn run_serve(
     let control_ids = chat::MuseControlIds::from_tokenizer(&tok);
     let tok_arc = std::sync::Arc::new(tok);
     let telemetry = std::sync::Arc::new(server::PromTelemetry::default());
+    let disk_tier: Option<(DiskKvTier, Vec<DiscoveredBlock>, Vec<u64>)> =
+        if args.kv_cache_dir.is_some() && args.kv_cache_disk_gib > 0 {
+            let dir = args.kv_cache_dir
+                .as_deref()
+                .expect("checked by kv_cache_dir.is_some()");
+            let fp = kv_disk_fingerprint.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "kv_disk_fingerprint required when --kv-cache-dir is set (computed in main)"
+                )
+            })?;
+            let (tier, blocks, snaps) = DiskKvTier::open(
+                dir,
+                fp,
+                args.kv_cache_disk_gib.saturating_mul(1024 * 1024 * 1024),
+            )?;
+            Some((tier, blocks, snaps))
+        } else {
+            None
+        };
     let sched = scheduler::spawn_scheduler(
         eng,
         drafter,
@@ -211,6 +275,8 @@ pub fn run_serve(
         args.alias,
         args.mixed_batch,
         telemetry.clone(),
+        args.kv_ram_mib.saturating_mul(1024 * 1024),
+        disk_tier,
     );
     let state = std::sync::Arc::new(server::AppState {
         sched,

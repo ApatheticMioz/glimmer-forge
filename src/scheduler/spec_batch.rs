@@ -246,7 +246,7 @@ pub(super) fn step_batched_spec_wave(
             ensure_seq_pages(eng, rkv, seq, pf_rem.min(64) + 1, metrics.max_ctx)?;
             let pb = prefill_boundary_cap(seq, pf_rem.min(64), eot);
             if pb.save_turn_ckpt_now {
-                save_prefill_checkpoint(eng, Some(df), rkv, seq, true, false);
+                save_prefill_checkpoint(eng, Some(df), rkv, seq, true, false, false);
             }
             let raw_min = if n_spec + n_plain >= 4 { 12 } else { 16 };
             pf_min = raw_min.min(pf_rem).min(pb.cap);
@@ -551,6 +551,10 @@ pub(super) fn step_batched_spec_wave(
             hd_pending_k[k] = true;
         }
         seq.df_taps_seeded += n_keep;
+        // Every row packed above reaches the shared inject below, which
+        // writes the ring: `inject_taps_deferred` passes `write_ring ==
+        // true` and `inject_taps` always writes `df.ring_k`/`df.ring_v`.
+        seq.df_ring_seeded += n_keep;
 
         seq.history.push(seq.anchor);
         let mut stopped = false;
@@ -605,6 +609,8 @@ pub(super) fn step_batched_spec_wave(
             all_tap_pos.push(seq.pos as i32);
             all_tap_slots.push(dslot as i32);
             seq.df_taps_seeded += 1;
+            // Same shared inject as the spec path above: ring is written.
+            seq.df_ring_seeded += 1;
         }
         seq.history.push(seq.anchor);
         seq.pos += 1;
@@ -634,6 +640,10 @@ pub(super) fn step_batched_spec_wave(
                         seq.df_ring_start = abs_p;
                     }
                     seq.df_taps_seeded += 1;
+                    // Only tail-ring positions (`abs_p + DF_RING_CAP >=
+                    // prompt_len`) are packed above, and the shared inject
+                    // below writes the ring.
+                    seq.df_ring_seeded += 1;
                 }
             }
         }
@@ -670,7 +680,7 @@ pub(super) fn step_batched_spec_wave(
         }
         let is_last = seq.pos == seq.prompt_len;
         if pb.is_boundary && pf_take == pb.cap && !is_last {
-            save_prefill_checkpoint(eng, Some(df), rkv, seq, pb.is_turn_ckpt, pb.is_system_end);
+            save_prefill_checkpoint(eng, Some(df), rkv, seq, pb.is_turn_ckpt, pb.is_system_end, pb.is_thin_ckpt);
         }
         if is_last {
             let last_row = pf_off + pf_take - 1;

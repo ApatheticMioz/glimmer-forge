@@ -22,7 +22,12 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   `stream`, `json_guard` (`llguidance`/`toktrie` structured output enforcement),
   plus `tests*` test suites. Crate-backed plumbing across `src/`:
   `llguidance`/`toktrie` (JSON Schema & Lark grammars), `quick-xml` (ATEM XML),
-  `data-url` (image/video data URIs), `lru` (vision/graph caches),
+  `data-url` (image/video data URIs), `lru` (CUDA-graph caches in
+  `engine/graph.rs` and `dflash/draft.rs`, `VisCache` in
+  `scheduler/admission.rs`, and `radix/ram_tier.rs`),
+  `xxhash-rust` (`xxh3`: disk record checksums and sampled-GGUF layout
+  fingerprints in `radix/disk_tier.rs`, `xxh3_128` checksums in
+  `radix/ram_tier.rs`),
   `tempfile` + `tokio::process` (timeout-bounded `ffmpeg` extraction),
   `aho-corasick` + heap BPE (`tokenizer.rs`), and `ImageReader::limits`
   (`vision.rs`).
@@ -39,6 +44,9 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   stay byte-identical to `struct TokenMeta` in `cuda/glimmer_common.cuh`.
   Do not change one side without the other. Submodules: `kernels`, `gemm`,
   `attn`, `iq`, `dflash`, `vision`.
+- `vision.rs`: host-first `ParkedVision` (`load_host_first`) kept in
+  pageable host RAM and uploaded per image; `--vision-mode
+  auto|parked|resident` selects auto, parked, or resident placement.
 - `engine/` (via `src/engine/mod.rs`, which holds `GlimmerEngine`,
   `ModelBackend`, the `KV_*`/`MAX_TOPK` constants, constructors, and
   `launch_*` helpers): `kv_pool`, `kv_groups` (host-built variable-group
@@ -90,7 +98,12 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   `GLIMMER_SNAPSHOT_CACHE_MIB` for SWA+DFlash separate from
   `GLIMMER_HIDRAFT_SNAP_MIB` HiDraft LRU-strip, `SNAP_MIN_TOKENS = 512`, `keep`
   priority for turn checkpoints and system-prompt boundaries with fairness),
-  and `restore` (`find_best_match`, CoW restore, `insert_prefix*`, and DFlash
+  `ram_tier` (byte-budgeted host-RAM tier: `lru` caches for KV pages and
+  snaps, `xxh3_128` checksums; disabled at budget 0),
+  `disk_tier` (disk tier for KV pages and SWA-only snaps, never DFlash
+  K/V: `xxh3_128` record checksums and an `xxh3` layout fingerprint from
+  sampled 1 MiB GGUF start/middle/end reads plus layout fields), and
+  `restore` (`find_best_match`, CoW restore, `insert_prefix*`, and DFlash
   upgrade).
 - `cuda.rs` owns CUDA runtime/stream handling; `engine/` (`GlimmerEngine`)
   owns model execution; `scheduler/` owns request scheduling; `server/` owns

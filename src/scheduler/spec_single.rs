@@ -325,6 +325,10 @@ pub(super) fn step_single_spec(
         }
         let prof_inject_ms = t_i.elapsed().as_secs_f64() * 1000.0;
         seq.df_taps_seeded += n_keep;
+        // Every branch above writes the ring: `inject_taps_deferred` /
+        // `inject_taps_ex` pass `write_ring == true`, and `inject_taps`
+        // always writes `df.ring_k`/`df.ring_v`.
+        seq.df_ring_seeded += n_keep;
         if prof {
             eprintln!(
                 "PROF_STEP pos={} tree={} maxn={} accept={} draft_ms={:.3} plan_ms={:.3} verify_ms={:.3} inject_ms={:.3}",
@@ -402,6 +406,8 @@ pub(super) fn step_single_spec(
             eng.stream.sync()?;
         }
         seq.df_taps_seeded += 1;
+        // Every branch above writes the ring (see the spec path above).
+        seq.df_ring_seeded += 1;
         seq.history.push(seq.anchor);
         seq.pos += 1;
         seq.decode_steps += 1;

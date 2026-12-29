@@ -30,8 +30,8 @@ use spec_single::{step_single_spec, warmup_draft_graphs};
 use state::{ActiveSeq, PendingRequest};
 pub use crate::chat::MuseControlIds;
 use crate::dflash::DFlash2Drafter;
-use crate::engine::{GlimmerEngine, KV_GLOBAL_PAGE};
-use crate::radix::RadixKvManager;
+use crate::engine::{GlimmerEngine, KV_GLOBAL_LAYER_BYTES, KV_GLOBAL_PAGE};
+use crate::radix::{DiscoveredBlock, DiskKvTier, RadixKvManager};
 use crate::server::{PromTelemetry, SlotSnapshot};
 use crate::tokenizer::Tokenizer;
 use crate::vision::{ParkedVision, VisionEncoder};
@@ -83,7 +83,20 @@ fn sync_telemetry(
     active: &[ActiveSeq],
     metrics: &ServerMetrics,
     slots_had_active: &mut bool,
+    rkv: &RadixKvManager,
 ) {
+    metrics.sync_tier_stats(
+        rkv.dflash_strips(),
+        rkv.ram_spills(),
+        rkv.ram_restores(),
+        rkv.ram_evictions(),
+        rkv.ram_used_bytes() as u64,
+        rkv.disk_writes(),
+        rkv.disk_restores(),
+        rkv.disk_errors(),
+        rkv.disk_evictions(),
+        rkv.disk_used_bytes(),
+    );
     let pool = eng.kv.max_global_pages as u64;
     let used = eng.kv.max_global_pages.saturating_sub(eng.kv.free_pages.len()) as u64;
     telemetry.set_kv_pages(used, pool, KV_GLOBAL_PAGE as u64);
@@ -138,6 +151,8 @@ pub fn spawn_scheduler(
     model_name: String,
     mixed_batch_budget: usize,
     telemetry: Arc<PromTelemetry>,
+    kv_ram_bytes: usize,
+    disk_tier: Option<(DiskKvTier, Vec<DiscoveredBlock>, Vec<u64>)>,
 ) -> EngineSchedulerHandle {
     let (req_tx, mut req_rx) = mpsc::unbounded_channel::<GenRequest>();
     let metrics = Arc::new(ServerMetrics {
@@ -159,6 +174,16 @@ pub fn spawn_scheduler(
         swa_dflash_bytes: AtomicU64::new(0),
         hidraft_snap_bytes: AtomicU64::new(0),
         vis_cache_bytes: AtomicU64::new(0),
+        dflash_strips_total: AtomicU64::new(0),
+        kv_ram_spills_total: AtomicU64::new(0),
+        kv_ram_restores_total: AtomicU64::new(0),
+        kv_ram_evictions_total: AtomicU64::new(0),
+        kv_ram_bytes: AtomicU64::new(0),
+        kv_disk_writes_total: AtomicU64::new(0),
+        kv_disk_restores_total: AtomicU64::new(0),
+        kv_disk_errors_total: AtomicU64::new(0),
+        kv_disk_evictions_total: AtomicU64::new(0),
+        kv_disk_bytes: AtomicU64::new(0),
         max_ctx: eng.kv.max_global_pages * KV_GLOBAL_PAGE,
         max_slots: eng.kv.max_swa_slots,
         model_name,
@@ -168,7 +193,18 @@ pub fn spawn_scheduler(
     std::thread::Builder::new()
         .name("glimmer-gpu-sched".into())
         .spawn(move || {
-            let mut rkv = RadixKvManager::new(eng.kv.max_global_pages);
+            let mut rkv = if kv_ram_bytes == 0 && disk_tier.is_none() {
+                RadixKvManager::new(eng.kv.max_global_pages)
+            } else {
+                RadixKvManager::new_with_tiers(
+                    eng.kv.max_global_pages,
+                    eng.kv.n_global_layers * KV_GLOBAL_LAYER_BYTES,
+                    kv_ram_bytes,
+                    disk_tier,
+                    eng.stream.raw,
+                )
+                .unwrap_or_else(|e| panic!("failed to initialize tiered RadixKvManager: {e:#}"))
+            };
             let mut waiting: VecDeque<PendingRequest> = VecDeque::new();
             let mut active: Vec<ActiveSeq> = Vec::new();
             let mut free_swa: Vec<usize> = (0..eng.kv.max_swa_slots).rev().collect();
@@ -230,7 +266,7 @@ pub fn spawn_scheduler(
                 ) {
                     break;
                 }
-                sync_telemetry(&telemetry, &eng, &active, &m_bg, &mut slots_had_active);
+                sync_telemetry(&telemetry, &eng, &active, &m_bg, &mut slots_had_active, &rkv);
                 // Deferred suffix spawns (active.len() > 32 at admission)
                 // fire only once prefill_done, before the decode step.
                 spawn_deferred_suffixes(&mut active, &tok);
@@ -498,7 +534,7 @@ pub fn spawn_scheduler(
                 //    draft slots (admission::admit_waiting rebalances too).
                 reap_finished(&mut eng, drafter.as_ref(), &mut rkv, &mut active, &mut free_swa, &mut free_df, &m_bg);
                 m_bg.sync_cache_stats(&rkv, vis_cache.total_bytes());
-                sync_telemetry(&telemetry, &eng, &active, &m_bg, &mut slots_had_active);
+                sync_telemetry(&telemetry, &eng, &active, &m_bg, &mut slots_had_active, &rkv);
                 age_draft_fairness(&mut active);
                 rebalance_draft_slots(&mut active, &mut free_df, max_df_slots);
 

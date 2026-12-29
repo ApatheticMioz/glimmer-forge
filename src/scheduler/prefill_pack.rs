@@ -125,6 +125,9 @@ pub(super) fn plan_tail_pass_with_ckpts(
 /// `df_taps_seeded == 0` on a subsequent pass: the first non-zero pass
 /// anchors `df_ring_start`, later passes only accumulate the count
 /// (first-wins on the ring start, never first-wins on losing the taps).
+/// Packed passes inject only tail-ring positions via `inject_taps`
+/// (which always writes `df.ring_k`/`df.ring_v`), so every counted row
+/// also increments `df_ring_seeded`.
 pub(super) fn note_packed_taps(seq: &mut ActiveSeq, first_injected: Option<usize>, count: usize) {
     if count == 0 {
         return;
@@ -135,6 +138,7 @@ pub(super) fn note_packed_taps(seq: &mut ActiveSeq, first_injected: Option<usize
         }
     }
     seq.df_taps_seeded += count;
+    seq.df_ring_seeded += count;
 }
 
 /// Save the turn checkpoint for every packed sequence whose `pos` has
@@ -154,7 +158,7 @@ fn save_packed_turn_ckpts(
             && turn_ckpt_target(&active[idx].prompt_tokens, eot, active[idx].cached_len)
                 == Some(active[idx].pos);
         if at_ckpt {
-            save_prefill_checkpoint(eng, drafter, rkv, &mut active[idx], true, false);
+            save_prefill_checkpoint(eng, drafter, rkv, &mut active[idx], true, false, false);
         }
     }
 }
@@ -479,6 +483,7 @@ pub(super) fn step_packed_prefill(
         } else {
             seq.df_ring_start = seq.prompt_len;
             seq.df_taps_seeded = 0;
+            seq.df_ring_seeded = 0;
         }
         seq.pos = seq.prompt_len;
         seq.prefill_done = true;
@@ -666,6 +671,7 @@ mod tests {
         let (tx, _rx) = mpsc::unbounded_channel::<StreamEvent>();
         let mut seq = ActiveSeq {
             req_id: 1, swa_slot: 0, dflash_slot: Some(0), df_ring_start: 0, df_taps_seeded: 0,
+            df_ring_seeded: 0,
             df_wait_steps: 0, df_tenure_steps: 0, df_ema: 2.5, hidraft_enabled: false,
             hidraft_base: None, hidraft_tail: Vec::new(), hidraft_pending_bytes: 0,
             hidraft_pending_off: 0, hidraft_staged_len: 0, hidraft_planned_pages: Vec::new(),
@@ -683,12 +689,13 @@ mod tests {
         };
         note_packed_taps(&mut seq, None, 0);
         assert_eq!(seq.df_taps_seeded, 0);
+        assert_eq!(seq.df_ring_seeded, 0);
         // Subsequent pass with taps upgrades a zero-seeded sequence.
         note_packed_taps(&mut seq, Some(100), 16);
-        assert_eq!((seq.df_ring_start, seq.df_taps_seeded), (100, 16));
+        assert_eq!((seq.df_ring_start, seq.df_taps_seeded, seq.df_ring_seeded), (100, 16, 16));
         // Later passes accumulate without moving the ring start.
         note_packed_taps(&mut seq, Some(200), 8);
-        assert_eq!((seq.df_ring_start, seq.df_taps_seeded), (100, 24));
+        assert_eq!((seq.df_ring_start, seq.df_taps_seeded, seq.df_ring_seeded), (100, 24, 24));
     }
 
     #[test]
