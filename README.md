@@ -127,6 +127,17 @@ Auditable same-box measurements (`262.5 W` cap, Win11, 32 GB RAM, `--release --l
 
 Earlier `v0.3.0` H2H and `v0.2.5` `43.6K` / `179.6K` repo prefill (`17.2 s` / `88.9 s`, `2.3x to 2.4x` faster than `llama.cpp b13717`) receipts remain archived in [RELEASE_NOTES.md](RELEASE_NOTES.md) and [results/](results/).
 
+### Real-World Multi-Agent Workloads (`n=8`)
+
+Live HTTP/SSE runs on `v0.3.3` (RTX 3090 @ `262.5 W`, Win11, 32 GB RAM) driving 8 concurrent autonomous multi-turn coding agents end-to-end (`0` radix evictions, `0` HiDraft strips, `0` preemptions). Full counters in [results/multiagent_n8_v033.json](results/multiagent_n8_v033.json).
+
+| Profile (`GLIMMER_SNAPSHOT_CACHE_MIB`) | Sustained `8/8` Decode | Prompt / Gen Tokens | Cache Hit | Spec `tok/step` (Cum.) | WDDM Shared / Free VRAM |
+|---|---:|---:|---:|---:|---:|
+| P1 `UD-Q4_K_XL` (`4096 MiB`, `162` reqs, `16m 23s`) | **`680.0 tok/s`** (`85.0`/stream, `43.3 ms/step`, `0` snap evict in window) | `4.38M` / `240.0K` | **`96.32%`** | **`4.174`** (`3.682` win) | **`100.0 MiB`** flat / **`1.72 GiB`** |
+| P2 `2M ISTA IQ3_XXS` (`2048 MiB`, `107` reqs, `18m 44s`) | **`256.3 to 261.3 tok/s`** (`32.7 to 33.4`/stream, `95.0 ms/step`) | `2.59M` / `230.7K` | **`95.19%`** | **`3.194`** (`3.177` mid) | `+95.8 MiB` excess\* / **`1.26 GiB`** |
+
+\* P2 pins `2,570.24 MiB` host BF16 `token_embd` (`2,666.0 MiB` total WDDM shared, zero spillover). P1 finished with `86.2 tok/s` avg per-request decode (`345` cumulative snap evictions after the zero-eviction `8/8` window); P2 had `225` cumulative snap evictions.
+
 ### Community Field Reports
 
 Independent user reports across Windows and native Linux hardware (recorded verbatim from GitHub issues/PRs and `r/LocalLLaMA`):
@@ -417,17 +428,8 @@ Release history:
 | v0.3.3 | `5bf8724` / `DDABFCE1` (CI-attested release) | Speculative decoding in JSON mode (`json_rows.rs`, PR `#16` without silent prompt-tail schema injection; 0.5% delta vs plain DFlash-2, strict `json_guard.rs` intact), short-message system-prompt boundary snapshot (`keep`) + strictly validated `GLIMMER_SNAPSHOT_CACHE_MIB` (PR `#15`, 98.8% hit on short follow-ups), strictly validated `GLIMMER_DEFAULT_REASONING_EFFORT` + pageable host-RAM `ParkedVision` saving 1.80 GiB VRAM at flat 100.0 MiB WDDM shared memory (PR `#11`). Release run `52397228892`; hashes pinned in [RELEASE_NOTES.md](RELEASE_NOTES.md) and [results/MANIFEST.json](results/MANIFEST.json) |
 | v0.3.2 | `d16e70e` / `A5B1D430` (CI-attested release) | Decoupled `SnapCache` + `GLIMMER_HIDRAFT_SNAP_MIB` (1024 MiB LRU-strip), `finish_seq` reply caching (`99.96%` 59K hit), CoW/PR#8/`VisionSwap`/`VisCache`/PR#13/PR#9 fixes; Prometheus `/metrics`, `/props`, `/slots`, `/tokenize`, `/detokenize`, `/v1/messages/count_tokens`, optional auth, portable CLI, external `ffmpeg` MP4, strict `json_guard`; PR#14 core wins, zero-spill `fast12`/`fast8`/`fast4x2` + `13.4×` TC HiDraft (`lc480k` `28.26/28.87 ms/step`, `lc900k` `34.28/37.25 ms/step`), `M=64→128`, `bidir_attn` wave-fill, native `TOK=48` `Q4TC_QE` (`club_t06` `233.5 tok/s`, `multiproj N=8` `113.1 s` / `989.2` e2e / `100 MiB` WDDM shared), `6/6` `production_gate`, `16/16` exact `selftest`. Release run `52392566466`; hashes pinned in [RELEASE_NOTES.md](RELEASE_NOTES.md) and [results/MANIFEST.json](results/MANIFEST.json) |
 | v0.3.1 | CI-attested patch release | Fixes issue #7 full-KV-pool admission (counts every cached page as evictable; 141 → 351 tok/s full-pool, 23.5 s → 0.3 s slowest first token), LRU vision cache eviction instead of clear-all at 16 images (#10), minimal CUDA 13.1 subpackages + Rust-cached CI, Windows CUDA test job, strict release PE import gate |
-| v0.3.0 | CI-attested release | Zero-spill `T4_B` contiguous 64-key global `Q4_1` KV + `fast12`/`48k` attention (`-21.9%`/`-26.1%` 480K/900K `step_ms`), 1-bit `bmma` draft screen head (`B=1..8`, `P1` Q4TC + `P2` `IQ4_XS`), 82-SM persistent fused `A+B` LoRA (`-67%` M=1/4 op, `+59%` P3 ZE), PR #5 turn checkpointing + unified packed-prefill + `384 MiB` `SnapCache` (`99.93%` multi-turn cache hit), Issue #6 `prompt_progress.processed` fix (all 5 sites), split slim release zip + optional CUDA 13.1 runtime DLL pack, incremental [`build.rs`](build.rs) + parallel `113/113` tests, `6/6` `production_gate` on P1/P2/P3 |
-| v0.2.5 | `948aa35` (CI-attested release) | Unified `uint4` `xq4` + persistent `Q4TC_QE` decode (`M=17..96`), `warpsplit tn=5..8`, INT8 TC shared-KV + 0-spill `mbarrier` global `Q4_1` attention, `grow_together`, prefill piggybacking, var-SWA, `return_progress` / `prompt_progress` SSE, multibyte UTF-8 stream buffering, P3 LoRA exact parity, `96/96` tests, GitHub Actions attested release |
-| v0.2.4 | `C2D631C7` | Stacked FP16 TC + fused LoRA (7.4x lower overhead, +3.7% at M=1024), MixedIq/DFlash-2 speedups, fair dynamic speculation, `N=128` + `--swa-kv-type q4_1`, 52-layer roofline profiler, modular Rust/CUDA architecture |
-| v0.2.3 | `710E686A` | Exact int8 prescaling (Q2_K/IQ1_M), shape-aware MixedIq MMA, fused 8-way split-K Q8_0 K+V MMA for M>=2 |
-| v0.2.2 | `FA18842A` | Profile 2 M=1 faster than Profile 1, stacked qkvg INT8 GEMM, 168 MiB C_i32 budget, parallel IQ8 quantization, single-pass half2 WHT-256 dequant |
-| v0.2.1 | `CEB07D2B` | MixedIq decode/prefill speedups (s_grid warpsplit, sign4 bitmask), Profile 1 post_norm 13-warp rebalance, ATEM streaming and tool-call deduplication |
-| v0.2.0 | `A16BE733` | Three first-class profiles: MixedIq 2M unified pool with WHT-256 INT8 TC prefill, Q4TC_QE + fa8_v2, LoRA split path |
-| v0.1.1 | `8CC25386` | Agentic streaming parser, parallel tool calls, GGUF template alignment, single-alias /v1/models |
-| v0.1.0 | `8F783026` | Initial native Rust + sm_86 CUDA engine for Muse Glimmer 1.5 30B INT4 with DFlash-2 speculative decoding and ViT-G/14 vision |
 
-Full historical results, binary lineage, and compiler audits are in [RELEASE_NOTES.md](RELEASE_NOTES.md) and [results/MANIFEST.json](results/MANIFEST.json).
+Earlier releases (`v0.1.0–v0.3.0`), full historical results, binary lineage, and compiler audits are in [RELEASE_NOTES.md](RELEASE_NOTES.md) and [results/MANIFEST.json](results/MANIFEST.json).
 
 ---
 
