@@ -16,6 +16,8 @@ mod disk_tier;
 mod ram_tier;
 mod restore;
 mod snaps;
+#[cfg(test)]
+mod tests;
 
 pub use blocks::{hash_span, InFlightPrefix, RadixKvManager};
 pub use disk_tier::{compute_layout_fingerprint, DiscoveredBlock, DiskKvTier, LayoutFingerprintInputs};

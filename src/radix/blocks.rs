@@ -8,7 +8,7 @@
 
 use super::disk_tier::{DiskKvTier, DiscoveredBlock};
 use super::ram_tier::{RamEvictions, RamKvTier, RamSnapEntry};
-use super::snaps::SnapCache;
+use super::snaps::{SnapCache, SwaTailSnap};
 use crate::cuda::{cudaStreamSynchronize, cuda_check, CudaStream, PinnedRing};
 use crate::engine::{PagedKvPool, KV_GLOBAL_LAYER_BYTES, KV_GLOBAL_PAGE};
 use anyhow::{bail, Result};
@@ -375,6 +375,32 @@ impl RadixKvManager {
         }
     }
 
+    /// Spill `SnapCache` evictions to disk as SWA-only payloads (phase 1
+    /// already stripped DFlash). No-op without a disk tier; never
+    /// re-queue a `disk_snaps` hash, and record only accepted enqueues
+    /// so `reconcile_disk_drops` stays consistent. The snap's KV pages
+    /// stay `Resident`/`Ram` until spilled (or persisted by `ensure_ancestors_on_disk`).
+    pub(super) fn spill_evicted_snaps(&mut self, evicted: Vec<(u64, SwaTailSnap)>) {
+        if !evicted.is_empty() { self.reconcile_disk_drops(); }
+        for (h, snap) in evicted {
+            if self.disk_snaps.contains(&h) {
+                continue;
+            }
+            let Some(disk) = self.disk_tier.as_ref() else { continue };
+            if disk.enqueue_snap(h, Arc::from(snap.swa_bytes.as_slice())) {
+                self.disk_snaps.insert(h);
+            }
+        }
+    }
+
+    /// Insert into the `SnapCache` and spill any evictions it produced
+    /// to the disk tier. Every production snap insert goes through
+    /// here so a budget eviction can never silently orphan a prefix.
+    pub(super) fn insert_snap_with_disk_spill(&mut self, snap: SwaTailSnap) {
+        let evicted = self.swa_snaps.insert(snap);
+        self.spill_evicted_snaps(evicted);
+    }
+
     fn spill_one_leaf(&mut self, kv: &mut PagedKvPool) -> bool {
         if self.spill_ring.is_none() || self.spill_stream.is_none() {
             return false;
@@ -467,7 +493,7 @@ impl RadixKvManager {
                     self.forward_snap_evictions(evicted.snaps);
                 } else {
                     // Oversized for RAM: keep it in swa_snaps rather than lose it.
-                    self.swa_snaps.insert(snap);
+                    self.insert_snap_with_disk_spill(snap);
                 }
             }
         } else if let Some(snap) = self.swa_snaps.remove(&h) {
@@ -527,6 +553,7 @@ impl RadixKvManager {
                     BlockLoc::Ram(rh) => {
                         self.ram_tier.remove_page(rh);
                         self.ram_tier.remove_snap(rh);
+                        self.disk_snaps.remove(&h); self.disk_persisted.remove(&h);
                     }
                     BlockLoc::Disk(dh) => {
                         self.disk_persisted.remove(&h);
@@ -549,6 +576,7 @@ impl RadixKvManager {
         }
         if let Some(blk) = self.blocks.remove(&victim_hash) {
             self.swa_snaps.remove(&victim_hash);
+            self.disk_snaps.remove(&victim_hash); self.disk_persisted.remove(&victim_hash);
             if blk.parent_hash != 0 {
                 if let Some(par) = self.blocks.get_mut(&blk.parent_hash) {
                     par.pin_children = par.pin_children.saturating_sub(1);

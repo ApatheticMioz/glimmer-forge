@@ -61,6 +61,8 @@ CUDA_REF_RE = re.compile(
 MANIFEST_PLACEHOLDERS = ("pending-", "published-in-SHA256SUMS")
 HISTORICAL_METRICS_WORDS = ("removed", "replaced", "deprecated", "no longer")
 BANNER_SVGS = ("docs/assets/banner-dark.svg", "docs/assets/banner-light.svg")
+HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+EM_DASH = "\u2014"
 
 
 def _git_ls_files(args: list[str]) -> list[str] | None:
@@ -242,6 +244,10 @@ def _walk_json_strings(value: object, prefix: str = "$") -> list[tuple[str, str]
     return out
 
 
+def _is_hex64(value: object) -> bool:
+    return isinstance(value, str) and HEX64_RE.match(value) is not None
+
+
 def check_anti_drift(allow_pending: bool) -> bool:
     """Single-source version parity, manifest placeholders, AGENTS cap, stale refs."""
     failed = False
@@ -254,6 +260,7 @@ def check_anti_drift(allow_pending: bool) -> bool:
         return True
     ver = m_ver.group(1)
     tag = f"v{ver}"
+    zip_name_expected = f"glimmer-forge-{tag}-win-x64-sm86.zip"
 
     manifest_path = ROOT / "results/MANIFEST.json"
     if not manifest_path.is_file():
@@ -268,13 +275,68 @@ def check_anti_drift(allow_pending: bool) -> bool:
             failed = True
             manifest = {}
         else:
-            if manifest.get("version") != ver:
+            if not isinstance(manifest, dict):
                 print(
-                    f"FAIL: results/MANIFEST.json version {manifest.get('version')!r} "
-                    f"!= Cargo.toml {ver!r}",
+                    "FAIL: results/MANIFEST.json: top-level JSON value is not an object",
                     file=sys.stderr,
                 )
                 failed = True
+                manifest = {}
+            else:
+                if manifest.get("version") != ver:
+                    print(
+                        f"FAIL: results/MANIFEST.json version {manifest.get('version')!r} "
+                        f"!= Cargo.toml {ver!r}",
+                        file=sys.stderr,
+                    )
+                    failed = True
+                locked = manifest.get("locked_binary")
+                if not isinstance(locked, dict):
+                    print(
+                        "FAIL: results/MANIFEST.json: locked_binary is not an object",
+                        file=sys.stderr,
+                    )
+                    failed = True
+                else:
+                    if locked.get("archive") != zip_name_expected:
+                        print(
+                            f"FAIL: results/MANIFEST.json locked_binary.archive "
+                            f"{locked.get('archive')!r} != {zip_name_expected!r}",
+                            file=sys.stderr,
+                        )
+                        failed = True
+                    if not allow_pending:
+                        if not _is_hex64(locked.get("sha256")):
+                            print(
+                                f"FAIL: results/MANIFEST.json locked_binary.sha256 "
+                                f"{locked.get('sha256')!r} is not a 64-char hex string",
+                                file=sys.stderr,
+                            )
+                            failed = True
+                        if not _is_hex64(locked.get("archive_sha256")):
+                            print(
+                                f"FAIL: results/MANIFEST.json locked_binary.archive_sha256 "
+                                f"{locked.get('archive_sha256')!r} is not a 64-char hex string",
+                                file=sys.stderr,
+                            )
+                            failed = True
+                release_note = manifest.get("release_archive_note")
+                tag_re = rf"(?<![0-9A-Za-z.-]){re.escape(tag)}(?![0-9A-Za-z.-])"
+                if not isinstance(release_note, str) or not re.search(tag_re, release_note):
+                    print(
+                        f"FAIL: results/MANIFEST.json release_archive_note "
+                        f"{release_note!r} does not contain {tag!r}",
+                        file=sys.stderr,
+                    )
+                    failed = True
+                lineage_note = manifest.get("build_lineage_note")
+                if not isinstance(lineage_note, str) or not re.search(tag_re, lineage_note[-200:]):
+                    print(
+                        f"FAIL: results/MANIFEST.json build_lineage_note does not "
+                        f"contain {tag!r} near the end (last 200 chars)",
+                        file=sys.stderr,
+                    )
+                    failed = True
             if not allow_pending:
                 for path_str, val in _walk_json_strings(manifest):
                     for marker in MANIFEST_PLACEHOLDERS:
@@ -297,6 +359,48 @@ def check_anti_drift(allow_pending: bool) -> bool:
         if zip_name not in readme:
             print(f"FAIL: README.md: missing zip filename {zip_name!r}", file=sys.stderr)
             failed = True
+        readme_lines = readme.splitlines()
+        quickstart: list[str] = []
+        in_quickstart = False
+        for line in readme_lines:
+            if line.startswith("## "):
+                if in_quickstart:
+                    break
+                if line.strip() == "## Quickstart":
+                    in_quickstart = True
+                continue
+            if in_quickstart:
+                quickstart.append(line)
+        if not in_quickstart or zip_name not in "\n".join(quickstart):
+            print(
+                f"FAIL: README.md: Quickstart section missing archive {zip_name!r}",
+                file=sys.stderr,
+            )
+            failed = True
+        history_idx = next(
+            (i for i, ln in enumerate(readme_lines) if ln.strip() == "Release history:"),
+            None,
+        )
+        first_row = None
+        if history_idx is not None:
+            first_row = next(
+                (ln for ln in readme_lines[history_idx + 1:] if ln.lstrip().startswith("| v")),
+                None,
+            )
+        if first_row is None or not first_row.lstrip().startswith(f"| {tag} |"):
+            print(
+                f"FAIL: README.md: release history first data row {first_row!r} "
+                f"does not start with '| {tag} |'",
+                file=sys.stderr,
+            )
+            failed = True
+        for lineno, line in enumerate(readme_lines, start=1):
+            if EM_DASH in line:
+                print(
+                    f"FAIL: README.md:{lineno}: em-dash (U+2014) is not allowed: {line.strip()}",
+                    file=sys.stderr,
+                )
+                failed = True
         for lineno, line in enumerate(readme.splitlines(), start=1):
             stripped = line.strip()
             if stripped.startswith("|") and "/metrics.json" in stripped:
@@ -338,6 +442,25 @@ def check_anti_drift(allow_pending: bool) -> bool:
         if top_h1 != expected_h1:
             print(
                 f"FAIL: RELEASE_NOTES.md: top heading {top_h1!r} != {expected_h1!r}",
+                file=sys.stderr,
+            )
+            failed = True
+        # First version-bearing `##` heading must carry the current tag.
+        # Current RELEASE_NOTES.md writes this as `## Verification (vX.Y.Z)`
+        # (its first version-bearing H2), not as a bare `## vX.Y.Z` heading;
+        # accept either form, but the first such heading must be current.
+        first_version_h2: str | None = None
+        for line in notes_lines:
+            if not line.startswith("## "):
+                continue
+            match = re.search(r"\b(v\d+\.\d+\.\d+)\b", line)
+            if match:
+                first_version_h2 = match.group(1)
+                break
+        if first_version_h2 != tag:
+            print(
+                f"FAIL: RELEASE_NOTES.md: first version-bearing '##' heading "
+                f"version {first_version_h2!r} != {tag!r}",
                 file=sys.stderr,
             )
             failed = True

@@ -213,13 +213,19 @@ impl SnapCache {
 
     /// Insert a snapshot, then evict while `swa_dflash_total_bytes()` exceeds
     /// `budget_bytes`. A lone oversized snapshot is kept: evicting it would
-    /// leave nothing to restore.
-    pub fn insert(&mut self, snap: SwaTailSnap) {
+    /// leave nothing to restore. Returns every whole snapshot evicted by
+    /// the budget pass (DFlash-stripped) so the caller — `RadixKvManager` —
+    /// can spill their SWA payloads to the disk tier instead of dropping
+    /// them silently.
+    pub fn insert(&mut self, snap: SwaTailSnap) -> Vec<(u64, SwaTailSnap)> {
         self.entries.insert(snap.hash, snap);
-        self.evict_to_budget();
+        self.evict_to_budget()
     }
 
-    pub fn evict_to_budget(&mut self) {
+    /// Evict while over budget. Returns the whole snapshots evicted in
+    /// phase 2 (phase 1 only strips DFlash halves, entries survive);
+    /// callers that can spill must forward these, never drop them.
+    pub fn evict_to_budget(&mut self) -> Vec<(u64, SwaTailSnap)> {
         // Phase 1: DFlash-strip-before-evict (LRU, non-System first,
         // System only if no non-System strippable remains). Recomputing
         // the total drops stripped bytes; SWA bytes and entry survive.
@@ -253,6 +259,7 @@ impl SnapCache {
         }
         // Phase 2: whole-entry eviction (still over budget, len > 1):
         // Reply LRU, then TurnCkpt LRU, then System strictly last.
+        let mut evicted: Vec<(u64, SwaTailSnap)> = Vec::new();
         while self.entries.len() > 1 && self.swa_dflash_total_bytes() > self.budget_bytes {
             let mut reply_count = 0usize;
             let mut turn_ckpt_count = 0usize;
@@ -300,27 +307,30 @@ impl SnapCache {
             };
             match victim {
                 Some(h) => {
-                    if self.entries.remove(&h).is_some() {
+                    if let Some(snap) = self.entries.remove(&h) {
                         self.snap_evictions += 1;
+                        evicted.push((h, snap));
                     }
                 }
                 None => break,
             }
         }
+        evicted
     }
 
     /// Upgrade an existing snapshot's missing DFlash halves in place,
     /// preserving SWA/HiDraft bytes and the `tier` protection class,
     /// then enforce the SWA/DFlash byte budget if new DFlash bytes were added.
-    pub fn upgrade_dflash(&mut self, hash: u64, k: Vec<u8>, v: Vec<u8>) -> bool {
+    pub fn upgrade_dflash(&mut self, hash: u64, k: Vec<u8>, v: Vec<u8>) -> (bool, Vec<(u64, SwaTailSnap)>) {
         let changed = match self.entries.get_mut(&hash) {
             Some(snap) => snap.upgrade_dflash(k, v),
             None => false,
         };
         if changed {
-            self.evict_to_budget();
+            (true, self.evict_to_budget())
+        } else {
+            (false, Vec::new())
         }
-        changed
     }
 
     /// Strip `hidraft_q8` from the LRU snapshots (oldest `last_tick`
@@ -374,6 +384,24 @@ mod tests {
         assert!(cache.contains_key(&2) && cache.contains_key(&3));
         assert_eq!(cache.total_bytes(), 80);
         assert!(cache.total_bytes() <= 100);
+    }
+
+    #[test]
+    fn insert_returns_evicted_snaps_for_disk_spill() {
+        let mut cache = SnapCache::new(100);
+        assert!(cache.insert(snap(1, 40, 1, SnapTier::Reply)).is_empty());
+        assert!(cache.insert(snap(2, 40, 2, SnapTier::Reply)).is_empty());
+        let evicted = cache.insert(snap(3, 40, 3, SnapTier::Reply)); // 120 > 100
+        assert_eq!(evicted.len(), 1);
+        assert_eq!((evicted[0].0, evicted[0].1.swa_bytes.len()), (1, 40));
+        assert!(!cache.contains_key(&1) && cache.contains_key(&2) && cache.contains_key(&3));
+        // A DFlash-bearing victim is returned after phase-1 stripping.
+        let mut cache = SnapCache::new(100);
+        cache.insert(snap_dflash(1, 40, 20, 1, SnapTier::Reply));
+        cache.insert(snap_dflash(2, 40, 20, 2, SnapTier::Reply));
+        let evicted = cache.insert(snap(3, 40, 3, SnapTier::Reply));
+        assert_eq!(evicted.len(), 1);
+        assert!(evicted[0].1.dflash_k.is_none() && evicted[0].1.dflash_v.is_none());
     }
 
     #[test]

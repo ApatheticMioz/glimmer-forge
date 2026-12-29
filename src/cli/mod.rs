@@ -8,6 +8,8 @@ pub mod spec_bench;
 pub mod vision;
 
 #[cfg(test)]
+mod doc_recipe_tests;
+#[cfg(test)]
 mod qe_tests;
 #[cfg(test)]
 mod tests;

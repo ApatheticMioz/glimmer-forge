@@ -52,21 +52,21 @@ fn capture_dflash_bytes(
 }
 
 /// Owned snapshot payload resolved from whichever tier holds it.
-struct ResolvedSnap {
-    swa_bytes: Vec<u8>,
-    dflash_k: Option<Vec<u8>>,
-    dflash_v: Option<Vec<u8>>,
-    hidraft_q8: Option<Arc<Vec<u8>>>,
-    from_disk: bool,
+pub(super) struct ResolvedSnap {
+    pub(super) swa_bytes: Vec<u8>,
+    pub(super) dflash_k: Option<Vec<u8>>,
+    pub(super) dflash_v: Option<Vec<u8>>,
+    pub(super) hidraft_q8: Option<Arc<Vec<u8>>>,
+    pub(super) from_disk: bool,
 }
 
 /// A `find_best_match` hit whose snapshot actually loaded.
-struct ResolvedMatch {
-    matched_len: usize,
-    full_pages: Vec<(u64, BlockLoc)>,
-    partial: Option<(u64, BlockLoc)>,
-    resolved: ResolvedSnap,
-    snap_tier: &'static str, // snap_cache | ram | disk
+pub(super) struct ResolvedMatch {
+    pub(super) matched_len: usize,
+    pub(super) full_pages: Vec<(u64, BlockLoc)>,
+    pub(super) partial: Option<(u64, BlockLoc)>,
+    pub(super) resolved: ResolvedSnap,
+    pub(super) snap_tier: &'static str, // snap_cache | ram | disk
 }
 
 fn prefix_1k_hash(tokens: &[u32]) -> u64 {
@@ -75,11 +75,19 @@ fn prefix_1k_hash(tokens: &[u32]) -> u64 {
     xxh3_64(&bytes)
 }
 
-/// Single-line per-request restore diagnostics; `warn!` on a page/snap
-/// restore failure or a long structural prefix restoring nothing.
+/// `warn!` whenever a restore failed, or when the structural KV-page
+/// chain runs at least 4096 tokens past what was actually restored —
+/// partial snap loss (29K -> 6.8K, 246K -> 32K) is a cache bug, not a
+/// client prompt change, and must not hide at `debug!` level.
+pub(super) fn restore_diag_is_warn(restore_failed: bool, longest_structural_tokens: usize, restored_tokens: usize) -> bool {
+    restore_failed || longest_structural_tokens >= restored_tokens.saturating_add(4096)
+}
+
+/// Single-line per-request restore diagnostics; see
+/// `restore_diag_is_warn` for the warn/debug decision.
 fn emit_restore_diag(prompt_len: usize, longest_structural_tokens: usize, selected_ckpt_pos: usize, snap_tier: &str, restored_tokens: usize, reject_reason: &str, prefix_1k_hash: u64, restore_failed: bool) {
     let fields = (prompt_len, longest_structural_tokens, selected_ckpt_pos, snap_tier, restored_tokens, reject_reason);
-    if restore_failed || (longest_structural_tokens >= 4096 && restored_tokens == 0) {
+    if restore_diag_is_warn(restore_failed, longest_structural_tokens, restored_tokens) {
         tracing::warn!(prompt_len = fields.0, longest_structural_tokens = fields.1, selected_ckpt_pos = fields.2, snap_tier = fields.3, restored_tokens = fields.4, reject_reason = fields.5, prefix_1k_hash = format!("{prefix_1k_hash:016x}"), "radix prefix restore");
     } else {
         tracing::debug!(prompt_len = fields.0, longest_structural_tokens = fields.1, selected_ckpt_pos = fields.2, snap_tier = fields.3, restored_tokens = fields.4, reject_reason = fields.5, prefix_1k_hash = format!("{prefix_1k_hash:016x}"), "radix prefix restore");
@@ -93,6 +101,47 @@ impl RadixKvManager {
     /// Pure CPU prefix lookup: finds the longest 16-token-aligned cached
     /// prefix with a snapshot in any tier, never letting a later full
     /// 128-token page shadow an earlier partial sub-page snapshot.
+    /// Deepest 16-token-aligned prefix whose radix KV-page chain is
+    /// intact (`Resident`, `Ram`, or `Disk` — the block is present in
+    /// `blocks`), with no snapshot requirement. This is the diagnostic
+    /// ground truth for `find_and_resolve_snap`: a value far above the
+    /// snap-backed match means snaps were lost, not that the prompt
+    /// changed.
+    pub(super) fn structural_prefix_len(&mut self, tokens: &[u32]) -> usize {
+        self.reconcile_disk_drops();
+        let max_match = tokens.len().saturating_sub(1);
+        let max_aligned = (max_match / RADIX_SUB_ALIGN) * RADIX_SUB_ALIGN;
+        if max_aligned == 0 {
+            return 0;
+        }
+        let mut cur_hash = 0u64;
+        let mut off = 0usize;
+        let mut bidx = 0usize;
+        while off + KV_GLOBAL_PAGE <= max_aligned {
+            let h = hash_span(cur_hash, &tokens[off..off + KV_GLOBAL_PAGE]);
+            if !self.blocks.get(&h).is_some_and(|b| b.parent_hash == cur_hash && b.block_idx == bidx && b.block_len == KV_GLOBAL_PAGE) {
+                break;
+            }
+            cur_hash = h;
+            off += KV_GLOBAL_PAGE;
+            bidx += 1;
+        }
+        // Sub-page tail on the frontier page, deepest first — mirrors
+        // the `find_best_match` probe minus the `has_any_snap` gate.
+        let mut longest = off;
+        let rem = (max_aligned - off).min(KV_GLOBAL_PAGE - RADIX_SUB_ALIGN);
+        let mut sub = (rem / RADIX_SUB_ALIGN) * RADIX_SUB_ALIGN;
+        while sub >= RADIX_SUB_ALIGN {
+            let h = hash_span(cur_hash, &tokens[off..off + sub]);
+            if self.blocks.get(&h).is_some_and(|b| b.parent_hash == cur_hash && b.block_idx == bidx && b.block_len == sub) {
+                longest = off + sub;
+                break;
+            }
+            sub -= RADIX_SUB_ALIGN;
+        }
+        longest
+    }
+
     pub(crate) fn find_best_match(&mut self, tokens: &[u32], tick: u64) -> BestMatch {
         self.reconcile_disk_drops();
         // Leave at least 1 token uncached for a forward pass.
@@ -279,11 +328,13 @@ impl RadixKvManager {
     }
     /// `find_best_match` + `resolve_snap`, retrying at the next earlier
     /// surviving checkpoint when a later snap is a ghost. Returns the
-    /// match (or `None`), the longest structural prefix seen, and the
-    /// reject reason for the final attempt.
-    fn find_and_resolve_snap(&mut self, tokens: &[u32], tick: u64, swa_slot_bytes: usize) -> (Option<ResolvedMatch>, usize, &'static str) {
+    /// match (or `None`), the longest *structural* prefix (snap-
+    /// independent, from `structural_prefix_len`, never the snap-
+    /// filtered match length), and the reject reason for the final
+    /// attempt.
+    pub(super) fn find_and_resolve_snap(&mut self, tokens: &[u32], tick: u64, swa_slot_bytes: usize) -> (Option<ResolvedMatch>, usize, &'static str) {
         let mut rejected: FxHashSet<u64> = FxHashSet::default();
-        let mut longest = 0usize;
+        let mut longest = self.structural_prefix_len(tokens);
         loop {
             let Some((matched_len, snap_hash, full_pages, partial)) = self.find_best_match(tokens, tick) else {
                 return (None, longest, if longest == 0 { "no_snap_match" } else { "snap_missing" });
@@ -627,7 +678,8 @@ impl RadixKvManager {
                         unsafe {
                             cuda_check(cudaStreamSynchronize(stream), "radix dflash upgrade sync")?;
                         }
-                        self.swa_snaps.upgrade_dflash(cur_hash, dk, dv);
+                        let (_, evicted) = self.swa_snaps.upgrade_dflash(cur_hash, dk, dv);
+                        self.spill_evicted_snaps(evicted);
                     }
                 }
                 return Ok(());
@@ -674,7 +726,7 @@ impl RadixKvManager {
             self.swa_snaps.make_room_for_hidraft(arc.len(), hd_cap);
             Some(arc)
         });
-        self.swa_snaps.insert(SwaTailSnap {
+        self.insert_snap_with_disk_spill(SwaTailSnap {
             hash: cur_hash,
             swa_bytes,
             dflash_k,
