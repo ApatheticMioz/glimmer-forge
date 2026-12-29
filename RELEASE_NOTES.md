@@ -19,12 +19,15 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
   - Full counters recorded in `results/multiagent_v033.json`.
 - **Hygiene & Docs:** added `STALE_HEADING_RE` and `README_PROSE_RE` checks to `scripts/check_hygiene.py`, refreshed banner SVGs to `v0.3.4`, and documented the standard-crate non-kernel plumbing invariant in `AGENTS.md` and `src/CONTEXT.md`.
 
-## Verification (v0.3.4 prep, CPU-only; GPU Tier-3 gate runs before tag)
+**Release assets (`e371377`, GitHub Actions run `52419659744`):** slim `glimmer-forge-v0.3.4-win-x64-sm86.zip` (`11,811,042 B`, SHA-256 `18566c60258e121cc5343729a72e1949c740f74cb05cc136b79dd463cbb64bc2`; inner `glimmer-forge.exe` `27,246,592 B`, SHA-256 `6B5E7B7864129BE27453CF117A5912940A0EFEEDB71BACAC3F24CAF876CC3421`), optional `cuda131-runtime-dlls-win-x64.zip` (`403,887,915 B`, SHA-256 `3dd338d8beca1ab87cbe659363442623f2e56b436f0cfdee7677a18478672d33`, byte-identical to the v0.3.0–v0.3.3 runtime pack), and `SHA256SUMS.txt` (`205 B`, SHA-256 `49821c955b4892f6ea141581b4629a67279b5b723545c86206c5c3f3aab54bac`).
+
+## Verification (v0.3.4, Windows 11, RTX 3090 24 GB, `262.5 W`)
 
 - `python -I scripts/check_hygiene.py`: `hygiene: OK`.
-- `GLIMMER_CHECK_ONLY=1 cargo clippy --all-targets -- -D warnings`: 0 warnings.
-- `cargo test`: `166/166 passed` (`c2a9df8`).
-- `v0.3.4` release archives and CI runs will be recorded after tag push.
+- `cargo clippy --release --locked --all-targets -- -D warnings`: 0 warnings.
+- `cargo test --release --locked`: `166/166 passed`.
+- `selftest` P1, P2, and P3: all `PASS`.
+- GitHub Actions (`e37137705b6626329f2b173740ed512c1e7643da`): Release run `52419659744` (`[release-verify] OK: 4 PE binaries`, `actions/attest-build-provenance@v4`) and CI run `52419659566` (`161 passed, 5 filtered out` in `cuda-tests`) passed green.
 
 ---
 
