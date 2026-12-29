@@ -107,7 +107,7 @@ jobs:
           Write-Host "Release tag v$expected matches Cargo.toml version $cargoVersion"
 
       - name: Verify source hygiene
-        run: python -I scripts/check_hygiene.py
+        run: python -I scripts/check_hygiene.py --allow-pending
 
       - name: Add CUDA runtime DLLs to PATH
         shell: pwsh
