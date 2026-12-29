@@ -4,7 +4,10 @@ use super::types::{
     anthropic_invalid_request, anthropic_scheduler_error, parse_anthropic_thinking_with_default, AnthropicReq,
 };
 use super::{joined_token_text, record_raw_turn, HttpState};
-use crate::chat::{parse_assistant_tokens_ex, render_muse_chat_chunks_with_replay, ChatMessage};
+use crate::chat::{
+    atem_grammar_enabled, build_atem_tool_grammar, parse_assistant_tokens_ex,
+    render_muse_chat_chunks_with_replay, ChatMessage,
+};
 use crate::scheduler::{GenRequest, StreamEvent};
 use crate::spec::SampleParams;
 use axum::extract::rejection::JsonRejection;
@@ -65,6 +68,26 @@ pub(crate) async fn anthropic_messages_handler(
     let stream_mode = req.stream.unwrap_or(false);
     let tools_owned = req.tools;
     let has_tools = tools_owned.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
+    let compiled_grammar = if has_tools && atem_grammar_enabled() {
+        if let (Some(ge), Some(tools)) = (st.grammar.as_ref(), tools_owned.as_deref()) {
+            match build_atem_tool_grammar(tools) {
+                Some(lark) => match ge.compile_lark(lark) {
+                    Ok(m) => Some(m),
+                    Err(e) => {
+                        return anthropic_invalid_request(&format!(
+                            "ATEM grammar compilation failed: {}",
+                            e
+                        ));
+                    }
+                },
+                None => None,
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     let prompt_parts = {
         let rc_guard = st.app.raw_turn_cache.read().ok();
@@ -88,6 +111,7 @@ pub(crate) async fn anthropic_messages_handler(
         params,
         stop_strings: req.stop_sequences.unwrap_or_default(),
         json_mode: false,
+        grammar: compiled_grammar,
         started_in_thinking: anth_thinking,
         logprobs_top_n: None,
         return_progress: false,

@@ -7,14 +7,24 @@ use anyhow::Result;
 
 const NO_CANDIDATE: &str = "JSON guard excluded all top-k candidate tokens (no silent unfiltered fallback)";
 
-/// The candidates of one row that keep the output a valid JSON prefix, in their original order.
-pub(super) fn allowed_candidates(ids: &[i32], vals: &[f32], guard: &FastJsonGuard, tok: &Tokenizer) -> Result<(Vec<i32>, Vec<f32>)> {
+/// The candidates of one row that keep the output valid under the active
+/// `llguidance` grammar, in their original order. If none of the GPU top-64
+/// candidates are allowed, falls back to `guard.fallback_allowed_token()` to
+/// avoid a mid-generation `NO_CANDIDATE` deadlock.
+pub(super) fn allowed_candidates(ids: &[i32], vals: &[f32], guard: &mut FastJsonGuard, _tok: &Tokenizer) -> Result<(Vec<i32>, Vec<f32>)> {
     let kept: (Vec<i32>, Vec<f32>) = ids
         .iter()
         .zip(vals)
-        .filter(|&(&id, _)| id >= 0 && guard.allow_bytes(tok.decode_token_bytes(id as u32)))
+        .filter(|&(&id, _)| id >= 0 && guard.allow_token(id as u32))
         .unzip();
     if kept.0.is_empty() {
+        if let Some(fb) = guard.fallback_allowed_token() {
+            tracing::debug!(
+                "grammar guard: top-k had 0 allowed candidates; falling back to allowed token {}",
+                fb
+            );
+            return Ok((vec![fb as i32], vec![0.0]));
+        }
         anyhow::bail!(NO_CANDIDATE);
     }
     Ok(kept)
@@ -31,10 +41,39 @@ pub(super) struct GuardedTreeRows {
 
 impl GuardedTreeRows {
     /// `guard` is the state after the root token, which was already emitted.
-    pub fn new(tree: &DraftTree, ids: &[i32], vals: &[f32], k: usize, guard: &FastJsonGuard, tok: &Tokenizer) -> Self {
-        Self::with_bytes(tree, ids, vals, k, guard, |id| tok.decode_token_bytes(id))
+    pub fn new(tree: &DraftTree, ids: &[i32], vals: &[f32], k: usize, guard: &FastJsonGuard, _tok: &Tokenizer) -> Self {
+        let n = tree.tokens.len();
+        let mut rows = Self { ids: ids[..n * k].to_vec(), vals: vals[..n * k].to_vec(), dead: vec![false; n] };
+        let mut guards = vec![guard.clone(); n];
+        for node in 0..n {
+            // Parents come before their children.
+            for &child in &tree.children[node] {
+                let mut g = guards[node].clone();
+                g.advance_token(tree.tokens[child]);
+                guards[child] = g;
+            }
+            // Generation stops at the token that completes the grammar: the row after it is never emitted.
+            if guards[node].finished {
+                continue;
+            }
+            let (row_ids, row_vals) = (&mut rows.ids[node * k..][..k], &mut rows.vals[node * k..][..k]);
+            let mut kept = 0;
+            for i in 0..k {
+                if row_ids[i] >= 0 && guards[node].allow_token(row_ids[i] as u32) {
+                    row_ids[kept] = row_ids[i];
+                    row_vals[kept] = row_vals[i];
+                    kept += 1;
+                }
+            }
+            // Zero-probability tail so the sampler sees kept candidates only.
+            row_ids[kept..].fill(-1);
+            row_vals[kept..].fill(f32::NEG_INFINITY);
+            rows.dead[node] = kept == 0;
+        }
+        rows
     }
 
+    #[cfg(test)]
     fn with_bytes<'a>(
         tree: &DraftTree,
         ids: &[i32],

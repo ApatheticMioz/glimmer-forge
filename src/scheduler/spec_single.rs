@@ -405,7 +405,7 @@ pub(super) fn step_single_spec(
         seq.history.push(seq.anchor);
         seq.pos += 1;
         seq.decode_steps += 1;
-        let nxt = sample_with_guard(&ti, &tv, &seq.params, seq.pos, &seq.json_guard, tok)?;
+        let nxt = sample_with_guard(&ti, &tv, &seq.params, seq.pos, &mut seq.json_guard, tok)?;
         seq.anchor = nxt;
         metrics.gen_tokens_total.fetch_add(1, Ordering::Relaxed);
         let lr = if need_lse { Some((ti.as_slice(), tv.as_slice(), eng.last_topk_lse[0])) } else { None };

@@ -4,7 +4,7 @@
 //! + `/health` (`/v1/health`) + Prometheus `/metrics` Server (Axum).
 
 use crate::chat::{
-    assistant_turn_key, canonical_assistant_turn_key, declared_tool_names,
+    assistant_turn_key, canonical_assistant_turn_key, declared_tool_names, GrammarEngine,
     MuseControlIds, RawTurnCache, RawTurnEntry, RawTurnKey,
 };
 use crate::scheduler::EngineSchedulerHandle;
@@ -91,6 +91,7 @@ pub(crate) struct HttpState {
     pub app: Arc<AppState>,
     pub api_key: Option<String>,
     pub tok: Option<Arc<Tokenizer>>,
+    pub grammar: Option<Arc<GrammarEngine>>,
     pub vision_enabled: bool,
     pub started_unix: u64,
     pub telemetry: Arc<PromTelemetry>,
@@ -231,10 +232,18 @@ pub(crate) fn record_raw_turn(
 }
 
 pub fn build_router_with_options(state: Arc<AppState>, opts: ServerOptions) -> Router {
+    let grammar = opts.tok.as_ref().and_then(|t| match GrammarEngine::from_tokenizer(t) {
+        Ok(engine) => Some(Arc::new(engine)),
+        Err(e) => {
+            tracing::error!("failed to initialize llguidance GrammarEngine from tokenizer: {}", e);
+            None
+        }
+    });
     let ctx = Arc::new(HttpState {
         app: state,
         api_key: opts.api_key.filter(|k| !k.is_empty()),
         tok: opts.tok,
+        grammar,
         vision_enabled: opts.vision_enabled,
         started_unix: opts.started_unix,
         telemetry: opts.telemetry,

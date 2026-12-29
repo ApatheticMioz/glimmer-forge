@@ -492,7 +492,7 @@ pub(super) fn step_packed_prefill(
         }
         let row_ids = &ti[j * MAX_TOPK..(j + 1) * MAX_TOPK];
         let row_vals = &tv[j * MAX_TOPK..(j + 1) * MAX_TOPK];
-        let first = sample_with_guard(row_ids, row_vals, &seq.params, seq.pos, &seq.json_guard, tok)?;
+        let first = sample_with_guard(row_ids, row_vals, &seq.params, seq.pos, &mut seq.json_guard, tok)?;
         seq.anchor = first;
         seq.first_emitted = true;
         let lr = if seq.logprobs_top_n.is_some() {

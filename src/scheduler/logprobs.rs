@@ -216,7 +216,7 @@ impl ActiveSeq {
         }
         self.gen_tokens.push(id);
         let bytes = tok.decode_token_bytes(id);
-        self.json_guard.advance(bytes);
+        self.json_guard.advance_token(id);
         let prev_len = self.gen_text.len();
         let piece = self.decode_utf8_incremental(bytes);
         if !piece.is_empty() {

@@ -624,7 +624,10 @@ pub(super) fn admit_waiting(
             max_tokens: req.max_tokens,
             params: req.params,
             stop_strings: req.stop_strings,
-            json_guard: FastJsonGuard::new(req.json_mode),
+            json_guard: match req.grammar.clone() {
+                Some(matcher) => FastJsonGuard::from_matcher(matcher),
+                None => FastJsonGuard::new(req.json_mode),
+            },
             suffix,
             planner: HybridDraftPlanner::new(req.params.seed),
             gov: SpecGovernor::default(),

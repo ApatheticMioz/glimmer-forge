@@ -2,9 +2,11 @@
 //! non-streaming assistant-output parsing.
 
 use serde_json::Value;
+use super::atem_tags::{
+    find_tag_with_boundary, parse_invoke_header, parse_param_header, starts_with_tag_boundary,
+};
 use super::control::{
-    declared_tool_names, normalize_duplicated_tool_name, strip_segment_control_tokens,
-    MuseControlIds,
+    declared_tool_names, strip_segment_control_tokens, MuseControlIds,
 };
 use super::schema::{build_param_schema_map, decode_atem_param_value, ParamSchemaKind};
 
@@ -38,43 +40,6 @@ pub(crate) fn skip_ascii_ws(s: &str, mut i: usize) -> usize {
         i += 1;
     }
     i
-}
-
-/// True when `b` can legally terminate an ATEM tag name (`<atem:invoke` / `<atem:parameter`).
-#[inline]
-fn is_tag_boundary_byte(b: u8) -> bool {
-    b.is_ascii_whitespace() || b == b'>'
-}
-
-/// True when `s` starts with `tag` followed by ASCII whitespace or `>`.
-#[inline]
-fn starts_with_tag_boundary(s: &str, tag: &str) -> bool {
-    s.strip_prefix(tag)
-        .and_then(|rest| rest.as_bytes().first())
-        .is_some_and(|&b| is_tag_boundary_byte(b))
-}
-
-/// First occurrence of `tag` in `s[from..]` followed by ASCII whitespace or `>`.
-fn find_tag_with_boundary(s: &str, from: usize, tag: &str) -> Option<usize> {
-    let mut cursor = from.min(s.len());
-    while let Some(rel) = s[cursor..].find(tag) {
-        let pos = cursor + rel;
-        let after = pos + tag.len();
-        if after < s.len() && is_tag_boundary_byte(s.as_bytes()[after]) {
-            return Some(pos);
-        }
-        cursor = after;
-    }
-    None
-}
-
-/// Valid ATEM tool or parameter name: non-empty, no XML metacharacters, quotes, `=`, or whitespace.
-#[inline]
-fn is_valid_atem_name(name: &str) -> bool {
-    !name.is_empty()
-        && !name.bytes().any(|b| {
-            matches!(b, b'<' | b'>' | b'"' | b'\'' | b'=') || b.is_ascii_whitespace()
-        })
 }
 
 /// True when the invoke-close at byte `pos` in `s` is structural: after
@@ -157,94 +122,6 @@ fn find_structural_calls_close(seg: &str, from: usize) -> Option<usize> {
         cursor = pos + ATEM_CALLS_CLOSE.len();
     }
     None
-}
-
-/// Extract an unclosed attribute value (e.g. `name="web` when `">` was dropped
-/// right before `<atem:parameter`).
-fn extract_unclosed_xml_attr(tag: &str, attr: &str) -> Option<String> {
-    for quote in ['"', '\''] {
-        let needle = format!("{}={}", attr, quote);
-        if let Some(pos) = tag.find(&needle) {
-            let start = pos + needle.len();
-            let rest = tag[start..].trim_end();
-            let rest = rest.strip_suffix(quote).unwrap_or(rest).trim_end();
-            return Some(unescape_xml_attr(rest));
-        }
-    }
-    None
-}
-
-/// Parse an `<atem:invoke ...>` header starting at `inv_pos`.
-/// Returns `Ok(Some((name, inner_start)))` for a valid (or cleanly repaired)
-/// invoke, `Ok(None)` to skip a malformed invoke safely and continue at
-/// `next_cursor`, or `Err(())` when truncated with no closing delimiter.
-fn parse_invoke_header(
-    block: &str,
-    inv_pos: usize,
-    declared: &[String],
-) -> Result<(Option<String>, usize), ()> {
-    let hdr_start = inv_pos + ATEM_INVOKE_OPEN.len();
-    let next_gt = block[hdr_start..].find('>').map(|e| hdr_start + e);
-    let next_param = find_tag_with_boundary(block, hdr_start, ATEM_PARAM_OPEN);
-    let next_invoke = find_tag_with_boundary(block, hdr_start, ATEM_INVOKE_OPEN);
-    let next_inv_close = block[hdr_start..].find(ATEM_INVOKE_CLOSE).map(|e| hdr_start + e);
-
-    // Malformed opener missing `">` directly before `<atem:parameter`:
-    // e.g. `<atem:invoke name="web<atem:parameter name="query">...`
-    if let Some(p_pos) = next_param {
-        let before_gt = next_gt.is_none_or(|gt| p_pos < gt);
-        let before_inv = next_invoke.is_none_or(|ni| p_pos < ni)
-            && next_inv_close.is_none_or(|nc| p_pos < nc);
-        if before_gt && before_inv {
-            let raw_hdr = &block[hdr_start..p_pos];
-            let raw_name = extract_xml_attr(raw_hdr, "name")
-                .or_else(|| extract_unclosed_xml_attr(raw_hdr, "name"))
-                .unwrap_or_default();
-            let name = normalize_duplicated_tool_name(&raw_name, declared);
-            let allowed = is_valid_atem_name(&name)
-                && (declared.is_empty() || declared.iter().any(|d| d == &name));
-            return Ok((if allowed { Some(name) } else { None }, p_pos));
-        }
-    }
-
-    let Some(tag_end) = next_gt else {
-        return Err(());
-    };
-    if let Some(ni) = next_invoke.filter(|&ni| ni < tag_end) {
-        return Ok((None, ni));
-    }
-    if let Some(nc) = next_inv_close.filter(|&nc| nc < tag_end) {
-        return Ok((None, nc));
-    }
-
-    let tag_hdr = &block[hdr_start..tag_end];
-    let raw_name = extract_xml_attr(tag_hdr, "name").unwrap_or_default();
-    let name = normalize_duplicated_tool_name(&raw_name, declared);
-    let valid = is_valid_atem_name(&name);
-    Ok((if valid { Some(name) } else { None }, tag_end + 1))
-}
-
-/// Parse an `<atem:parameter ...>` header starting at `p_pos` inside `inner`.
-fn parse_param_header(inner: &str, p_pos: usize) -> Result<(Option<String>, usize), ()> {
-    let hdr_start = p_pos + ATEM_PARAM_OPEN.len();
-    let next_gt = inner[hdr_start..].find('>').map(|e| hdr_start + e);
-    let next_param = find_tag_with_boundary(inner, hdr_start, ATEM_PARAM_OPEN);
-    let next_close = inner[hdr_start..].find(ATEM_PARAM_CLOSE).map(|e| hdr_start + e);
-
-    // Do not swallow across a following parameter opener or close when `">` is missing.
-    if let Some(np) = next_param.filter(|&np| next_gt.is_none_or(|gt| np < gt)) {
-        return Ok((None, np));
-    }
-    if let Some(nc) = next_close.filter(|&nc| next_gt.is_none_or(|gt| nc < gt)) {
-        return Ok((None, (nc + ATEM_PARAM_CLOSE.len()).min(inner.len())));
-    }
-
-    let Some(p_tag_end) = next_gt else {
-        return Err(());
-    };
-    let pname = extract_xml_attr(&inner[hdr_start..p_tag_end], "name").unwrap_or_default();
-    let valid = is_valid_atem_name(&pname);
-    Ok((if valid { Some(pname) } else { None }, p_tag_end + 1))
 }
 
 /// Detect a line-start unclosed-parameter boundary before another declared
@@ -686,25 +563,5 @@ pub fn parse_assistant_tokens_ex(
 }
 
 
-fn unescape_xml_attr(raw: &str) -> String {
-    raw.replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&#39;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
-}
 
-pub(crate) fn extract_xml_attr(tag: &str, attr: &str) -> Option<String> {
-    for quote in ['"', '\''] {
-        let needle = format!("{}={}", attr, quote);
-        if let Some(pos) = tag.find(&needle) {
-            let start = pos + needle.len();
-            if let Some(end) = tag[start..].find(quote) {
-                return Some(unescape_xml_attr(&tag[start..start + end]));
-            }
-        }
-    }
-    None
-}
 

@@ -611,7 +611,7 @@ pub(super) fn step_batched_spec_wave(
         seq.decode_steps += 1;
         let row_ids = &ti[off * MAX_TOPK..(off + 1) * MAX_TOPK];
         let row_vals = &tv[off * MAX_TOPK..(off + 1) * MAX_TOPK];
-        let nxt = sample_with_guard(row_ids, row_vals, &seq.params, seq.pos, &seq.json_guard, tok)?;
+        let nxt = sample_with_guard(row_ids, row_vals, &seq.params, seq.pos, &mut seq.json_guard, tok)?;
         seq.anchor = nxt;
         metrics.gen_tokens_total.fetch_add(1, Ordering::Relaxed);
         let lr = if seq.logprobs_top_n.is_some() { Some((row_ids, row_vals, eng.last_topk_lse[off])) } else { None };

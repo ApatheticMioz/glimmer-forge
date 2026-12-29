@@ -18,7 +18,7 @@ pub(super) fn sample_with_guard(
     vals: &[f32],
     params: &SampleParams,
     abs_pos: usize,
-    guard: &FastJsonGuard,
+    guard: &mut FastJsonGuard,
     tok: &Tokenizer,
 ) -> Result<u32> {
     if !guard.enabled {
@@ -225,7 +225,7 @@ pub(super) fn finish_prefill_seq(
     eom: u32,
 ) -> Result<()> {
     seq.prefill_done = true;
-    let first = sample_with_guard(ti_row, tv_row, &seq.params, seq.pos, &seq.json_guard, tok)?;
+    let first = sample_with_guard(ti_row, tv_row, &seq.params, seq.pos, &mut seq.json_guard, tok)?;
     seq.anchor = first;
     seq.first_emitted = true;
     let lr = lse_val.map(|lse| (ti_row, tv_row, lse));

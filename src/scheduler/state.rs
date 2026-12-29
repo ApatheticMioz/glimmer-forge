@@ -23,6 +23,7 @@ pub struct GenRequest {
     pub params: SampleParams,
     pub stop_strings: Vec<String>,
     pub json_mode: bool,
+    pub grammar: Option<llguidance::Matcher>,
     pub started_in_thinking: bool,
     pub logprobs_top_n: Option<usize>,
     pub return_progress: bool,

@@ -6,7 +6,10 @@ use super::types::{
     validate_unsupported_openai_params, ChatCompletionReq,
 };
 use super::{joined_token_text, now_unix_secs, record_raw_turn, HttpState};
-use crate::chat::{parse_assistant_tokens_ex, render_muse_chat_chunks_with_replay};
+use crate::chat::{
+    atem_grammar_enabled, build_atem_tool_grammar, parse_assistant_tokens_ex,
+    render_muse_chat_chunks_with_replay,
+};
 use crate::scheduler::{GenRequest, StreamEvent};
 use crate::spec::SampleParams;
 use axum::extract::rejection::JsonRejection;
@@ -117,18 +120,82 @@ pub(crate) async fn chat_completions_handler(
     };
     let eff_thinking = enable_thinking && strength > 0;
 
-    let json_mode = req
-        .response_format
-        .as_ref()
-        .and_then(|v| v.get("type"))
-        .and_then(|v| v.as_str())
-        .map(|t| t == "json_object" || t == "json_schema")
-        .unwrap_or(false);
+    let (json_mode, compiled_grammar) = match req.response_format.as_ref() {
+        None | Some(Value::Null) => (false, None),
+        Some(rf) => {
+            let rf_type = rf.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            match rf_type {
+                "text" | "" => (false, None),
+                "json_object" => {
+                    let m = match st.grammar.as_ref() {
+                        Some(ge) => match ge.compile_json_object() {
+                            Ok(m) => Some(m),
+                            Err(e) => return openai_invalid_request(&e.to_string(), Some("response_format")),
+                        },
+                        None => None,
+                    };
+                    (true, m)
+                }
+                "json_schema" => {
+                    let schema = match rf
+                        .get("json_schema")
+                        .and_then(|js| js.get("schema"))
+                        .cloned()
+                    {
+                        Some(s) if s.is_object() => s,
+                        _ => {
+                            return openai_invalid_request(
+                                "'response_format.json_schema.schema' must be a JSON object",
+                                Some("response_format"),
+                            );
+                        }
+                    };
+                    let m = match st.grammar.as_ref() {
+                        Some(ge) => match ge.compile_json_schema(schema) {
+                            Ok(m) => Some(m),
+                            Err(e) => return openai_invalid_request(&e.to_string(), Some("response_format")),
+                        },
+                        None => None,
+                    };
+                    (true, m)
+                }
+                other => {
+                    return openai_invalid_request(
+                        &format!(
+                            "unsupported response_format.type '{}': expected 'text', 'json_object', or 'json_schema'",
+                            other
+                        ),
+                        Some("response_format"),
+                    );
+                }
+            }
+        }
+    };
 
     // If strict JSON mode requested, skip thinking prefix so JSON starts cleanly at `{`!
     let start_thinking = eff_thinking && !json_mode;
     let tools_owned = req.tools;
     let has_tools = tools_owned.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
+    let compiled_grammar = if compiled_grammar.is_none() && !json_mode && has_tools && atem_grammar_enabled() {
+        if let (Some(ge), Some(tools)) = (st.grammar.as_ref(), tools_owned.as_deref()) {
+            match build_atem_tool_grammar(tools) {
+                Some(lark) => match ge.compile_lark(lark) {
+                    Ok(m) => Some(m),
+                    Err(e) => {
+                        return openai_invalid_request(
+                            &format!("ATEM grammar compilation failed: {}", e),
+                            Some("tools"),
+                        );
+                    }
+                },
+                None => None,
+            }
+        } else {
+            None
+        }
+    } else {
+        compiled_grammar
+    };
 
     let prompt_parts = {
         let rc_guard = st.app.raw_turn_cache.read().ok();
@@ -170,6 +237,7 @@ pub(crate) async fn chat_completions_handler(
         params,
         stop_strings,
         json_mode,
+        grammar: compiled_grammar,
         started_in_thinking: start_thinking,
         logprobs_top_n,
         return_progress,

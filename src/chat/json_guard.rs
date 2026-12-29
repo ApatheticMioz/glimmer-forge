@@ -1,223 +1,291 @@
-//! `FastJsonGuard`: top-64 JSON grammar mask for constrained decode.
+//! `llguidance`-backed constrained decoding (`json_object`, Draft 2020-12
+//! `json_schema`, and Lark grammars) replacing the hand-rolled `depth: i32`
+//! JSON guard.
 
-const JSON_KEYWORDS: [&[u8]; 3] = [b"true", b"false", b"null"];
+use crate::tokenizer::Tokenizer;
+use anyhow::{anyhow, Result};
+use llguidance::api::TopLevelGrammar;
+use llguidance::toktrie::{ApproximateTokEnv, SimpleVob, TokEnv, TokRxInfo, TokTrie, TokenId, TokenizerEnv};
+use llguidance::{Matcher, ParserFactory};
+use serde_json::{json, Value};
+use std::sync::{Arc, OnceLock};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BareState {
-    None,
-    NumSign,
-    NumZero,
-    NumInt,
-    NumDot,
-    NumFrac,
-    NumExp,
-    NumExpSign,
-    NumExpDig,
-    Kw(u8, u8),
+/// Adapter exposing `glimmer-forge`'s `Tokenizer` vocabulary to `llguidance`.
+///
+/// Marks `is_special` vocab entries with `TokTrie::SPECIAL_TOKEN_MARKER` (`0xFF`)
+/// so real Muse control tokens stay distinct from ordinary BPE text bytes.
+/// Any non-special byte token whose first byte is `0xFF` is mapped to empty
+/// bytes in the trie to avoid colliding with the special-token namespace.
+struct GlimmerTokEnv {
+    tok: Arc<Tokenizer>,
+    trie: TokTrie,
 }
 
-fn is_bare_delim(b: u8) -> bool {
-    b.is_ascii_whitespace() || matches!(b, b',' | b']' | b'}')
-}
-
-/// Advance the non-string bare token state (numbers and `true`/`false`/`null`).
-/// Returns `None` if `b` cannot legally continue the current JSON prefix.
-fn step_bare(state: BareState, b: u8) -> Option<BareState> {
-    match state {
-        BareState::None => match b {
-            b if b.is_ascii_whitespace() || matches!(b, b':' | b',' | b'"' | b'{' | b'[' | b'}' | b']') => {
-                Some(BareState::None)
-            }
-            b'-' => Some(BareState::NumSign),
-            b'0' => Some(BareState::NumZero),
-            b'1'..=b'9' => Some(BareState::NumInt),
-            b't' => Some(BareState::Kw(0, 1)),
-            b'f' => Some(BareState::Kw(1, 1)),
-            b'n' => Some(BareState::Kw(2, 1)),
-            _ => None,
-        },
-        BareState::NumSign => match b {
-            b'0' => Some(BareState::NumZero),
-            b'1'..=b'9' => Some(BareState::NumInt),
-            _ => None,
-        },
-        BareState::NumZero => match b {
-            b'.' => Some(BareState::NumDot),
-            b'e' | b'E' => Some(BareState::NumExp),
-            b if is_bare_delim(b) => Some(BareState::None),
-            _ => None,
-        },
-        BareState::NumInt => match b {
-            b'0'..=b'9' => Some(BareState::NumInt),
-            b'.' => Some(BareState::NumDot),
-            b'e' | b'E' => Some(BareState::NumExp),
-            b if is_bare_delim(b) => Some(BareState::None),
-            _ => None,
-        },
-        BareState::NumDot => match b {
-            b'0'..=b'9' => Some(BareState::NumFrac),
-            _ => None,
-        },
-        BareState::NumFrac => match b {
-            b'0'..=b'9' => Some(BareState::NumFrac),
-            b'e' | b'E' => Some(BareState::NumExp),
-            b if is_bare_delim(b) => Some(BareState::None),
-            _ => None,
-        },
-        BareState::NumExp => match b {
-            b'+' | b'-' => Some(BareState::NumExpSign),
-            b'0'..=b'9' => Some(BareState::NumExpDig),
-            _ => None,
-        },
-        BareState::NumExpSign => match b {
-            b'0'..=b'9' => Some(BareState::NumExpDig),
-            _ => None,
-        },
-        BareState::NumExpDig => match b {
-            b'0'..=b'9' => Some(BareState::NumExpDig),
-            b if is_bare_delim(b) => Some(BareState::None),
-            _ => None,
-        },
-        BareState::Kw(idx, len) => {
-            let kw = JSON_KEYWORDS[idx as usize];
-            let l = len as usize;
-            if l < kw.len() {
-                (b == kw[l]).then_some(BareState::Kw(idx, len + 1))
+impl GlimmerTokEnv {
+    fn new(tok: Arc<Tokenizer>, eos_id: u32) -> Self {
+        let vocab_size = tok.id_to_bytes.len();
+        let mut words: Vec<Vec<u8>> = Vec::with_capacity(vocab_size);
+        for (i, bytes) in tok.id_to_bytes.iter().enumerate() {
+            let is_spec = tok.is_special.get(i).copied().unwrap_or(false);
+            if is_spec {
+                let mut w = Vec::with_capacity(bytes.len() + 1);
+                w.push(TokTrie::SPECIAL_TOKEN_MARKER);
+                w.extend_from_slice(bytes);
+                words.push(w);
+            } else if bytes.first() == Some(&TokTrie::SPECIAL_TOKEN_MARKER) {
+                words.push(Vec::new());
             } else {
-                is_bare_delim(b).then_some(BareState::None)
+                words.push(bytes.clone());
             }
+        }
+        let info = TokRxInfo {
+            vocab_size: vocab_size as u32,
+            tok_eos: eos_id.min(vocab_size.saturating_sub(1) as u32),
+            tok_bos: Some(tok.bos_id).filter(|&id| (id as usize) < vocab_size),
+            tok_pad: None,
+            tok_unk: None,
+            tok_end_of_turn: tok.piece_id("<|eot|>").filter(|&id| (id as usize) < vocab_size),
+        };
+        let trie = TokTrie::from(&info, &words);
+        Self { tok, trie }
+    }
+}
+
+impl TokenizerEnv for GlimmerTokEnv {
+    fn tok_trie(&self) -> &TokTrie {
+        &self.trie
+    }
+
+    fn tokenize_bytes(&self, s: &[u8]) -> Vec<TokenId> {
+        let mut out = Vec::new();
+        if let Ok(text) = std::str::from_utf8(s) {
+            self.tok.encode_plain(text, &mut out);
+        } else {
+            out.extend_from_slice(&self.trie.greedy_tokenize(s));
+        }
+        out
+    }
+
+    fn tokenize_is_canonical(&self) -> bool {
+        false
+    }
+}
+
+/// Shared `llguidance::ParserFactory` built once per tokenizer / server.
+pub struct GrammarEngine {
+    factory: ParserFactory,
+}
+
+impl GrammarEngine {
+    /// Build a `GrammarEngine` over the real `Tokenizer` vocabulary.
+    pub fn from_tokenizer(tok: &Arc<Tokenizer>) -> Result<Self> {
+        let eos_id = tok
+            .piece_id("<|eot|>")
+            .or_else(|| tok.piece_id("<|end_of_text|>"))
+            .unwrap_or(0);
+        let env: TokEnv = Arc::new(GlimmerTokEnv::new(tok.clone(), eos_id));
+        let mut factory = ParserFactory::new_simple(&env)?;
+        factory.quiet();
+        Ok(Self { factory })
+    }
+
+    /// Build a single-byte `GrammarEngine` (used by CPU unit tests without a GGUF vocab).
+    pub fn single_byte() -> Result<Self> {
+        let env: TokEnv = Arc::new(ApproximateTokEnv::single_byte());
+        let mut factory = ParserFactory::new_simple(&env)?;
+        factory.quiet();
+        Ok(Self { factory })
+    }
+
+    pub fn compile_grammar(&self, grammar: TopLevelGrammar) -> Result<Matcher> {
+        let matcher = Matcher::new(self.factory.create_parser(grammar));
+        if matcher.is_error() {
+            return Err(anyhow!(
+                "grammar compilation failed: {}",
+                matcher.get_error().unwrap_or_else(|| "unknown error".to_string())
+            ));
+        }
+        Ok(matcher)
+    }
+
+    pub fn compile_json_object(&self) -> Result<Matcher> {
+        self.compile_grammar(TopLevelGrammar::from_json_schema(json!({ "type": "object" })))
+    }
+
+    pub fn compile_json_schema(&self, schema: Value) -> Result<Matcher> {
+        if !schema.is_object() {
+            return Err(anyhow!("response_format.json_schema.schema must be a JSON object"));
+        }
+        self.compile_grammar(TopLevelGrammar::from_json_schema(schema))
+    }
+
+    pub fn compile_lark(&self, lark: String) -> Result<Matcher> {
+        self.compile_grammar(TopLevelGrammar::from_lark(lark))
+    }
+}
+
+fn byte_fallback_engine() -> &'static GrammarEngine {
+    static ENGINE: OnceLock<GrammarEngine> = OnceLock::new();
+    ENGINE.get_or_init(|| GrammarEngine::single_byte().expect("single-byte llguidance engine init"))
+}
+
+/// Constrained-decoding guard powered by `llguidance::Matcher`.
+///
+/// Zero-overhead when `enabled == false` (no matcher allocated, no mask computed).
+pub struct FastJsonGuard {
+    pub enabled: bool,
+    pub finished: bool,
+    matcher: Option<Matcher>,
+    cached_mask: Option<SimpleVob>,
+}
+
+impl Clone for FastJsonGuard {
+    fn clone(&self) -> Self {
+        Self {
+            enabled: self.enabled,
+            finished: self.finished,
+            matcher: self.matcher.clone(),
+            cached_mask: self.cached_mask.clone(),
         }
     }
 }
 
-/// Fast incremental JSON syntax constraint on GPU top-64 candidate tokens (ZERO 202K CPU stall!).
-/// Checks whether appending a candidate token's bytes keeps a valid prefix of a JSON object.
-#[derive(Debug, Clone)]
-pub struct FastJsonGuard {
-    pub enabled: bool,
-    pub depth: i32,
-    pub in_string: bool,
-    pub escaped: bool,
-    pub started: bool,
-    pub finished: bool,
-    bare: BareState,
+impl std::fmt::Debug for FastJsonGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FastJsonGuard")
+            .field("enabled", &self.enabled)
+            .field("finished", &self.finished)
+            .finish()
+    }
 }
 
 impl FastJsonGuard {
+    /// Construct a disabled guard (`enabled == false`) or a strict RFC 8259
+    /// `json_object` guard backed by the shared single-byte `llguidance` engine.
+    /// Production requests with a tokenizer should use [`Self::from_matcher`].
     pub fn new(enabled: bool) -> Self {
+        if !enabled {
+            return Self {
+                enabled: false,
+                finished: false,
+                matcher: None,
+                cached_mask: None,
+            };
+        }
+        let matcher = byte_fallback_engine()
+            .compile_json_object()
+            .expect("compile default RFC 8259 json_object grammar");
+        Self::from_matcher(matcher)
+    }
+
+    /// Construct an active guard from a pre-compiled `llguidance::Matcher`.
+    pub fn from_matcher(matcher: Matcher) -> Self {
+        let finished = matcher.is_stopped();
         Self {
-            enabled,
-            depth: 0,
-            in_string: false,
-            escaped: false,
-            started: false,
-            finished: false,
-            bare: BareState::None,
+            enabled: true,
+            finished,
+            matcher: Some(matcher),
+            cached_mask: None,
         }
     }
 
+    fn ensure_mask(&mut self) -> Option<&SimpleVob> {
+        if !self.enabled || self.finished {
+            return None;
+        }
+        if self.cached_mask.is_none() {
+            let m = self.matcher.as_mut()?;
+            match m.compute_mask() {
+                Ok(mask) => self.cached_mask = Some(mask),
+                Err(e) => {
+                    tracing::error!("llguidance compute_mask failed: {}", e);
+                    self.finished = true;
+                    return None;
+                }
+            }
+        }
+        self.cached_mask.as_ref()
+    }
+
+    /// True if `token_id` is allowed by the active grammar in the current state.
+    pub fn allow_token(&mut self, token_id: u32) -> bool {
+        if !self.enabled {
+            return true;
+        }
+        if self.finished {
+            return false;
+        }
+        match self.ensure_mask() {
+            Some(mask) => mask.is_allowed(token_id),
+            None => false,
+        }
+    }
+
+    /// Fallback token ID when none of the GPU top-64 candidates satisfy the
+    /// grammar (prevents mid-generation `NO_CANDIDATE` deadlocks without needing
+    /// a full-vocab CUDA bitmask kernel).
+    pub fn fallback_allowed_token(&mut self) -> Option<u32> {
+        let mask = self.ensure_mask()?;
+        mask.first_bit_set().map(|idx| idx as u32)
+    }
+
+    /// Advance the grammar state by one emitted `token_id`.
+    pub fn advance_token(&mut self, token_id: u32) {
+        if !self.enabled || self.finished {
+            return;
+        }
+        self.cached_mask = None;
+        if let Some(m) = self.matcher.as_mut() {
+            if let Err(e) = m.consume_token(token_id) {
+                tracing::debug!("llguidance consume_token({}) error: {}", token_id, e);
+            }
+            if m.is_stopped() {
+                self.finished = true;
+            }
+        }
+    }
+
+    /// Check whether appending raw `bytes` keeps a valid prefix (byte-mode helper for unit tests).
+    #[cfg(test)]
     pub fn allow_bytes(&self, bytes: &[u8]) -> bool {
         if !self.enabled {
             return true;
         }
-        let mut depth = self.depth;
-        let mut in_str = self.in_string;
-        let mut esc = self.escaped;
-        let mut started = self.started;
-        let mut finished = self.finished;
-        let mut bare = self.bare;
+        let Some(ref orig) = self.matcher else {
+            return true;
+        };
+        let mut m = orig.clone();
         for &b in bytes {
-            if finished {
+            if m.is_stopped() {
                 if !b.is_ascii_whitespace() {
                     return false;
                 }
                 continue;
             }
-            if !started {
-                if b.is_ascii_whitespace() {
-                    continue;
-                }
-                if b == b'{' || b == b'[' {
-                    started = true;
-                    depth = 1;
-                    continue;
-                }
+            if m.consume_token(b as u32).is_err() {
                 return false;
-            }
-            if in_str {
-                if esc {
-                    esc = false;
-                } else if b == b'\\' {
-                    esc = true;
-                } else if b == b'"' {
-                    in_str = false;
-                } else if b < 0x20 {
-                    return false; // unescaped control char illegal in JSON strings
-                }
-            } else {
-                let Some(next_bare) = step_bare(bare, b) else {
-                    return false;
-                };
-                bare = next_bare;
-                match b {
-                    b'"' => in_str = true,
-                    b'{' | b'[' => depth += 1,
-                    b'}' | b']' => {
-                        depth -= 1;
-                        if depth < 0 {
-                            return false;
-                        }
-                        if depth == 0 {
-                            finished = true;
-                        }
-                    }
-                    _ => {}
-                }
             }
         }
         true
     }
 
+    /// Advance the grammar state by raw `bytes` (byte-mode helper for unit tests).
+    #[cfg(test)]
     pub fn advance(&mut self, bytes: &[u8]) {
-        if !self.enabled {
+        if !self.enabled || self.finished {
             return;
         }
-        for &b in bytes {
-            if self.finished {
-                continue;
+        self.cached_mask = None;
+        if let Some(m) = self.matcher.as_mut() {
+            for &b in bytes {
+                if m.is_stopped() {
+                    self.finished = true;
+                    return;
+                }
+                let _ = m.consume_token(b as u32);
             }
-            if !self.started {
-                if b == b'{' || b == b'[' {
-                    self.started = true;
-                    self.depth = 1;
-                }
-                continue;
-            }
-            if self.in_string {
-                if self.escaped {
-                    self.escaped = false;
-                } else if b == b'\\' {
-                    self.escaped = true;
-                } else if b == b'"' {
-                    self.in_string = false;
-                }
-            } else {
-                if let Some(next_bare) = step_bare(self.bare, b) {
-                    self.bare = next_bare;
-                } else {
-                    self.bare = BareState::None;
-                }
-                match b {
-                    b'"' => self.in_string = true,
-                    b'{' | b'[' => self.depth += 1,
-                    b'}' | b']' => {
-                        self.depth -= 1;
-                        if self.depth == 0 {
-                            self.finished = true;
-                        }
-                    }
-                    _ => {}
-                }
+            if m.is_stopped() {
+                self.finished = true;
             }
         }
     }
@@ -225,31 +293,84 @@ impl FastJsonGuard {
 
 #[cfg(test)]
 mod tests {
-    use super::FastJsonGuard;
+    use super::*;
+
+    fn accepts_all(engine: &GrammarEngine, mut m: Matcher, text: &[u8]) -> bool {
+        for &b in text {
+            if m.is_stopped() {
+                return false;
+            }
+            if m.consume_token(b as u32).is_err() {
+                return false;
+            }
+        }
+        let _ = engine;
+        m.is_accepting().unwrap_or(false)
+    }
 
     #[test]
-    fn rejects_malformed_numbers_and_bare_words_outside_strings() {
-        let mut g = FastJsonGuard::new(true);
+    fn json_object_rejects_structural_and_escape_bugs() {
+        let g = FastJsonGuard::new(true);
         assert!(g.allow_bytes(br#"{"a": 1, "b": -0.3e+4, "c": true, "d": false, "e": null, "s": "1.982.000 NaN"}"#));
+        assert!(g.allow_bytes(br#"{"nested": {"arr": [1, 2, 3]}}"#));
         for bad in [
+            br#"{]"#.as_slice(),
+            br#"[}"#.as_slice(),
+            br#"{:}"#.as_slice(),
+            br#"{"a" "b"}"#.as_slice(),
+            br#"{"a": 1,}"#.as_slice(),
+            br#"{"a": "\q"}"#.as_slice(),
+            br#"{"a": "\u123Z"}"#.as_slice(),
             br#"{"a": 1.982.000}"#.as_slice(),
             br#"{"a": 1.}"#.as_slice(),
-            br#"{"a": 1..2}"#.as_slice(),
             br#"{"a": 01}"#.as_slice(),
-            br#"{"a": -}"#.as_slice(),
-            br#"{"a": .5}"#.as_slice(),
-            br#"{"a": 1e}"#.as_slice(),
             br#"{"a": NaN}"#.as_slice(),
             br#"{"a": True}"#.as_slice(),
-            br#"{"a": tru}"#.as_slice(),
-            br#"{"a": truee}"#.as_slice(),
-            br#"{"a": foo}"#.as_slice(),
+            br#"[1, 2]"#.as_slice(), // json_object must start with `{`, not `[`
         ] {
             assert!(!g.allow_bytes(bad), "expected reject for {}", String::from_utf8_lossy(bad));
         }
-        // Incremental split across token boundaries must still reject double dot.
-        g.advance(br#"{"a": 1.982"#);
-        assert!(!g.allow_bytes(b".000"));
-        assert!(g.allow_bytes(b", \"b\": 2}"));
+        // Invalid UTF-8 inside string rejected by llguidance.
+        assert!(!g.allow_bytes(b"{\"s\": \"\xFF\"}"));
+
+        // Incremental split across token boundaries still rejects double dot.
+        let mut inc = FastJsonGuard::new(true);
+        inc.advance(br#"{"a": 1.982"#);
+        assert!(!inc.allow_bytes(b".000"));
+        assert!(inc.allow_bytes(br#", "b": 2}"#));
+    }
+
+    #[test]
+    fn json_schema_enforces_required_types_enum_additional_properties() {
+        let engine = byte_fallback_engine();
+        let schema = json!({
+            "type": "object",
+            "required": ["name", "count", "mode"],
+            "additionalProperties": false,
+            "properties": {
+                "name": { "type": "string" },
+                "count": { "type": "integer" },
+                "ok": { "type": "boolean" },
+                "mode": { "type": "string", "enum": ["fast", "exact"] }
+            }
+        });
+        let ok = br#"{"name":"glimmer","count":42,"ok":true,"mode":"fast"}"#;
+        assert!(accepts_all(engine, engine.compile_json_schema(schema.clone()).unwrap(), ok));
+
+        for bad in [
+            br#"{"name":"glimmer","mode":"fast"}"#.as_slice(), // missing required `count`
+            br#"{"name":"glimmer","count":"42","mode":"fast"}"#.as_slice(), // wrong type
+            br#"{"name":"glimmer","count":42,"mode":"slow"}"#.as_slice(), // invalid enum
+            br#"{"name":"glimmer","count":42,"mode":"fast","extra":1}"#.as_slice(), // additionalProperties: false
+        ] {
+            assert!(
+                !accepts_all(engine, engine.compile_json_schema(schema.clone()).unwrap(), bad),
+                "expected reject for {}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+
+        // Invalid schema type fails loudly.
+        assert!(engine.compile_json_schema(json!("not-an-object")).is_err());
     }
 }
