@@ -23,13 +23,13 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
   - `RawTurnCache` is deduplicated via shared `Arc` alias indexing and raised to 512 unique turns / 32 MiB.
   - Contributor attribution fixes in the README contributors table.
 
-**Release assets (pre-tag, `pending-ci-build`):** slim `glimmer-forge-v0.3.8-win-x64-sm86.zip` plus optional `cuda131-runtime-dlls-win-x64.zip` and `SHA256SUMS.txt`, to be built and provenance-attested by GitHub Actions after this tag. Exact CI run IDs and binary hashes will be filled in right after the GitHub Release completes.
+**Release assets (`8ed0a7d`, GitHub Actions release run `52594283931`, CI run `52594281507`):** slim `glimmer-forge-v0.3.8-win-x64-sm86.zip` (`11,949,125 B`, SHA-256 `b3587ff24b2a082acc8238b7487efd348b2699fa8088544922d79bf810c1aaf5`; inner `glimmer-forge.exe` `27,534,848 B`, SHA-256 `4BA08CCB4F906E05F6582F2D3D8BC4346FD4571DA74B1E5F54ECA5286B523AD0`), optional `cuda131-runtime-dlls-win-x64.zip` (`403,887,915 B`, SHA-256 `3dd338d8beca1ab87cbe659363442623f2e56b436f0cfdee7677a18478672d33`), and `SHA256SUMS.txt` (`205 B`, SHA-256 `d06487581572f87984ebce61267e0cd97e5a6ff60b6201b1642ea084a4c52b29`). Source commits: `56c55be` (v0.3.8 tag) and `8ed0a7d` (fix(radix): skip zero-byte CUDA calls in CPU-only test paths). Release run `52594283931` is provenance-attested (`actions/attest-build-provenance@v4`) and reported `320 passed, 5 skipped`.
 
 ## Verification (v0.3.8)
 
 Verified on RTX 3090 (`262.5 W`, Windows 11).
 
-- `python -I scripts/check_hygiene.py --allow-pending`: `hygiene: OK`.
+- `python -I scripts/check_hygiene.py`: `hygiene: OK`.
 - `cargo clippy --release --locked --all-targets -- -D warnings`: 0 warnings.
 - `cargo test --release --locked --bin glimmer-forge`: `325/325` passed.
 - P1 `selftest`: PASS (`16/16` exact graph parity, `max_logit_diff = 0.00000`).
