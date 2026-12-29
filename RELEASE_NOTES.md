@@ -1,3 +1,42 @@
+# Glimmer Forge v0.3.5 Release Notes
+
+Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
+
+## Highlights
+
+- **Prefix-Cache Retention & `SnapCache` Tiering (Zero Extra RAM by Default; thanks `@paciox` / `tracagnotto` for the RTX A4500 OpenCode reports):**
+  - Added three-tier priority (`SnapTier::{Reply, TurnCkpt, System}`) and DFlash-strip-before-evict in `src/radix/snaps.rs`, expanding the lean `384 MiB` default `SnapCache` from `4 -> 8` Q8_0 (or `5 -> 15` Q4_1) snapshots at `0` extra host RAM while keeping system-prompt boundaries protected last.
+  - Fixed `is_system_end` in `src/scheduler/prefill.rs` to match the first `<|eot|>` (so resumed multi-turn sessions cache their system prompt), added `32,768`-token strided SWA-only intermediate checkpoints on `>= 48K` prompts, separated `df_ring_seeded` from `df_taps_seeded` for HiDraft, unified cold HiDraft admission against `hidraft_budget_bytes()`, prevented degraded drafter-less snaps from shadowing turn checkpoints, and raised `RawTurnCache` per-entry limits (`256 KiB` value / `512 KiB` key under a `16 MiB` total cap).
+  - Fixed ATEM streaming closing-tag partial-prefix leak (`</atem:parameter>`, `</atem:invoke>`, `</atem:function_calls>`) in `src/chat/stream.rs` while preserving ordinary HTML closing tags.
+- **Host-First `ParkedVision` & `--vision-mode` (`src/vision.rs`, `src/cli/serve.rs`, `src/scheduler/admission.rs`):**
+  - `ParkedVision::load_host_first` stages `mmproj` directly into 256-byte-aligned pageable host RAM (`1,576 MiB`, `0` startup GPU `DevBuf`s, `0` WDDM shared memory), uploading on demand (`~206 ms`) and releasing immediately back to `0` VRAM.
+  - Added `--vision-mode auto|parked|resident` (`auto` keeps vision resident only when `>= 4,300 MiB` VRAM is free at startup, otherwise uses host-first `ParkedVision`; `--mmproj-vram-swap` remains as an alias for `parked`).
+  - Added automatic DFlash-swap fallback when free VRAM is below `weight_bytes + 256 MiB` (verified on Windows 11 RTX 3090 P1 `1.44M` with `0.83 GiB` free), and batched `ParkedVision::is_on_gpu()` / DFlash-swap residency across concurrent waiting requests and multi-image prompts so multi-image bursts incur at most one upload and zero spurious DFlash reloads.
+- **Strictly Opt-In Host-RAM & Async NVMe Disk KV Tiers (OFF by Default):**
+  - Default `--kv-ram-mib 0` and unset `--kv-cache-dir` / `--kv-cache-disk-gib 0` allocate `0` RAM, `0` pinned transfer rings, `0` background threads, and perform `0` disk I/O.
+  - `--kv-ram-mib` enables a byte-budgeted `lru` host-RAM KV tier (`src/radix/ram_tier.rs`) using bounded 8-slot pinned async D2H/H2D transfers (`src/cuda.rs`) and `xxh3_128` integrity checks.
+  - `--kv-cache-dir` + `--kv-cache-disk-gib` enables a prefix-deduplicated async NVMe disk KV tier (`src/radix/disk_tier.rs`, single `glimmer-kv-disk` writer thread, atomic `tempfile`+`sync_all`+`persist`, positional `seek_read`/`read_at`, `xxh3_128` verification with quarantine, OS free-space guard, sampled-GGUF layout fingerprint, and crash-safe cross-restart prefix recovery via `ensure_ancestors_on_disk`).
+  - Added 10 Prometheus `/metrics` series (`forge_dflash_strips_total`, `forge_kv_ram_*`, `forge_kv_disk_*`).
+- **Standard-Crate Plumbing & Serving Docs:**
+  - Added `xxhash-rust` (`xxh3`) for disk/RAM checksums, sampled GGUF fingerprints, and `VisCache` keys, and migrated CUDA graph sidecar LRUs in `src/engine/graph.rs` and `src/dflash/draft.rs` to `lru::LruCache::unbounded()`.
+  - Added [`docs/SERVING_PROFILES.md`](docs/SERVING_PROFILES.md) with `sm_86` VRAM ceilings (16 / 20 / 24 / 48 GiB) and actionable P1/P2/P3 and tiered-KV recipes.
+
+## Verification (v0.3.5, Windows 11, RTX 3090 24 GB, `262.5 W`)
+
+- `python -I scripts/check_hygiene.py`: `hygiene: OK`.
+- `cargo clippy --release --locked --all-targets -- -D warnings`: 0 warnings.
+- `cargo test --release --locked`: `213/213 passed`.
+- `selftest` P1, P2, and P3: all `PASS` (`16/16` graph parity, `max_logit_diff = 0.00000`).
+- `production_gate.py` (default `384 MiB` `SnapCache`, RAM/disk tiers OFF, `soak_iters=24`): P1 `6/6` (`c=8` `595.4 tok/s`, soak RSS `+0.20 MiB`, WDDM `100.0 MiB`), P2 `6/6`, P3 `6/6` (soak RSS `+3.49 MiB`, WDDM `102.0 MiB`, `sse` `leaks: []`).
+- Overflow proofs (`--max-slots 1`, `384 MiB` `SnapCache`, 4 alternating conversations):
+  - Phase 1 (`262K` pool, `4x59.1K = 236K`): `99.97%` hit in `54-58 ms` TTFT (`14` DFlash strips, `0` misses).
+  - Phase 2 (`131K` pool, `4x44.6K = 178K > 131K`, `--kv-ram-mib 1024`): `99.95%` hit in `163-180 ms` (`1,738` RAM spills, `1,368` restores, `0` radix evictions).
+  - Phase 3 (`--kv-ram-mib 128 --kv-cache-dir <tmp> --kv-cache-disk-gib 4`): `99.95%` hit in `193-307 ms` (`1,291` disk writes, `1,229` restores, `0` errors), and `99.95%` hit in `302-306 ms` after full server restart (`692` disk restores, `0` errors).
+- 50-request (55-image) host-first `ParkedVision` verification (`40` unique `64x64..896x896` + `5` `VisCache` repeats + `5` concurrent `2x512x512` bursts): `50/50` (`100%`) color accuracy, `80.0 ms` `VisCache` hit median, `1` single `207 ms` upload across all `10` concurrent burst images (`189 ms`/image, `0` spurious DFlash swaps), `0` VRAM leak (`2.04 -> 2.05 GiB` free), `VisCache` `241.3 MB <= 512 MiB`.
+- `v0.3.5` release archives and CI runs will be pinned after tag push.
+
+---
+
 # Glimmer Forge v0.3.4 Release Notes
 
 Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).

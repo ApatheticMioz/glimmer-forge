@@ -1,12 +1,12 @@
 {
   "engine": "Glimmer Forge (glimmer-forge)",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "repository": "https://github.com/ApatheticMioz/glimmer-forge",
   "hardware": "NVIDIA GeForce RTX 3090 24 GB (sm_86, 262.5 W / 350 W), Windows 11, CUDA 13.1, MSVC 19.44",
-  "release_source_commit": "e37137705b6626329f2b173740ed512c1e7643da",
-  "release_run": "52419659744",
-  "ci_run": "52419659566",
-  "release_archive_note": "v0.3.4 Windows release ships split CI-attested archives built by GitHub Actions (.github/workflows/release.yml, actions/attest-build-provenance@v4): slim glimmer-forge-v0.3.4-win-x64-sm86.zip (~11.8 MB, glimmer-forge.exe + docs), optional cuda131-runtime-dlls-win-x64.zip (cublas64_13.dll, cublasLt64_13.dll, cudart64_13.dll), and SHA256SUMS.txt.",
+  "release_source_commit": "awaiting-v0.3.5-tag (prior v0.3.4 release: e37137705b6626329f2b173740ed512c1e7643da)",
+  "release_run": "awaiting-v0.3.5-release-run (prior v0.3.4: 52419659744)",
+  "ci_run": "awaiting-v0.3.5-ci-run (prior v0.3.4: 52419659566)",
+  "release_archive_note": "v0.3.5 Windows release ships split CI-attested archives built by GitHub Actions (.github/workflows/release.yml, actions/attest-build-provenance@v4): slim glimmer-forge-v0.3.5-win-x64-sm86.zip, optional cuda131-runtime-dlls-win-x64.zip (cublas64_13.dll, cublasLt64_13.dll, cudart64_13.dll), and SHA256SUMS.txt. Hashes below under locked_binary are the published v0.3.4 baseline until v0.3.5 is tagged.",
   "locked_binary": {
     "filename": "glimmer-forge.exe",
     "sha256": "6B5E7B7864129BE27453CF117A5912940A0EFEEDB71BACAC3F24CAF876CC3421",
@@ -21,8 +21,16 @@
     "sha256sums_sha256": "49821c955b4892f6ea141581b4629a67279b5b723545c86206c5c3f3aab54bac",
     "archive_note": "Split slim binary zip + optional CUDA 13.1 runtime DLL pack, built and provenance-attested on GitHub Actions; v0.3.3 binary hashes (DDABFCE1) are superseded and retained in git history.",
     "compiler_warnings": 0,
-    "unit_tests": "166/166 passed locally (--release --locked); 161 passed, 5 skipped on Windows CUDA CI CPU runner (ISTA fixture + 4 GPU-only parity tests)",
-    "selftest": "v0.3.4 GPU Tier-3 gate: P1/P2/P3 PASS"
+    "unit_tests": "213/213 passed locally (--release --locked, 0 clippy warnings); prior v0.3.4 CI: 161 passed, 5 skipped",
+    "selftest": "v0.3.5 GPU Tier-3 gate: P1/P2/P3 PASS (16/16 graph parity, 0.00000 max diff) + production_gate 6/6 on P1/P2/P3"
+  },
+  "v035_verification_262w": {
+    "production_gate": "P1 6/6 (c=8 595.4 tok/s, soak RSS +0.20 MiB, WDDM 100.0 MiB), P2 6/6, P3 6/6 (soak RSS +3.49 MiB, WDDM 102.0 MiB, sse leaks: [])",
+    "phase1_snapcache_384mib": "4x59.1K = 236K on 262K pool: 99.97% hit, 54-58 ms TTFT, 14 DFlash strips, 0 misses",
+    "phase2_ram_tier": "4x44.6K = 178K on 131K pool (--kv-ram-mib 1024): 99.95% hit, 163-180 ms TTFT, 1,738 spills, 1,368 restores, 0 radix evictions",
+    "phase3_disk_tier": "4x44.6K on 131K pool (--kv-ram-mib 128 --kv-cache-disk-gib 4): 99.95% hit, 193-307 ms TTFT (0 errors); cold restart recovery 99.95% hit in 302-306 ms (692 restores, 0 errors)",
+    "parked_vision_p1_144m": "Win11 RTX 3090 P1 1,441,792 tok (0.83 GiB free): ParkedVisionSwap 207 ms upload + 115.2 ms encode + 1.71 s DFlash reload, 0 VRAM leak",
+    "vision_50_requests": "50/50 requests (55/55 images, 64x64..896x896 + 5 repeats + 5 concurrent 2-image bursts): 100% accuracy, 80.0 ms VisCache repeat median, 1 single 207 ms upload for all 10 concurrent images (189 ms/img, 0 DFlash swaps), 2.04->2.05 GiB free VRAM (0 leak)"
   },
   "v032_benchmarks_262w": {
     "lc480k_step_ms": "28.26 cold / 28.87 warm (beats QEngine v2.7.1 32.65 / 32.63)",

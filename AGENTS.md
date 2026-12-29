@@ -15,8 +15,8 @@ Route by area; do not re-derive contracts from history — read the linked file 
   error; never fall back to a slow, CPU, or wrong-format path. No unused code.
 - **Standard crates for non-kernel plumbing:** hand-rolled code belongs to
   CUDA kernels, paged KV/radix/`SnapCache`, and the speculative scheduler; use
-  maintained crates (`llguidance`, `quick-xml`, `data-url`, `lru`, `tempfile`,
-  `aho-corasick`, `ImageReader::limits`) for everything else.
+  maintained crates (`llguidance`, `quick-xml`, `data-url`, `lru`, `xxhash-rust`,
+  `tempfile`, `aho-corasick`, `ImageReader::limits`) for everything else.
 - **Calibrated modularity:** single concern per file; soft target ~500 lines,
   warn > 700 lines, hard fail > 1,000 lines unless explicitly waived with
   `WAIVE: <relpath> — <reason>` in `src/CONTEXT.md` or `cuda/CONTEXT.md`.
