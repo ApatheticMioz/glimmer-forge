@@ -21,6 +21,8 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
   - Added `xxhash-rust` (`xxh3`) for disk/RAM checksums, sampled GGUF fingerprints, and `VisCache` keys, and migrated CUDA graph sidecar LRUs in `src/engine/graph.rs` and `src/dflash/draft.rs` to `lru::LruCache::unbounded()`.
   - Added [`docs/SERVING_PROFILES.md`](docs/SERVING_PROFILES.md) with `sm_86` VRAM ceilings (16 / 20 / 24 / 48 GiB) and actionable P1/P2/P3 and tiered-KV recipes.
 
+**Release assets (`8bd2afd`, GitHub Actions run `52444695518`):** slim `glimmer-forge-v0.3.5-win-x64-sm86.zip` (`11,896,281 B`, SHA-256 `4c08fe2cc258082810449905be758799d024b722ce3c3633fc9345b6ead28942`; inner `glimmer-forge.exe` `27,430,912 B`, SHA-256 `8C432B278C78DD0E89AAD69EFCC91F6BFEC207D842B70A4DE5DC4F42F7B64148`), optional `cuda131-runtime-dlls-win-x64.zip` (`403,887,915 B`, SHA-256 `3dd338d8beca1ab87cbe659363442623f2e56b436f0cfdee7677a18478672d33`, byte-identical to the v0.3.0–v0.3.4 runtime pack), and `SHA256SUMS.txt` (`205 B`, SHA-256 `b48fe83e034ab43512797e89fa682946284fb44c801ada09d4446eeee0500367`).
+
 ## Verification (v0.3.5, Windows 11, RTX 3090 24 GB, `262.5 W`)
 
 - `python -I scripts/check_hygiene.py`: `hygiene: OK`.
@@ -33,7 +35,7 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
   - Phase 2 (`131K` pool, `4x44.6K = 178K > 131K`, `--kv-ram-mib 1024`): `99.95%` hit in `163-180 ms` (`1,738` RAM spills, `1,368` restores, `0` radix evictions).
   - Phase 3 (`--kv-ram-mib 128 --kv-cache-dir <tmp> --kv-cache-disk-gib 4`): `99.95%` hit in `193-307 ms` (`1,291` disk writes, `1,229` restores, `0` errors), and `99.95%` hit in `302-306 ms` after full server restart (`692` disk restores, `0` errors).
 - 50-request (55-image) host-first `ParkedVision` verification (`40` unique `64x64..896x896` + `5` `VisCache` repeats + `5` concurrent `2x512x512` bursts): `50/50` (`100%`) color accuracy, `80.0 ms` `VisCache` hit median, `1` single `207 ms` upload across all `10` concurrent burst images (`189 ms`/image, `0` spurious DFlash swaps), `0` VRAM leak (`2.04 -> 2.05 GiB` free), `VisCache` `241.3 MB <= 512 MiB`.
-- `v0.3.5` release archives and CI runs will be pinned after tag push.
+- GitHub Actions (`8bd2afdb81d88c499a4dfbcfd9dea39f419a0889` / Linux `statvfs` fix `1b0423f4fafeb1d912efc8c67f85329573fac2fd`): Release run `52444695518` (`[release-verify] OK: 4 PE binaries`, `actions/attest-build-provenance@v4`) and CI run `52445620265` (`check-hygiene` Linux + `208 passed, 5 skipped` Windows `cuda-tests`) passed green.
 
 ---
 
