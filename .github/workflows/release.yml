@@ -109,6 +109,14 @@ jobs:
       - name: Verify source hygiene
         run: python -I scripts/check_hygiene.py
 
+      - name: Add CUDA runtime DLLs to PATH
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:CUDA_PATH 'bin\x64'
+          if (-not (Test-Path -LiteralPath $dir)) { $dir = Join-Path $env:CUDA_PATH 'bin' }
+          $dir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
       - name: Run dev-release tests before packaging
         run: cargo test --profile dev-release --locked -- --skip ista_gguf_header_731_tensors_and_real_block_parity_all_13_kinds --skip qe_glu_split_lora_parity --skip qe_cross_m_bitwise_parity_tmp --skip attn_cross_m_parity_tmp --skip fpost_rope_cross_m_parity_tmp
 
