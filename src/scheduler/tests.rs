@@ -2,7 +2,7 @@
 
 use super::admission::decode_reserve_pages;
 use super::asymmetric_interleave_plan;
-use super::logprobs::{compute_emitted_and_top_logprobs, emit_seq_token_isolated};
+use super::logprobs::{compute_emitted_and_top_logprobs, emit_seq_token_isolated, LogitRow};
 use super::prefill::prefill_boundary_cap;
 use super::state::{ActiveSeq, StreamEvent};
 use crate::chat::FastJsonGuard;
@@ -231,31 +231,34 @@ fn full_vocab_lse_logprob_is_exact_and_missing_token_fails() {
 
     let top_ids = [10i32, 20];
     let top_vals = [4.0f32, 2.0];
-    let (lp, tops) = compute_emitted_and_top_logprobs(20, &top_ids, &top_vals, lse, 2).unwrap();
+    let row = |lse: f32| LogitRow { ids: &top_ids, vals: &top_vals, row_lse: lse, emitted_logit: None };
+    let (lp, tops) = compute_emitted_and_top_logprobs(20, &row(lse), 2).unwrap();
     let expected_20 = (2.0f64 - lse as f64) as f32;
     assert!((lp - expected_20).abs() < 1e-6, "got={} expected={}", lp, expected_20);
     assert_eq!(tops.len(), 2);
     assert_eq!(tops[0].0, 10);
     assert!((tops[0].1 - ((4.0f64 - lse as f64) as f32)).abs() < 1e-6);
 
-    let (lp1, tops1) = compute_emitted_and_top_logprobs(20, &top_ids, &top_vals, lse, 1).unwrap();
+    let (lp1, tops1) = compute_emitted_and_top_logprobs(20, &row(lse), 1).unwrap();
     assert!((lp1 - expected_20).abs() < 1e-6);
     assert_eq!(tops1.len(), 1);
     assert_eq!(tops1[0].0, 10);
 
-    let (lp0, tops0) = compute_emitted_and_top_logprobs(20, &top_ids, &top_vals, lse, 0).unwrap();
+    let (lp0, tops0) = compute_emitted_and_top_logprobs(20, &row(lse), 0).unwrap();
     assert!((lp0 - expected_20).abs() < 1e-6);
     assert!(tops0.is_empty());
 
-    assert!(compute_emitted_and_top_logprobs(999, &top_ids, &top_vals, lse, 2).is_err());
-    assert!(compute_emitted_and_top_logprobs(10, &top_ids, &top_vals, f32::NAN, 2).is_err());
-    assert!(compute_emitted_and_top_logprobs(10, &top_ids, &top_vals, -1e30f32, 2).is_err());
-    assert!(compute_emitted_and_top_logprobs(10, &top_ids, &top_vals, 1e25f32, 2).is_err());
+    assert!(compute_emitted_and_top_logprobs(999, &row(lse), 2).is_err());
+    assert!(compute_emitted_and_top_logprobs(10, &row(f32::NAN), 2).is_err());
+    assert!(compute_emitted_and_top_logprobs(10, &row(-1e30f32), 2).is_err());
+    assert!(compute_emitted_and_top_logprobs(10, &row(1e25f32), 2).is_err());
 
-    let (lp_clamp, _) = compute_emitted_and_top_logprobs(10, &[10], &[4.0], 3.99995, 1).unwrap();
+    let single = |v: f32| LogitRow { ids: &[10], vals: &[4.0], row_lse: v, emitted_logit: None };
+    let (lp_clamp, _) = compute_emitted_and_top_logprobs(10, &single(3.99995), 1).unwrap();
     assert_eq!(lp_clamp, 0.0);
-    assert!(compute_emitted_and_top_logprobs(10, &[10], &[4.0], 3.9, 1).is_err());
-    assert!(compute_emitted_and_top_logprobs(0, &[0, 10], &[-1e30, 4.0], lse, 2).is_err());
+    assert!(compute_emitted_and_top_logprobs(10, &single(3.9), 1).is_err());
+    let mixed = LogitRow { ids: &[0, 10], vals: &[-1e30, 4.0], row_lse: lse, emitted_logit: None };
+    assert!(compute_emitted_and_top_logprobs(0, &mixed, 2).is_err());
 }
 
 #[test]
@@ -308,12 +311,15 @@ fn eom_eot_control_tokens_stay_aligned_with_completion_tokens_and_isolate_errors
     let (mut seq, mut rx) = test_seq(Vec::new(), 1);
     seq.prefill_done = true;
 
-    assert!(!emit_seq_token_isolated(&mut seq, &tok, 2, 3, 2, 1, Some((&[2], &[1.0], 2.0))));
-    assert!(!emit_seq_token_isolated(&mut seq, &tok, 1, 3, 2, 1, Some((&[1], &[1.0], 2.0))));
+    let row2 = LogitRow { ids: &[2], vals: &[1.0], row_lse: 2.0, emitted_logit: None };
+    let row1 = LogitRow { ids: &[1], vals: &[1.0], row_lse: 2.0, emitted_logit: None };
+    assert!(!emit_seq_token_isolated(&mut seq, &tok, 2, 3, 2, 1, Some(row2)));
+    assert!(!emit_seq_token_isolated(&mut seq, &tok, 1, 3, 2, 1, Some(row1)));
     assert_eq!(seq.gen_tokens.len(), 0);
     assert_eq!(seq.logprobs.len(), 0);
 
-    assert!(!emit_seq_token_isolated(&mut seq, &tok, 0, 3, 2, 1, Some((&[0], &[2.0], 2.5))));
+    let row0 = LogitRow { ids: &[0], vals: &[2.0], row_lse: 2.5, emitted_logit: None };
+    assert!(!emit_seq_token_isolated(&mut seq, &tok, 0, 3, 2, 1, Some(row0)));
     assert_eq!(seq.gen_tokens.len(), 1);
     assert_eq!(seq.logprobs.len(), 1);
 
@@ -324,7 +330,8 @@ fn eom_eot_control_tokens_stay_aligned_with_completion_tokens_and_isolate_errors
     assert!(matches!(ev1, StreamEvent::Token { id: 1, logprob: None, .. }));
     assert!(matches!(ev2, StreamEvent::Token { id: 0, logprob: Some(_), .. }));
 
-    assert!(emit_seq_token_isolated(&mut seq, &tok, 0, 3, 2, 1, Some((&[0], &[2.0], -1e30))));
+    let bad_row = LogitRow { ids: &[0], vals: &[2.0], row_lse: -1e30, emitted_logit: None };
+    assert!(emit_seq_token_isolated(&mut seq, &tok, 0, 3, 2, 1, Some(bad_row)));
     assert!(seq.errored);
     assert!(matches!(rx.try_recv().unwrap(), StreamEvent::Error(_)));
 }

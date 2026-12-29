@@ -93,6 +93,7 @@ __global__ void logit_topk_stage1_kernel(
     int   i0 = 0x7fffffff, i1 = 0x7fffffff;
     for (int i = beg + tid; i < end; i += 256) {
         float v = __half2float(src[i]);
+        if (!isfinite(v)) continue;
         v = (softcap > 0.0f) ? (softcap * tanhf(v * inv_cap)) : (v * logit_scale);
         if (!isfinite(v)) continue;
         if constexpr (DO_LSE) {
@@ -167,8 +168,10 @@ __global__ void logit_topk_stage1_kernel(
         __syncthreads();
         for (int i = beg + tid; i < end; i += 256) {
             float v = __half2float(src[i]);
+            if (!isfinite(v)) continue;
             v = (softcap > 0.0f) ? (softcap * tanhf(v * inv_cap)) : (v * logit_scale);
-            if (isfinite(v) && v >= thresh) {
+            if (!isfinite(v)) continue;
+            if (v >= thresh) {
                 int p = atomicAdd(&s_cnt, 1);
                 if (p >= 512) continue; // overflow detected via s_cnt; exact key selection below
                 s_val[p] = v; s_id[p] = i;
@@ -186,8 +189,10 @@ __global__ void logit_topk_stage1_kernel(
                 int lge = 0;
                 for (int i = beg + tid; i < end; i += 256) {
                     float v = __half2float(src[i]);
+                    if (!isfinite(v)) continue;
                     v = (softcap > 0.0f) ? (softcap * tanhf(v * inv_cap)) : (v * logit_scale);
-                    if (isfinite(v) && make_kv_key(v, i) >= mid) {
+                    if (!isfinite(v)) continue;
+                    if (make_kv_key(v, i) >= mid) {
                         lge++;
                     }
                 }
@@ -210,8 +215,10 @@ __global__ void logit_topk_stage1_kernel(
             __syncthreads();
             for (int i = beg + tid; i < end; i += 256) {
                 float v = __half2float(src[i]);
+                if (!isfinite(v)) continue;
                 v = (softcap > 0.0f) ? (softcap * tanhf(v * inv_cap)) : (v * logit_scale);
-                if (isfinite(v) && make_kv_key(v, i) >= k_cut) {
+                if (!isfinite(v)) continue;
+                if (make_kv_key(v, i) >= k_cut) {
                     int p = atomicAdd(&s_cnt, 1);
                     if (p >= 512) __trap(); // exact k_cut guarantees <= k_out <= 64 entries
                     s_val[p] = v; s_id[p] = i;

@@ -86,6 +86,7 @@ pub struct ServerMetrics {
     pub kv_disk_restores_total: AtomicU64,
     pub kv_disk_errors_total: AtomicU64,
     pub kv_disk_evictions_total: AtomicU64,
+    pub kv_disk_dropped_total: AtomicU64,
     pub kv_disk_bytes: AtomicU64,
     pub max_ctx: usize,
     pub max_slots: usize,
@@ -116,6 +117,7 @@ impl ServerMetrics {
         disk_errors: u64,
         disk_evictions: u64,
         disk_bytes: u64,
+        disk_dropped: u64,
     ) {
         self.dflash_strips_total.store(dflash_strips, Ordering::Relaxed);
         self.kv_ram_spills_total.store(ram_spills, Ordering::Relaxed);
@@ -127,6 +129,7 @@ impl ServerMetrics {
         self.kv_disk_errors_total.store(disk_errors, Ordering::Relaxed);
         self.kv_disk_evictions_total.store(disk_evictions, Ordering::Relaxed);
         self.kv_disk_bytes.store(disk_bytes, Ordering::Relaxed);
+        self.kv_disk_dropped_total.store(disk_dropped, Ordering::Relaxed);
     }
 }
 

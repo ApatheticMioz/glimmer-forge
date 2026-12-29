@@ -2,6 +2,7 @@
 //! endpoints, OpenAI/Anthropic schema fidelity, strict validation, and auth.
 
 use super::health::PROM_CONTENT_TYPE;
+use super::openai::{atem_tool_grammar_lark, response_format_type, validate_json_schema_meta};
 use super::stream::{format_openai_usage_chunk, format_prompt_progress_chunk};
 use super::types::{
     parse_anthropic_thinking, parse_default_reasoning_effort, parse_openai_logprobs_params,
@@ -54,6 +55,7 @@ fn make_metrics(model_name: &str) -> Arc<ServerMetrics> {
         kv_disk_restores_total: AtomicU64::new(16),
         kv_disk_errors_total: AtomicU64::new(17),
         kv_disk_evictions_total: AtomicU64::new(18),
+        kv_disk_dropped_total: AtomicU64::new(19),
         kv_disk_bytes: AtomicU64::new(16384),
         max_ctx: 131072,
         max_slots: 4,
@@ -462,6 +464,7 @@ async fn prometheus_metrics_and_no_metrics_json() {
         "forge_kv_disk_restores_total 16",
         "forge_kv_disk_errors_total 17",
         "forge_kv_disk_evictions_total 18",
+        "forge_kv_disk_dropped_total 19",
         "forge_kv_disk_bytes 16384",
         "forge_spec_steps_total 10",
         "forge_spec_accepted_total 25",
@@ -742,5 +745,157 @@ async fn bearer_and_x_api_key_auth_middleware() {
         None,
     ).await;
     assert_eq!(s, 200);
+    handle.abort();
+}
+
+#[test]
+fn json_schema_meta_validation_rejects_non_bool_strict_and_empty_name() {
+    assert!(validate_json_schema_meta(&json!({"type": "json_schema"})).is_ok());
+    assert!(validate_json_schema_meta(
+        &json!({"type": "json_schema", "json_schema": {"name": "out", "strict": true, "schema": {}}})
+    )
+    .is_ok());
+    for strict in [json!("yes"), json!(1), json!(null), json!([])] {
+        let err = validate_json_schema_meta(&json!({
+            "type": "json_schema",
+            "json_schema": {"name": "out", "strict": strict, "schema": {}}
+        }))
+        .unwrap_err();
+        assert!(err.contains("strict"), "unexpected error: {err}");
+    }
+    for name in [json!(""), json!("   "), json!(42), json!(null), json!(true)] {
+        let err = validate_json_schema_meta(&json!({
+            "type": "json_schema",
+            "json_schema": {"name": name, "schema": {}}
+        }))
+        .unwrap_err();
+        assert!(err.contains("name"), "unexpected error: {err}");
+    }
+}
+
+#[tokio::test]
+async fn response_format_without_grammar_engine_is_explicit_503() {
+    // Default ServerOptions has no tokenizer, so HttpState.grammar is None.
+    let (state, _rx) = make_test_state();
+    let (addr, handle) = spawn_server(
+        state,
+        ServerOptions {
+            started_unix: 1770000500,
+            ..ServerOptions::default()
+        },
+    )
+    .await;
+    let headers = [("Content-Type", "application/json")];
+
+    let (s, _, b) = http_req(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        &headers,
+        Some(r#"{"messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_object"}}"#),
+    )
+    .await;
+    assert_eq!(s, 503, "body: {b}");
+    let err: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(err["error"]["type"], "server_error");
+    assert!(
+        err["error"]["message"].as_str().unwrap_or("").contains("grammar engine unavailable"),
+        "body: {b}"
+    );
+
+    let (s, _, b) = http_req(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        &headers,
+        Some(r#"{"messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"out","strict":true,"schema":{"type":"object"}}}}"#),
+    )
+    .await;
+    assert_eq!(s, 503, "body: {b}");
+    let err: Value = serde_json::from_str(&b).unwrap();
+    assert!(
+        err["error"]["message"].as_str().unwrap_or("").contains("grammar engine unavailable"),
+        "body: {b}"
+    );
+
+    let (s, _, b) = http_req(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        &headers,
+        Some(r#"{"messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"out","strict":"yes","schema":{"type":"object"}}}}"#),
+    )
+    .await;
+    assert_eq!(s, 400, "body: {b}");
+    let err: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(err["error"]["type"], "invalid_request_error");
+    assert_eq!(err["error"]["param"], "response_format");
+
+    let (s, _, b) = http_req(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        &headers,
+        Some(r#"{"messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"","schema":{"type":"object"}}}}"#),
+    )
+    .await;
+    assert_eq!(s, 400, "body: {b}");
+    let err: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(err["error"]["type"], "invalid_request_error");
+    assert_eq!(err["error"]["param"], "response_format");
+
+    handle.abort();
+}
+
+#[test]
+fn response_format_type_rejects_malformed_shapes() {
+    for bad in [json!("str"), json!(123), json!(true), json!({}), json!({"type": 123}), json!({"type": ""}), json!({"type": null}), json!({"type": ["text"]})] {
+        assert!(response_format_type(&bad).is_err(), "{bad} must be rejected");
+    }
+    for (good, want) in [("text", "text"), ("json_object", "json_object"), ("json_schema", "json_schema"), ("bogus", "bogus")] {
+        assert_eq!(response_format_type(&json!({"type": good})), Ok(want));
+    }
+}
+
+#[test]
+fn atem_tool_grammar_lark_rejects_tools_without_valid_names() {
+    const MSG: &str = "tools must declare at least one valid tool name when GLIMMER_ATEM_GRAMMAR=1";
+    for tools in [vec![], vec![json!("not-a-tool")], vec![json!({"type": "function", "function": {}})], vec![json!({"type": "function", "function": {"name": ""}})], vec![json!({"type": "function", "function": {"name": 42}})] ] {
+        assert_eq!(atem_tool_grammar_lark(&tools).unwrap_err(), MSG);
+    }
+    let ok = atem_tool_grammar_lark(&[json!({"type": "function", "function": {"name": "web", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}})]).unwrap();
+    let lark = ok;
+    assert!(lark.contains("invoke_0"), "unexpected grammar: {lark}");
+}
+
+#[tokio::test]
+async fn response_format_malformed_is_400_over_http() {
+    let (state, _rx) = make_test_state();
+    let (addr, handle) = spawn_server(state, ServerOptions { started_unix: 1770000500, ..ServerOptions::default() }).await;
+    let headers = [("Content-Type", "application/json")];
+    for rf in [r#""str""#, r#"{"type": 123}"#, r#"{"type": ""}"#, r#"{"type": null}"#, r#"{}"#] {
+        let (s, _, b) = http_req(addr, "POST", "/v1/chat/completions", &headers, Some(&format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],"response_format":{}}}"#, rf))).await;
+        assert_eq!(s, 400, "rf={rf} body: {b}");
+        let err: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(err["error"]["type"], "invalid_request_error");
+        assert_eq!(err["error"]["param"], "response_format");
+    }
+    handle.abort();
+}
+
+#[tokio::test]
+async fn non_stream_dropped_scheduler_channel_is_error_not_200() {
+    let (state, mut req_rx) = make_test_state();
+    // Drop every GenRequest (and its tx) without sending Done: the
+    // non-streaming handlers must surface a server error, never 200.
+    tokio::spawn(async move { while let Some(_req) = req_rx.recv().await {} });
+    let (addr, handle) = spawn_server(state, ServerOptions { started_unix: 1770000500, ..ServerOptions::default() }).await;
+    let headers = [("Content-Type", "application/json")];
+    let (s, _, b) = http_req(addr, "POST", "/v1/chat/completions", &headers, Some(r#"{"messages":[{"role":"user","content":"hi"}]}"#)).await;
+    assert!(matches!(s, 500 | 503), "openai dropped-channel status must be 500/503, got {s}: {b}");
+    assert!(b.contains("inference stream closed unexpectedly"), "openai body: {b}");
+    let (s, _, b) = http_req(addr, "POST", "/v1/messages", &headers, Some(r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":16}"#)).await;
+    assert!(matches!(s, 500 | 503), "anthropic dropped-channel status must be 500/503, got {s}: {b}");
+    assert!(b.contains("inference stream closed unexpectedly"), "anthropic body: {b}");
     handle.abort();
 }

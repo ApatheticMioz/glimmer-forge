@@ -64,15 +64,16 @@ P1, 1.88M (1880448), max context:
   serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b
 ```
 
-Pushed P1 `1.8M` (`1880448`) automatically uses DFlash-swap for vision
-turns.
+At P1 `1.8M` (`1880448`), vision turns automatically use DFlash-swap when
+free VRAM during vision encode falls below the parked-vision weight size
+plus 256 MiB headroom, regardless of `--max-ctx`.
 
 P2, 2M (standard):
 
 ```sh
 ./glimmer-forge.exe \
   --model <model.gguf> --draft <draft.gguf> --mmproj <mmproj.gguf> \
-  --max-ctx 2097152 --max-slots 8 --swa-kv-type q4_1 --max-batch 1024 \
+  --max-ctx 2097152 --max-slots 8 --swa-kv-type q4_1 --max-batch 2048 \
   serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b
 ```
 
@@ -101,8 +102,9 @@ GLIMMER_SNAPSHOT_CACHE_MIB=2048
   serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b
 ```
 
-Pushed P1 `848K` automatically uses DFlash-swap for vision turns. At
-1 slot, P1 fits up to `~980K`.
+At P1 `848K`, vision turns automatically use DFlash-swap when free VRAM
+during vision encode falls below the parked-vision weight size plus 256 MiB
+headroom, regardless of `--max-ctx`. At 1 slot, P1 fits up to `~980K`.
 
 P2, 1.80M (1805056):
 

@@ -255,6 +255,14 @@ impl GlimmerEngine {
     /// `topk_*`, so the same residual may be collected again with a
     /// different partition. On return, `last_topk_lse` holds the
     /// concatenated LSE values iff `need_lse`.
+    ///
+    /// Invariant for later `masked_topk_row` use: this function only
+    /// updates `last_logits_raw_start`/`last_logits_raw_count` (per
+    /// slice, ending on the last slice); it does not set
+    /// `last_fwd_m`/`last_fwd_logit_rows`. Callers must set those two
+    /// before invoking this if `masked_topk_row` will be used afterwards
+    /// (see `forward_step_mixed_with_lse`, which sets them immediately
+    /// before the chunked `collect_lm_head_slices` call).
     pub(crate) fn collect_lm_head_slices(
         &mut self,
         slices: &[(usize, usize)],
@@ -346,6 +354,8 @@ impl GlimmerEngine {
             }
             // Sync before the next chunk overwrites topk_ids/vals.
             self.stream.sync()?;
+            self.last_logits_raw_start = start;
+            self.last_logits_raw_count = cnt;
             let ids_slice: &[i32] =
                 bytemuck::cast_slice(&self.scratch.topk_ids_host.as_slice()[..n_bytes]);
             let vals_slice: &[f32] =
@@ -410,8 +420,9 @@ impl GlimmerEngine {
             // Single-pass chunked lm_head (M = 65..=max_batch, zero extra
             // VRAM): run the 52 transformer layers ONCE with
             // `logit_rows == 0` so `residual[0..m]` stays clean, then
-            // chunk only the lm_head/top-k tail over `logits_raw` (64
-            // rows). Eager `pf_slot` staging, not a CUDA Graph: graph
+            // chunk only the lm_head/top-k tail over `logits_raw`
+            // (`scratch.max_logit_rows` rows). Eager `pf_slot` staging,
+            // not a CUDA Graph: graph
             // capture would need a fixed (M, kv_bucket) key and cannot
             // contain the per-chunk D2H/sync below, and at ~60 ms for 52
             // layers eager launch overhead is <0.5 ms.
@@ -431,6 +442,8 @@ impl GlimmerEngine {
                 vis_ptr,
             )?;
             drop(vis_buf);
+            self.last_fwd_m = m;
+            self.last_fwd_logit_rows = logit_rows;
             return self.collect_lm_head_slices(&slices, m, need_lse);
         }
         let grouped_meta = if kv_group_size < 0 { with_group_table(meta) } else { Vec::new() };
@@ -531,6 +544,10 @@ impl GlimmerEngine {
         }
 
         if logit_rows == 0 {
+            self.last_fwd_m = m;
+            self.last_fwd_logit_rows = 0;
+            self.last_logits_raw_start = 0;
+            self.last_logits_raw_count = 0;
             if !vis_ptr.is_null() {
                 self.stream.sync()?;
             }
@@ -591,6 +608,10 @@ impl GlimmerEngine {
         }
         let t_queued = if prof { Some(std::time::Instant::now()) } else { None };
         self.stream.sync()?;
+        self.last_fwd_m = m;
+        self.last_fwd_logit_rows = logit_rows;
+        self.last_logits_raw_start = m - logit_rows;
+        self.last_logits_raw_count = logit_rows;
         let t_synced = if prof { Some(std::time::Instant::now()) } else { None };
         drop(vis_buf);
         if let (Some(ts), Some(tst), Some(tl), Some(tq), Some(tsy)) = (t_start, t_staged, t_launched, t_queued, t_synced) {
@@ -640,7 +661,8 @@ impl GlimmerEngine {
     /// (`logit_rows == tokens.len()`), eager (no CUDA Graph). When
     /// `tokens.len() > scratch.max_logit_rows` the 52 layers still run
     /// once and only the `lm_head`/top-k tail is chunked over the
-    /// 64-row `logits_raw` scratch (see `forward_step_mixed_with_lse` /
+    /// `scratch.max_logit_rows`-row `logits_raw` scratch (see
+    /// `forward_step_mixed_with_lse` /
     /// `enqueue_lm_head_slice`); at or below `max_logit_rows` this is
     /// exactly the existing single-tail path. Callers that may take the
     /// graph path for `M <= 64` should keep using

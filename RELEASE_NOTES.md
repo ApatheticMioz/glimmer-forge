@@ -1,3 +1,42 @@
+# Glimmer Forge v0.3.6 Release Notes
+
+Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
+
+## Highlights
+
+- **Full-vocab `logits_raw` masked top-k fallback for `llguidance` (fixing #17, thanks `@mkjplayer`):**
+  - `json_schema`, `json_object`, and ATEM grammar enforcement now fall back to a full-vocab masked top-k scan over `logits_raw` when no candidate in the top-64 row is allowed, in both single-token decoding and speculative DFlash-2 `GuardedTreeRows`.
+  - The fallback restores reachable `Matcher::rollback(1)` depth-first search, keeps exact pre-mask full-vocab `logprobs` for fallback tokens, and sets `errored = true` per sequence in batched steps so one failed sequence does not poison the others.
+- **64-char inter-token JSON whitespace bound via `x-guidance` (adapted from PR #18 by `@ChriZzn`):**
+  - The `JSON_WHITESPACE` pattern bounds runs of inter-token whitespace to 64 characters, which stops blank-line runaways without changing string contents. A user-supplied `x-guidance` value still wins over the default.
+- **Lowered Q4TC `SpecGovernor` pause threshold from `1.75` to `1.4` tokens/step (adapted from PR #19 by `@ChriZzn`):**
+  - `SpecGovernor::new(is_mixed)` uses `1.4` for the Q4TC path and keeps `1.75` for MixedIq.
+- **Disk-KV prefix-recovery fixes:**
+  - Removed the per-page `sync_all()` fsync bottleneck in `disk_tier`, and changed bounded channel `Full` backpressure from subtree amputation to a blocking `send`.
+  - `reconcile_disk_drops` now removes pruned, dropped, and evicted hashes from `disk_persisted` and `disk_snaps`, which prevents repeated miss loops. An earlier checkpoint is used as a fallback on ghost snaps, and restore diagnostics now include structured per-request detail with `prefix_1k_hash`.
+  - The `forge_kv_disk_dropped_total` metric exports the dropped-page count.
+- **Strict `response_format` and `GLIMMER_ATEM_GRAMMAR=1` validation, sampling parity, and release gates:**
+  - Malformed `response_format`, `strict`, or `name` values and empty-tool ATEM requests return `400`; a missing grammar engine returns `503`; and a dropped non-stream channel returns `500` or `503`.
+  - `cuda/kernels/sampling_topk.cu` now matches `±Inf` handling before the transform, and `release.yml` runs pre-publish tag, hygiene, and test gates before publishing.
+  - Doc and comment accuracy fixes were included across the affected modules.
+
+Credits: `@mkjplayer` (#17), `@ChriZzn` (#18, #19), and community field-report testing.
+
+**Release asset:** `glimmer-forge-v0.3.6-win-x64-sm86.zip`.
+
+## Verification (v0.3.6)
+
+Verified on RTX 3090 (`262.5 W`, Windows 11).
+
+- `python -I scripts/check_hygiene.py`: `hygiene: OK`.
+- `cargo clippy --release --locked --all-targets -- -D warnings`: 0 warnings.
+- `cargo test --release --locked`: `248/248` passed locally. Windows CUDA CI CPU runner: `243` passed, `5` skipped.
+- P1 `selftest`: PASS (`16/16` exact graph parity, `max_logit_diff = 0.00000`, `LOGIT_TOPK+FULL_LSE` `err = 7.89e-6`).
+- Issue #17 live suite (P1, `json_schema` without field names in prompt): `T=0.0` (`222 ms`), `T=0.4` (`194 ms`), `logprobs: true` (`27` tokens, `222 ms`, exact finite logprobs), concurrent `c=4` `json_schema` + `logprobs` (`4/4` HTTP 200 in `403-493 ms`, all exact values), and 5/5 malformed `response_format` checks returned HTTP 400.
+- 4-conversation single-slot disk-KV repro (`--max-ctx 131072 --max-slots 1 --draft-slots 1 --swa-kv-type q4_1 --kv-ram-mib 512 --kv-cache-disk-gib 4`, `GLIMMER_SNAPSHOT_CACHE_MIB=512`, 3 alternating rounds across `112.8K / 75.2K / 62.6K / 62.6K = 313K` tokens): `99.94%-99.97%` prefix reuse across all 4 conversations on rounds 2 and 3 (`112.8K` restored from NVMe disk in `914-1003 ms`), `5,735` disk writes, `4,589` disk restores, `0` disk drops, `0` disk errors, `0` `miss_no_snap`.
+
+---
+
 # Glimmer Forge v0.3.5 Release Notes
 
 Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).

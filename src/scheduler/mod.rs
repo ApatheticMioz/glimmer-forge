@@ -96,6 +96,7 @@ fn sync_telemetry(
         rkv.disk_errors(),
         rkv.disk_evictions(),
         rkv.disk_used_bytes(),
+        rkv.disk_dropped(),
     );
     let pool = eng.kv.max_global_pages as u64;
     let used = eng.kv.max_global_pages.saturating_sub(eng.kv.free_pages.len()) as u64;
@@ -183,6 +184,7 @@ pub fn spawn_scheduler(
         kv_disk_restores_total: AtomicU64::new(0),
         kv_disk_errors_total: AtomicU64::new(0),
         kv_disk_evictions_total: AtomicU64::new(0),
+        kv_disk_dropped_total: AtomicU64::new(0),
         kv_disk_bytes: AtomicU64::new(0),
         max_ctx: eng.kv.max_global_pages * KV_GLOBAL_PAGE,
         max_slots: eng.kv.max_swa_slots,
@@ -464,6 +466,7 @@ pub fn spawn_scheduler(
                         &m_bg,
                     ) {
                         let _ = active[0].tx.send(StreamEvent::Error(format!("spec error: {}", e)));
+                        active[0].errored = true;
                         finish_seq(&mut eng, drafter.as_ref(), &mut rkv, &mut active, 0, &mut free_swa, &mut free_df, "error", &m_bg);
                     }
                 } else if let Some(dr) = drafter.as_ref().filter(|_| {

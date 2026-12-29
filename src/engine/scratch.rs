@@ -43,7 +43,7 @@ pub struct ScratchArena {
     pub part_l: DevBuf,       // [max_splits_total, 32, 2] f32
     pub fa8_scratch: DevBuf,  // 18 MiB alloc (FA8_CHUNK=32768: K8 8M + V8 8M + SK/SV 0.5M = 16.5 MiB)
     pub rope_tab: DevBuf,     // [max_batch, 64] float2 precomputed RoPE sin/cos
-    // Logits & Top-K output (sized for up to 64 output rows at once)
+    // Logits & Top-K output (sized for up to `max_logit_rows` output rows at once)
     pub max_logit_rows: usize,
     pub logits_raw: DevBuf,    // [max_logit_rows, 202048] half
     pub topk_tmp_ids: DevBuf,  // [max_logit_rows, 64 * 64] i32
@@ -53,22 +53,22 @@ pub struct ScratchArena {
     pub topk_ids: DevBuf,      // [max_logit_rows, 64] i32
     pub topk_vals: DevBuf,     // [max_logit_rows, 64] f32
     pub topk_lse: Option<DevBuf>, // lazily allocated [max_logit_rows] f32 (exact full-vocab logsumexp)
-    pub topk_ids_host: PinnedBuf,  // 16 KB pinned D2H staging (0 MB WDDM impact!)
-    pub topk_vals_host: PinnedBuf, // 16 KB pinned D2H staging
-    pub topk_lse_host: Option<PinnedBuf>, // lazily allocated 256 B pinned D2H staging for full-vocab LSE
+    pub topk_ids_host: PinnedBuf,  // `max_logit_rows * MAX_TOPK * 4` B pinned D2H staging
+    pub topk_vals_host: PinnedBuf, // `max_logit_rows * MAX_TOPK * 4` B pinned D2H staging
+    pub topk_lse_host: Option<PinnedBuf>, // lazily allocated `max_logit_rows * 4` B pinned D2H staging for full-vocab LSE
     // Tap capture buffer for DFlash-2 (5 layers x taps_rows x 6656 half); rows compacted to
     // the tail of large prefill chunks (DF_RING_CAP=2592 is the only history the ring keeps).
     pub taps_buf: DevBuf,
     pub taps_rows: usize,
     // Profile 2 (MixedIq) per-k32 activation metadata (allocated ONLY when is_mixed == true -> 0 bytes for Profile 1!)
-    pub iq_sx32: Option<DevBuf>,         // [624][max_m_pad] f32 (~2.55 MiB @ 1024)
-    pub iq_xsum16: Option<DevBuf>,       // [624][max_m_pad] short4 (~5.11 MiB @ 1024)
+    pub iq_sx32: Option<DevBuf>,         // [624][max_m_pad] f32 (`624 * max_m_pad * 4` B; 2.44 MiB @ max_m_pad=1024)
+    pub iq_xsum16: Option<DevBuf>,       // [624][max_m_pad] short4 (`624 * max_m_pad * 8` B; 4.88 MiB @ max_m_pad=1024)
     // Optional WHT-256 Rotated cuBLAS INT8 Prefill scratch (~358 MiB, allocated only when free VRAM >= 1.8 GiB!)
-    pub w8a8_w_i8: Option<DevBuf>,      // 39936 * 6656 = 253.5 MiB
-    pub w8a8_w_scale: Option<DevBuf>,   // 39936 * 4 B
-    pub w8a8_x_i8: Option<DevBuf>,      // max_batch * 19968 = 19.5 MiB @ 1024
-    pub w8a8_x_scale: Option<DevBuf>,   // max_batch * 4 B
-    pub w8a8_c_i32: Option<DevBuf>,     // 84 MiB tiled int32 accum
+    pub w8a8_w_i8: Option<DevBuf>,      // `19968 * 6656` B = 126.75 MiB
+    pub w8a8_w_scale: Option<DevBuf>,   // `19968 * 4` B = 79,872 B
+    pub w8a8_x_i8: Option<DevBuf>,      // `max_batch * 19968` B (19.5 MiB @ max_batch=1024)
+    pub w8a8_x_scale: Option<DevBuf>,   // `max_batch * 4` B (4 KiB @ max_batch=1024)
+    pub w8a8_c_i32: Option<DevBuf>,     // 84 MiB tiled int32 accum (168 MiB when max_batch > 1024)
     pub w8a8_c_budget: usize,
 }
 

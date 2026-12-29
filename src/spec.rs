@@ -722,16 +722,24 @@ pub struct SpecGovernor {
     pub skip_remaining: usize,
     pub probe_remaining: usize,
     pub backoff: usize,
+    pub break_even: f64,
 }
 
-impl Default for SpecGovernor {
-    fn default() -> Self {
+impl SpecGovernor {
+    pub fn new(is_mixed: bool) -> Self {
         Self {
             ema_committed: 5.0,
             skip_remaining: 0,
             probe_remaining: 0,
             backoff: 24,
+            break_even: if is_mixed { 1.75 } else { 1.4 },
         }
+    }
+}
+
+impl Default for SpecGovernor {
+    fn default() -> Self {
+        Self::new(false)
     }
 }
 
@@ -752,14 +760,14 @@ impl SpecGovernor {
         if self.probe_remaining > 0 {
             self.probe_remaining -= 1;
             if self.probe_remaining == 0 {
-                if self.ema_committed < 1.85 {
+                if self.ema_committed < self.break_even + 0.1 {
                     self.backoff = (self.backoff * 2).min(128);
                     self.skip_remaining = self.backoff;
-                } else if self.ema_committed >= 2.2 {
+                } else if self.ema_committed >= self.break_even + 0.45 {
                     self.backoff = 24;
                 }
             }
-        } else if self.ema_committed < 1.75 {
+        } else if self.ema_committed < self.break_even {
             self.skip_remaining = self.backoff;
         }
     }
@@ -854,5 +862,66 @@ mod tests {
         let pruned = build_ze_tree_with_cutoff(1, &lat, 64, &params, 16, 128, 0.25);
         assert!(pruned.tokens.len() < 16);
         assert!(pruned.tokens.len() >= 4 && pruned.tokens.len().is_multiple_of(4));
+    }
+
+    #[test]
+    fn governor_pauses_only_when_drafting_costs_time() {
+        // Q4TC break-even is lower than MixedIq: drafting pays off at a
+        // lower committed-token EMA on the faster backend.
+        assert_eq!(SpecGovernor::new(false).break_even, 1.4);
+        assert_eq!(SpecGovernor::new(true).break_even, 1.75);
+        assert_eq!(SpecGovernor::default().break_even, 1.4);
+
+        // Q4TC probe below break_even + 0.1 (1.5): EMA 1.34 after record(1)
+        // doubles the backoff and pauses speculation.
+        let mut gov = SpecGovernor::new(false);
+        gov.ema_committed = 1.4;
+        gov.probe_remaining = 1;
+        gov.record(1);
+        assert_eq!(gov.probe_remaining, 0);
+        assert_eq!(gov.backoff, 48);
+        assert_eq!(gov.skip_remaining, 48);
+        assert!(!gov.should_speculate());
+
+        // Q4TC probe at a healthy EMA (2.0) resets the backoff, no pause.
+        let mut gov = SpecGovernor::new(false);
+        gov.ema_committed = 2.0;
+        gov.probe_remaining = 1;
+        gov.backoff = 128;
+        gov.record(2);
+        assert_eq!(gov.backoff, 24);
+        assert_eq!(gov.skip_remaining, 0);
+        assert!(gov.should_speculate());
+
+        // Q4TC non-probe below break_even (1.34 < 1.4) pauses; above it
+        // (1.575 >= 1.4) does not.
+        let mut gov = SpecGovernor::new(false);
+        gov.ema_committed = 1.4;
+        gov.record(1);
+        assert_eq!(gov.skip_remaining, 24);
+        assert!(!gov.should_speculate());
+        let mut gov = SpecGovernor::new(false);
+        gov.ema_committed = 1.5;
+        gov.record(2);
+        assert_eq!(gov.skip_remaining, 0);
+        assert!(gov.should_speculate());
+
+        // MixedIq keeps the higher thresholds: the same post-record EMA
+        // (1.7875) that is healthy for Q4TC is below 1.75 + 0.1, so the
+        // probe pauses; an EMA of 2.255 reaches 1.75 + 0.45 and resets.
+        let mut gov = SpecGovernor::new(true);
+        gov.ema_committed = 1.75;
+        gov.probe_remaining = 1;
+        gov.record(2);
+        assert_eq!(gov.skip_remaining, 48);
+        assert!(!gov.should_speculate());
+        let mut gov = SpecGovernor::new(true);
+        gov.ema_committed = 2.3;
+        gov.probe_remaining = 1;
+        gov.backoff = 128;
+        gov.record(2);
+        assert_eq!(gov.backoff, 24);
+        assert_eq!(gov.skip_remaining, 0);
+        assert!(gov.should_speculate());
     }
 }

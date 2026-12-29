@@ -1,7 +1,7 @@
 //! Pure continuous batched decode (no speculation).
 
 use super::admission::finish_seq;
-use super::logprobs::emit_seq_token_isolated;
+use super::logprobs::{emit_seq_token_isolated, LogitRow};
 use super::prefill::{ensure_seq_pages, sample_with_guard};
 use super::spec_mixed::flush_all_hidraft_pending;
 use super::state::{ActiveSeq, ServerMetrics, StreamEvent};
@@ -153,15 +153,31 @@ pub(super) fn step_batched_decode_plain(
                 seq.df_ring_seeded = 0;
                 seq.df_ring_start = seq.pos + 1;
             }
+            let row_ids = &ti[j * MAX_TOPK..(j + 1) * MAX_TOPK];
+            let row_vals = &tv[j * MAX_TOPK..(j + 1) * MAX_TOPK];
+            // Sample before advancing `history`/`pos`/`decode_steps` so an
+            // errored seq leaves no phantom advance; `seq.pos + 1` keeps
+            // the RNG seed position identical to the post-increment value.
+            let (nxt, emitted_logit) = match sample_with_guard(row_ids, row_vals, &seq.params, seq.pos + 1, &mut seq.json_guard, &mut *eng, j) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    let _ = seq.tx.send(StreamEvent::Error(format!("grammar error: {}", e)));
+                    seq.errored = true;
+                    seq.stopped_by_emit = true;
+                    seq.anchor = eos;
+                    continue;
+                }
+            };
             seq.history.push(seq.anchor);
             seq.pos += 1;
             seq.decode_steps += 1;
-            let row_ids = &ti[j * MAX_TOPK..(j + 1) * MAX_TOPK];
-            let row_vals = &tv[j * MAX_TOPK..(j + 1) * MAX_TOPK];
-            let nxt = sample_with_guard(row_ids, row_vals, &seq.params, seq.pos, &mut seq.json_guard, tok)?;
             seq.anchor = nxt;
             metrics.gen_tokens_total.fetch_add(1, Ordering::Relaxed);
-            let lr = if seq.logprobs_top_n.is_some() { Some((row_ids, row_vals, eng.last_topk_lse[j])) } else { None };
+            let lr = if seq.logprobs_top_n.is_some() {
+                Some(LogitRow { ids: row_ids, vals: row_vals, row_lse: eng.last_topk_lse[j], emitted_logit })
+            } else {
+                None
+            };
             emit_seq_token_isolated(seq, tok, nxt, eos, eot, eom, lr);
         }
     }

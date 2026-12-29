@@ -20,13 +20,27 @@ pub struct TokenLogprob {
     pub top_logprobs: Vec<TopLogprobItem>,
 }
 
+/// One logit row for logprob emission: the pre-mask, full-vocab `row_lse`
+/// and unmasked top-`k` `ids`/`vals`, plus the exact full-vocab logit of
+/// the emitted token when it came from the JSON-guard fallback outside
+/// the raw top-`k` row. `emitted_logit` is `Some` only in that fallback
+/// case; the top-`k` `ids`/`vals` are never rewritten to include it.
+pub(super) struct LogitRow<'a> {
+    pub ids: &'a [i32],
+    pub vals: &'a [f32],
+    pub row_lse: f32,
+    pub emitted_logit: Option<f32>,
+}
+
 pub(super) fn compute_emitted_and_top_logprobs(
     emitted_id: u32,
-    ids: &[i32],
-    vals: &[f32],
-    row_lse: f32,
+    row: &LogitRow<'_>,
     top_n: usize,
 ) -> Result<(f32, Vec<(u32, f32)>)> {
+    let ids = row.ids;
+    let vals = row.vals;
+    let row_lse = row.row_lse;
+    let emitted_logit = row.emitted_logit;
     if !row_lse.is_finite() || row_lse <= -1e20 || row_lse >= 1e20 {
         anyhow::bail!("invalid full-vocab row_lse ({}) for token id {}", row_lse, emitted_id);
     }
@@ -55,6 +69,24 @@ pub(super) fn compute_emitted_and_top_logprobs(
             top_items.push((uid, lp));
         }
     }
+    if emitted_lp.is_none() {
+        if let Some(v) = emitted_logit {
+            if !v.is_finite() || v <= -1e29 {
+                anyhow::bail!("invalid emitted_logit ({}) for token id {}", v, emitted_id);
+            }
+            let mut lp = ((v as f64) - lse) as f32;
+            if !lp.is_finite() {
+                anyhow::bail!("non-finite logprob for token id {} (v={}, lse={})", emitted_id, v, lse);
+            }
+            if lp > 1e-4 {
+                anyhow::bail!("logprob {} > 1e-4 for token id {} (v={}, lse={})", lp, emitted_id, v, lse);
+            }
+            if lp > 0.0 {
+                lp = 0.0;
+            }
+            emitted_lp = Some(lp);
+        }
+    }
     let logprob = emitted_lp.ok_or_else(|| {
         anyhow::anyhow!(
             "emitted token id {} missing from top-{} logits (no silent logprob fallback)",
@@ -68,12 +100,10 @@ pub(super) fn compute_emitted_and_top_logprobs(
 fn compute_token_logprob(
     tok: &Tokenizer,
     emitted_id: u32,
-    ids: &[i32],
-    vals: &[f32],
-    row_lse: f32,
+    row: &LogitRow<'_>,
     top_n: usize,
 ) -> Result<TokenLogprob> {
-    let (logprob, top_pairs) = compute_emitted_and_top_logprobs(emitted_id, ids, vals, row_lse, top_n)?;
+    let (logprob, top_pairs) = compute_emitted_and_top_logprobs(emitted_id, row, top_n)?;
     let top_items = top_pairs
         .into_iter()
         .map(|(uid, lp)| TopLogprobItem {
@@ -151,14 +181,14 @@ impl ActiveSeq {
         }
     }
 
-    fn emit_token(
+    fn emit_token<'a>(
         &mut self,
         tok: &Tokenizer,
         id: u32,
         eos: u32,
         eot: u32,
         eom: u32,
-        logit_row: Option<(&[i32], &[f32], f32)>,
+        logit_row: Option<LogitRow<'a>>,
     ) -> Result<bool> {
         if self.t_first_tok.is_none() {
             self.t_first_tok = Some(Instant::now());
@@ -203,10 +233,10 @@ impl ActiveSeq {
             }
         }
         let lp_opt = if let Some(top_n) = self.logprobs_top_n {
-            let (rids, rvals, row_lse) = logit_row.ok_or_else(|| {
+            let row = logit_row.ok_or_else(|| {
                 anyhow::anyhow!("logprobs requested for seq {} but logit_row missing", self.req_id)
             })?;
-            let lp = compute_token_logprob(tok, id, rids, rvals, row_lse, top_n)?;
+            let lp = compute_token_logprob(tok, id, &row, top_n)?;
             Some(lp)
         } else {
             None
@@ -216,7 +246,9 @@ impl ActiveSeq {
         }
         self.gen_tokens.push(id);
         let bytes = tok.decode_token_bytes(id);
-        self.json_guard.advance_token(id);
+        if !self.json_guard.try_advance_token(id) {
+            anyhow::bail!("grammar guard rejected emitted token id {}", id);
+        }
         let prev_len = self.gen_text.len();
         let piece = self.decode_utf8_incremental(bytes);
         if !piece.is_empty() {
@@ -285,7 +317,7 @@ pub(super) fn emit_seq_token_isolated(
     eos: u32,
     eot: u32,
     eom: u32,
-    logit_row: Option<(&[i32], &[f32], f32)>,
+    logit_row: Option<LogitRow<'_>>,
 ) -> bool {
     match seq.emit_token(tok, id, eos, eot, eom, logit_row) {
         Ok(stopped) => stopped,
@@ -322,5 +354,62 @@ mod stop_tests {
         let s = "héllo🚀STOP";
         assert_eq!(find_stop_match(s, "héllo🚀".len(), &["STOP".into()]), Some("héllo🚀".len()));
         assert_eq!(find_stop_match("héllo", 2, &["STOP".into()]), None);
+    }
+}
+
+#[cfg(test)]
+mod logprob_tests {
+    use super::{compute_emitted_and_top_logprobs, LogitRow};
+
+    #[test]
+    fn normal_top_k_token_uses_row_lse() {
+        let ids = [10i32, 20, 30];
+        let vals = [4.0f32, 2.0, 1.0];
+        let row = LogitRow { ids: &ids, vals: &vals, row_lse: 4.5, emitted_logit: None };
+        let (lp, tops) = compute_emitted_and_top_logprobs(20, &row, 2).unwrap();
+        assert_eq!(lp, (2.0f64 - 4.5f64) as f32);
+        assert_eq!(tops, vec![(10, (4.0f64 - 4.5f64) as f32), (20, (2.0f64 - 4.5f64) as f32)]);
+    }
+
+    #[test]
+    fn missing_token_without_emitted_logit_errors() {
+        let ids = [10i32, 20, 30];
+        let vals = [4.0f32, 2.0, 1.0];
+        let row = LogitRow { ids: &ids, vals: &vals, row_lse: 4.5, emitted_logit: None };
+        let err = compute_emitted_and_top_logprobs(999, &row, 3).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("emitted token id 999 missing from top-3 logits (no silent logprob fallback)"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn fallback_token_outside_top_64_uses_exact_emitted_logit() {
+        // Raw top-64 row: ids 0..64, all logits 0.0 against a full-vocab lse of 10.0.
+        let ids: Vec<i32> = (0..64).collect();
+        let vals: Vec<f32> = vec![0.0; 64];
+        let row = LogitRow { ids: &ids, vals: &vals, row_lse: 10.0, emitted_logit: Some(-5.0) };
+        let (lp, tops) = compute_emitted_and_top_logprobs(9999, &row, 64).unwrap();
+        assert_eq!(lp, (-5.0f64 - 10.0f64) as f32);
+        // top_logprobs stay the unmasked raw top-64, untouched by the fallback.
+        assert_eq!(tops.len(), 64);
+        assert_eq!(tops[0], (0, (0.0f64 - 10.0f64) as f32));
+        assert_eq!(tops[63], (63, (0.0f64 - 10.0f64) as f32));
+    }
+
+    #[test]
+    fn fallback_emitted_logit_is_validated_like_top_k_logits() {
+        let ids = [10i32];
+        let vals = [4.0f32];
+        for bad in [f32::NAN, f32::INFINITY, -1e30f32] {
+            let row = LogitRow { ids: &ids, vals: &vals, row_lse: 4.5, emitted_logit: Some(bad) };
+            assert!(compute_emitted_and_top_logprobs(999, &row, 1).is_err(), "bad={bad}");
+        }
+        // lp > 1e-4 and clamp-to-0 behave as for top-k logits.
+        let row = LogitRow { ids: &ids, vals: &vals, row_lse: 4.5, emitted_logit: Some(4.6) };
+        assert!(compute_emitted_and_top_logprobs(999, &row, 1).is_err());
+        let row = LogitRow { ids: &ids, vals: &vals, row_lse: 4.5, emitted_logit: Some(4.50005) };
+        assert_eq!(compute_emitted_and_top_logprobs(999, &row, 1).unwrap().0, 0.0);
     }
 }

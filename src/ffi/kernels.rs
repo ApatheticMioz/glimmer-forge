@@ -22,6 +22,13 @@ pub struct LoraGroupDesc {
     pub slices: [LoraSliceDesc; 4],
 }
 
+// Layout parity with `cuda/kernels/lora.cu` (`LoraSliceDesc`/`LoraGroupDesc`):
+// the 8-byte pointer plus four `c_int`s and an `f32` pads to 32 bytes, and
+// two header `c_int`s plus four slices pad to 136 bytes. A drift here would
+// silently reinterpret the by-value descriptors passed to the CUDA kernels.
+const _: () = assert!(std::mem::size_of::<LoraSliceDesc>() == 32);
+const _: () = assert!(std::mem::size_of::<LoraGroupDesc>() == 136);
+
 extern "C" {
 
     pub fn glimmer_embd_lookup_rmsnorm(

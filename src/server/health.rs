@@ -386,6 +386,14 @@ pub(crate) fn render_prometheus(st: &HttpState, vram_free: usize, vram_total: us
     );
     write_sample(
         &mut out,
+        "forge_kv_disk_dropped_total",
+        "counter",
+        "Total KV records dropped by the disk KV tier (writer drops and disk-cap evictions).",
+        None,
+        m.kv_disk_dropped_total.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
         "forge_kv_disk_bytes",
         "gauge",
         "Current bytes held in the disk KV tier.",

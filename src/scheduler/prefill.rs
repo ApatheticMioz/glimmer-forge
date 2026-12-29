@@ -1,11 +1,11 @@
 //! Chunked prefill and short-prompt batched prefill, plus shared sampling and page allocation.
 
 use super::json_rows::allowed_candidates;
-use super::logprobs::emit_seq_token_isolated;
+use super::logprobs::{emit_seq_token_isolated, LogitRow};
 use super::state::ActiveSeq;
 use crate::chat::FastJsonGuard;
 use crate::dflash::{DFlash2Drafter, DF_RING_CAP, HD_TOK_Q8_BYTES};
-use crate::engine::{GlimmerEngine, KV_GLOBAL_PAGE};
+use crate::engine::{GlimmerEngine, KV_GLOBAL_PAGE, MAX_TOPK};
 use crate::ffi::TokenMeta;
 use crate::radix::{RadixKvManager, SnapTier, SNAP_MIN_TOKENS, SNAP_SYSTEM_MIN_TOKENS};
 use crate::spec::{exp_race_draw, target_dist, SampleParams};
@@ -19,23 +19,38 @@ pub(super) fn sample_with_guard(
     params: &SampleParams,
     abs_pos: usize,
     guard: &mut FastJsonGuard,
-    tok: &Tokenizer,
-) -> Result<u32> {
+    eng: &mut GlimmerEngine,
+    logit_row_idx: usize,
+) -> Result<(u32, Option<f32>)> {
     if !guard.enabled {
         let dist = target_dist(ids, vals, params);
-        return Ok(if params.temperature <= 1e-5 {
-            dist[0].0
-        } else {
-            exp_race_draw(&dist, params.seed, abs_pos).0
-        });
+        return Ok((
+            if params.temperature <= 1e-5 {
+                dist[0].0
+            } else {
+                exp_race_draw(&dist, params.seed, abs_pos).0
+            },
+            None,
+        ));
     }
-    let (f_ids, f_vals) = allowed_candidates(ids, vals, guard, tok)?;
+    let mut fallback = |mask: &llguidance::toktrie::SimpleVob| eng.masked_topk_row(logit_row_idx, mask, MAX_TOPK);
+    let (f_ids, f_vals, used_fallback) = allowed_candidates(ids, vals, guard, Some(&mut fallback))?;
     let dist = target_dist(&f_ids, &f_vals, params);
-    Ok(if params.temperature <= 1e-5 {
+    let chosen = if params.temperature <= 1e-5 {
         dist[0].0
     } else {
         exp_race_draw(&dist, params.seed, abs_pos).0
-    })
+    };
+    let emitted_logit = if used_fallback {
+        f_ids
+            .iter()
+            .zip(f_vals.iter())
+            .find(|(&id, _)| id >= 0 && id as u32 == chosen)
+            .map(|(_, &v)| v)
+    } else {
+        None
+    };
+    Ok((chosen, emitted_logit))
 }
 
 /// Longest tail searched for the `< |eot|>` that precedes the generation
@@ -289,16 +304,27 @@ pub(super) fn finish_prefill_seq(
     ti_row: &[i32],
     tv_row: &[f32],
     lse_val: Option<f32>,
+    logit_row_idx: usize,
     tok: &Tokenizer,
     eos: u32,
     eot: u32,
     eom: u32,
 ) -> Result<()> {
+    // Only mark prefill done once sampling succeeds; on failure release
+    // the in-flight hold and flag the seq errored so no caller treats a
+    // half-finished prefill as ready to decode or caches it.
+    let (first, emitted_logit) = match sample_with_guard(ti_row, tv_row, &seq.params, seq.pos, &mut seq.json_guard, &mut *eng, logit_row_idx) {
+        Ok(pair) => pair,
+        Err(e) => {
+            rkv.in_flight.retain(|inf| inf.req_id != seq.req_id);
+            seq.errored = true;
+            return Err(e);
+        }
+    };
     seq.prefill_done = true;
-    let first = sample_with_guard(ti_row, tv_row, &seq.params, seq.pos, &mut seq.json_guard, tok)?;
     seq.anchor = first;
     seq.first_emitted = true;
-    let lr = lse_val.map(|lse| (ti_row, tv_row, lse));
+    let lr = lse_val.map(|lse| LogitRow { ids: ti_row, vals: tv_row, row_lse: lse, emitted_logit });
     emit_seq_token_isolated(seq, tok, first, eos, eot, eom, lr);
     rkv.in_flight.retain(|inf| inf.req_id != seq.req_id);
     // Full-prompt insert only when no turn checkpoint was saved: a
@@ -455,7 +481,7 @@ pub(super) fn step_prefill_chunk(
     }
     if is_last {
         let lse_val = if need_lse { Some(eng.last_topk_lse[0]) } else { None };
-        finish_prefill_seq(eng, drafter, rkv, seq, &ti, &tv, lse_val, tok, eos, eot, eom)?;
+        finish_prefill_seq(eng, drafter, rkv, seq, &ti, &tv, lse_val, 0, tok, eos, eot, eom)?;
     }
     Ok(())
 }

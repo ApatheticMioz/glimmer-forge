@@ -1,6 +1,6 @@
 {
   "engine": "Glimmer Forge (glimmer-forge)",
-  "version": "0.3.5",
+  "version": "0.3.6",
   "repository": "https://github.com/ApatheticMioz/glimmer-forge",
   "hardware": "NVIDIA GeForce RTX 3090 24 GB (sm_86, 262.5 W / 350 W), Windows 11, CUDA 13.1, MSVC 19.44",
   "release_source_commit": "8bd2afdb81d88c499a4dfbcfd9dea39f419a0889",
@@ -21,7 +21,7 @@
     "sha256sums_sha256": "b48fe83e034ab43512797e89fa682946284fb44c801ada09d4446eeee0500367",
     "archive_note": "Split slim binary zip + optional CUDA 13.1 runtime DLL pack, built and provenance-attested on GitHub Actions; v0.3.4 binary hashes (6B5E7B78) are superseded and retained in git history.",
     "compiler_warnings": 0,
-    "unit_tests": "213/213 passed locally (--release --locked); 208 passed, 5 skipped on Windows CUDA CI CPU runner (ISTA fixture + 4 GPU-only parity tests)",
+    "unit_tests": "248/248 passed locally (--release --locked); 243 passed, 5 skipped on Windows CUDA CI CPU runner (ISTA fixture + 4 GPU-only parity tests)",
     "selftest": "v0.3.5 GPU Tier-3 gate: P1/P2/P3 PASS (16/16 graph parity, 0.00000 max diff) + production_gate 6/6 on P1/P2/P3"
   },
   "v035_verification_262w": {

@@ -277,20 +277,6 @@ pub fn build_router_with_options(state: Arc<AppState>, opts: ServerOptions) -> R
         .with_state(ctx)
 }
 
-#[allow(dead_code)]
-pub fn build_router(state: Arc<AppState>) -> Router {
-    build_router_with_options(state, ServerOptions::default())
-}
-
-#[allow(dead_code)]
-pub fn build_router_with_key(state: Arc<AppState>, api_key: Option<String>) -> Router {
-    let opts = ServerOptions {
-        api_key,
-        ..ServerOptions::default()
-    };
-    build_router_with_options(state, opts)
-}
-
 pub async fn run_http_server_with_options(
     addr: SocketAddr,
     state: Arc<AppState>,

@@ -3,7 +3,7 @@
 
 use super::decode_plain::step_batched_decode_plain;
 use super::json_rows::GuardedTreeRows;
-use super::logprobs::emit_seq_token_isolated;
+use super::logprobs::{emit_seq_token_isolated, LogitRow};
 use super::prefill::{
     ensure_seq_pages, finish_prefill_seq, prefill_boundary_cap, sample_with_guard,
     save_prefill_checkpoint, PrefillBoundary,
@@ -495,8 +495,21 @@ pub(super) fn step_batched_spec_wave(
         let seq = &mut active[si];
         let ti_seq = &ti[off * MAX_TOPK..(off + n_nodes) * MAX_TOPK];
         let tv_seq = &tv[off * MAX_TOPK..(off + n_nodes) * MAX_TOPK];
+        let mut guarded = None;
+        if seq.json_guard.enabled {
+            let mut fallback = |node: usize, mask: &llguidance::toktrie::SimpleVob| eng.masked_topk_row(off + node, mask, MAX_TOPK);
+            match GuardedTreeRows::new(&trees[k], ti_seq, tv_seq, MAX_TOPK, &seq.json_guard, Some(&mut fallback)) {
+                Ok(g) => guarded = Some(g),
+                Err(e) => {
+                    let _ = seq.tx.send(StreamEvent::Error(format!("grammar error: {}", e)));
+                    seq.errored = true;
+                    seq.stopped_by_emit = true;
+                    seq.anchor = eos;
+                    continue;
+                }
+            }
+        }
         let lse_seq = if need_lse { &eng.last_topk_lse[off..off + n_nodes] } else { &[][..] };
-        let guarded = seq.json_guard.enabled.then(|| GuardedTreeRows::new(&trees[k], ti_seq, tv_seq, MAX_TOPK, &seq.json_guard, tok));
         let (row_ids, row_vals) = guarded.as_ref().map_or((ti_seq, tv_seq), |g| (&g.ids[..], &g.vals[..]));
         let (path, accepted, bonus) = if used_planner[k] {
             seq.planner.verify_tree(&trees[k], row_ids, row_vals, MAX_TOPK, &seq.params)
@@ -504,7 +517,13 @@ pub(super) fn step_batched_spec_wave(
             verify_ze_tree(&trees[k], row_ids, row_vals, MAX_TOPK, seq.pos + 1, &seq.params)
         };
         if let Some(g) = &guarded {
-            g.check(&path)?;
+            if let Err(e) = g.check(&path) {
+                let _ = seq.tx.send(StreamEvent::Error(format!("grammar error: {}", e)));
+                seq.errored = true;
+                seq.stopped_by_emit = true;
+                seq.anchor = eos;
+                continue;
+            }
         }
         let n_keep = path.len();
         let is_contig = path.iter().enumerate().all(|(j, &p)| j == p);
@@ -564,7 +583,16 @@ pub(super) fn step_batched_spec_wave(
             let node_idx = path[acc_i];
             let rids = &ti_seq[node_idx * MAX_TOPK..(node_idx + 1) * MAX_TOPK];
             let rvals = &tv_seq[node_idx * MAX_TOPK..(node_idx + 1) * MAX_TOPK];
-            let lr = if want_seq_lp { Some((rids, rvals, lse_seq[node_idx])) } else { None };
+            let lr = if want_seq_lp {
+                Some(LogitRow {
+                    ids: rids,
+                    vals: rvals,
+                    row_lse: lse_seq[node_idx],
+                    emitted_logit: guarded.as_ref().and_then(|g| g.emitted_logit(node_idx, t)),
+                })
+            } else {
+                None
+            };
             if emit_seq_token_isolated(seq, tok, t, eos, eot, eom, lr) {
                 stopped = true;
                 break;
@@ -593,7 +621,16 @@ pub(super) fn step_batched_spec_wave(
             let last_node = *path.last().unwrap();
             let rids = &ti_seq[last_node * MAX_TOPK..(last_node + 1) * MAX_TOPK];
             let rvals = &tv_seq[last_node * MAX_TOPK..(last_node + 1) * MAX_TOPK];
-            let lr = if want_seq_lp { Some((rids, rvals, lse_seq[last_node])) } else { None };
+            let lr = if want_seq_lp {
+                Some(LogitRow {
+                    ids: rids,
+                    vals: rvals,
+                    row_lse: lse_seq[last_node],
+                    emitted_logit: guarded.as_ref().and_then(|g| g.emitted_logit(last_node, bonus)),
+                })
+            } else {
+                None
+            };
             emit_seq_token_isolated(seq, tok, bonus, eos, eot, eom, lr);
         } else {
             seq.anchor = eos;
@@ -612,15 +649,31 @@ pub(super) fn step_batched_spec_wave(
             // Same shared inject as the spec path above: ring is written.
             seq.df_ring_seeded += 1;
         }
+        let row_ids = &ti[off * MAX_TOPK..(off + 1) * MAX_TOPK];
+        let row_vals = &tv[off * MAX_TOPK..(off + 1) * MAX_TOPK];
+        // Sample before advancing `history`/`pos`/`decode_steps` so an
+        // errored seq leaves no phantom advance; `seq.pos + 1` keeps the
+        // RNG seed position identical to the post-increment value.
+        let (nxt, emitted_logit) = match sample_with_guard(row_ids, row_vals, &seq.params, seq.pos + 1, &mut seq.json_guard, &mut *eng, plain_offs[k]) {
+            Ok(pair) => pair,
+            Err(e) => {
+                let _ = seq.tx.send(StreamEvent::Error(format!("grammar error: {}", e)));
+                seq.errored = true;
+                seq.stopped_by_emit = true;
+                seq.anchor = eos;
+                continue;
+            }
+        };
         seq.history.push(seq.anchor);
         seq.pos += 1;
         seq.decode_steps += 1;
-        let row_ids = &ti[off * MAX_TOPK..(off + 1) * MAX_TOPK];
-        let row_vals = &tv[off * MAX_TOPK..(off + 1) * MAX_TOPK];
-        let nxt = sample_with_guard(row_ids, row_vals, &seq.params, seq.pos, &mut seq.json_guard, tok)?;
         seq.anchor = nxt;
         metrics.gen_tokens_total.fetch_add(1, Ordering::Relaxed);
-        let lr = if seq.logprobs_top_n.is_some() { Some((row_ids, row_vals, eng.last_topk_lse[off])) } else { None };
+        let lr = if seq.logprobs_top_n.is_some() {
+            Some(LogitRow { ids: row_ids, vals: row_vals, row_lse: eng.last_topk_lse[off], emitted_logit })
+        } else {
+            None
+        };
         emit_seq_token_isolated(seq, tok, nxt, eos, eot, eom, lr);
     }
 
@@ -687,7 +740,12 @@ pub(super) fn step_batched_spec_wave(
             let row_ids = &ti[last_row * MAX_TOPK..(last_row + 1) * MAX_TOPK];
             let row_vals = &tv[last_row * MAX_TOPK..(last_row + 1) * MAX_TOPK];
             let lse_val = if seq.logprobs_top_n.is_some() { Some(eng.last_topk_lse[last_row]) } else { None };
-            finish_prefill_seq(eng, Some(df), rkv, seq, row_ids, row_vals, lse_val, tok, eos, eot, eom)?;
+            if let Err(e) = finish_prefill_seq(eng, Some(df), rkv, seq, row_ids, row_vals, lse_val, last_row, tok, eos, eot, eom) {
+                let _ = seq.tx.send(StreamEvent::Error(format!("grammar error: {}", e)));
+                seq.errored = true;
+                seq.stopped_by_emit = true;
+                seq.anchor = eos;
+            }
         }
     }
     if let (Some(t0), Some(tc0)) = (t_wave0, t_cm0) {

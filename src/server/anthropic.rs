@@ -1,12 +1,15 @@
 //! `/v1/messages` handler and its non-streaming response.
 
+use super::openai::atem_tool_grammar_lark;
 use super::types::{
-    anthropic_invalid_request, anthropic_scheduler_error, parse_anthropic_thinking_with_default, AnthropicReq,
+    anthropic_error_response, anthropic_invalid_request, anthropic_scheduler_error,
+    parse_anthropic_thinking_with_default, AnthropicReq,
 };
+use axum::http::StatusCode;
 use super::{joined_token_text, record_raw_turn, HttpState};
 use crate::chat::{
-    atem_grammar_enabled, build_atem_tool_grammar, parse_assistant_tokens_ex,
-    render_muse_chat_chunks_with_replay, ChatMessage,
+    atem_grammar_enabled, parse_assistant_tokens_ex, render_muse_chat_chunks_with_replay,
+    ChatMessage,
 };
 use crate::scheduler::{GenRequest, StreamEvent};
 use crate::spec::SampleParams;
@@ -69,9 +72,16 @@ pub(crate) async fn anthropic_messages_handler(
     let tools_owned = req.tools;
     let has_tools = tools_owned.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
     let compiled_grammar = if has_tools && atem_grammar_enabled() {
+        if st.grammar.is_none() {
+            return anthropic_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "api_error",
+                "grammar engine unavailable",
+            );
+        }
         if let (Some(ge), Some(tools)) = (st.grammar.as_ref(), tools_owned.as_deref()) {
-            match build_atem_tool_grammar(tools) {
-                Some(lark) => match ge.compile_lark(lark) {
+            match atem_tool_grammar_lark(tools) {
+                Ok(lark) => match ge.compile_lark(lark) {
                     Ok(m) => Some(m),
                     Err(e) => {
                         return anthropic_invalid_request(&format!(
@@ -80,7 +90,7 @@ pub(crate) async fn anthropic_messages_handler(
                         ));
                     }
                 },
-                None => None,
+                Err(msg) => return anthropic_invalid_request(&msg),
             }
         } else {
             None
@@ -143,6 +153,7 @@ pub(crate) async fn anthropic_messages_handler(
     let mut stop_reason = "end_turn".to_string();
     let stop_sequence: Option<String> = None;
 
+    let mut saw_done = false;
     while let Some(ev) = rx.recv().await {
         match ev {
             StreamEvent::PromptProgress { .. } => {}
@@ -164,12 +175,16 @@ pub(crate) async fn anthropic_messages_handler(
                 if finish_reason == "length" {
                     stop_reason = "max_tokens".to_string();
                 }
+                saw_done = true;
                 break;
             }
             StreamEvent::Error(e) => {
                 return anthropic_scheduler_error(&e);
             }
         }
+    }
+    if !saw_done {
+        return anthropic_scheduler_error("inference stream closed unexpectedly");
     }
 
     st.telemetry.ttft_seconds.observe_seconds(ttft_ms / 1000.0);

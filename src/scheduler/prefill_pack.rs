@@ -10,6 +10,7 @@
 //! `prompt_len > 4096`) keep the exact per-sequence `step_prefill_chunk`
 //! path in `prefill.rs`.
 
+use super::logprobs::LogitRow;
 use super::prefill::{sample_with_guard, save_prefill_checkpoint, turn_ckpt_target};
 use super::state::ActiveSeq;
 use crate::dflash::{DFlash2Drafter, DF_RING_CAP};
@@ -497,11 +498,20 @@ pub(super) fn step_packed_prefill(
         }
         let row_ids = &ti[j * MAX_TOPK..(j + 1) * MAX_TOPK];
         let row_vals = &tv[j * MAX_TOPK..(j + 1) * MAX_TOPK];
-        let first = sample_with_guard(row_ids, row_vals, &seq.params, seq.pos, &mut seq.json_guard, tok)?;
+        let (first, emitted_logit) = match sample_with_guard(row_ids, row_vals, &seq.params, seq.pos, &mut seq.json_guard, &mut *eng, j) {
+            Ok(pair) => pair,
+            Err(e) => {
+                let _ = seq.tx.send(super::state::StreamEvent::Error(format!("grammar error: {}", e)));
+                seq.errored = true;
+                seq.stopped_by_emit = true;
+                seq.anchor = eos;
+                continue;
+            }
+        };
         seq.anchor = first;
         seq.first_emitted = true;
         let lr = if seq.logprobs_top_n.is_some() {
-            Some((row_ids, row_vals, eng.last_topk_lse[j]))
+            Some(LogitRow { ids: row_ids, vals: row_vals, row_lse: eng.last_topk_lse[j], emitted_logit })
         } else {
             None
         };
@@ -514,7 +524,7 @@ pub(super) fn step_packed_prefill(
     // generation-header snapshot.
     for &idx in &finishing {
         let seq = &active[idx];
-        if seq.cache_prompt && seq.prompt_len >= SNAP_MIN_TOKENS && !seq.turn_ckpt_saved {
+        if !seq.errored && seq.cache_prompt && seq.prompt_len >= SNAP_MIN_TOKENS && !seq.turn_ckpt_saved {
             let _ = rkv.insert_prefix(
                 &mut eng.kv,
                 if seq.dflash_slot.is_some() && seq.df_taps_seeded > 0 {

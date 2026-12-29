@@ -552,7 +552,7 @@ impl GlimmerEngine {
     }
 
     pub(crate) fn bench_lm_head(&self, m: usize, _m_pad: usize, w8a8: bool) {
-        // `logits_raw` / `topk_*` hold only `max_logit_rows` (64) rows:
+        // `logits_raw` / `topk_*` hold only `scratch.max_logit_rows` rows:
         // timing more rows than that writes past the allocation (CUDA
         // 700/719). Clamp to the scratch capacity, as the chunked
         // `enqueue_lm_head_slice` path does in production.
@@ -590,7 +590,7 @@ impl GlimmerEngine {
 
     pub(crate) fn bench_topk(&self, m: usize) {
         let cfg = self.cfg();
-        // Same 64-row `logits_raw` / `topk_*` bound as `bench_lm_head`:
+        // Same `scratch.max_logit_rows`-row `logits_raw` / `topk_*` bound as `bench_lm_head`:
         // never read past the rows `bench_lm_head` actually wrote.
         let logit_rows = m.min(self.scratch.max_logit_rows);
         unsafe {

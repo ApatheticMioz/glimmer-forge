@@ -354,7 +354,7 @@ impl DFlash2Drafter {
             None
         };
 
-        // Place selector_prev/next strictly on GPU (207 MiB -> 0.03 ms GPU lattice; zero CPU fallback)
+        // Place selector_prev/next strictly on GPU (197.3 MiB -> 0.03 ms GPU lattice; zero CPU fallback)
         let selector_prev_dev = DevBuf::from_slice(&sp_vec)?;
         let selector_next_dev = DevBuf::from_slice(&sn_vec)?;
 

@@ -280,13 +280,11 @@ mod tests {
     fn write_test_gguf(
         kvs: Vec<(&str, u32, &[u8])>,
         tensors: Vec<(&str, Vec<usize>, u32)>,
-    ) -> tempfile_path_guard::Guard {
-        let mut p = std::env::temp_dir();
-        let pid = std::process::id();
-        static CTR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let id = CTR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        p.push(format!("glimmer_cfg_test_{}_{}.gguf", pid, id));
-        let mut f = std::fs::File::create(&p).unwrap();
+    ) -> tempfile::NamedTempFile {
+        let mut f = tempfile::Builder::new()
+            .suffix(".gguf")
+            .tempfile()
+            .unwrap();
         f.write_all(b"GGUF").unwrap();
         f.write_all(&3u32.to_le_bytes()).unwrap();
         f.write_all(&(tensors.len() as u64).to_le_bytes()).unwrap();
@@ -308,17 +306,7 @@ mod tests {
             f.write_all(&0u64.to_le_bytes()).unwrap();
         }
         f.write_all(&[0u8; 64]).unwrap();
-        tempfile_path_guard::Guard(p)
-    }
-
-    mod tempfile_path_guard {
-        use std::path::PathBuf;
-        pub struct Guard(pub PathBuf);
-        impl Drop for Guard {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
+        f
     }
 
     fn base_kvs_full() -> Vec<(&'static str, u32, Vec<u8>)> {
@@ -353,10 +341,10 @@ mod tests {
         ]
     }
 
-    fn open_kvs(kvs: &[(&'static str, u32, Vec<u8>)], tensors: Vec<(&str, Vec<usize>, u32)>, load_tok: bool) -> tempfile_path_guard::Guard {
+    fn open_kvs(kvs: &[(&'static str, u32, Vec<u8>)], tensors: Vec<(&str, Vec<usize>, u32)>, load_tok: bool) -> tempfile::NamedTempFile {
         let refs: Vec<(&str, u32, &[u8])> = kvs.iter().map(|(k, t, b)| (*k, *t, b.as_slice())).collect();
         let g = write_test_gguf(refs, tensors);
-        GgufFile::open(&g.0, load_tok).unwrap();
+        GgufFile::open(g.path(), load_tok).unwrap();
         g
     }
 
@@ -374,7 +362,7 @@ mod tests {
     fn config_requires_valid_vocab_size_and_valid_metadata() {
         // 1. Complete required metadata with explicit muse-glimmer.vocab_size loads cleanly.
         let g1 = open_kvs(&base_kvs_full(), vec![], false);
-        let f1 = GgufFile::open(&g1.0, false).unwrap();
+        let f1 = GgufFile::open(g1.path(), false).unwrap();
         let c1 = ModelConfig::from_gguf(&f1).unwrap();
         assert_eq!(c1.n_vocab, 202048);
         assert_eq!(c1.n_layer, 52);
@@ -388,7 +376,7 @@ mod tests {
         kvs2.retain(|(k, _, _)| *k != "muse-glimmer.vocab_size");
         kvs2.push(("tokenizer.ggml.tokens", 9, tokens_arr(202048)));
         let g2 = open_kvs(&kvs2, vec![], true);
-        let f2 = GgufFile::open(&g2.0, true).unwrap();
+        let f2 = GgufFile::open(g2.path(), true).unwrap();
         let c2 = ModelConfig::from_gguf(&f2).unwrap();
         assert_eq!(c2.n_vocab, 202048);
 
@@ -396,7 +384,7 @@ mod tests {
         let mut kvs3 = base_kvs_full();
         kvs3.push(("tokenizer.ggml.tokens", 9, tokens_arr(3)));
         let g3 = open_kvs(&kvs3, vec![], true);
-        let f3 = GgufFile::open(&g3.0, true).unwrap();
+        let f3 = GgufFile::open(g3.path(), true).unwrap();
         let err3 = ModelConfig::from_gguf(&f3).unwrap_err().to_string();
         assert!(err3.contains("mismatch"), "unexpected error: {}", err3);
 
@@ -404,7 +392,7 @@ mod tests {
         let mut kvs4 = base_kvs_full();
         kvs4.retain(|(k, _, _)| *k != "muse-glimmer.vocab_size");
         let g4 = open_kvs(&kvs4, vec![], false);
-        let f4 = GgufFile::open(&g4.0, false).unwrap();
+        let f4 = GgufFile::open(g4.path(), false).unwrap();
         assert!(ModelConfig::from_gguf(&f4).is_err());
 
         // 5. Wrong sliding_window_pattern length fails loudly.
@@ -419,14 +407,14 @@ mod tests {
             }
         }
         let g5 = open_kvs(&kvs5, vec![], false);
-        let f5 = GgufFile::open(&g5.0, false).unwrap();
+        let f5 = GgufFile::open(g5.path(), false).unwrap();
         assert!(ModelConfig::from_gguf(&f5).is_err());
 
         // 6. Missing required rope metadata fails loudly.
         let mut kvs6 = base_kvs_full();
         kvs6.retain(|(k, _, _)| *k != "muse-glimmer.rope.freq_base");
         let g6 = open_kvs(&kvs6, vec![], false);
-        let f6 = GgufFile::open(&g6.0, false).unwrap();
+        let f6 = GgufFile::open(g6.path(), false).unwrap();
         assert!(ModelConfig::from_gguf(&f6).is_err());
     }
 }

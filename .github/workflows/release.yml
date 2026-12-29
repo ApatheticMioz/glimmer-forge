@@ -83,6 +83,35 @@ jobs:
           where.exe cl lib nvcc
           nvcc --version
 
+      - name: Verify release tag matches Cargo.toml version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "${{ inputs.tag }}"
+          if (-not $tag) { $tag = "${{ github.ref_name }}" }
+          if (-not $tag -or $tag -notmatch '^v(\d+\.\d+\.\d+)$') {
+            throw "Release tag must be vX.Y.Z (got '$tag')"
+          }
+          $expected = $Matches[1]
+          $cargoVersion = $null
+          foreach ($line in Get-Content -LiteralPath 'Cargo.toml') {
+            if ($line -match '^\s*version\s*=\s*"(\d+\.\d+\.\d+)"') {
+              $cargoVersion = $Matches[1]
+              break
+            }
+          }
+          if (-not $cargoVersion) { throw 'Cargo.toml package version not found' }
+          if ($cargoVersion -ne $expected) {
+            throw "Release tag v$expected does not match Cargo.toml version $cargoVersion"
+          }
+          Write-Host "Release tag v$expected matches Cargo.toml version $cargoVersion"
+
+      - name: Verify source hygiene
+        run: python -I scripts/check_hygiene.py
+
+      - name: Run dev-release tests before packaging
+        run: cargo test --profile dev-release --locked -- --skip ista_gguf_header_731_tensors_and_real_block_parity_all_13_kinds --skip qe_glu_split_lora_parity --skip qe_cross_m_bitwise_parity_tmp --skip attn_cross_m_parity_tmp --skip fpost_rope_cross_m_parity_tmp
+
       - name: Build release binary
         run: cargo build --release --locked
 

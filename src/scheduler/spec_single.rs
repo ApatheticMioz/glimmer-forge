@@ -1,7 +1,7 @@
 //! Single-sequence Exact ZE DFlash-2 speculative stepping.
 
 use super::json_rows::GuardedTreeRows;
-use super::logprobs::emit_seq_token_isolated;
+use super::logprobs::{emit_seq_token_isolated, LogitRow};
 use super::prefill::{ensure_seq_pages, sample_with_guard};
 use super::state::{flush_hidraft_pending, ActiveSeq, ServerMetrics};
 use crate::dflash::{DFlash2Drafter, DF_RING_CAP, HD_LOCAL_TOKENS, HD_PAGE};
@@ -252,7 +252,12 @@ pub(super) fn step_single_spec(
         let prof_verify_ms = t_v.elapsed().as_secs_f64() * 1000.0;
         // `forward_step_ex` already synced `eng.stream` -> flush any deferred HiDraft capture (e.g. suffix burst path) with 0 syncs!
         flush_hidraft_pending(eng, df, seq, false)?;
-        let guarded = seq.json_guard.enabled.then(|| GuardedTreeRows::new(&tree, &ti, &tv, MAX_TOPK, &seq.json_guard, tok));
+        let guarded = if seq.json_guard.enabled {
+            let mut fallback = |node: usize, mask: &llguidance::toktrie::SimpleVob| eng.masked_topk_row(node, mask, MAX_TOPK);
+            Some(GuardedTreeRows::new(&tree, &ti, &tv, MAX_TOPK, &seq.json_guard, Some(&mut fallback))?)
+        } else {
+            None
+        };
         let (row_ids, row_vals) = guarded.as_ref().map_or((&ti[..], &tv[..]), |g| (&g.ids[..], &g.vals[..]));
         let (path, accepted, bonus) = if use_ze {
             verify_ze_tree(&tree, row_ids, row_vals, MAX_TOPK, seq.pos + 1, &seq.params)
@@ -343,7 +348,16 @@ pub(super) fn step_single_spec(
             let node_idx = path[acc_i];
             let rids = &ti[node_idx * MAX_TOPK..(node_idx + 1) * MAX_TOPK];
             let rvals = &tv[node_idx * MAX_TOPK..(node_idx + 1) * MAX_TOPK];
-            let lr = if need_lse { Some((rids, rvals, eng.last_topk_lse[node_idx])) } else { None };
+            let lr = if need_lse {
+                Some(LogitRow {
+                    ids: rids,
+                    vals: rvals,
+                    row_lse: eng.last_topk_lse[node_idx],
+                    emitted_logit: guarded.as_ref().and_then(|g| g.emitted_logit(node_idx, t)),
+                })
+            } else {
+                None
+            };
             if emit_seq_token_isolated(seq, tok, t, eos, eot, eom, lr) {
                 stopped = true;
                 break;
@@ -366,7 +380,16 @@ pub(super) fn step_single_spec(
             let last_node = *path.last().unwrap();
             let rids = &ti[last_node * MAX_TOPK..(last_node + 1) * MAX_TOPK];
             let rvals = &tv[last_node * MAX_TOPK..(last_node + 1) * MAX_TOPK];
-            let lr = if need_lse { Some((rids, rvals, eng.last_topk_lse[last_node])) } else { None };
+            let lr = if need_lse {
+                Some(LogitRow {
+                    ids: rids,
+                    vals: rvals,
+                    row_lse: eng.last_topk_lse[last_node],
+                    emitted_logit: guarded.as_ref().and_then(|g| g.emitted_logit(last_node, bonus)),
+                })
+            } else {
+                None
+            };
             emit_seq_token_isolated(seq, tok, bonus, eos, eot, eom, lr);
         } else {
             seq.anchor = eos;
@@ -411,10 +434,14 @@ pub(super) fn step_single_spec(
         seq.history.push(seq.anchor);
         seq.pos += 1;
         seq.decode_steps += 1;
-        let nxt = sample_with_guard(&ti, &tv, &seq.params, seq.pos, &mut seq.json_guard, tok)?;
+        let (nxt, emitted_logit) = sample_with_guard(&ti, &tv, &seq.params, seq.pos, &mut seq.json_guard, &mut *eng, 0)?;
         seq.anchor = nxt;
         metrics.gen_tokens_total.fetch_add(1, Ordering::Relaxed);
-        let lr = if need_lse { Some((ti.as_slice(), tv.as_slice(), eng.last_topk_lse[0])) } else { None };
+        let lr = if need_lse {
+            Some(LogitRow { ids: ti.as_slice(), vals: tv.as_slice(), row_lse: eng.last_topk_lse[0], emitted_logit })
+        } else {
+            None
+        };
         emit_seq_token_isolated(seq, tok, nxt, eos, eot, eom, lr);
     }
     Ok(())

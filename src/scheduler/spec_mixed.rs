@@ -152,6 +152,7 @@ pub(super) fn decode_after_prefill_mixed(
         let didx = dec_indices[0];
         if let Err(e) = step_single_spec(eng, dr, rkv, &mut active[didx], tok, eos, eot, eom, metrics) {
             let _ = active[didx].tx.send(StreamEvent::Error(format!("mixed spec error: {}", e)));
+            active[didx].errored = true;
             finish_seq(eng, drafter, rkv, active, didx, free_swa, free_df, "error", metrics);
         }
     } else if let Some(dr) = drafter.filter(|_| {

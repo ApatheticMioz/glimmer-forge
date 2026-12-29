@@ -1,10 +1,11 @@
 //! `/v1/chat/completions` handler and its non-streaming response.
 
 use super::types::{
-    count_reasoning_tokens, openai_invalid_request, openai_scheduler_error,
-    parse_openai_logprobs_params, parse_reasoning_effort_with_default, parse_stops,
-    validate_unsupported_openai_params, ChatCompletionReq,
+    count_reasoning_tokens, openai_error_response, openai_invalid_request,
+    openai_scheduler_error, parse_openai_logprobs_params, parse_reasoning_effort_with_default,
+    parse_stops, validate_unsupported_openai_params, ChatCompletionReq,
 };
+use axum::http::StatusCode;
 use super::{joined_token_text, now_unix_secs, record_raw_turn, HttpState};
 use crate::chat::{
     atem_grammar_enabled, build_atem_tool_grammar, parse_assistant_tokens_ex,
@@ -19,6 +20,66 @@ use axum::Json;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::sync::mpsc;
+
+/// Validate `response_format.json_schema.strict` / `.name` when present.
+/// `strict` must be a boolean and `name` a non-empty string.
+pub(crate) fn validate_json_schema_meta(rf: &Value) -> Result<(), String> {
+    if let Some(js) = rf.get("json_schema") {
+        if let Some(strict) = js.get("strict") {
+            if !strict.is_boolean() {
+                return Err("'response_format.json_schema.strict' must be a boolean".to_string());
+            }
+        }
+        if let Some(name) = js.get("name") {
+            match name {
+                Value::String(s) if !s.trim().is_empty() => {}
+                _ => {
+                    return Err(
+                        "'response_format.json_schema.name' must be a non-empty string"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Pure shape check for `response_format`: it must be an object whose `type`
+/// is a non-empty string. Malformed shapes (non-object, non-string `type`,
+/// or `""`) are errors here, never coerced to `"text"`.
+pub(crate) fn response_format_type(rf: &Value) -> Result<&str, String> {
+    if !rf.is_object() {
+        return Err("'response_format' must be an object".to_string());
+    }
+    match rf.get("type").and_then(|v| v.as_str()) {
+        Some(t) if !t.is_empty() => Ok(t),
+        _ => Err("'response_format.type' must be a non-empty string".to_string()),
+    }
+}
+
+/// Pure ATEM grammar decision: `None` from `build_atem_tool_grammar` means
+/// the tools declare no valid tool name, which is a client error when ATEM
+/// grammar is enabled rather than a silent fallthrough to unguarded
+/// generation. Split out so tests can exercise it without racing
+/// `GLIMMER_ATEM_GRAMMAR` env state.
+pub(crate) fn atem_tool_grammar_lark(tools: &[Value]) -> Result<String, String> {
+    build_atem_tool_grammar(tools).ok_or_else(|| {
+        "tools must declare at least one valid tool name when GLIMMER_ATEM_GRAMMAR=1".to_string()
+    })
+}
+
+/// Explicit 503 for a grammar-dependent request when no grammar engine
+/// is configured, rather than silently degrading to unguarded generation.
+pub(crate) fn grammar_engine_unavailable(param: &str) -> Response {
+    openai_error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "grammar engine unavailable",
+        "server_error",
+        Some(param),
+        Some("grammar_engine_unavailable"),
+    )
+}
 
 pub(crate) async fn chat_completions_handler(
     State(st): State<Arc<HttpState>>,
@@ -123,20 +184,26 @@ pub(crate) async fn chat_completions_handler(
     let (json_mode, compiled_grammar) = match req.response_format.as_ref() {
         None | Some(Value::Null) => (false, None),
         Some(rf) => {
-            let rf_type = rf.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let rf_type = match response_format_type(rf) {
+                Ok(t) => t,
+                Err(msg) => return openai_invalid_request(&msg, Some("response_format")),
+            };
             match rf_type {
-                "text" | "" => (false, None),
+                "text" => (false, None),
                 "json_object" => {
                     let m = match st.grammar.as_ref() {
                         Some(ge) => match ge.compile_json_object() {
                             Ok(m) => Some(m),
                             Err(e) => return openai_invalid_request(&e.to_string(), Some("response_format")),
                         },
-                        None => None,
+                        None => return grammar_engine_unavailable("response_format"),
                     };
                     (true, m)
                 }
                 "json_schema" => {
+                    if let Err(msg) = validate_json_schema_meta(rf) {
+                        return openai_invalid_request(&msg, Some("response_format"));
+                    }
                     let schema = match rf
                         .get("json_schema")
                         .and_then(|js| js.get("schema"))
@@ -155,7 +222,7 @@ pub(crate) async fn chat_completions_handler(
                             Ok(m) => Some(m),
                             Err(e) => return openai_invalid_request(&e.to_string(), Some("response_format")),
                         },
-                        None => None,
+                        None => return grammar_engine_unavailable("response_format"),
                     };
                     (true, m)
                 }
@@ -177,9 +244,12 @@ pub(crate) async fn chat_completions_handler(
     let tools_owned = req.tools;
     let has_tools = tools_owned.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
     let compiled_grammar = if compiled_grammar.is_none() && !json_mode && has_tools && atem_grammar_enabled() {
+        if st.grammar.is_none() {
+            return grammar_engine_unavailable("tools");
+        }
         if let (Some(ge), Some(tools)) = (st.grammar.as_ref(), tools_owned.as_deref()) {
-            match build_atem_tool_grammar(tools) {
-                Some(lark) => match ge.compile_lark(lark) {
+            match atem_tool_grammar_lark(tools) {
+                Ok(lark) => match ge.compile_lark(lark) {
                     Ok(m) => Some(m),
                     Err(e) => {
                         return openai_invalid_request(
@@ -188,7 +258,7 @@ pub(crate) async fn chat_completions_handler(
                         );
                     }
                 },
-                None => None,
+                Err(msg) => return openai_invalid_request(&msg, Some("tools")),
             }
         } else {
             None
@@ -275,6 +345,7 @@ pub(crate) async fn chat_completions_handler(
     let mut finish_reason = "stop".to_string();
     let mut logprobs_out = None;
 
+    let mut saw_done = false;
     while let Some(ev) = rx.recv().await {
         match ev {
             StreamEvent::PromptProgress { .. } => {}
@@ -297,6 +368,7 @@ pub(crate) async fn chat_completions_handler(
                 draft_n_accepted = dna;
                 finish_reason = fr;
                 logprobs_out = lps;
+                saw_done = true;
                 break;
             }
             StreamEvent::Error(e) => {
@@ -304,6 +376,9 @@ pub(crate) async fn chat_completions_handler(
                 return openai_scheduler_error(&e);
             }
         }
+    }
+    if !saw_done {
+        return openai_scheduler_error("inference stream closed unexpectedly");
     }
 
     st.telemetry.ttft_seconds.observe_seconds(ttft_ms / 1000.0);

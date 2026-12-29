@@ -706,7 +706,7 @@ pub(super) fn admit_waiting(
             },
             suffix,
             planner: HybridDraftPlanner::new(req.params.seed),
-            gov: SpecGovernor::default(),
+            gov: SpecGovernor::new(eng.backend.is_mixed()),
             tx: req.tx,
             t_submit: t_sub,
             prefill_start,

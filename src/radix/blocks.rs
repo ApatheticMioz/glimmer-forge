@@ -161,6 +161,7 @@ impl RadixKvManager {
     }
 
     pub fn alloc_pages(&mut self, kv: &mut PagedKvPool, n: usize) -> Result<Vec<i32>> {
+        self.reconcile_disk_drops();
         while kv.free_pages.len() < n {
             if self.ram_tier.is_enabled() || self.disk_tier.is_some() {
                 if !self.spill_one_leaf(kv) && !self.evict_one_leaf(kv) {
@@ -185,6 +186,20 @@ impl RadixKvManager {
                 if self.active_refs[idx] == 0 && self.block_refs[idx] == 0 {
                     kv.free_pages.push(p);
                 }
+            }
+        }
+    }
+
+    /// Drain writer-dropped / disk-cap-evicted keys from the disk tier and
+    /// drop the matching ghost `disk_persisted` / `disk_snaps` entries. A
+    /// `BlockLoc::Disk` block whose file was dropped is pruned cleanly, so
+    /// a later spill re-persists it instead of skipping it forever.
+    pub(super) fn reconcile_disk_drops(&mut self) {
+        let Some(tier) = self.disk_tier.as_ref() else { return; };
+        for (is_snap, h) in tier.take_evicted_or_dropped_keys() {
+            if is_snap { self.disk_snaps.remove(&h); } else { self.disk_persisted.remove(&h); }
+            if !is_snap && matches!(self.blocks.get(&h).map(|b| b.loc), Some(BlockLoc::Disk(_))) {
+                self.prune_spilled_block(h);
             }
         }
     }
@@ -230,12 +245,17 @@ impl RadixKvManager {
         // Descendants first (they reference their parent).
         for &(desc, _, loc) in removed.iter().rev() {
             if self.blocks.remove(&desc).is_some() {
+                // Every pruned hash loses its disk ghost entries, so a
+                // re-prefill re-persists it instead of skipping forever.
+                self.disk_persisted.remove(&desc);
+                self.disk_snaps.remove(&desc);
                 match loc {
                     BlockLoc::Ram(rh) => {
                         self.ram_tier.remove_page(rh);
                         self.ram_tier.remove_snap(rh);
                     }
                     BlockLoc::Disk(dh) => {
+                        self.disk_persisted.remove(&dh);
                         self.disk_snaps.remove(&dh);
                     }
                     BlockLoc::Resident(_) => unreachable!("resident descendants are not pruned"),
@@ -509,6 +529,9 @@ impl RadixKvManager {
                         self.ram_tier.remove_snap(rh);
                     }
                     BlockLoc::Disk(dh) => {
+                        self.disk_persisted.remove(&h);
+                        self.disk_snaps.remove(&h);
+                        self.disk_persisted.remove(&dh);
                         self.disk_snaps.remove(&dh);
                     }
                     BlockLoc::Resident(p) => {
@@ -660,6 +683,9 @@ impl RadixKvManager {
     }
     pub fn disk_evictions(&self) -> u64 {
         self.disk_tier.as_ref().map_or(0, |t| t.evictions.load(Ordering::SeqCst))
+    }
+    pub fn disk_dropped(&self) -> u64 {
+        self.disk_tier.as_ref().map_or(0, |t| t.dropped_count())
     }
     pub fn disk_used_bytes(&self) -> u64 {
         self.disk_tier.as_ref().map_or(0, |t| t.used_bytes.load(Ordering::SeqCst))
@@ -903,9 +929,7 @@ mod tests {
         rkv.ram_tier.insert_page(2, &[1u8; 8], 1, 0, 128);
         rkv.ram_tier.insert_page(4, &[1u8; 8], 2, 1, 128);
         rkv.disk_snaps.insert(3);
-        for h in [2u64, 3, 4] {
-            rkv.swa_snaps.insert(swa_snap(h));
-        }
+        for h in [2u64, 3, 4] { rkv.disk_persisted.insert(h); rkv.disk_snaps.insert(h); rkv.swa_snaps.insert(swa_snap(h)); }
         assert!(rkv.prune_spilled_block(2));
         assert!(rkv.blocks.contains_key(&1));
         assert!(!rkv.blocks.contains_key(&2));
@@ -913,13 +937,35 @@ mod tests {
         assert!(!rkv.blocks.contains_key(&4));
         assert!(!rkv.ram_tier.contains_page(2) && !rkv.ram_tier.contains_page(4));
         assert!(!rkv.disk_snaps.contains(&3));
-        for h in [2u64, 3, 4] {
-            assert!(!rkv.swa_snaps.contains_key(&h));
-        }
+        for h in [2u64, 3, 4] { assert!(!rkv.swa_snaps.contains_key(&h)); assert!(!rkv.disk_persisted.contains(&h)); assert!(!rkv.disk_snaps.contains(&h)); }
         assert_eq!(rkv.blocks.get(&1).map(|b| (b.pin_children, b.resident_children)), Some((1, 1)));
         // Resident / missing roots are no-ops.
         assert!(!rkv.prune_spilled_block(1));
         assert!(!rkv.prune_spilled_block(999));
         assert!(rkv.blocks.contains_key(&1));
+    }
+    struct TestSpace { free: u64, total: u64 }
+    impl super::super::disk_tier::FreeSpaceProvider for TestSpace { fn volume_space(&self, _: &std::path::Path) -> Option<(u64, u64)> { Some((self.free, self.total)) } }
+    fn make_disk_tier(root: &std::path::Path, fp: u128, free: u64) -> DiskKvTier { DiskKvTier::open_with_provider(root, fp, 1 << 30, Arc::new(TestSpace { free, total: 1u64 << 40 })).unwrap().0 }
+    #[test]
+    fn reconcile_disk_drops_prunes_ghost_and_repersist_restores() {
+        let dir = tempfile::tempdir().unwrap();
+        let tier = make_disk_tier(dir.path(), 41, 1); // free-space floor: writer drops
+        tier.enqueue_page(10, 0, 0, 128, Arc::from([7u8; 8]));
+        while tier.dropped_count() == 0 { std::thread::sleep(std::time::Duration::from_millis(2)); }
+        let mut rkv = RadixKvManager::new(4);
+        rkv.blocks.insert(10, blk(10, 0, BlockLoc::Disk(10), 0, 0)); rkv.disk_persisted.insert(10); rkv.disk_snaps.insert(10);
+        rkv.disk_tier = Some(tier);
+        assert_eq!(rkv.disk_dropped(), 1);
+        rkv.reconcile_disk_drops();
+        assert!(!rkv.blocks.contains_key(&10) && !rkv.disk_persisted.contains(&10) && !rkv.disk_snaps.contains(&10) && rkv.disk_dropped() == 1);
+        // Re-spilling the same prefix re-persists (no ghost skip) and restores.
+        rkv.disk_tier = Some(make_disk_tier(dir.path(), 43, u64::MAX / 2));
+        rkv.ram_tier = RamKvTier::new(1024); rkv.ram_tier.insert_page(10, &[7u8; 8], 0, 0, 128);
+        rkv.blocks.insert(10, blk(10, 0, BlockLoc::Ram(10), 0, 0));
+        rkv.ensure_ancestors_on_disk(None, 10);
+        while rkv.disk_writes() == 0 { std::thread::sleep(std::time::Duration::from_millis(2)); }
+        assert!(rkv.disk_persisted.contains(&10));
+        assert_eq!(&*rkv.disk_tier.as_ref().unwrap().read_page(10, 8).unwrap(), &[7u8; 8]);
     }
 }

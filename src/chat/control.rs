@@ -70,20 +70,10 @@ impl MuseControlIds {
         Self::resolve_from_lookup(|s| tok.piece_id(s))
     }
 
-    /// True when `id` is any of the four control IDs.
-    #[allow(dead_code)]
-    pub fn is_control(&self, id: u32) -> bool {
-        self.start == Some(id)
-            || self.message == Some(id)
-            || self.eom == Some(id)
-            || self.eot == Some(id)
-    }
 }
 
 /// Neutralize structural control markers and bare media placeholders in caller-supplied text
 /// (matches Meta Muse Glimmer 1.5 GGUF `esc()` macro so reading source files with `<|eot|>` cannot hijack turns).
-/// Neutralize structural control markers and bare media placeholders in caller-supplied text
-/// (matches Meta Muse Glimmer 1.5 GGUF `esc()` macro so reading source files with `< |eot|>` cannot hijack turns).
 pub(crate) fn esc_text(value: &str) -> String {
     if !value.contains("<|") && !value.contains("<image>") && !value.contains("<video>") {
         return value.to_string();
@@ -107,7 +97,6 @@ pub(crate) fn esc_attr(value: &str) -> String {
         .replace('>', "&gt;")
 }
 
-#[allow(dead_code)]
 pub(crate) fn strip_segment_control_tokens(s: &str) -> String {
     let mut out = s;
     if let Some(p) = out.find("<|eot|>") {

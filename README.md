@@ -2,16 +2,16 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg">
-    <img alt="Glimmer Forge v0.3.5" src="docs/assets/banner-dark.svg" width="100%">
+    <img alt="Glimmer Forge v0.3.6" src="docs/assets/banner-dark.svg" width="100%">
   </picture>
 </p>
 
 <p align="center">
-  <a href="https://github.com/ApatheticMioz/glimmer-forge/releases/latest"><img src="https://img.shields.io/badge/release-v0.3.5-blue.svg" alt="Release v0.3.5"></a>
+  <a href="https://github.com/ApatheticMioz/glimmer-forge/releases/latest"><img src="https://img.shields.io/badge/release-v0.3.6-blue.svg" alt="Release v0.3.6"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License: MIT"></a>
   <a href="#build-from-source"><img src="https://img.shields.io/badge/CUDA-12%2F13%20sm__86-76B900.svg" alt="CUDA 12/13 sm_86"></a>
   <a href="#profiles"><img src="https://img.shields.io/badge/KV-1M%20%2F%202M-orange.svg" alt="1M / 2M KV"></a>
-  <a href="#verification"><img src="https://img.shields.io/badge/tests-213%2F213-success.svg" alt="213/213 tests"></a>
+  <a href="#verification"><img src="https://img.shields.io/badge/tests-248%2F248-success.svg" alt="248/248 tests"></a>
   <a href="#quickstart"><img src="https://img.shields.io/badge/release-CI--attested-0969DA.svg" alt="CI-attested"></a>
 </p>
 
@@ -43,7 +43,7 @@ All three profiles run from the same `glimmer-forge` executable with standard GG
 
 Profile 2 requires the Meta INT4 `mmproj` file (`mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`). `validate_mmproj_compat` rejects the ISTA Q8_0-only projector with an error.
 
-`--swa-kv-type q8_0|q4_1` selects the sliding-window attention KV quantization, with `q8_0` as the default. `q4_1` uses 25.11 MiB/slot and `q8_0` uses 42.73 MiB/slot, saving 2.20 GiB at N=128 concurrent slots. `SuffixDrafterV5` runs separately from the DFlash-2 slot cap. The LM head runs as a single-pass M=128+ chunked decode.
+`--swa-kv-type q8_0|q4_1` selects the sliding-window attention KV quantization, with `q8_0` as the default. `q4_1` uses 25.14 MiB/slot and `q8_0` uses 42.73 MiB/slot, saving 2.20 GiB at N=128 concurrent slots. `SuffixDrafterV5` runs separately from the DFlash-2 slot cap. The LM head runs as a single-pass M=128+ chunked decode.
 
 Per-GPU maxima and recipes: [Serving profiles](docs/SERVING_PROFILES.md). `GLIMMER_SNAPSHOT_CACHE_MIB=2048`/`4096` is for multi-agent full-DFlash caching vs. the lean `384 MiB` default holding 8 Q8 / 15 Q4_1 snaps via DFlash-stripping.
 
@@ -192,13 +192,13 @@ Author-reported figures for other custom RTX 3090 engines, measured under each p
 
 Prebuilt Windows releases are built from source on GitHub Actions (`windows-2022`, CUDA 13.1, `sm_86`) and signed with GitHub build-provenance attestations via `actions/attest-build-provenance@v4`. Releases ship as two split archives plus `SHA256SUMS.txt`:
 
-- `glimmer-forge-v0.3.5-win-x64-sm86.zip` (`~11 MB`): `glimmer-forge.exe` + `LICENSE`, `NOTICE`, `README.md` (sufficient on its own if CUDA Toolkit 13.1 is installed).
+- `glimmer-forge-v0.3.6-win-x64-sm86.zip` (`~11 MB`): `glimmer-forge.exe` + `LICENSE`, `NOTICE`, `README.md` (sufficient on its own if CUDA Toolkit 13.1 is installed).
 - `cuda131-runtime-dlls-win-x64.zip` (`~404 MB`, optional): `cublas64_13.dll`, `cublasLt64_13.dll`, and `cudart64_13.dll` for machines without a local CUDA 13.1 SDK install (download once and reuse across Forge releases).
 
-1. Download `glimmer-forge-v0.3.5-win-x64-sm86.zip` (and `cuda131-runtime-dlls-win-x64.zip` if you do not have CUDA Toolkit 13.1 installed) plus `SHA256SUMS.txt` from [releases](https://github.com/ApatheticMioz/glimmer-forge/releases/latest) and verify provenance:
+1. Download `glimmer-forge-v0.3.6-win-x64-sm86.zip` (and `cuda131-runtime-dlls-win-x64.zip` if you do not have CUDA Toolkit 13.1 installed) plus `SHA256SUMS.txt` from [releases](https://github.com/ApatheticMioz/glimmer-forge/releases/latest) and verify provenance:
 
 ```bash
-gh attestation verify glimmer-forge-v0.3.5-win-x64-sm86.zip --repo ApatheticMioz/glimmer-forge
+gh attestation verify glimmer-forge-v0.3.6-win-x64-sm86.zip --repo ApatheticMioz/glimmer-forge
 # Optional, if you downloaded the CUDA 13.1 runtime pack:
 gh attestation verify cuda131-runtime-dlls-win-x64.zip --repo ApatheticMioz/glimmer-forge
 ```
@@ -271,6 +271,10 @@ Reasoning control defaults to `xhigh` (512); set `GLIMMER_DEFAULT_REASONING_EFFO
 On `/v1/chat/completions`, the server accepts `reasoning_effort`, `chat_template_kwargs.reasoning_effort`, or `enable_thinking: false`. On `/v1/messages`, the server accepts `reasoning_effort` or `thinking: { "type": "disabled" }`.
 
 `/v1/chat/completions` supports `logprobs` (bool) and `top_logprobs` (integer 0..=20) through GPU LSE kernels. Invalid types, out-of-range values, or `top_logprobs` without `logprobs: true` return HTTP 400.
+
+### Structured Output (`response_format`)
+
+`POST /v1/chat/completions` accepts `response_format` with `json_object` or `json_schema`. `json_schema` uses a Draft 2020-12 schema supplied under `json_schema.schema`, and both types are enforced during generation by `llguidance` grammar masks. When the GPU top-64 candidates contain no token allowed by the grammar, the engine falls back to an automatic full-vocab scan of `logits_raw` under the same mask. Invalid or unsupported `response_format` values, including a non-object `json_schema.schema`, return HTTP 400, and a request that requires grammar enforcement but has no grammar engine available returns HTTP 503. When a fallback token is emitted, its `logprobs` are reported from the exact pre-mask full-vocab logit, so fallback tokens do not lose their logprob values.
 
 ```bash
 curl http://127.0.0.1:18020/v1/chat/completions \
@@ -354,7 +358,7 @@ Pass `--model`, `--draft`, and `--mmproj`, or set `GLIMMER_MODEL`, `GLIMMER_DRAF
 | --lora-scaled | none | Per-adapter `<path>:<scale>` (repeatable) |
 | --max-ctx | 131072 | Unified global KV capacity (1048576 on P1 / P3, 2097152 on P2) |
 | --max-slots | 8 | Max concurrent SWA-2048 sequence slots |
-| --swa-kv-type | q8_0 | SWA KV quantization: `q8_0` or `q4_1` (q8_0 = 42.73 MiB/slot; q4_1 = 25.11 MiB/slot; saves 2.20 GiB at N=128) |
+| --swa-kv-type | q8_0 | SWA KV quantization: `q8_0` or `q4_1` (q8_0 = 42.73 MiB/slot; q4_1 = 25.14 MiB/slot; saves 2.20 GiB at N=128) |
 | --max-batch | 6144 | Max prefill chunk per step (2048 on P2 enables 168 MiB C_i32) |
 | --draft-min-joint-p | 0.0 | Minimum joint draft probability |
 | serve --host / --port | 127.0.0.1 / 18020 | HTTP bind address and port |
@@ -365,8 +369,8 @@ Pass `--model`, `--draft`, and `--mmproj`, or set `GLIMMER_MODEL`, `GLIMMER_DRAF
 | serve --video-fps | 1.0 | Frame sampling rate (fps) for input video extraction |
 | serve --draft-slots | 8 | Concurrent DFlash-2 ring slots |
 | serve --mixed-batch | 512 | Prefill token budget while other slots decode |
-| serve --mmproj-vram-swap | off | Park vision weights in pageable host RAM and copy them to the GPU only while images are encoded (automatic when less than 2.93 GiB is free) |
-| serve --vision-mode | auto | Vision placement: `auto` (resident or host-first parked by free VRAM), `parked` (host-first `ParkedVision`), or `resident` (keep vision on GPU) — use with `--max-batch 1024` for the maxima in [Serving profiles](docs/SERVING_PROFILES.md) |
+| serve --mmproj-vram-swap | off | Alias for `--vision-mode parked`: park vision weights in pageable host RAM and copy them to the GPU only while images are encoded |
+| serve --vision-mode | auto | Vision placement: `auto` (resident only when free VRAM is at least 4,300 MiB, about 4.20 GiB, otherwise host-first parked), `parked` (host-first `ParkedVision`), or `resident` (keep vision on GPU, falling back to parked below 3,000 MiB, about 2.93 GiB). Use with `--max-batch 1024` for the maxima in [Serving profiles](docs/SERVING_PROFILES.md) |
 | --kv-ram-mib / GLIMMER_KV_RAM_MIB | 0 | Opt-in host-RAM KV tier budget (MiB) beyond VRAM |
 | --kv-cache-dir / GLIMMER_KV_CACHE_DIR | unset | Opt-in disk KV tier directory |
 | --kv-cache-disk-gib / GLIMMER_KV_CACHE_DISK_GIB | 0 | Opt-in disk KV tier cap (GiB); must be set together with --kv-cache-dir |
@@ -426,9 +430,9 @@ cargo test --release
 |---|---|
 | `python -I` [`scripts/check_hygiene.py`](scripts/check_hygiene.py) | OK |
 | `GLIMMER_CHECK_ONLY=1 cargo clippy --all-targets -- -D warnings` | 0 warnings |
-| `cargo test --release --locked` (`v0.3.5`) | 213/213 passed (`0` clippy warnings) |
-| `cargo test --profile dev-release --locked` Windows CUDA CI (`v0.3.5`) | 208 passed, 5 skipped (ISTA fixture + 4 GPU-only parity tests) |
-| `selftest` & `production_gate.py` P1 / P2 / P3 (`v0.3.5`) | `selftest` PASS (`16/16` graph parity, `0.00000` max diff); `production_gate.py` `6/6` on all 3 profiles |
+| `cargo test --release --locked` (`v0.3.6`) | 248/248 passed (`0` clippy warnings) |
+| `cargo test --profile dev-release --locked` Windows CUDA CI (`v0.3.6`) | 243 passed, 5 skipped (ISTA fixture + 4 GPU-only parity tests) |
+| `selftest` & `production_gate.py` P1 / P2 / P3 (`v0.3.6`) | `selftest` PASS (`16/16` graph parity, `0.00000` max diff); `production_gate.py` `6/6` on all 3 profiles |
 
 Release history:
 
