@@ -71,6 +71,11 @@ impl TokenizerEnv for GlimmerTokEnv {
     }
 }
 
+/// Whitespace between two JSON tokens: enough for any indentation. Without a bound a
+/// model that wants to stop where the grammar goes on can emit blank lines until
+/// `max_tokens`, because its other candidates are all forbidden.
+const JSON_WHITESPACE: &str = r"[\x20\x0A\x0D\x09]{1,64}";
+
 /// Shared `llguidance::ParserFactory` built once per tokenizer / server.
 pub struct GrammarEngine {
     factory: ParserFactory,
@@ -109,13 +114,15 @@ impl GrammarEngine {
     }
 
     pub fn compile_json_object(&self) -> Result<Matcher> {
-        self.compile_grammar(TopLevelGrammar::from_json_schema(json!({ "type": "object" })))
+        self.compile_json_schema(json!({ "type": "object" }))
     }
 
-    pub fn compile_json_schema(&self, schema: Value) -> Result<Matcher> {
-        if !schema.is_object() {
+    /// `x-guidance` in the schema (`llguidance` compile options) replaces the whitespace bound.
+    pub fn compile_json_schema(&self, mut schema: Value) -> Result<Matcher> {
+        let Some(fields) = schema.as_object_mut() else {
             return Err(anyhow!("response_format.json_schema.schema must be a JSON object"));
-        }
+        };
+        fields.entry("x-guidance").or_insert_with(|| json!({ "whitespace_pattern": JSON_WHITESPACE }));
         self.compile_grammar(TopLevelGrammar::from_json_schema(schema))
     }
 
@@ -223,10 +230,20 @@ impl FastJsonGuard {
 
     /// Fallback token ID when none of the GPU top-64 candidates satisfy the
     /// grammar (prevents mid-generation `NO_CANDIDATE` deadlocks without needing
-    /// a full-vocab CUDA bitmask kernel).
+    /// a full-vocab CUDA bitmask kernel). Where the grammar leaves one continuation,
+    /// such as the next required key, this is its first token in the usual
+    /// tokenization. Otherwise it is the allowed token with the lowest ID that is not
+    /// whitespace, which would only put off the choice.
     pub fn fallback_allowed_token(&mut self) -> Option<u32> {
-        let mask = self.ensure_mask()?;
-        mask.first_bit_set().map(|idx| idx as u32)
+        self.ensure_mask()?;
+        let matcher = self.matcher.as_mut()?;
+        let forced = matcher.compute_ff_bytes();
+        let env = matcher.tok_env().ok()?;
+        let mask = self.cached_mask.as_ref()?;
+        let next = env.tokenize_bytes(&forced).first().copied();
+        next.filter(|&t| mask.is_allowed(t))
+            .or_else(|| mask.iter().find(|&t| !env.tok_trie().token(t).trim_ascii().is_empty()))
+            .or_else(|| mask.first_bit_set().map(|t| t as u32))
     }
 
     /// Advance the grammar state by one emitted `token_id`.
@@ -372,5 +389,36 @@ mod tests {
 
         // Invalid schema type fails loudly.
         assert!(engine.compile_json_schema(json!("not-an-object")).is_err());
+    }
+
+    #[test]
+    fn whitespace_between_tokens_is_bounded() {
+        let g = FastJsonGuard::new(true);
+        let gap = |n: usize| [br#"{"a":"#.as_slice(), &b" ".repeat(n), b"1}"].concat();
+        assert!(g.allow_bytes(&gap(0)) && g.allow_bytes(&gap(64)));
+        assert!(!g.allow_bytes(&gap(65)));
+        assert!(g.allow_bytes(b"{\n  \"a\": [\n    1,\r\n\t2\n  ]\n}"));
+        assert!(g.allow_bytes(&[br#"{"a": ""#.as_slice(), &b" ".repeat(500), br#""}"#].concat()), "strings are not affected");
+    }
+
+    /// Written by the fallback alone, the output is still JSON of the schema with the required keys.
+    #[test]
+    fn fallback_follows_the_schema() {
+        let schema = json!({
+            "type": "object",
+            "required": ["engine", "passed"],
+            "additionalProperties": false,
+            "properties": { "engine": { "enum": ["glimmer"] }, "passed": { "const": true } }
+        });
+        let mut g = FastJsonGuard::from_matcher(byte_fallback_engine().compile_json_schema(schema).unwrap());
+        let mut out = Vec::new();
+        while !g.finished && out.len() < 100 {
+            let t = g.fallback_allowed_token().unwrap();
+            assert!(g.allow_token(t));
+            g.advance_token(t);
+            out.push(t as u8);
+        }
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v, json!({"engine": "glimmer", "passed": true}));
     }
 }

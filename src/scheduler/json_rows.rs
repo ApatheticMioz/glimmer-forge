@@ -31,17 +31,18 @@ pub(super) fn allowed_candidates(ids: &[i32], vals: &[f32], guard: &mut FastJson
 }
 
 /// Target rows of a draft tree with every candidate removed that JSON mode forbids at that node.
-/// Verifying the tree on them samples from the same distribution as `allowed_candidates` on one token at a time.
+/// Verifying the tree on them samples from the same distribution as `allowed_candidates` on one token at a time,
+/// which includes its fallback for a row without any allowed candidate.
 pub(super) struct GuardedTreeRows {
     pub ids: Vec<i32>,
     pub vals: Vec<f32>,
-    /// Nodes without any allowed candidate.
+    /// Nodes where not even the fallback finds an allowed token.
     dead: Vec<bool>,
 }
 
 impl GuardedTreeRows {
     /// `guard` is the state after the root token, which was already emitted.
-    pub fn new(tree: &DraftTree, ids: &[i32], vals: &[f32], k: usize, guard: &FastJsonGuard, _tok: &Tokenizer) -> Self {
+    pub fn new(tree: &DraftTree, ids: &[i32], vals: &[f32], k: usize, guard: &FastJsonGuard) -> Self {
         let n = tree.tokens.len();
         let mut rows = Self { ids: ids[..n * k].to_vec(), vals: vals[..n * k].to_vec(), dead: vec![false; n] };
         let mut guards = vec![guard.clone(); n];
@@ -63,6 +64,12 @@ impl GuardedTreeRows {
                     row_ids[kept] = row_ids[i];
                     row_vals[kept] = row_vals[i];
                     kept += 1;
+                }
+            }
+            if kept == 0 {
+                if let Some(fb) = guards[node].fallback_allowed_token() {
+                    (row_ids[0], row_vals[0]) = (fb as i32, 0.0);
+                    kept = 1;
                 }
             }
             // Zero-probability tail so the sampler sees kept candidates only.
@@ -125,6 +132,7 @@ impl GuardedTreeRows {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chat::GrammarEngine;
     use crate::planner::HybridDraftPlanner;
     use crate::spec::{exp_race_draw, target_dist, verify_ze_tree, SampleParams};
 
@@ -209,6 +217,26 @@ mod tests {
         for id in 0..8u32 {
             let p = want.iter().find(|w| w.0 == id).map_or(0.0, |w| w.1);
             assert!((counts[id as usize] as f32 / trials as f32 - p).abs() < 0.006, "token {id}");
+        }
+    }
+
+    /// The model does not know the schema: after `{"` it offers no token of the only allowed key.
+    #[test]
+    fn a_node_without_candidates_takes_the_fallback_of_one_token_at_a_time() {
+        let schema = serde_json::json!({
+            "type": "object", "required": ["engine"], "additionalProperties": false, "properties": { "engine": { "type": "string" } }
+        });
+        let mut g = FastJsonGuard::from_matcher(GrammarEngine::single_byte().unwrap().compile_json_schema(schema).unwrap());
+        g.advance_token(u32::from(b'{'));
+        let tree = DraftTree::from_linear(u32::from(b'{'), &[u32::from(b'"'), u32::from(b's')]);
+        let ids: Vec<i32> = b"\"sabstabtabs".iter().map(|&b| i32::from(b)).collect();
+        let vals = [3.0f32, 2.0, 1.0, 0.5].repeat(3);
+        let rows = GuardedTreeRows::new(&tree, &ids, &vals, K, &g);
+        for (temperature, top_k) in [(0.0, 64), (1.0, 64)] {
+            let params = SampleParams { temperature, top_p: 0.95, top_k, min_p: 0.0, seed: 1 };
+            let (path, accepted, bonus) = verify_ze_tree(&tree, &rows.ids, &rows.vals, K, 1, &params);
+            rows.check(&path).unwrap();
+            assert_eq!((accepted, bonus), (vec![u32::from(b'"')], u32::from(b'e')));
         }
     }
 

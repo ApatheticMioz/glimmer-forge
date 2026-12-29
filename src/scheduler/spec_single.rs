@@ -252,7 +252,7 @@ pub(super) fn step_single_spec(
         let prof_verify_ms = t_v.elapsed().as_secs_f64() * 1000.0;
         // `forward_step_ex` already synced `eng.stream` -> flush any deferred HiDraft capture (e.g. suffix burst path) with 0 syncs!
         flush_hidraft_pending(eng, df, seq, false)?;
-        let guarded = seq.json_guard.enabled.then(|| GuardedTreeRows::new(&tree, &ti, &tv, MAX_TOPK, &seq.json_guard, tok));
+        let guarded = seq.json_guard.enabled.then(|| GuardedTreeRows::new(&tree, &ti, &tv, MAX_TOPK, &seq.json_guard));
         let (row_ids, row_vals) = guarded.as_ref().map_or((&ti[..], &tv[..]), |g| (&g.ids[..], &g.vals[..]));
         let (path, accepted, bonus) = if use_ze {
             verify_ze_tree(&tree, row_ids, row_vals, MAX_TOPK, seq.pos + 1, &seq.params)

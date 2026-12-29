@@ -496,7 +496,7 @@ pub(super) fn step_batched_spec_wave(
         let ti_seq = &ti[off * MAX_TOPK..(off + n_nodes) * MAX_TOPK];
         let tv_seq = &tv[off * MAX_TOPK..(off + n_nodes) * MAX_TOPK];
         let lse_seq = if need_lse { &eng.last_topk_lse[off..off + n_nodes] } else { &[][..] };
-        let guarded = seq.json_guard.enabled.then(|| GuardedTreeRows::new(&trees[k], ti_seq, tv_seq, MAX_TOPK, &seq.json_guard, tok));
+        let guarded = seq.json_guard.enabled.then(|| GuardedTreeRows::new(&trees[k], ti_seq, tv_seq, MAX_TOPK, &seq.json_guard));
         let (row_ids, row_vals) = guarded.as_ref().map_or((ti_seq, tv_seq), |g| (&g.ids[..], &g.vals[..]));
         let (path, accepted, bonus) = if used_planner[k] {
             seq.planner.verify_tree(&trees[k], row_ids, row_vals, MAX_TOPK, &seq.params)
