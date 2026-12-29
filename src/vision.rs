@@ -312,6 +312,9 @@ impl ParkedVision {
     /// Padded host bytes (= VRAM the weights need while loaded).
     pub fn weight_bytes(&self) -> usize { self.host.len() }
 
+    /// Whether the parked vision weights are currently resident on the GPU.
+    pub fn is_on_gpu(&self) -> bool { self.state.is_on_gpu() }
+
     /// Encoder with its weights on the GPU, uploaded asynchronously on
     /// `stream`. Idempotent when already on GPU. Call `release` once all
     /// waiting images are encoded. Refuses (without mutating state) when free
