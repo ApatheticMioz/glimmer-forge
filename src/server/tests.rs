@@ -341,6 +341,32 @@ fn strict_validation_helpers_reject_unknown_and_unsupported() {
     assert!(parse_anthropic_thinking(Some(&json!({"type": "bogus"})), None).is_err());
     assert!(parse_anthropic_thinking(Some(&json!({"type": "enabled", "budget_tokens": 0})), None).is_err());
     assert!(parse_anthropic_thinking(Some(&json!("yes")), None).is_err());
+    assert_eq!(
+        parse_anthropic_thinking(Some(&json!({"type": "enabled", "budget_tokens": 6})), None),
+        Ok((true, 8))
+    );
+    assert_eq!(
+        parse_anthropic_thinking(Some(&json!({"type": "enabled", "budget_tokens": 32})), None),
+        Ok((true, 32))
+    );
+    assert_eq!(
+        parse_anthropic_thinking(Some(&json!({"type": "enabled", "budget_tokens": 200})), None),
+        Ok((true, 256))
+    );
+    assert_eq!(
+        parse_anthropic_thinking(Some(&json!({"type": "enabled", "budget_tokens": 4096})), None),
+        Ok((true, 512))
+    );
+}
+
+#[test]
+fn sse_prefix_escapes_model_id_and_cid_as_valid_json() {
+    let prefix = super::stream::format_openai_sse_prefix("chatcmpl-\"1\"", 1770000123, "foo\"bar\\baz\nqux");
+    let chunk = format!("{}\"content\":\"ok\"}},\"logprobs\":null,\"finish_reason\":null}}]}}", prefix);
+    let v: Value = serde_json::from_str(&chunk).expect("SSE chunk must remain valid JSON");
+    assert_eq!(v["id"], "chatcmpl-\"1\"");
+    assert_eq!(v["model"], "foo\"bar\\baz\nqux");
+    assert_eq!(v["choices"][0]["delta"]["content"], "ok");
 }
 
 #[test]

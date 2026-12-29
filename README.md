@@ -127,7 +127,7 @@ Auditable same-box measurements (`262.5 W` cap, Win11, 32 GB RAM, `--release --l
 
 Earlier `v0.3.0` H2H and `v0.2.5` `43.6K` / `179.6K` repo prefill (`17.2 s` / `88.9 s`, `2.3x to 2.4x` faster than `llama.cpp b13717`) receipts remain archived in [RELEASE_NOTES.md](RELEASE_NOTES.md) and [results/](results/).
 
-### Real-World Multi-Agent Workloads (`n=8`)
+### Multi-Agent Workloads (`n=8`)
 
 Live HTTP/SSE runs on `v0.3.3` (RTX 3090 @ `262.5 W`, Win11, 32 GB RAM) driving 8 concurrent autonomous multi-turn coding agents end-to-end (`0` radix evictions, `0` HiDraft strips, `0` preemptions). Full counters in [results/multiagent_n8_v033.json](results/multiagent_n8_v033.json).
 

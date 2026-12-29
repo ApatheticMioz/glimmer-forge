@@ -21,7 +21,7 @@ half = "2.4"
 rayon = "1.10"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
-tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "sync", "net"] }
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "sync", "net", "process", "time", "io-util"] }
 axum = "0.8"
 tokio-stream = "0.1"
 clap = { version = "4.5", features = ["derive", "env"] }
@@ -29,7 +29,11 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rustc-hash = "2.1"
 fancy-regex = "0.14"
+aho-corasick = "1.1"
 base64 = "0.22"
+data-url = "0.3"
+lru = "0.12"
+tempfile = "3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
 bytemuck = { version = "1.21", features = ["derive"] }
 

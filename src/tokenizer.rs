@@ -1,8 +1,17 @@
 use crate::gguf::GgufFile;
+use aho_corasick::{AhoCorasick, MatchKind};
 use anyhow::{anyhow, Result};
 use fancy_regex::Regex;
+use lru::LruCache;
 use rustc_hash::FxHashMap;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+use std::num::NonZeroUsize;
 use std::sync::Mutex;
+
+const PREFIX_CACHE_CAP: usize = 32_768;
+const PREFIX_CACHE_MAX_CHUNK_BYTES: usize = 256 * 1024;
+const NONE_IDX: usize = usize::MAX;
 
 /// GPT-2 byte-to-unicode table used by GGUF gpt2/o200k tokenizers.
 fn build_byte_tables() -> ([char; 256], FxHashMap<char, u8>) {
@@ -29,20 +38,35 @@ fn build_byte_tables() -> ([char; 256], FxHashMap<char, u8>) {
     (b2c, c2b)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PrefixCacheKey {
+    prev_h1: u64,
+    prev_h2: u64,
+    chunk: String,
+}
+
 pub struct Tokenizer {
     pub id_to_bytes: Vec<Vec<u8>>,
     pub id_to_str: Vec<String>,
     pub piece_to_id: FxHashMap<String, u32>,
-    pub merges: FxHashMap<(String, String), u32>,
-    pub special_tokens: Vec<(String, u32)>,
+    /// Rank-indexed BPE merge table: `(left_sym, right_sym) -> (rank, merged_sym)`.
+    merges_id: FxHashMap<(u32, u32), (u32, u32)>,
+    /// Dense symbol ID -> GGUF token ID (covers vocab pieces plus any intermediate merge-only symbols).
+    sym_to_tok: Vec<Option<u32>>,
+    /// Initial symbol IDs for each single raw UTF-8 byte (via GPT-2 byte-to-unicode mapping).
+    byte_to_sym: [Option<u32>; 256],
+    /// Leftmost-longest matcher covering ALL control / user-defined special tokens (not just `<|`).
+    special_ac: Option<AhoCorasick>,
+    special_ids: Vec<u32>,
     pub is_special: Vec<bool>,
     pub bos_id: u32,
     pub ignore_merges: bool,
     b2c: [char; 256],
     pre_re: Regex,
-    /// Prefix-message token cache: maps (prev_hash, chunk_bytes_hash, chunk_len) -> (new_hash, tokens)
-    /// Eliminates O(N_ctx) re-tokenization on 450K-token multi-turn agent sessions!
-    prefix_cache: Mutex<FxHashMap<(u64, u64, usize), Vec<u32>>>,
+    /// Bounded true-LRU message-chunk token cache keyed by `(prev_hash128, exact_chunk)`.
+    /// Eliminates O(N_ctx) re-tokenization on 450K-token multi-turn agent sessions without
+    /// clear-cliffs or bare-hash collisions.
+    prefix_cache: Mutex<LruCache<PrefixCacheKey, Vec<u32>>>,
 }
 
 impl Tokenizer {
@@ -67,18 +91,29 @@ impl Tokenizer {
         let mut piece_to_id = FxHashMap::default();
         piece_to_id.reserve(n_vocab);
         let mut id_to_bytes = Vec::with_capacity(n_vocab);
-        let mut special_tokens = Vec::new();
+        let mut special_patterns: Vec<String> = Vec::new();
+        let mut special_ids: Vec<u32> = Vec::new();
         let mut is_special = vec![false; n_vocab];
+
+        let mut sym_to_id: FxHashMap<String, u32> = FxHashMap::default();
+        sym_to_id.reserve(n_vocab);
+        let mut sym_to_tok: Vec<Option<u32>> = Vec::with_capacity(n_vocab);
 
         for (i, tok) in tokens.iter().enumerate() {
             let id = i as u32;
             piece_to_id.insert(tok.clone(), id);
+            sym_to_id.entry(tok.clone()).or_insert_with(|| {
+                let sid = sym_to_tok.len() as u32;
+                sym_to_tok.push(Some(id));
+                sid
+            });
             let ttype = token_types.and_then(|a| a.get(i).copied()).unwrap_or(1);
             // GGUF token_type: 3 = CONTROL, 4 = USER_DEFINED
             if ttype == 3 || ttype == 4 {
                 is_special[i] = true;
                 if !tok.is_empty() {
-                    special_tokens.push((tok.clone(), id));
+                    special_patterns.push(tok.clone());
+                    special_ids.push(id);
                 }
                 id_to_bytes.push(tok.as_bytes().to_vec());
             } else {
@@ -94,15 +129,48 @@ impl Tokenizer {
                 id_to_bytes.push(bytes);
             }
         }
-        // Longest special token first for greedy match
-        special_tokens.sort_by_key(|t| std::cmp::Reverse(t.0.len()));
 
-        let mut merges = FxHashMap::default();
-        merges.reserve(merges_arr.len());
+        let special_ac = if special_patterns.is_empty() {
+            None
+        } else {
+            Some(
+                AhoCorasick::builder()
+                    .match_kind(MatchKind::LeftmostLongest)
+                    .build(&special_patterns)
+                    .map_err(|e| anyhow!("failed to build special-token automaton: {}", e))?,
+            )
+        };
+
+        let intern_sym = |s: &str, sym_to_id: &mut FxHashMap<String, u32>, sym_to_tok: &mut Vec<Option<u32>>| -> u32 {
+            if let Some(&sid) = sym_to_id.get(s) {
+                return sid;
+            }
+            let sid = sym_to_tok.len() as u32;
+            sym_to_tok.push(None);
+            sym_to_id.insert(s.to_string(), sid);
+            sid
+        };
+
+        let mut merges_id = FxHashMap::default();
+        merges_id.reserve(merges_arr.len());
+        let mut merged_buf = String::new();
         for (rank, m) in merges_arr.iter().enumerate() {
             if let Some((a, b)) = m.split_once(' ') {
-                merges.insert((a.to_string(), b.to_string()), rank as u32);
+                let sa = intern_sym(a, &mut sym_to_id, &mut sym_to_tok);
+                let sb = intern_sym(b, &mut sym_to_id, &mut sym_to_tok);
+                merged_buf.clear();
+                merged_buf.push_str(a);
+                merged_buf.push_str(b);
+                let sm = intern_sym(&merged_buf, &mut sym_to_id, &mut sym_to_tok);
+                merges_id.entry((sa, sb)).or_insert((rank as u32, sm));
             }
+        }
+
+        let mut byte_to_sym = [None; 256];
+        let mut ch_buf = [0u8; 4];
+        for b in 0..256 {
+            let s = b2c[b].encode_utf8(&mut ch_buf);
+            byte_to_sym[b] = sym_to_id.get(s).copied();
         }
 
         let bos_id = g
@@ -138,60 +206,104 @@ impl Tokenizer {
             id_to_bytes,
             id_to_str,
             piece_to_id,
-            merges,
-            special_tokens,
+            merges_id,
+            sym_to_tok,
+            byte_to_sym,
+            special_ac,
+            special_ids,
             is_special,
             bos_id,
             ignore_merges,
             b2c,
             pre_re,
-            prefix_cache: Mutex::new(FxHashMap::default()),
+            prefix_cache: Mutex::new(LruCache::new(NonZeroUsize::new(PREFIX_CACHE_CAP).unwrap())),
         })
     }
 
+    /// Rank-indexed O(N log N) BPE merge using doubly-linked node arrays + min-heap.
+    /// Zero per-pair `String` allocations; tie-breaking matches `(rank, left_idx)` order identically.
     fn bpe_encode_piece(&self, piece: &str, out: &mut Vec<u32>) {
-        // Convert UTF-8 bytes to GPT-2 unicode chars
-        let mut encoded = String::with_capacity(piece.len() * 2);
-        for &b in piece.as_bytes() {
-            encoded.push(self.b2c[b as usize]);
+        let bytes = piece.as_bytes();
+        if bytes.is_empty() {
+            return;
         }
         if self.ignore_merges {
+            let mut encoded = String::with_capacity(bytes.len() * 2);
+            for &b in bytes {
+                encoded.push(self.b2c[b as usize]);
+            }
             if let Some(&id) = self.piece_to_id.get(&encoded) {
                 out.push(id);
                 return;
             }
         }
-        let mut word: Vec<String> = encoded.chars().map(|c| c.to_string()).collect();
-        if word.len() <= 1 {
-            if let Some(w) = word.first() {
-                if let Some(&id) = self.piece_to_id.get(w) {
-                    out.push(id);
+        // Build initial sequence of byte symbols (skipping any byte absent from vocab, matching legacy behavior).
+        let mut syms: Vec<u32> = Vec::with_capacity(bytes.len());
+        for &b in bytes {
+            if let Some(sid) = self.byte_to_sym[b as usize] {
+                syms.push(sid);
+            }
+        }
+        let n = syms.len();
+        if n <= 1 {
+            if let Some(&sid) = syms.first() {
+                if let Some(Some(id)) = self.sym_to_tok.get(sid as usize) {
+                    out.push(*id);
                 }
             }
             return;
         }
-        while word.len() >= 2 {
-            let mut best_rank = u32::MAX;
-            let mut best_idx = usize::MAX;
-            for i in 0..word.len() - 1 {
-                if let Some(&rank) = self.merges.get(&(word[i].clone(), word[i + 1].clone())) {
-                    if rank < best_rank {
-                        best_rank = rank;
-                        best_idx = i;
-                    }
+
+        let mut prev: Vec<usize> = (0..n).map(|i| if i == 0 { NONE_IDX } else { i - 1 }).collect();
+        let mut next: Vec<usize> = (0..n).map(|i| if i + 1 == n { NONE_IDX } else { i + 1 }).collect();
+        let mut alive = vec![true; n];
+        let mut ver = vec![0u32; n];
+        let mut heap: BinaryHeap<Reverse<(u32, usize, u32, u32)>> = BinaryHeap::with_capacity(n);
+
+        for i in 0..n - 1 {
+            if let Some(&(rank, _)) = self.merges_id.get(&(syms[i], syms[i + 1])) {
+                heap.push(Reverse((rank, i, 0, 0)));
+            }
+        }
+
+        while let Some(Reverse((_rank, li, lv, rv))) = heap.pop() {
+            if !alive[li] || ver[li] != lv {
+                continue;
+            }
+            let ri = next[li];
+            if ri == NONE_IDX || !alive[ri] || ver[ri] != rv {
+                continue;
+            }
+            let Some(&(_, merged_sym)) = self.merges_id.get(&(syms[li], syms[ri])) else {
+                continue;
+            };
+            syms[li] = merged_sym;
+            ver[li] = ver[li].wrapping_add(1);
+            alive[ri] = false;
+            let rr = next[ri];
+            next[li] = rr;
+            if rr != NONE_IDX {
+                prev[rr] = li;
+            }
+            let pl = prev[li];
+            if pl != NONE_IDX && alive[pl] {
+                if let Some(&(r, _)) = self.merges_id.get(&(syms[pl], syms[li])) {
+                    heap.push(Reverse((r, pl, ver[pl], ver[li])));
                 }
             }
-            if best_idx == usize::MAX {
-                break;
+            if rr != NONE_IDX && alive[rr] {
+                if let Some(&(r, _)) = self.merges_id.get(&(syms[li], syms[rr])) {
+                    heap.push(Reverse((r, li, ver[li], ver[rr])));
+                }
             }
-            let merged = format!("{}{}", word[best_idx], word[best_idx + 1]);
-            word[best_idx] = merged;
-            word.remove(best_idx + 1);
         }
-        for sym in word {
-            if let Some(&id) = self.piece_to_id.get(&sym) {
-                out.push(id);
+
+        let mut cur = 0usize;
+        while cur != NONE_IDX {
+            if let Some(Some(id)) = self.sym_to_tok.get(syms[cur] as usize) {
+                out.push(*id);
             }
+            cur = next[cur];
         }
     }
 
@@ -207,15 +319,34 @@ impl Tokenizer {
                     self.bpe_encode_piece(m.as_str(), out);
                     pos = m.end();
                 }
-                _ => {
+                Ok(None) => {
                     self.bpe_encode_piece(&text[pos..], out);
+                    break;
+                }
+                Err(e) => {
+                    tracing::error!(
+                        "pre-tokenizer regex error at byte {} (len {}): {}; splitting into bounded UTF-8 chunks",
+                        pos,
+                        bytes.len(),
+                        e
+                    );
+                    let mut cur = pos;
+                    while cur < text.len() {
+                        let mut end = (cur + 256).min(text.len());
+                        while end < text.len() && !text.is_char_boundary(end) {
+                            end += 1;
+                        }
+                        self.bpe_encode_piece(&text[cur..end], out);
+                        cur = end;
+                    }
                     break;
                 }
             }
         }
     }
 
-    /// Encode text with special token parsing (`<|start|>`, `<|message|>`, `<|eot|>`, etc.).
+    /// Encode text with special token parsing covering ALL `CONTROL` / `USER_DEFINED` tokens
+    /// via `aho_corasick::AhoCorasick` (`LeftmostLongest`).
     pub fn encode(&self, text: &str, add_bos: bool) -> Vec<u32> {
         let mut out = Vec::with_capacity(text.len() / 3 + 4);
         if add_bos {
@@ -226,66 +357,60 @@ impl Tokenizer {
     }
 
     pub fn encode_into(&self, text: &str, out: &mut Vec<u32>) {
-        // Fast path: scan for `<|` which begins every Muse Glimmer special token
+        let Some(ref ac) = self.special_ac else {
+            self.encode_plain(text, out);
+            return;
+        };
         let mut cursor = 0usize;
-        let len = text.len();
-        while cursor < len {
-            if let Some(rel) = text[cursor..].find("<|") {
-                let sp_start = cursor + rel;
-                if sp_start > cursor {
-                    self.encode_plain(&text[cursor..sp_start], out);
-                }
-                let rem = &text[sp_start..];
-                let mut matched = false;
-                for (tok_str, tok_id) in &self.special_tokens {
-                    if rem.starts_with(tok_str.as_str()) {
-                        out.push(*tok_id);
-                        cursor = sp_start + tok_str.len();
-                        matched = true;
-                        break;
-                    }
-                }
-                if !matched {
-                    // Not a known special token; encode `<|` normally
-                    self.encode_plain(&text[sp_start..sp_start + 2], out);
-                    cursor = sp_start + 2;
-                }
-            } else {
-                self.encode_plain(&text[cursor..], out);
-                break;
+        for m in ac.find_iter(text) {
+            if m.start() > cursor {
+                self.encode_plain(&text[cursor..m.start()], out);
             }
+            out.push(self.special_ids[m.pattern().as_usize()]);
+            cursor = m.end();
+        }
+        if cursor < text.len() {
+            self.encode_plain(&text[cursor..], out);
         }
     }
 
     /// Incremental message-chunk tokenizer: each message chunk starts/ends on special token
-    /// boundaries (`<|start|>...<|eot|>`), so chunks tokenize independently and cache by hash!
-    /// On a 900-message / 450K-token OpenCode turn, only the 1 new message is tokenized (<0.5 ms)!
+    /// boundaries (`<|start|>...<|eot|>`), so chunks tokenize independently and cache in a
+    /// bounded true-LRU table keyed by `(prev_hash128, exact_chunk)`.
     pub fn encode_chunks_cached(&self, chunks: &[String], add_bos: bool) -> Vec<u32> {
         let mut out = Vec::new();
         if add_bos {
             out.push(self.bos_id);
         }
-        let mut chain_hash: u64 = 0xcbf29ce484222325;
+        let mut h1: u64 = 0xcbf29ce484222325;
+        let mut h2: u64 = 0x9e3779b97f4a7c15;
         for chunk in chunks {
-            let h = fnv1a64(chunk.as_bytes());
-            let key = (chain_hash, h, chunk.len());
-            let cached = {
-                let guard = self.prefix_cache.lock().unwrap();
-                guard.get(&key).cloned()
-            };
-            if let Some(toks) = cached {
-                out.extend_from_slice(&toks);
-            } else {
-                let mut toks = Vec::with_capacity(chunk.len() / 3 + 8);
-                self.encode_into(chunk, &mut toks);
-                out.extend_from_slice(&toks);
-                let mut guard = self.prefix_cache.lock().unwrap();
-                if guard.len() > 32768 {
-                    guard.clear();
+            let ch1 = fnv1a64(chunk.as_bytes());
+            let ch2 = splitmix64(ch1 ^ (chunk.len() as u64).rotate_left(17));
+            if chunk.len() <= PREFIX_CACHE_MAX_CHUNK_BYTES {
+                let key = PrefixCacheKey {
+                    prev_h1: h1,
+                    prev_h2: h2,
+                    chunk: chunk.clone(),
+                };
+                let cached = {
+                    let mut guard = self.prefix_cache.lock().unwrap();
+                    guard.get(&key).cloned()
+                };
+                if let Some(toks) = cached {
+                    out.extend_from_slice(&toks);
+                } else {
+                    let mut toks = Vec::with_capacity(chunk.len() / 3 + 8);
+                    self.encode_into(chunk, &mut toks);
+                    out.extend_from_slice(&toks);
+                    let mut guard = self.prefix_cache.lock().unwrap();
+                    guard.put(key, toks);
                 }
-                guard.insert(key, toks);
+            } else {
+                self.encode_into(chunk, &mut out);
             }
-            chain_hash = chain_hash.wrapping_mul(0x100000001b3) ^ h;
+            h1 = h1.wrapping_mul(0x100000001b3) ^ ch1;
+            h2 = splitmix64(h2.wrapping_add(ch2));
         }
         out
     }
@@ -325,13 +450,31 @@ impl Tokenizer {
 
     #[cfg(test)]
     pub(crate) fn from_test_pieces(pieces: &[(&str, bool)]) -> Self {
+        Self::from_test_pieces_with_merges(pieces, &[])
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_test_pieces_with_merges(
+        pieces: &[(&str, bool)],
+        merges: &[(&str, &str)],
+    ) -> Self {
         let (b2c, c2b) = build_byte_tables();
         let mut id_to_bytes = Vec::with_capacity(pieces.len());
         let mut id_to_str = Vec::with_capacity(pieces.len());
         let mut piece_to_id = FxHashMap::default();
         let mut is_special = Vec::with_capacity(pieces.len());
+        let mut special_patterns = Vec::new();
+        let mut special_ids = Vec::new();
+        let mut sym_to_id = FxHashMap::default();
+        let mut sym_to_tok = Vec::new();
+
         for (i, &(p, spec)) in pieces.iter().enumerate() {
+            let id = i as u32;
             let raw_bytes: Vec<u8> = if spec {
+                if !p.is_empty() {
+                    special_patterns.push(p.to_string());
+                    special_ids.push(id);
+                }
                 p.as_bytes().to_vec()
             } else {
                 let mut b = Vec::new();
@@ -347,21 +490,69 @@ impl Tokenizer {
             };
             id_to_str.push(String::from_utf8_lossy(&raw_bytes).into_owned());
             id_to_bytes.push(raw_bytes);
-            piece_to_id.insert(p.to_string(), i as u32);
+            piece_to_id.insert(p.to_string(), id);
+            sym_to_id.entry(p.to_string()).or_insert_with(|| {
+                let sid = sym_to_tok.len() as u32;
+                sym_to_tok.push(Some(id));
+                sid
+            });
             is_special.push(spec);
         }
+
+        let special_ac = if special_patterns.is_empty() {
+            None
+        } else {
+            Some(
+                AhoCorasick::builder()
+                    .match_kind(MatchKind::LeftmostLongest)
+                    .build(&special_patterns)
+                    .unwrap(),
+            )
+        };
+
+        let mut merges_id = FxHashMap::default();
+        for (rank, &(a, b)) in merges.iter().enumerate() {
+            let sa = *sym_to_id.entry(a.to_string()).or_insert_with(|| {
+                let sid = sym_to_tok.len() as u32;
+                sym_to_tok.push(None);
+                sid
+            });
+            let sb = *sym_to_id.entry(b.to_string()).or_insert_with(|| {
+                let sid = sym_to_tok.len() as u32;
+                sym_to_tok.push(None);
+                sid
+            });
+            let m = format!("{}{}", a, b);
+            let sm = *sym_to_id.entry(m).or_insert_with(|| {
+                let sid = sym_to_tok.len() as u32;
+                sym_to_tok.push(None);
+                sid
+            });
+            merges_id.entry((sa, sb)).or_insert((rank as u32, sm));
+        }
+
+        let mut byte_to_sym = [None; 256];
+        let mut ch_buf = [0u8; 4];
+        for b in 0..256 {
+            let s = b2c[b].encode_utf8(&mut ch_buf);
+            byte_to_sym[b] = sym_to_id.get(s).copied();
+        }
+
         Self {
             id_to_bytes,
             id_to_str,
             piece_to_id,
-            merges: FxHashMap::default(),
-            special_tokens: Vec::new(),
+            merges_id,
+            sym_to_tok,
+            byte_to_sym,
+            special_ac,
+            special_ids,
             is_special,
             bos_id: 0,
             ignore_merges: true,
             b2c,
             pre_re: Regex::new(r".+").unwrap(),
-            prefix_cache: Mutex::new(FxHashMap::default()),
+            prefix_cache: Mutex::new(LruCache::new(NonZeroUsize::new(PREFIX_CACHE_CAP).unwrap())),
         }
     }
 }
@@ -376,14 +567,65 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
     h
 }
 
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn legacy_bpe_encode_piece(
+        piece: &str,
+        b2c: &[char; 256],
+        piece_to_id: &FxHashMap<String, u32>,
+        merges: &[(&str, &str)],
+        ignore_merges: bool,
+    ) -> Vec<u32> {
+        let mut encoded = String::with_capacity(piece.len() * 2);
+        for &b in piece.as_bytes() {
+            encoded.push(b2c[b as usize]);
+        }
+        if ignore_merges {
+            if let Some(&id) = piece_to_id.get(&encoded) {
+                return vec![id];
+            }
+        }
+        let merge_map: FxHashMap<(String, String), u32> = merges
+            .iter()
+            .enumerate()
+            .map(|(r, &(a, b))| ((a.to_string(), b.to_string()), r as u32))
+            .collect();
+        let mut word: Vec<String> = encoded.chars().map(|c| c.to_string()).collect();
+        while word.len() >= 2 {
+            let mut best_rank = u32::MAX;
+            let mut best_idx = usize::MAX;
+            for i in 0..word.len() - 1 {
+                if let Some(&rank) = merge_map.get(&(word[i].clone(), word[i + 1].clone())) {
+                    if rank < best_rank {
+                        best_rank = rank;
+                        best_idx = i;
+                    }
+                }
+            }
+            if best_idx == usize::MAX {
+                break;
+            }
+            let merged = format!("{}{}", word[best_idx], word[best_idx + 1]);
+            word[best_idx] = merged;
+            word.remove(best_idx + 1);
+        }
+        word.into_iter()
+            .filter_map(|sym| piece_to_id.get(&sym).copied())
+            .collect()
+    }
+
     #[test]
     fn partial_utf8_bpe_bytes_and_lossy_token() {
-        // Rocket emoji 🚀 = UTF-8 bytes [0xF0, 0x9F, 0x9A, 0x80]
-        // In GPT-2 byte-to-unicode, 0x9F -> U+0178 (Ÿ)? No, build dynamically from b2c!
         let (b2c, _) = build_byte_tables();
         let half1: String = [0xF0u8, 0x9Fu8].iter().map(|&b| b2c[b as usize]).collect();
         let half2: String = [0x9Au8, 0x80u8].iter().map(|&b| b2c[b as usize]).collect();
@@ -402,5 +644,90 @@ mod tests {
         assert!(tok.decode_one(2).contains('\u{FFFD}'));
         assert_eq!(tok.decode(&[0, 1, 2], false), " hello🚀");
         assert_eq!(tok.decode_token_bytes(3), b"<|eom|>");
+    }
+
+    #[test]
+    fn heap_bpe_matches_legacy_bit_exact_and_handles_non_pipe_specials() {
+        let (b2c, _) = build_byte_tables();
+        let rocket_bytes = [0xF0u8, 0x9Fu8, 0x9Au8, 0x80u8];
+        let r0: String = [rocket_bytes[0], rocket_bytes[1]].iter().map(|&b| b2c[b as usize]).collect();
+        let r1: String = [rocket_bytes[2], rocket_bytes[3]].iter().map(|&b| b2c[b as usize]).collect();
+        let rf: String = rocket_bytes.iter().map(|&b| b2c[b as usize]).collect();
+        let pieces: Vec<(&str, bool)> = vec![
+            ("a", false),
+            ("b", false),
+            ("c", false),
+            ("=", false),
+            ("0", false),
+            ("ab", false),
+            ("bc", false),
+            ("abc", false),
+            ("abab", false),
+            ("==", false),
+            ("a=", false),
+            ("a==", false),
+            ("00", false),
+            (&r0, false),
+            (&r1, false),
+            (&rf, false),
+            ("<think>", true),
+            ("<thinking>", true),
+            ("</s>", true),
+            ("<|eot|>", true),
+        ];
+        // Also cover single UTF-8 bytes of rocket so byte-level merge starts cleanly.
+        let byte_strings: Vec<String> = rocket_bytes.iter().map(|&b| b2c[b as usize].to_string()).collect();
+        let mut all_pieces: Vec<(&str, bool)> = pieces;
+        for bs in &byte_strings {
+            all_pieces.push((bs.as_str(), false));
+        }
+        let merges: Vec<(&str, &str)> = vec![
+            ("a", "b"),
+            ("ab", "c"),
+            ("ab", "ab"),
+            ("b", "c"),
+            ("=", "="),
+            ("a", "="),
+            ("a", "=="),
+            ("0", "0"),
+            (&byte_strings[0], &byte_strings[1]),
+            (&byte_strings[2], &byte_strings[3]),
+            (&r0, &r1),
+        ];
+        let mut tok = Tokenizer::from_test_pieces_with_merges(&all_pieces, &merges);
+        tok.ignore_merges = false;
+
+        for sample in [
+            "abcabababc",
+            "abcbcab",
+            "a==a===",
+            "00000",
+            "🚀a==bc🚀",
+            "aaaaaaaa",
+        ] {
+            let mut got = Vec::new();
+            tok.bpe_encode_piece(sample, &mut got);
+            let want = legacy_bpe_encode_piece(sample, &b2c, &tok.piece_to_id, &merges, false);
+            assert_eq!(got, want, "parity mismatch on {:?}", sample);
+        }
+
+        // Verify Aho-Corasick matches non-`<|` specials with LeftmostLongest (`<thinking>` > `<think>`).
+        let ids = tok.encode("<thinking>ab<think></s><|eot|>", false);
+        assert_eq!(
+            ids,
+            vec![
+                tok.piece_id("<thinking>").unwrap(),
+                tok.piece_id("ab").unwrap(),
+                tok.piece_id("<think>").unwrap(),
+                tok.piece_id("</s>").unwrap(),
+                tok.piece_id("<|eot|>").unwrap(),
+            ]
+        );
+
+        // Verify LRU chunk cache returns identical tokens on warm hit and handles duplicate keys cleanly.
+        let chunks = vec!["<think>ab".to_string(), "c</s>".to_string()];
+        let first = tok.encode_chunks_cached(&chunks, false);
+        let second = tok.encode_chunks_cached(&chunks, false);
+        assert_eq!(first, second);
     }
 }

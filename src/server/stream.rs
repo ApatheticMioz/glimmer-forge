@@ -76,6 +76,15 @@ pub(crate) fn format_openai_usage_chunk(
     })
 }
 
+pub(crate) fn format_openai_sse_prefix(cid: &str, created: u64, model_id: &str) -> String {
+    let cid_json = serde_json::to_string(cid).unwrap_or_else(|_| "\"\"".to_string());
+    let model_json = serde_json::to_string(model_id).unwrap_or_else(|_| "\"\"".to_string());
+    format!(
+        "{{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{",
+        cid_json, created, model_json
+    )
+}
+
 pub(crate) fn openai_sse(
     st: &Arc<HttpState>,
     mut rx: mpsc::UnboundedReceiver<StreamEvent>,
@@ -91,10 +100,7 @@ pub(crate) fn openai_sse(
 ) -> axum::response::Response {
     let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
     let st_bg = st.clone();
-    let sse_prefix = format!(
-        "{{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{",
-        cid, created, model_id
-    );
+    let sse_prefix = format_openai_sse_prefix(&cid, created, &model_id);
     let ctrl_ids = st.app.control_ids;
     tokio::spawn(async move {
         let mut tokens: Vec<(u32, String)> = Vec::new();

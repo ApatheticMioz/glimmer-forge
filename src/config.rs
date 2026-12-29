@@ -234,6 +234,22 @@ impl DraftConfig {
             );
         }
 
+        let n_vocab = g
+            .metadata
+            .get("dflash.vocab_size")
+            .and_then(|v| v.as_u32())
+            .map(|x| x as usize)
+            .or_else(|| {
+                g.metadata
+                    .get("tokenizer.ggml.tokens")
+                    .and_then(|v| v.as_str_arr())
+                    .map(|a| a.len())
+            })
+            .unwrap_or(202048);
+        if n_vocab == 0 {
+            anyhow::bail!("invalid DFlash vocab size 0");
+        }
+
         Ok(Self {
             n_layer: req_u("dflash.block_count")?,
             n_embd: req_u("dflash.embedding_length")?,
@@ -241,7 +257,7 @@ impl DraftConfig {
             n_head: req_u("dflash.attention.head_count")?,
             n_head_kv: req_u("dflash.attention.head_count_kv")?,
             head_dim: req_u("dflash.attention.key_length")?,
-            n_vocab: 202048,
+            n_vocab,
             rms_eps,
             rope_freq_base,
             swa_window: req_u("dflash.attention.sliding_window")?,

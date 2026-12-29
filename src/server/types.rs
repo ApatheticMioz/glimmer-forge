@@ -174,11 +174,15 @@ pub fn validate_unsupported_openai_params(
 
 /// Strictly validate Anthropic `thinking` object + `reasoning_effort`.
 /// Returns `(thinking_enabled, strength)`.
+/// When `thinking.budget_tokens` is provided and `reasoning_effort` is omitted,
+/// it maps to Muse's soft `reasoning_strength` tier (no hard mid-generation
+/// token cutoff is enforced by the sampler).
 pub fn parse_anthropic_thinking_with_default(
     thinking: Option<&Value>,
     reasoning_effort: Option<&str>,
     default_strength: u32,
 ) -> Result<(bool, u32), String> {
+    let mut budget_strength: Option<u32> = None;
     let disabled = match thinking {
         None | Some(Value::Null) => false,
         Some(Value::Object(map)) => match map.get("type").and_then(|v| v.as_str()) {
@@ -186,7 +190,15 @@ pub fn parse_anthropic_thinking_with_default(
             Some("enabled") => {
                 if let Some(bt) = map.get("budget_tokens") {
                     match bt.as_u64() {
-                        Some(n) if n >= 1 => {}
+                        Some(n) if n >= 1 => {
+                            let mapped = match n {
+                                1..=8 => 8,
+                                9..=32 => 32,
+                                33..=256 => 256,
+                                _ => 512,
+                            };
+                            budget_strength = Some(mapped);
+                        }
                         _ => {
                             return Err(
                                 "'thinking.budget_tokens' must be a positive integer".to_string(),
@@ -217,7 +229,17 @@ pub fn parse_anthropic_thinking_with_default(
             );
         }
     };
-    let strength = parse_reasoning_effort_with_default(reasoning_effort, default_strength)?;
+    let effective_default = match (reasoning_effort, budget_strength) {
+        (None, Some(bs)) => {
+            tracing::debug!(
+                "mapping Anthropic thinking.budget_tokens to Muse soft reasoning_strength={}",
+                bs
+            );
+            bs
+        }
+        _ => default_strength,
+    };
+    let strength = parse_reasoning_effort_with_default(reasoning_effort, effective_default)?;
     if disabled {
         Ok((false, 0))
     } else {

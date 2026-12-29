@@ -217,6 +217,7 @@ impl ActiveSeq {
         self.gen_tokens.push(id);
         let bytes = tok.decode_token_bytes(id);
         self.json_guard.advance(bytes);
+        let prev_len = self.gen_text.len();
         let piece = self.decode_utf8_incremental(bytes);
         if !piece.is_empty() {
             self.gen_text.push_str(&piece);
@@ -224,14 +225,27 @@ impl ActiveSeq {
         if self.started_in_thinking && !self.seen_thinking_switch && self.gen_text.contains("<|start|>assistant to=") {
             self.seen_thinking_switch = true;
         }
-        if !piece.is_empty() || lp_opt.is_some() {
+        let stop_match_pos = find_stop_match(&self.gen_text, prev_len, &self.stop_strings);
+        let emit_piece = match stop_match_pos {
+            Some(pos) => {
+                self.gen_text.truncate(pos);
+                let keep = pos.saturating_sub(prev_len).min(piece.len());
+                &piece[..keep]
+            }
+            None => piece.as_str(),
+        };
+        if !emit_piece.is_empty() || lp_opt.is_some() {
             let _ = self.tx.send(StreamEvent::Token {
                 id,
-                text: piece,
+                text: emit_piece.to_string(),
                 logprob: lp_opt,
             });
         }
 
+        if stop_match_pos.is_some() {
+            self.stopped_by_emit = true;
+            return Ok(true);
+        }
         if self.gen_tokens.len() >= self.max_tokens {
             self.stopped_by_emit = true;
             return Ok(true);
@@ -240,14 +254,28 @@ impl ActiveSeq {
             self.stopped_by_emit = true;
             return Ok(true);
         }
-        for stop in &self.stop_strings {
-            if !stop.is_empty() && self.gen_text.ends_with(stop) {
-                self.stopped_by_emit = true;
-                return Ok(true);
-            }
-        }
         Ok(false)
     }
+}
+
+/// Find the earliest match position of any non-empty stop string introduced
+/// by appending bytes starting at `prev_len` (catches both trailing and mid-token stops).
+fn find_stop_match(gen_text: &str, prev_len: usize, stop_strings: &[String]) -> Option<usize> {
+    let mut earliest: Option<usize> = None;
+    for stop in stop_strings {
+        if stop.is_empty() {
+            continue;
+        }
+        let mut start = prev_len.saturating_sub(stop.len().saturating_sub(1));
+        while start > 0 && !gen_text.is_char_boundary(start) {
+            start -= 1;
+        }
+        if let Some(rel) = gen_text[start..].find(stop.as_str()) {
+            let pos = start + rel;
+            earliest = Some(earliest.map_or(pos, |e| e.min(pos)));
+        }
+    }
+    earliest
 }
 
 pub(super) fn emit_seq_token_isolated(
@@ -269,5 +297,30 @@ pub(super) fn emit_seq_token_isolated(
             seq.anchor = eos;
             true
         }
+    }
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::find_stop_match;
+
+    #[test]
+    fn finds_trailing_mid_token_cross_token_and_earliest_stop() {
+        // Trailing stop
+        let s = "hello\n";
+        assert_eq!(find_stop_match(s, 5, &["\n".into()]), Some(5));
+        // Mid-token stop (token added "bar\nbaz")
+        let s = "foobar\nbaz";
+        assert_eq!(find_stop_match(s, 3, &["\n".into()]), Some(6));
+        // Cross-token stop ("ST" then "OP")
+        let s = "abcSTOP!";
+        assert_eq!(find_stop_match(s, 5, &["STOP".into()]), Some(3));
+        // Earliest stop wins across multiple candidates
+        let s = "x END y STOP";
+        assert_eq!(find_stop_match(s, 0, &["STOP".into(), "END".into()]), Some(2));
+        // Multibyte UTF-8 boundary safe
+        let s = "héllo🚀STOP";
+        assert_eq!(find_stop_match(s, "héllo🚀".len(), &["STOP".into()]), Some("héllo🚀".len()));
+        assert_eq!(find_stop_match("héllo", 2, &["STOP".into()]), None);
     }
 }

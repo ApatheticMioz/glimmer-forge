@@ -214,3 +214,12 @@ fn validate_video_container_checks_magic_bytes() {
     assert!(validate_video_container(&[]).is_err());
     assert!(validate_video_container(b"\x89PNG\r\n\x1a\n12345678").is_err());
 }
+
+#[test]
+fn parse_ffmpeg_timeout_validates_bounds() {
+    assert_eq!(parse_ffmpeg_timeout(None).unwrap().as_secs(), DEFAULT_FFMPEG_TIMEOUT_SECS);
+    assert_eq!(parse_ffmpeg_timeout(Some("120")).unwrap().as_secs(), 120);
+    for bad in ["0", "601", "-5", "abc", ""] {
+        assert!(parse_ffmpeg_timeout(Some(bad)).is_err(), "expected reject for {bad:?}");
+    }
+}

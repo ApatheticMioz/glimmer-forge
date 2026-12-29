@@ -24,6 +24,18 @@ pub const VIT_MERGE: usize = 2;
 pub const VIT_WIN: usize = 32; // 32x32 patch windows!
 pub const VIT_CELL: usize = VIT_PATCH * VIT_MERGE; // 28 px
 pub const VIT_PATCH_K_PAD: usize = 608; // 588 padded to multiple of 32 (19 * 32 = 608)
+const MAX_IMAGE_DIM: u32 = 16_384;
+const MAX_IMAGE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
+
+fn decode_image_checked(raw_bytes: &[u8]) -> Result<image::DynamicImage> {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_IMAGE_ALLOC_BYTES);
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(raw_bytes)).with_guessed_format()?;
+    reader.limits(limits);
+    Ok(reader.decode()?)
+}
 
 #[inline]
 fn wt_code(t: GgmlType) -> Result<i32> {
@@ -361,7 +373,7 @@ impl VisionEncoder {
     /// with deterministic negative content-hashed token IDs for automatic Radix KV prefix caching!
     pub fn encode_image_bytes(&self, raw_bytes: &[u8], max_pixels: usize) -> Result<EncodedImage> {
         let t0 = std::time::Instant::now();
-        let img = image::load_from_memory(raw_bytes)?;
+        let img = decode_image_checked(raw_bytes)?;
         let (orig_w, orig_h) = img.dimensions();
         if orig_w == 0 || orig_h == 0 {
             bail!("invalid image dimensions: {}x{}", orig_w, orig_h);
@@ -676,5 +688,17 @@ mod tests {
         let rgb = composite_onto_white(&image::DynamicImage::ImageRgba8(rgba));
         assert_eq!(rgb.get_pixel(0, 0).0, [255, 255, 255]);
         assert_eq!(rgb.get_pixel(1, 0).0, [10, 20, 30]);
+    }
+
+    #[test]
+    fn decode_image_checked_enforces_dimension_limits() {
+        // Encode a 1x1 PNG -> passes limits cleanly.
+        let mut buf = Vec::new();
+        let img = image::RgbImage::from_pixel(1, 1, image::Rgb([1, 2, 3]));
+        img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png).unwrap();
+        assert_eq!(decode_image_checked(&buf).unwrap().dimensions(), (1, 1));
+        // Mutate IHDR width to MAX_IMAGE_DIM + 1 -> rejected by ImageReader::limits.
+        buf[16..20].copy_from_slice(&(MAX_IMAGE_DIM + 1).to_be_bytes());
+        assert!(decode_image_checked(&buf).is_err());
     }
 }

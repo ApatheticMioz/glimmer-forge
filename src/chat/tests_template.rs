@@ -151,7 +151,7 @@ fn raw_turn_cache_replays_lossy_muse_turns_identically() {
         .iter()
         .map(|tc| (tc.name.clone(), tc.arguments.clone()))
         .collect();
-    let fp = assistant_turn_fingerprint(
+    let fp = assistant_turn_key(
         parsed.reasoning.as_deref().unwrap_or(""),
         &parsed.content,
         &fp_calls,
@@ -247,7 +247,7 @@ fn insert_exact_and_canonical(
         raw: raw.to_string(),
     };
     cache.insert(
-        assistant_turn_fingerprint(
+        assistant_turn_key(
             parsed.reasoning.as_deref().unwrap_or(""),
             &parsed.content,
             &fp_calls,
@@ -255,7 +255,7 @@ fn insert_exact_and_canonical(
         entry.clone(),
     );
     cache.insert(
-        canonical_assistant_turn_fingerprint(
+        canonical_assistant_turn_key(
             parsed.reasoning.as_deref().unwrap_or(""),
             &parsed.content,
             &fp_calls,
@@ -480,4 +480,116 @@ fn unsupported_media_parts_return_error_not_silent_drop() {
     let err = render_muse_chat_chunks_with_replay(&remote_video, None, false, 0, None, Some(&vcfg))
         .expect_err("remote https video_url must be rejected even when video_cfg is Some");
     assert!(err.contains("data:"), "unexpected error: {err}");
+}
+
+#[test]
+fn data_url_rfc2397_validation_and_whitespace_stripping() {
+    // Valid image data URL with ASCII whitespace inside base64 payload succeeds.
+    let ok_img = vec![ChatMessage {
+        role: "user".into(),
+        content: json!([
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVB OR\n 0K"}}
+        ]),
+        reasoning_content: None,
+        tool_calls: None,
+        tool_call_id: None,
+        name: None,
+    }];
+    let parts = render_muse_chat_chunks_with_replay(&ok_img, None, false, 0, None, None).unwrap();
+    assert!(parts.iter().any(|p| matches!(p, PromptPart::ImageBytes(b) if !b.is_empty())));
+
+    // Spoofed media type or non-base64 data URI must be rejected.
+    for bad in [
+        "data:text/plain;foo=base64,AAAA",
+        "data:image/png,not-base64",
+        "data:video/mp4;base64,AAAA",
+    ] {
+        let msgs = vec![ChatMessage {
+            role: "user".into(),
+            content: json!([{"type": "image_url", "image_url": {"url": bad}}]),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }];
+        assert!(
+            render_muse_chat_chunks_with_replay(&msgs, None, false, 0, None, None).is_err(),
+            "expected reject for {bad}"
+        );
+    }
+}
+
+#[test]
+fn raw_turn_cache_is_true_lru_and_handles_input_text_and_bad_args() {
+    let mut cache = RawTurnCache::default();
+    let entry = |s: &str| RawTurnEntry {
+        started_in_thinking: true,
+        raw: s.to_string(),
+    };
+    let k0 = assistant_turn_key("r0", "c0", &[]);
+    let k1 = assistant_turn_key("r1", "c1", &[]);
+    cache.insert(k0.clone(), entry("e0"));
+    cache.insert(k1.clone(), entry("e1"));
+    for i in 2..RAW_TURN_CACHE_MAX_ENTRIES {
+        cache.insert(assistant_turn_key(&format!("r{i}"), "c", &[]), entry(&format!("e{i}")));
+    }
+    // Touch k0 so it moves to MRU; inserting one more must evict k1, not k0.
+    assert_eq!(cache.get(&k0).unwrap().raw, "e0");
+    cache.insert(assistant_turn_key("r_new", "c", &[]), entry("enew"));
+    assert_eq!(cache.len(), RAW_TURN_CACHE_MAX_ENTRIES);
+    assert!(cache.get(&k0).is_some(), "LRU must keep recently-read k0");
+    assert!(cache.get(&k1).is_none(), "LRU must evict oldest-unused k1");
+
+    // input_text content part participates in replay lookup.
+    let key_it = assistant_turn_key("", "hello input", &[]);
+    cache.insert(key_it, entry("RAW_IT"));
+    let msgs = vec![ChatMessage {
+        role: "assistant".into(),
+        content: json!([{"type": "input_text", "text": "hello input"}]),
+        reasoning_content: None,
+        tool_calls: None,
+        tool_call_id: None,
+        name: None,
+    }];
+    let parts = render_muse_chat_chunks_with_replay(&msgs, None, false, 0, Some(&cache), None).unwrap();
+    assert!(matches!(&parts[1], PromptPart::TextChunk(s) if s.contains("RAW_IT")));
+
+    // Malformed historical tool_calls arguments fail loudly; empty string becomes `{}`.
+    let bad_args = vec![ChatMessage {
+        role: "assistant".into(),
+        content: Value::Null,
+        reasoning_content: None,
+        tool_calls: Some(vec![json!({
+            "id": "call_1",
+            "type": "function",
+            "function": { "name": "bash", "arguments": "{not-json" }
+        })]),
+        tool_call_id: None,
+        name: None,
+    }];
+    assert!(render_muse_chat_chunks_with_replay(&bad_args, None, false, 0, None, None).is_err());
+
+    let empty_args = vec![ChatMessage {
+        role: "assistant".into(),
+        content: Value::Null,
+        reasoning_content: None,
+        tool_calls: Some(vec![json!({
+            "id": "call_2",
+            "type": "function",
+            "function": { "name": "ping", "arguments": "" }
+        })]),
+        tool_call_id: None,
+        name: None,
+    }];
+    let ok = render_muse_chat_chunks_with_replay(&empty_args, None, false, 0, None, None).unwrap();
+    assert!(matches!(&ok[1], PromptPart::TextChunk(s) if s.contains("name=\"ping\"")));
+}
+
+#[test]
+fn render_tools_adds_additional_properties_via_json_map() {
+    let params = json!({"type": "object", "properties": {"a": {"type": "string"}}});
+    let line = super::render_tools::format_fn_line("fn_a", "desc", Some(&params), false);
+    let parsed: Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(parsed["parameters"]["additionalProperties"], json!(false));
+    assert_eq!(parsed["parameters"]["properties"]["a"]["type"], json!("string"));
 }

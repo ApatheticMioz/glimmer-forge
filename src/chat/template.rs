@@ -2,10 +2,11 @@
 //! and `render_muse_chat_chunks*` (with raw-turn replay).
 
 use base64::Engine as _;
+use data_url::DataUrl;
 use serde_json::Value;
 use super::control::{declared_tool_names, esc_attr, esc_header, esc_text, ChatMessage};
 use super::raw_turn_cache::{
-    assistant_turn_fingerprint, canonical_assistant_turn_fingerprint, RawTurnCache,
+    assistant_turn_key, canonical_assistant_turn_key, RawTurnCache,
 };
 use super::render_tools::{build_tool_id_map, render_tools_block, render_valid_recipients};
 
@@ -104,22 +105,46 @@ pub(crate) fn extract_content_parts(
     Ok(())
 }
 
+fn decode_data_uri_base64_rfc2397(trimmed: &str, expected_type: &str) -> Result<Vec<u8>, String> {
+    let header = trimmed
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split_once(','))
+        .map(|(h, _)| h)
+        .ok_or_else(|| format!("invalid data: {} URI", expected_type))?;
+    let is_base64 = header
+        .split(';')
+        .skip(1)
+        .any(|param| param.trim().eq_ignore_ascii_case("base64"));
+    if !is_base64 {
+        return Err(format!("only base64-encoded data: {} URIs are supported", expected_type));
+    }
+    let url = DataUrl::process(trimmed)
+        .map_err(|e| format!("invalid data: {} URI: {:?}", expected_type, e))?;
+    if !url.mime_type().type_.eq_ignore_ascii_case(expected_type) {
+        return Err(format!(
+            "expected data: {}/... URI, got '{}/{}'",
+            expected_type,
+            url.mime_type().type_,
+            url.mime_type().subtype
+        ));
+    }
+    let (body, _fragment) = url
+        .decode_to_vec()
+        .map_err(|e| format!("invalid base64 in data: {} URI: {:?}", expected_type, e))?;
+    Ok(body)
+}
+
 fn decode_data_uri_base64_checked(url: &str) -> Result<Vec<u8>, String> {
     let trimmed = url.trim();
     if trimmed.starts_with("data:") {
-        let Some(idx) = trimmed.find("base64,") else {
-            return Err("only base64-encoded data: image URIs are supported".to_string());
-        };
-        let raw = &trimmed[idx + 7..];
-        return base64::engine::general_purpose::STANDARD
-            .decode(raw.trim())
-            .map_err(|e| format!("invalid base64 in data: image URI: {}", e));
+        return decode_data_uri_base64_rfc2397(trimmed, "image");
     }
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         return Err("only data: image URIs are supported (remote http/https image_url is not supported)".to_string());
     }
     if std::env::var("GLIMMER_ALLOW_LOCAL_FILES").ok().as_deref() == Some("1") {
         if let Some(path) = trimmed.strip_prefix("file://") {
+            let path = path.strip_prefix("localhost").unwrap_or(path);
             return std::fs::read(path)
                 .map_err(|e| format!("failed to read local image file '{}': {}", path, e));
         }
@@ -142,13 +167,7 @@ fn decode_video_data_uri_base64_checked(url: &str) -> Result<Vec<u8>, String> {
     if !trimmed.starts_with("data:") {
         return Err("only base64-encoded data: video URIs are supported".to_string());
     }
-    let Some(idx) = trimmed.find("base64,") else {
-        return Err("only base64-encoded data: video URIs are supported".to_string());
-    };
-    let raw = &trimmed[idx + 7..];
-    base64::engine::general_purpose::STANDARD
-        .decode(raw.trim())
-        .map_err(|e| format!("invalid base64 in data: video URI: {}", e))
+    decode_data_uri_base64_rfc2397(trimmed, "video")
 }
 
 fn extract_video_bytes(item: &Value, typ: &str) -> Result<Vec<u8>, String> {
@@ -358,7 +377,7 @@ pub fn render_muse_chat_chunks_with_replay(
                                 &mut buf,
                                 video_cfg,
                             )?;
-                            buf.push_str("<|eot|>");
+                            buf.push_str(end_tok);
                         }
                     }
                     if !buf.is_empty() {
@@ -367,7 +386,7 @@ pub fn render_muse_chat_chunks_with_replay(
                 } else {
                     buf.push_str("<|start|>user<|message|>");
                     extract_content_parts(&m.content, &mut parts, &mut buf, video_cfg)?;
-                    buf.push_str("<|eot|>");
+                    buf.push_str(end_tok);
                     parts.push(PromptPart::TextChunk(buf));
                 }
             }
@@ -419,7 +438,7 @@ pub fn render_muse_chat_chunks_with_replay(
                         Value::Array(arr) => {
                             for item in arr {
                                 match item.get("type").and_then(|v| v.as_str()).unwrap_or("") {
-                                    "text" | "output_text" => {
+                                    "text" | "input_text" | "output_text" => {
                                         if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
                                             plain_body.push_str(t);
                                         }
@@ -453,7 +472,7 @@ pub fn render_muse_chat_chunks_with_replay(
                                 fp_calls.push((name.clone(), args_s));
                             }
                         }
-                        let fp = assistant_turn_fingerprint(
+                        let fp = assistant_turn_key(
                             rc_opt.unwrap_or(""),
                             &plain_body,
                             &fp_calls,
@@ -462,15 +481,15 @@ pub fn render_muse_chat_chunks_with_replay(
                         // whitespace / segment-join / JSON re-serialization /
                         // `X.X` -> `X` differences must not drop the replay.
                         let declared = declared_tool_names(tools);
-                        let canonical_fp = canonical_assistant_turn_fingerprint(
+                        let canonical_fp = canonical_assistant_turn_key(
                             rc_opt.unwrap_or(""),
                             &plain_body,
                             &fp_calls,
                             &declared,
                         );
                         let entry = rcache
-                            .get(fp)
-                            .or_else(|| if canonical_fp != fp { rcache.get(canonical_fp) } else { None });
+                            .get(&fp)
+                            .or_else(|| if canonical_fp != fp { rcache.get(&canonical_fp) } else { None });
                         if let Some(entry) = entry {
                             let hdr = if entry.started_in_thinking {
                                 "<|start|>assistant to=self<|message|>"
@@ -510,9 +529,17 @@ pub fn render_muse_chat_chunks_with_replay(
                             continue;
                         }
                         let parsed = match f.get("arguments") {
-                            Some(Value::String(s)) => serde_json::from_str(s).unwrap_or(Value::Null),
+                            Some(Value::String(s)) if s.trim().is_empty() => {
+                                Value::Object(serde_json::Map::new())
+                            }
+                            Some(Value::String(s)) => serde_json::from_str(s).map_err(|e| {
+                                format!(
+                                    "invalid JSON in historical assistant tool_calls arguments for '{}': {}",
+                                    name, e
+                                )
+                            })?,
                             Some(v) => v.clone(),
-                            None => Value::Null,
+                            None => Value::Object(serde_json::Map::new()),
                         };
                         calls.push((name.to_string(), parsed));
                     }
@@ -537,7 +564,7 @@ pub fn render_muse_chat_chunks_with_replay(
                 } else {
                     buf.push_str("<|start|>assistant to=user<|message|>");
                     buf.push_str(&body_text);
-                    buf.push_str("<|eot|>");
+                    buf.push_str(end_tok);
                 }
                 parts.push(PromptPart::TextChunk(buf));
             }
@@ -559,13 +586,14 @@ pub fn render_muse_chat_chunks_with_replay(
                     esc_attr(tname)
                 ));
                 extract_content_parts(&m.content, &mut parts, &mut buf, video_cfg)?;
-                buf.push_str("\n</tool_output><|eot|>");
+                buf.push_str("\n</tool_output>");
+                buf.push_str(end_tok);
                 parts.push(PromptPart::TextChunk(buf));
             }
             other => {
                 buf.push_str(&format!("<|start|>{}<|message|>", esc_header(other)));
                 extract_content_parts(&m.content, &mut parts, &mut buf, video_cfg)?;
-                buf.push_str("<|eot|>");
+                buf.push_str(end_tok);
                 parts.push(PromptPart::TextChunk(buf));
             }
         }

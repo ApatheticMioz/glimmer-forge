@@ -13,8 +13,9 @@ use crate::spec::{AsyncSuffixDrafter, SpecGovernor};
 use crate::tokenizer::Tokenizer;
 use crate::vision::{EncodedImage, ParkedVision, VisionEncoder};
 use anyhow::Result;
-use rustc_hash::FxHashMap;
+use lru::LruCache;
 use std::collections::VecDeque;
+use std::num::NonZeroUsize;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
@@ -23,14 +24,21 @@ use tokio::sync::mpsc;
 /// Tokenized prompt text and image placements ready for admission.
 pub(super) type PreparedRequest = (Vec<u32>, Vec<(usize, Arc<EncodedImage>)>);
 
-/// Encoded images (host RAM, ~13 MB each) by content hash. Byte-budgeted LRU
-/// (512 MiB default, capped at 256 entries as a safety backstop) so long agent
-/// conversations do not re-encode their image history or blow host RAM.
-#[derive(Default)]
+/// Encoded images (host RAM, ~13 MB each) by content hash. Byte-budgeted true
+/// LRU (512 MiB default, capped at 256 entries as a safety backstop) so long
+/// agent conversations do not re-encode their image history or blow host RAM.
 pub(super) struct VisCache {
-    map: FxHashMap<u64, (u64, Arc<EncodedImage>)>,
-    tick: u64,
+    map: LruCache<u64, Arc<EncodedImage>>,
     total_bytes: usize,
+}
+
+impl Default for VisCache {
+    fn default() -> Self {
+        Self {
+            map: LruCache::new(NonZeroUsize::new(Self::MAX).expect("non-zero VisCache::MAX")),
+            total_bytes: 0,
+        }
+    }
 }
 
 impl VisCache {
@@ -48,10 +56,7 @@ impl VisCache {
     }
 
     pub(super) fn get(&mut self, hash: u64) -> Option<Arc<EncodedImage>> {
-        let entry = self.map.get_mut(&hash)?;
-        self.tick += 1;
-        entry.0 = self.tick;
-        Some(entry.1.clone())
+        self.map.get(&hash).cloned()
     }
 
     pub(super) fn insert(&mut self, hash: u64, image: Arc<EncodedImage>) {
@@ -59,24 +64,21 @@ impl VisCache {
         if add_bytes > Self::MAX_BYTES {
             return;
         }
-        if let Some((_, old)) = self.map.remove(&hash) {
+        if let Some(old) = self.map.pop(&hash) {
             self.total_bytes = self.total_bytes.saturating_sub(Self::image_bytes(&old));
         }
         while !self.map.is_empty()
             && (self.map.len() >= Self::MAX
                 || self.total_bytes.saturating_add(add_bytes) > Self::MAX_BYTES)
         {
-            if let Some(oldest) = self.map.iter().min_by_key(|(_, (used, _))| *used).map(|(h, _)| *h) {
-                if let Some((_, evicted)) = self.map.remove(&oldest) {
-                    self.total_bytes = self.total_bytes.saturating_sub(Self::image_bytes(&evicted));
-                }
+            if let Some((_, evicted)) = self.map.pop_lru() {
+                self.total_bytes = self.total_bytes.saturating_sub(Self::image_bytes(&evicted));
             } else {
                 break;
             }
         }
-        self.tick += 1;
         self.total_bytes = self.total_bytes.saturating_add(add_bytes);
-        self.map.insert(hash, (self.tick, image));
+        self.map.put(hash, image);
     }
 }
 

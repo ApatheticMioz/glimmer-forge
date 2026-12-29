@@ -27,9 +27,9 @@ pub use control::{
 pub use json_guard::FastJsonGuard;
 #[allow(unused_imports)]
 pub use raw_turn_cache::{
-    assistant_turn_fingerprint, canonical_assistant_turn_fingerprint,
+    assistant_turn_key, canonical_assistant_turn_key,
     canonicalize_assistant_turn, canonicalize_tool_arguments, RawTurnCache, RawTurnEntry,
-    RAW_TURN_CACHE_MAX_ENTRIES, RAW_TURN_CACHE_MAX_ENTRY_BYTES,
+    RawTurnKey, RAW_TURN_CACHE_MAX_ENTRIES, RAW_TURN_CACHE_MAX_ENTRY_BYTES,
 };
 #[allow(unused_imports)]
 pub use stream::{MuseStreamParser, StreamDelta, StreamRecipient};

@@ -33,6 +33,7 @@ pub enum GgmlType {
     IQ1_S = 19,
     IQ3_S = 21,
     IQ2_S = 22,
+    IQ4_NL = 20,
     IQ4_XS = 23,
     IQ1_M = 29,
     BF16 = 30,
@@ -61,6 +62,7 @@ impl GgmlType {
             17 => Self::IQ2_XS,
             18 => Self::IQ3_XXS,
             19 => Self::IQ1_S,
+            20 => Self::IQ4_NL,
             21 => Self::IQ3_S,
             22 => Self::IQ2_S,
             23 => Self::IQ4_XS,
@@ -77,15 +79,21 @@ impl GgmlType {
             Self::F16 | Self::BF16 => Some((1, 2)),
             Self::Q4_0 => Some((32, 18)),
             Self::Q4_1 => Some((32, 20)),
+            Self::Q5_0 => Some((32, 22)),
+            Self::Q5_1 => Some((32, 24)),
             Self::Q8_0 => Some((32, 34)),
+            Self::Q8_1 => Some((32, 36)),
             Self::Q2K => Some((256, 84)),
             Self::Q3K => Some((256, 110)),
             Self::Q4K => Some((256, 144)),
+            Self::Q5K => Some((256, 176)),
             Self::Q6K => Some((256, 210)),
+            Self::Q8K => Some((256, 292)),
             Self::IQ2_XXS => Some((256, 66)),
             Self::IQ2_XS => Some((256, 74)),
             Self::IQ3_XXS => Some((256, 98)),
             Self::IQ1_S => Some((256, 50)),
+            Self::IQ4_NL => Some((32, 18)),
             Self::IQ3_S => Some((256, 110)),
             Self::IQ2_S => Some((256, 82)),
             Self::IQ4_XS => Some((256, 136)),
@@ -123,8 +131,8 @@ impl GgufValue {
     pub fn as_u32(&self) -> Option<u32> {
         match *self {
             Self::U32(v) => Some(v),
-            Self::I32(v) if v >= 0 => Some(v as u32),
-            Self::U64(v) => Some(v as u32),
+            Self::I32(v) => u32::try_from(v).ok(),
+            Self::U64(v) => u32::try_from(v).ok(),
             _ => None,
         }
     }
@@ -220,17 +228,38 @@ struct StreamCursor<R: Read> {
     pos: usize,
 }
 
+const MAX_GGUF_STR_BYTES: usize = 64 * 1024 * 1024;
+const MAX_GGUF_ARRAY_ELEMS: usize = 16_000_000;
+const MAX_GGUF_KV_COUNT: usize = 100_000;
+const MAX_GGUF_TENSORS: usize = 100_000;
+const MAX_GGUF_DIMS: usize = 16;
+
+fn u64_to_bounded_usize(raw: u64, max: usize, label: &str) -> Result<usize> {
+    let n = usize::try_from(raw)
+        .map_err(|_| anyhow!("GGUF {} overflows usize: {}", label, raw))?;
+    if n > max {
+        bail!("GGUF {} ({}) exceeds safety cap ({})", label, n, max);
+    }
+    Ok(n)
+}
+
 impl<R: Read> StreamCursor<R> {
     fn new(r: R) -> Self {
         Self { r, pos: 0 }
     }
     fn read_exact_buf(&mut self, buf: &mut [u8]) -> Result<()> {
         self.r.read_exact(buf)?;
-        self.pos += buf.len();
+        self.pos = self
+            .pos
+            .checked_add(buf.len())
+            .ok_or_else(|| anyhow!("GGUF stream position overflow"))?;
         Ok(())
     }
     fn read_bytes(&mut self, n: usize) -> Result<Vec<u8>> {
-        let mut v = vec![0u8; n];
+        let mut v = Vec::new();
+        v.try_reserve_exact(n)
+            .map_err(|e| anyhow!("GGUF allocation failed for {} bytes: {}", n, e))?;
+        v.resize(n, 0);
         self.read_exact_buf(&mut v)?;
         Ok(v)
     }
@@ -254,12 +283,12 @@ impl<R: Read> StreamCursor<R> {
     fn read_f32(&mut self) -> Result<f32> { let mut b = [0u8; 4]; self.read_exact_buf(&mut b)?; Ok(f32::from_le_bytes(b)) }
     fn read_f64(&mut self) -> Result<f64> { let mut b = [0u8; 8]; self.read_exact_buf(&mut b)?; Ok(f64::from_le_bytes(b)) }
     fn read_str(&mut self) -> Result<String> {
-        let len = self.read_u64()? as usize;
+        let len = u64_to_bounded_usize(self.read_u64()?, MAX_GGUF_STR_BYTES, "string length")?;
         let b = self.read_bytes(len)?;
         Ok(String::from_utf8_lossy(&b).into_owned())
     }
     fn skip_str(&mut self) -> Result<()> {
-        let len = self.read_u64()? as usize;
+        let len = u64_to_bounded_usize(self.read_u64()?, MAX_GGUF_STR_BYTES, "string length")?;
         self.skip_bytes(len)
     }
 
@@ -279,31 +308,36 @@ impl<R: Read> StreamCursor<R> {
             12 => Ok(GgufValue::F64(self.read_f64()?)),
             9 => {
                 let et = self.read_u32()?;
-                let n = self.read_u64()? as usize;
+                let n = u64_to_bounded_usize(self.read_u64()?, MAX_GGUF_ARRAY_ELEMS, "array length")?;
                 match et {
                     7 => {
-                        let mut v = Vec::with_capacity(n);
+                        let mut v = Vec::new();
+                        v.try_reserve_exact(n)?;
                         for _ in 0..n { v.push(self.read_u8()? != 0); }
                         Ok(GgufValue::BoolArr(v))
                     }
                     5 => {
-                        let mut v = Vec::with_capacity(n);
+                        let mut v = Vec::new();
+                        v.try_reserve_exact(n)?;
                         for _ in 0..n { v.push(self.read_i32()?); }
                         Ok(GgufValue::I32Arr(v))
                     }
                     4 => {
-                        let mut v = Vec::with_capacity(n);
+                        let mut v = Vec::new();
+                        v.try_reserve_exact(n)?;
                         for _ in 0..n { v.push(self.read_u32()?); }
                         Ok(GgufValue::U32Arr(v))
                     }
                     6 => {
-                        let mut v = Vec::with_capacity(n);
+                        let mut v = Vec::new();
+                        v.try_reserve_exact(n)?;
                         for _ in 0..n { v.push(self.read_f32()?); }
                         Ok(GgufValue::F32Arr(v))
                     }
                     8 => {
                         if load_strings {
-                            let mut v = Vec::with_capacity(n);
+                            let mut v = Vec::new();
+                            v.try_reserve_exact(n)?;
                             for _ in 0..n { v.push(self.read_str()?); }
                             Ok(GgufValue::StrArr(v))
                         } else {
@@ -312,13 +346,16 @@ impl<R: Read> StreamCursor<R> {
                         }
                     }
                     _ => {
-                        let esz = match et {
+                        let esz: usize = match et {
                             0 | 1 => 1,
                             2 | 3 => 2,
                             10..=12 => 8,
                             _ => bail!("unsupported array elem type {}", et),
                         };
-                        self.skip_bytes(n * esz)?;
+                        let total = n
+                            .checked_mul(esz)
+                            .ok_or_else(|| anyhow!("GGUF array skip byte size overflow"))?;
+                        self.skip_bytes(total)?;
                         Ok(GgufValue::OtherArr)
                     }
                 }
@@ -343,8 +380,8 @@ impl GgufFile {
         if !(2..=3).contains(&version) {
             bail!("unsupported GGUF version {}", version);
         }
-        let n_tensors = cur.read_u64()? as usize;
-        let n_kv = cur.read_u64()? as usize;
+        let n_tensors = u64_to_bounded_usize(cur.read_u64()?, MAX_GGUF_TENSORS, "tensor count")?;
+        let n_kv = u64_to_bounded_usize(cur.read_u64()?, MAX_GGUF_KV_COUNT, "kv count")?;
 
         let mut metadata = FxHashMap::default();
         for _ in 0..n_kv {
@@ -361,24 +398,41 @@ impl GgufFile {
             .get("general.alignment")
             .and_then(|v| v.as_u32())
             .unwrap_or(32) as usize;
+        if alignment == 0 {
+            bail!("invalid GGUF general.alignment=0");
+        }
 
         let mut tensors = FxHashMap::default();
         tensors.reserve(n_tensors);
         for _ in 0..n_tensors {
             let name = cur.read_str()?;
-            let n_dims = cur.read_u32()? as usize;
+            let n_dims = u64_to_bounded_usize(cur.read_u32()? as u64, MAX_GGUF_DIMS, "n_dims")?;
             let mut dims = Vec::with_capacity(n_dims);
             let mut n_elems: usize = 1;
             for _ in 0..n_dims {
-                let d = cur.read_u64()? as usize;
+                let d = usize::try_from(cur.read_u64()?)
+                    .map_err(|_| anyhow!("GGUF tensor '{}' dim overflows usize", name))?;
                 dims.push(d);
-                n_elems *= d;
+                n_elems = n_elems
+                    .checked_mul(d)
+                    .ok_or_else(|| anyhow!("GGUF tensor '{}' element count overflow", name))?;
             }
             let raw_type = cur.read_u32()?;
             let ggml_type = GgmlType::from_u32(raw_type);
-            let offset = cur.read_u64()? as usize;
+            let offset = usize::try_from(cur.read_u64()?)
+                .map_err(|_| anyhow!("GGUF tensor '{}' offset overflows usize", name))?;
             let nbytes = match ggml_type.block_size_and_bytes() {
-                Some((bs, bb)) => (n_elems / bs) * bb,
+                Some((bs, bb)) => {
+                    if !n_elems.is_multiple_of(bs) {
+                        bail!(
+                            "GGUF tensor '{}' element count {} is not divisible by block size {} for {}",
+                            name, n_elems, bs, ggml_type_name(raw_type)
+                        );
+                    }
+                    (n_elems / bs)
+                        .checked_mul(bb)
+                        .ok_or_else(|| anyhow!("GGUF tensor '{}' byte size overflow", name))?
+                }
                 None => 0,
             };
             tensors.insert(
@@ -393,7 +447,11 @@ impl GgufFile {
             );
         }
 
-        let data_offset = cur.pos.div_ceil(alignment) * alignment;
+        let data_offset = cur
+            .pos
+            .div_ceil(alignment)
+            .checked_mul(alignment)
+            .ok_or_else(|| anyhow!("GGUF data_offset overflow"))?;
         Ok(Self {
             file,
             file_len,
@@ -417,8 +475,13 @@ impl GgufFile {
                 name
             );
         }
-        let start = self.data_offset + info.offset;
-        let end = start + info.nbytes;
+        let start = self
+            .data_offset
+            .checked_add(info.offset)
+            .ok_or_else(|| anyhow!("tensor '{}' start offset overflow", name))?;
+        let end = start
+            .checked_add(info.nbytes)
+            .ok_or_else(|| anyhow!("tensor '{}' end offset overflow", name))?;
         if end > self.file_len {
             bail!("tensor {} out of bounds ({}..{} > {})", name, start, end, self.file_len);
         }
@@ -784,5 +847,22 @@ mod tests {
         let q40 = gguf.tensors.get("q4_0.weight").unwrap();
         assert_eq!(q40.raw_type, 2);
         assert_eq!(ggml_type_name(q40.raw_type), "Q4_0");
+    }
+
+    #[test]
+    fn block_sizes_and_header_overflow_guards_work() {
+        assert_eq!(GgmlType::from_u32(20), GgmlType::IQ4_NL);
+        assert_eq!(GgmlType::IQ4_NL.block_size_and_bytes(), Some((32, 18)));
+        assert_eq!(GgmlType::Q5_0.block_size_and_bytes(), Some((32, 22)));
+        assert_eq!(GgmlType::Q5_1.block_size_and_bytes(), Some((32, 24)));
+        assert_eq!(GgmlType::Q8_1.block_size_and_bytes(), Some((32, 36)));
+        assert_eq!(GgmlType::Q5K.block_size_and_bytes(), Some((256, 176)));
+        assert_eq!(GgmlType::Q8K.block_size_and_bytes(), Some((256, 292)));
+
+        assert_eq!(GgufValue::U64((u32::MAX as u64) + 1).as_u32(), None);
+        assert_eq!(GgufValue::U64(42).as_u32(), Some(42));
+        assert_eq!(GgufValue::I32(-1).as_u32(), None);
+        assert!(u64_to_bounded_usize(u64::MAX, MAX_GGUF_STR_BYTES, "str").is_err());
+        assert!(u64_to_bounded_usize((MAX_GGUF_ARRAY_ELEMS as u64) + 1, MAX_GGUF_ARRAY_ELEMS, "arr").is_err());
     }
 }

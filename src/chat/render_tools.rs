@@ -24,12 +24,9 @@ pub(crate) fn format_fn_line(name: &str, desc: &str, params: Option<&Value>, def
             "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}".to_string()
         }
         Some(Value::Object(m)) if !m.contains_key("additionalProperties") => {
-            let mut raw = serde_json::to_string(m).unwrap_or_else(|_| "{}".into());
-            if raw.ends_with('}') {
-                raw.pop();
-                raw.push_str(", \"additionalProperties\": false}");
-            }
-            raw
+            let mut obj = m.clone();
+            obj.insert("additionalProperties".to_string(), Value::Bool(false));
+            serde_json::to_string(&obj).unwrap_or_else(|_| "{}".into())
         }
         Some(v) => serde_json::to_string(v).unwrap_or_else(|_| "{}".into()),
         None => "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}".to_string(),

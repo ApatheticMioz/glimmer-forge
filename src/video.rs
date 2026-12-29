@@ -5,11 +5,14 @@
 //! `max_pixels` snapped to `crate::vision::VIT_CELL = 28`).
 
 use crate::vision::compute_vit_dims;
+use serde::Deserialize;
 use serde_json::Value;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use tempfile::Builder;
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
 
 /// Default maximum number of frames sampled per video.
 pub const DEFAULT_MAX_VIDEO_FRAMES: usize = 16;
@@ -19,6 +22,9 @@ pub const DEFAULT_VIDEO_FPS: f64 = 1.0;
 pub const DEFAULT_VIDEO_MAX_PIXELS: usize = 896 * 896;
 /// Hard ceiling on configured `max_frames` to prevent unbounded memory/KV usage.
 pub const MAX_ALLOWED_VIDEO_FRAMES: usize = 256;
+/// Default wall-clock timeout for `ffprobe`/`ffmpeg` subprocesses (seconds).
+pub const DEFAULT_FFMPEG_TIMEOUT_SECS: u64 = 30;
+const MAX_FFMPEG_TIMEOUT_SECS: u64 = 600;
 
 const MAX_INPUT_VIDEO_BYTES: usize = 256 * 1024 * 1024;
 const MAX_TOTAL_FRAME_BYTES: usize = 128 * 1024 * 1024;
@@ -243,35 +249,79 @@ fn parse_dim(val: Option<&Value>, label: &str) -> Result<u32, String> {
     Ok(raw as u32)
 }
 
+/// Strictly parse `GLIMMER_FFMPEG_TIMEOUT_SECS` (unset -> `DEFAULT_FFMPEG_TIMEOUT_SECS`).
+pub fn resolve_ffmpeg_timeout() -> Result<Duration, String> {
+    parse_ffmpeg_timeout(std::env::var("GLIMMER_FFMPEG_TIMEOUT_SECS").ok().as_deref())
+}
+
+pub(crate) fn parse_ffmpeg_timeout(raw: Option<&str>) -> Result<Duration, String> {
+    let Some(s) = raw else {
+        return Ok(Duration::from_secs(DEFAULT_FFMPEG_TIMEOUT_SECS));
+    };
+    let secs: u64 = s
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid GLIMMER_FFMPEG_TIMEOUT_SECS '{}': expected integer 1..={}", s, MAX_FFMPEG_TIMEOUT_SECS))?;
+    if secs == 0 || secs > MAX_FFMPEG_TIMEOUT_SECS {
+        return Err(format!(
+            "invalid GLIMMER_FFMPEG_TIMEOUT_SECS {}: expected 1..={}",
+            secs, MAX_FFMPEG_TIMEOUT_SECS
+        ));
+    }
+    Ok(Duration::from_secs(secs))
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeOutput {
+    #[serde(default)]
+    streams: Vec<FfprobeStream>,
+    #[serde(default)]
+    format: Option<FfprobeFormat>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeStream {
+    codec_name: Option<String>,
+    width: Option<Value>,
+    height: Option<Value>,
+    nb_frames: Option<Value>,
+    duration: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeFormat {
+    duration: Option<Value>,
+}
+
 /// Parse `ffprobe -of json` output for the selected video stream.
 pub(crate) fn parse_ffprobe_json(json_str: &str) -> Result<VideoProbe, String> {
-    let root: Value = serde_json::from_str(json_str)
+    let root: FfprobeOutput = serde_json::from_str(json_str)
         .map_err(|e| format!("failed to parse ffprobe JSON: {}", e))?;
     let stream = root
-        .get("streams")
-        .and_then(|v| v.as_array())
-        .and_then(|a| a.first())
+        .streams
+        .first()
         .ok_or_else(|| "ffprobe JSON contains no video streams".to_string())?;
 
     let codec = stream
-        .get("codec_name")
-        .and_then(|v| v.as_str())
+        .codec_name
+        .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "ffprobe video stream missing codec_name".to_string())?
         .to_string();
 
-    let width = parse_dim(stream.get("width"), "width")?;
-    let height = parse_dim(stream.get("height"), "height")?;
-    let nb_frames = parse_optional_u64(stream.get("nb_frames"), "nb_frames")?;
+    let width = parse_dim(stream.width.as_ref(), "width")?;
+    let height = parse_dim(stream.height.as_ref(), "height")?;
+    let nb_frames = parse_optional_u64(stream.nb_frames.as_ref(), "nb_frames")?;
 
-    let stream_dur = parse_optional_duration(stream.get("duration"), "stream.duration")?;
+    let stream_dur = parse_optional_duration(stream.duration.as_ref(), "stream.duration")?;
     let duration_s = match stream_dur {
         Some(d) => d,
         None => {
             let fmt_dur = root
-                .get("format")
-                .and_then(|f| parse_optional_duration(f.get("duration"), "format.duration").transpose())
+                .format
+                .as_ref()
+                .and_then(|f| parse_optional_duration(f.duration.as_ref(), "format.duration").transpose())
                 .transpose()?;
             fmt_dur.ok_or_else(|| {
                 "ffprobe JSON missing valid positive duration in both stream and format".to_string()
@@ -288,36 +338,106 @@ pub(crate) fn parse_ffprobe_json(json_str: &str) -> Result<VideoProbe, String> {
     })
 }
 
+fn run_sync_with_timeout<F, T>(fut: F) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, String>> + Send,
+    T: Send,
+{
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| handle.block_on(fut))
+        }
+        _ => std::thread::scope(|s| {
+            s.spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| format!("failed to build tokio runtime for ffmpeg: {}", e))?;
+                rt.block_on(fut)
+            })
+            .join()
+            .unwrap_or_else(|_| Err("ffmpeg helper thread panicked".to_string()))
+        }),
+    }
+}
+
+async fn run_command_bounded(
+    mut cmd: Command,
+    tool_label: &str,
+    max_stdout_bytes: usize,
+    timeout: Duration,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to execute {}: {}", tool_label, e))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("{} stdout pipe was unavailable", tool_label))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| format!("{} stderr pipe was unavailable", tool_label))?;
+
+    let fut = async {
+        let mut out_buf = Vec::new();
+        let mut err_buf = Vec::new();
+        let mut out_take = stdout.take((max_stdout_bytes as u64).saturating_add(1));
+        let mut err_take = stderr.take(64 * 1024);
+        let (out_res, err_res) = tokio::join!(
+            out_take.read_to_end(&mut out_buf),
+            err_take.read_to_end(&mut err_buf),
+        );
+        out_res.map_err(|e| format!("failed reading {} stdout: {}", tool_label, e))?;
+        let _ = err_res;
+        if out_buf.len() > max_stdout_bytes {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(format!(
+                "{} output exceeded maximum allowed {} bytes",
+                tool_label, max_stdout_bytes
+            ));
+        }
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| format!("failed waiting for {}: {}", tool_label, e))?;
+        if !status.success() {
+            let msg = String::from_utf8_lossy(&err_buf);
+            return Err(format!("{} failed (status {}): {}", tool_label, status, msg.trim()));
+        }
+        Ok((out_buf, err_buf))
+    };
+
+    tokio::time::timeout(timeout, fut)
+        .await
+        .map_err(|_| format!("{} timed out after {}s", tool_label, timeout.as_secs()))?
+}
+
 /// Probe a video file on disk using `ffprobe`.
 pub fn probe_video_file(path: &Path, cfg: &VideoConfig) -> Result<VideoProbe, String> {
     let ffprobe = resolve_tool("ffprobe", cfg.ffmpeg_dir.as_deref())?;
-    let output = Command::new(&ffprobe)
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=codec_name,width,height,nb_frames,duration",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "json",
-        ])
-        .arg(path)
-        .output()
-        .map_err(|e| format!("failed to execute ffprobe '{}': {}", ffprobe.display(), e))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "ffprobe failed (status {}): {}",
-            output.status,
-            stderr.trim()
-        ));
-    }
-
-    let stdout = String::from_utf8(output.stdout)
+    let timeout = resolve_ffmpeg_timeout()?;
+    let mut cmd = Command::new(&ffprobe);
+    cmd.args([
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=codec_name,width,height,nb_frames,duration",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "json",
+    ])
+    .arg(path);
+    let label = format!("ffprobe '{}'", ffprobe.display());
+    let (stdout_bytes, _) = run_sync_with_timeout(run_command_bounded(cmd, &label, 1024 * 1024, timeout))?;
+    let stdout = String::from_utf8(stdout_bytes)
         .map_err(|e| format!("ffprobe stdout was not valid UTF-8: {}", e))?;
     parse_ffprobe_json(&stdout)
 }
@@ -485,73 +605,38 @@ pub(crate) fn split_png_stream(
     Ok(frames)
 }
 
-struct TempVideoFile {
-    path: PathBuf,
-}
-
-impl TempVideoFile {
-    fn create(data: &[u8]) -> Result<Self, String> {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let pid = std::process::id();
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "glimmer-forge-video-{}-{}-{}.bin",
-            pid, ts, seq
-        ));
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(|e| {
-                format!(
-                    "failed to create temporary video file '{}': {}",
-                    path.display(),
-                    e
-                )
-            })?;
-        let guard = Self { path };
-        file.write_all(data).map_err(|e| {
-            format!(
-                "failed to write temporary video file '{}': {}",
-                guard.path.display(),
-                e
-            )
-        })?;
-        drop(file);
-        Ok(guard)
-    }
-}
-
-impl Drop for TempVideoFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
 /// Decode an in-memory video container into `(VideoProbe, Vec<png_frame_bytes>)`
-/// via external `ffprobe` + `ffmpeg` subprocesses with strict size and frame caps.
+/// via external `ffprobe` + `ffmpeg` subprocesses with strict size, frame, and timeout caps.
 pub fn extract_video_frames_png(
     data: &[u8],
     cfg: &VideoConfig,
 ) -> Result<(VideoProbe, Vec<Vec<u8>>), String> {
     validate_video_container(data)?;
     cfg.validate()?;
+    let timeout = resolve_ffmpeg_timeout()?;
     let ffmpeg = resolve_tool("ffmpeg", cfg.ffmpeg_dir.as_deref())?;
     let _ffprobe = resolve_tool("ffprobe", cfg.ffmpeg_dir.as_deref())?;
 
-    let tmp = TempVideoFile::create(data)?;
-    let probe = probe_video_file(&tmp.path, cfg)?;
+    let mut tmp = Builder::new()
+        .prefix("glimmer-forge-video-")
+        .suffix(".bin")
+        .tempfile()
+        .map_err(|e| format!("failed to create temporary video file: {}", e))?;
+    tmp.as_file_mut()
+        .write_all(data)
+        .map_err(|e| format!("failed to write temporary video file '{}': {}", tmp.path().display(), e))?;
+    tmp.as_file_mut()
+        .flush()
+        .map_err(|e| format!("failed to flush temporary video file '{}': {}", tmp.path().display(), e))?;
+
+    let probe = probe_video_file(tmp.path(), cfg)?;
     let (n_frames, effective_fps, out_w, out_h) = compute_video_frame_plan(&probe, cfg)?;
 
     let vf = format!("fps={:.6},scale={}:{}", effective_fps, out_w, out_h);
     let frames_arg = n_frames.to_string();
-    let mut child = Command::new(&ffmpeg)
-        .args(["-v", "error", "-i"])
-        .arg(&tmp.path)
+    let mut cmd = Command::new(&ffmpeg);
+    cmd.args(["-v", "error", "-i"])
+        .arg(tmp.path())
         .args([
             "-vf",
             &vf,
@@ -562,59 +647,10 @@ pub fn extract_video_frames_png(
             "-vcodec",
             "png",
             "pipe:1",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to spawn ffmpeg '{}': {}", ffmpeg.display(), e))?;
-
-    let stderr_handle = child.stderr.take().map(|mut err| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = err.by_ref().take(64 * 1024).read_to_end(&mut buf);
-            buf
-        })
-    });
-
-    let mut stdout_buf = Vec::new();
-    let read_res = child
-        .stdout
-        .take()
-        .ok_or_else(|| "ffmpeg stdout pipe was unavailable".to_string())
-        .and_then(|out| {
-            out.take((MAX_TOTAL_FRAME_BYTES as u64) + 1)
-                .read_to_end(&mut stdout_buf)
-                .map_err(|e| format!("failed reading ffmpeg stdout: {}", e))
-        });
-
-    if stdout_buf.len() > MAX_TOTAL_FRAME_BYTES {
-        let _ = child.kill();
-        let _ = child.wait();
-        if let Some(h) = stderr_handle {
-            let _ = h.join();
-        }
-        return Err(format!(
-            "ffmpeg output exceeded maximum allowed {} bytes",
-            MAX_TOTAL_FRAME_BYTES
-        ));
-    }
-
-    let status = child
-        .wait()
-        .map_err(|e| format!("failed waiting for ffmpeg: {}", e))?;
-    let stderr_bytes = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    read_res?;
-
-    if !status.success() {
-        let stderr = String::from_utf8_lossy(&stderr_bytes);
-        return Err(format!(
-            "ffmpeg failed (status {}): {}",
-            status,
-            stderr.trim()
-        ));
-    }
+        ]);
+    let label = format!("ffmpeg '{}'", ffmpeg.display());
+    let (stdout_buf, _) =
+        run_sync_with_timeout(run_command_bounded(cmd, &label, MAX_TOTAL_FRAME_BYTES, timeout))?;
 
     let frames = split_png_stream(&stdout_buf, MAX_TOTAL_FRAME_BYTES)?;
     if frames.len() > n_frames {

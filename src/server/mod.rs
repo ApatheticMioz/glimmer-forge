@@ -4,8 +4,8 @@
 //! + `/health` (`/v1/health`) + Prometheus `/metrics` Server (Axum).
 
 use crate::chat::{
-    assistant_turn_fingerprint, canonical_assistant_turn_fingerprint, declared_tool_names,
-    MuseControlIds, RawTurnCache, RawTurnEntry,
+    assistant_turn_key, canonical_assistant_turn_key, declared_tool_names,
+    MuseControlIds, RawTurnCache, RawTurnEntry, RawTurnKey,
 };
 use crate::scheduler::EngineSchedulerHandle;
 use crate::tokenizer::Tokenizer;
@@ -193,15 +193,15 @@ pub(crate) fn record_raw_turn(
         raw: raw_clean.to_string(),
     };
     let declared = declared_tool_names(tools);
-    let mut keys: Vec<u64> = Vec::new();
-    let push_key = |keys: &mut Vec<u64>, k: u64| {
+    let mut keys: Vec<RawTurnKey> = Vec::new();
+    let push_key = |keys: &mut Vec<RawTurnKey>, k: RawTurnKey| {
         if !keys.contains(&k) {
             keys.push(k);
         }
     };
     push_key(
         &mut keys,
-        assistant_turn_fingerprint(
+        assistant_turn_key(
             parsed.reasoning.as_deref().unwrap_or(""),
             &parsed.content,
             &fp_calls,
@@ -209,7 +209,7 @@ pub(crate) fn record_raw_turn(
     );
     push_key(
         &mut keys,
-        canonical_assistant_turn_fingerprint(
+        canonical_assistant_turn_key(
             parsed.reasoning.as_deref().unwrap_or(""),
             &parsed.content,
             &fp_calls,
@@ -217,10 +217,10 @@ pub(crate) fn record_raw_turn(
         ),
     );
     if let (Some(src), Some(sc)) = (streamed_rc, streamed_content) {
-        push_key(&mut keys, assistant_turn_fingerprint(src, sc, &fp_calls));
+        push_key(&mut keys, assistant_turn_key(src, sc, &fp_calls));
         push_key(
             &mut keys,
-            canonical_assistant_turn_fingerprint(src, sc, &fp_calls, &declared),
+            canonical_assistant_turn_key(src, sc, &fp_calls, &declared),
         );
     }
     if let Ok(mut guard) = cache.write() {

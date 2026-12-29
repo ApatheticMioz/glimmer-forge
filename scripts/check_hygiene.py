@@ -47,6 +47,14 @@ TABLE_DIVIDER_RE = re.compile(r"^\|?(?:\s*:?-{3,}:?\s*\|)+$")
 NEGATIVE_MULTIPLIER_RE = re.compile(r"-\d+(?:\.\d+)?\s*[x×]")
 FORBIDDEN_NOISE = ("target/staging", r"D:\LLM", r"C:\Users")
 CARGO_VERSION_RE = re.compile(r'(?m)^version\s*=\s*"([^"]+)"\s*$')
+STALE_HEADING_RE = re.compile(r"(?m)^#{1,6}\s+Current\s+v(\d+\.\d+\.\d+)\b")
+README_PROSE_RE = re.compile(
+    r"\b(?:real-world|delve|seamless(?:ly)?|robust|comprehensive|streamlin(?:e|ed|ing)|"
+    r"leverag(?:e|ed|ing)|cutting-edge|game-chang(?:er|ing)|next-gen(?:eration)?|"
+    r"effortless(?:ly)?|revolutionar(?:y|ize)|empower(?:s|ed|ing)?|supercharg(?:e|ed|ing)|"
+    r"groundbreaking|blazing(?:ly)?|battle-tested|rock-solid|world-class|production-grade)\b",
+    re.IGNORECASE,
+)
 CUDA_REF_RE = re.compile(
     r"(?<![A-Za-z0-9_*/.-])([A-Za-z0-9_./-]+\.(?:cu|cuh))(?![A-Za-z0-9_])"
 )
@@ -300,6 +308,27 @@ def check_anti_drift(allow_pending: bool) -> bool:
                         file=sys.stderr,
                     )
                     failed = True
+        in_fence = False
+        for lineno, line in enumerate(readme.splitlines(), start=1):
+            if line.strip().startswith("```"):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+            for m in STALE_HEADING_RE.finditer(line):
+                if m.group(1) != ver:
+                    print(
+                        f"FAIL: README.md:{lineno}: stale heading version v{m.group(1)} "
+                        f"!= Cargo.toml {tag}",
+                        file=sys.stderr,
+                    )
+                    failed = True
+            for m in README_PROSE_RE.finditer(line):
+                print(
+                    f"FAIL: README.md:{lineno}: disallowed promotional prose {m.group(0)!r}",
+                    file=sys.stderr,
+                )
+                failed = True
 
     notes_path = ROOT / "RELEASE_NOTES.md"
     if notes_path.is_file():
