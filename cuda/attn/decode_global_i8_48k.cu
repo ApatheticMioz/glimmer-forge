@@ -33,6 +33,7 @@ gqa16_global_i8_48k_kernel(
         gi48::sts_u32(s_base + C::OFF_CTX + 36, (uint32_t)blockIdx.x);
     }
     __syncthreads();
+    bool bar_live = false;
 
     for (; gi48::lds_i32(s_base + C::OFF_CTX + 36) < reinterpret_cast<gi48::Plan<MAX_G>*>(sm + C::OFF_PLAN)->total_split_units; ) {
         if (tid == 0) {
@@ -54,11 +55,19 @@ gqa16_global_i8_48k_kernel(
             s_ctx[2] = t_lo; s_ctx[3] = (t_hi > t_lo) ? (t_hi - t_lo) : 0;
             s_ctx[4] = s_plan->grp_row_off[grp_i]; s_ctx[5] = s_plan->grp_n_rows[grp_i];
             s_ctx[6] = hkv; s_ctx[7] = n_splits; s_ctx[8] = uid;
+            if (bar_live) {
+                #pragma unroll
+                for (int s = 0; s < STG; ++s) {
+                    gi48::bar_inval_a(attn_smem_addr(&s_full[s]));
+                    gi48::bar_inval_a(attn_smem_addr(&s_full[STG + s]));
+                }
+            }
             #pragma unroll
             for (int s = 0; s < STG; ++s) {
                 gi48::bar_init(&s_full[s], C::THREADS_LD);
                 gi48::bar_init(&s_full[STG + s], CW);
             }
+            bar_live = true;
         }
         __syncthreads();
 

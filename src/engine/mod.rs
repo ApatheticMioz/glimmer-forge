@@ -47,6 +47,74 @@ pub const MAX_TOPK: usize = 64;
 /// (~140 ms fixed overhead) dwarfs the GEMM (180.44 ms, 709 tok/s).
 pub const IQ_W8A8_MIN_M: usize = 192;
 
+/// Platform default minimum free VRAM (MiB) required after weights, KV, and
+/// scratch allocation. Windows keeps a larger reserve for WDDM shared
+/// memory; Linux uses a smaller reserve. Override with
+/// `--min-free-vram-mib` or `GLIMMER_MIN_FREE_VRAM_MIB` (0 disables the check).
+#[cfg(windows)]
+pub const DEFAULT_MIN_FREE_VRAM_MIB: usize = 512;
+#[cfg(not(windows))]
+pub const DEFAULT_MIN_FREE_VRAM_MIB: usize = 256;
+
+/// Resolve the minimum free VRAM (MiB) from a CLI value and an already-read
+/// `GLIMMER_MIN_FREE_VRAM_MIB` value. Pure and CPU-safe: no environment or
+/// CUDA access, so it is unit-testable without a GPU.
+///
+/// The CLI value strictly overrides the environment value, including when
+/// the environment value is invalid. `0` disables the headroom check.
+/// A non-numeric environment value fails loudly.
+///
+pub fn resolve_min_free_vram_mib_from(
+    cli_mib: Option<usize>,
+    env_val: Option<&str>,
+) -> Result<usize> {
+    let mib = if let Some(mib) = cli_mib {
+        mib
+    } else {
+        match env_val {
+            None => DEFAULT_MIN_FREE_VRAM_MIB,
+            Some(raw) => match raw.trim().parse::<usize>() {
+                Ok(mib) => mib,
+                Err(_) => bail!(
+                    "invalid GLIMMER_MIN_FREE_VRAM_MIB={raw:?}: expected a non-negative integer number of MiB (0 disables the VRAM headroom check); use --min-free-vram-mib to override"
+                ),
+            },
+        }
+    };
+    // Fail fast, before any CUDA allocation, on values that would overflow
+    // the MiB -> byte conversion in the headroom guard.
+    min_free_vram_bytes(mib)?;
+    Ok(mib)
+}
+
+/// Convert a minimum-free-VRAM MiB value to bytes, rejecting values that
+/// would overflow `usize` instead of saturating silently.
+///
+pub fn min_free_vram_bytes(min_free_vram_mib: usize) -> Result<usize> {
+    min_free_vram_mib.checked_mul(1024 * 1024).ok_or_else(|| {
+        anyhow::anyhow!(
+            "min_free_vram_mib={min_free_vram_mib} MiB overflows usize when converted to bytes (maximum is {} MiB); use --min-free-vram-mib or GLIMMER_MIN_FREE_VRAM_MIB with a smaller value",
+            usize::MAX / (1024 * 1024)
+        )
+    })
+}
+
+/// Resolve the minimum free VRAM (MiB), reading `GLIMMER_MIN_FREE_VRAM_MIB`
+/// only when `cli_mib` is `None`. The CLI value strictly overrides the
+/// environment value; `0` disables the headroom check.
+///
+pub fn resolve_min_free_vram_mib(cli_mib: Option<usize>) -> Result<usize> {
+    if let Some(mib) = cli_mib {
+        min_free_vram_bytes(mib)?;
+        return Ok(mib);
+    }
+    match std::env::var("GLIMMER_MIN_FREE_VRAM_MIB") {
+        Ok(raw) => resolve_min_free_vram_mib_from(None, Some(&raw)),
+        Err(std::env::VarError::NotPresent) => Ok(DEFAULT_MIN_FREE_VRAM_MIB),
+        Err(e) => bail!("failed to read GLIMMER_MIN_FREE_VRAM_MIB: {e}"),
+    }
+}
+
 pub enum ModelBackend {
     Q4Tc(TargetWeights),
     MixedIq(MixedIqWeights),
@@ -157,28 +225,44 @@ impl GlimmerEngine {
         max_swa_slots: usize,
         max_batch: usize,
         swa_kv_type: SwaKvType,
+        min_free_vram_mib: usize,
     ) -> Result<Self> {
+        // Reject overflowing MiB values before any allocation.
+        min_free_vram_bytes(min_free_vram_mib)?;
         if backend.is_mixed() && lora.is_some() {
             bail!("--lora / --lora-scaled is supported for Profile 1 (Q4TC) only; incompatible with Profile 2 (MixedIq)");
         }
         let kv = PagedKvPool::new(backend.cfg(), max_global_tokens, max_swa_slots, swa_kv_type)?;
         let ptbl_cap = max_swa_slots.saturating_mul(kv.max_global_pages).max(131072);
         let scratch = ScratchArena::new(max_batch, 128, ptbl_cap, backend.is_mixed())?;
-        // WDDM zero-spillover fail-loud guard: never leave < 1.5 GiB free dedicated VRAM after all allocations.
+        // Fail-loud headroom guard: never leave less than the resolved minimum
+        // free dedicated VRAM after all allocations (0 disables the check).
         let (free_after, total_after) = vram_info()?;
-        const MIN_FREE_WDDM_HEADROOM: usize = 1536 * 1024 * 1024;
-        if free_after < MIN_FREE_WDDM_HEADROOM {
-            bail!(
-                "insufficient VRAM headroom after allocation: only {:.2}/{:.2} GiB free (< 1.50 GiB WDDM zero-spillover guard); reduce --max-ctx/--max-slots/--max-batch",
+        if min_free_vram_mib > 0 {
+            let min_free_bytes = min_free_vram_bytes(min_free_vram_mib)?;
+            if free_after < min_free_bytes {
+                bail!(
+                    "insufficient VRAM headroom after allocation: only {:.2}/{:.2} GiB free (< {} MiB / {:.2} GiB minimum free VRAM; set --min-free-vram-mib or GLIMMER_MIN_FREE_VRAM_MIB to a lower value, or 0 to disable the check); reduce --max-ctx/--max-slots/--max-batch",
+                    free_after as f64 / (1024.0 * 1024.0 * 1024.0),
+                    total_after as f64 / (1024.0 * 1024.0 * 1024.0),
+                    min_free_vram_mib,
+                    min_free_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                );
+            }
+            tracing::info!(
+                "VRAM headroom after weights+KV+scratch: {:.2}/{:.2} GiB free (>= {} MiB / {:.2} GiB minimum free VRAM OK)",
+                free_after as f64 / (1024.0 * 1024.0 * 1024.0),
+                total_after as f64 / (1024.0 * 1024.0 * 1024.0),
+                min_free_vram_mib,
+                min_free_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            );
+        } else {
+            tracing::info!(
+                "VRAM headroom check disabled (--min-free-vram-mib / GLIMMER_MIN_FREE_VRAM_MIB = 0): {:.2}/{:.2} GiB free after weights+KV+scratch",
                 free_after as f64 / (1024.0 * 1024.0 * 1024.0),
                 total_after as f64 / (1024.0 * 1024.0 * 1024.0),
             );
         }
-        tracing::info!(
-            "VRAM headroom after weights+KV+scratch: {:.2}/{:.2} GiB free (>= 1.50 GiB WDDM zero-spillover guard OK)",
-            free_after as f64 / (1024.0 * 1024.0 * 1024.0),
-            total_after as f64 / (1024.0 * 1024.0 * 1024.0),
-        );
         let stream = Stream::new()?;
         Ok(Self {
             backend,
@@ -498,5 +582,91 @@ impl GlimmerEngine {
                 need_lse,
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn platform_default_min_free_vram_mib() {
+        #[cfg(windows)]
+        assert_eq!(DEFAULT_MIN_FREE_VRAM_MIB, 512);
+        #[cfg(not(windows))]
+        assert_eq!(DEFAULT_MIN_FREE_VRAM_MIB, 256);
+    }
+
+    #[test]
+    fn resolve_min_free_vram_mib_from_uses_platform_default_without_env() {
+        assert_eq!(
+            resolve_min_free_vram_mib_from(None, None).unwrap(),
+            DEFAULT_MIN_FREE_VRAM_MIB
+        );
+    }
+
+    #[test]
+    fn resolve_min_free_vram_mib_from_parses_env_value() {
+        assert_eq!(resolve_min_free_vram_mib_from(None, Some("128")).unwrap(), 128);
+        assert_eq!(resolve_min_free_vram_mib_from(None, Some(" 512 ")).unwrap(), 512);
+        assert_eq!(resolve_min_free_vram_mib_from(None, Some("2048")).unwrap(), 2048);
+    }
+
+    #[test]
+    fn resolve_min_free_vram_mib_from_rejects_invalid_env_value() {
+        for invalid in ["", "abc", "-1", "1.5", "512MiB", "  "] {
+            let err = resolve_min_free_vram_mib_from(None, Some(invalid))
+                .expect_err("invalid GLIMMER_MIN_FREE_VRAM_MIB must fail loudly");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("GLIMMER_MIN_FREE_VRAM_MIB"),
+                "error must name the env var: {msg}"
+            );
+            assert!(
+                msg.contains("--min-free-vram-mib"),
+                "error must name the CLI override: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_min_free_vram_mib_from_cli_overrides_env() {
+        assert_eq!(
+            resolve_min_free_vram_mib_from(Some(128), Some("999")).unwrap(),
+            128
+        );
+        // An invalid env value is ignored when the CLI value is present.
+        assert_eq!(
+            resolve_min_free_vram_mib_from(Some(128), Some("not-a-number")).unwrap(),
+            128
+        );
+    }
+
+    #[test]
+    fn resolve_min_free_vram_mib_from_zero_disables_the_check() {
+        assert_eq!(resolve_min_free_vram_mib_from(Some(0), Some("999")).unwrap(), 0);
+        assert_eq!(resolve_min_free_vram_mib_from(None, Some("0")).unwrap(), 0);
+    }
+
+    #[test]
+    fn resolve_min_free_vram_mib_cli_value_needs_no_env_read() {
+        assert_eq!(resolve_min_free_vram_mib(Some(42)).unwrap(), 42);
+        assert_eq!(resolve_min_free_vram_mib(Some(0)).unwrap(), 0);
+    }
+
+    #[test]
+    fn min_free_vram_bytes_rejects_overflow() {
+        assert_eq!(min_free_vram_bytes(0).unwrap(), 0);
+        assert_eq!(min_free_vram_bytes(512).unwrap(), 512 * 1024 * 1024);
+        let max_mib = usize::MAX / (1024 * 1024);
+        assert_eq!(min_free_vram_bytes(max_mib).unwrap(), max_mib * 1024 * 1024);
+        let err = min_free_vram_bytes(usize::MAX).expect_err("overflowing MiB must be rejected");
+        assert!(
+            err.to_string().contains("overflows usize"),
+            "overflow error must be explicit: {err}"
+        );
+        assert!(resolve_min_free_vram_mib_from(Some(usize::MAX), None).is_err());
+        assert!(resolve_min_free_vram_mib_from(None, Some(&usize::MAX.to_string())).is_err());
+        assert!(resolve_min_free_vram_mib(Some(usize::MAX)).is_err());
     }
 }

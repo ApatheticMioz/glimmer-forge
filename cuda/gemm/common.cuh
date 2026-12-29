@@ -33,11 +33,6 @@ static inline void q4tc_check_cuda(cudaError_t err, const char* what) {
 // Shared device helpers (moved verbatim from cuda/glimmer_gemm.cu)
 // ============================================================================
 
-static __device__ __forceinline__ void cp_async_u2(uint2* dst_smem, const uint2* src_glob) {
-    uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(dst_smem));
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" :: "r"(saddr), "l"(src_glob));
-}
-
 static __device__ __forceinline__ void cp_async_ca_16(void* dst_smem, const void* src_glob) {
     uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(dst_smem));
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(saddr), "l"(src_glob));
@@ -77,6 +72,9 @@ static __device__ __forceinline__ uint2 chunk_lds2(uint32_t s) {
 }
 static __device__ __forceinline__ void chunk_bar_init(uint32_t a, int n) {
     asm volatile("mbarrier.init.shared.b64 [%0], %1;\n" :: "r"(a), "r"(n) : "memory");
+}
+static __device__ __forceinline__ void chunk_bar_inval(uint32_t addr) {
+    asm volatile("mbarrier.inval.shared.b64 [%0];\n" :: "r"(addr) : "memory");
 }
 static __device__ __forceinline__ void chunk_bar_wait(uint32_t a, uint32_t par) {
     uint32_t ok;

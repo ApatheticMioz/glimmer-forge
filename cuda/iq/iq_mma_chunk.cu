@@ -54,6 +54,7 @@ iq_chunk_full_mma_kernel(
     const int n_units    = row_blocks * m_blocks;
     const int slab_b     = iq_slab_bytes(KIND);
     const int n_kh       = n_groups * 2;
+    bool bar_live = false;
 
     for (int u = blockIdx.x; u < n_units; u += gridDim.x) {
         const int mb           = u / row_blocks;
@@ -63,8 +64,13 @@ iq_chunk_full_mma_kernel(
         const int mb_tok_base  = mb_nt_base * 8;
         __syncthreads();
         if (tid < NS) {
+            if (bar_live) {
+                iq_bar_inval(&s_bar_prod[tid]);
+                iq_bar_inval(&s_bar_cons[tid]);
+            }
             iq_bar_init(&s_bar_prod[tid], 32);
             iq_bar_init(&s_bar_cons[tid], 256);
+            bar_live = true;
         }
         __syncthreads();
 
@@ -207,7 +213,7 @@ iq_chunk_full_mma_kernel(
                     }
                     #pragma unroll
                     for (int c = 0; c < 4; ++c) {
-                        s_w[wid][ks][(r_d << 2) | c] = make_uint4(wr[c], wh[c], wr[c + 4], wh[c + 4]);
+                        s_w[wid][ks][(r_d << 2) | (c ^ (r_d >> 1))] = make_uint4(wr[c], wh[c], wr[c + 4], wh[c + 4]);
                     }
                     s_sc[wid][ks][r_d] = make_float4(s0_r, s1_r, s0_h, s1_h);
                     if constexpr (KIND == IQ_KIND_Q2K) s_mn[wid][ks][r_d] = make_float4(m0_r, m1_r, m0_h, m1_h);
@@ -218,7 +224,7 @@ iq_chunk_full_mma_kernel(
                     __syncwarp();
                     #pragma unroll
                     for (int k = 0; k < 4; ++k) {
-                        const uint4 a = s_w[wid][k][lane];
+                        const uint4 a = s_w[wid][k][(r_m << 2) | (c_m ^ (r_m >> 1))];
                         const float4 sc = s_sc[wid][k][r_m];
                         [[maybe_unused]] float4 mn = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                         [[maybe_unused]] uint2 q1m = make_uint2(0u, 0u);
@@ -367,6 +373,7 @@ __global__ void __launch_bounds__(288, 2) k_iq_chunk_kernel(
     const int fit_rb = static_cast<int>(3500000ULL / (rb_bytes > 0 ? rb_bytes : 1ULL));
     const int stay   = min(row_blocks, max(1, fit_rb));
     const int band_sz = stay * m_blocks;
+    bool bar_live = false;
 
     for (int u = blockIdx.x; u < n_units; u += gridDim.x) {
         const int band     = u / band_sz;
@@ -381,8 +388,13 @@ __global__ void __launch_bounds__(288, 2) k_iq_chunk_kernel(
 
         __syncthreads();
         if (tid < NS) {
+            if (bar_live) {
+                iq_bar_inval(&s_bar_prod[tid]);
+                iq_bar_inval(&s_bar_cons[tid]);
+            }
             iq_bar_init(&s_bar_prod[tid], 32);
             iq_bar_init(&s_bar_cons[tid], 256);
+            bar_live = true;
         }
         __syncthreads();
 

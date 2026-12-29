@@ -26,9 +26,12 @@ pub(super) fn lmhead_screen_enabled() -> bool {
     })
 }
 
-/// Ids below this bound are scored exactly on the Q4TC path. The tokenizer assigns the lowest ids to the
-/// most frequent tokens, and the 1-bit screen would lose many of them: neighbouring ids share a tile and
-/// only `c_per_warp` tokens per warp survive. 4% of the vocabulary, about 0.05 ms per draft.
+/// Ids below this bound are scored exactly (dense-8K) on both the Q4TC
+/// (`WeightMat::Qe` / `glimmer_q4tcqe_matmul`) and MixedIq `IQ4_XS`
+/// (`glimmer_iq_matmul`) paths. The tokenizer assigns the lowest ids to the
+/// most frequent tokens, and the 1-bit screen would lose many of them:
+/// neighbouring ids share a tile and only `c_per_warp` tokens per warp
+/// survive. 4% of the vocabulary, about 0.05 ms per draft.
 const SCREEN_DENSE_VOCAB: usize = 8192;
 
 pub(super) fn lmhead_screen_c_per_warp() -> i32 {
@@ -377,16 +380,57 @@ impl DFlash2Drafter {
                             false
                         }
                     }
-                    ModelBackend::MixedIq(w) if w.output.kind == crate::iq::BlockKind::Iq4Xs => {
+                    ModelBackend::MixedIq(w) if w.output.kind == crate::iq::BlockKind::Iq4Xs && w.output.rows >= SCREEN_DENSE_VOCAB && eng.scratch.max_batch >= out_pad => {
                         let guard = self.lm_screen.lock().unwrap();
                         if let Some(sc) = guard.as_ref().filter(|s| s.output_ptr == w.output.data.ptr as usize && s.n_vocab == eng.cfg().n_vocab) {
+                            // Dense top-8K merge parity with the Q4TC_QE path
+                            // (graph.rs:344-362): score the first
+                            // SCREEN_DENSE_VOCAB ids exactly with the native
+                            // IQ4_XS GEMM and reduce them to DF_TOP_K before
+                            // the screen runs, so Stage 1 can skip them.
+                            let sx32 = eng.scratch.iq_sx32.as_ref().expect("iq_sx32").as_mut_ptr();
+                            let xsum16 = eng.scratch.iq_xsum16.as_ref().expect("iq_xsum16").ptr;
+                            glimmer_iq_quant_half(
+                                self.norm_buf.ptr,
+                                eng.scratch.act_xq.ptr,
+                                sx32,
+                                xsum16,
+                                out_rows as i32,
+                                w.output.cols as i32,
+                                out_pad as i32,
+                                stream,
+                            );
+                            glimmer_iq_matmul(
+                                w.output.data.ptr,
+                                SCREEN_DENSE_VOCAB as i32,
+                                w.output.cols as i32,
+                                w.output.kind as i32,
+                                eng.scratch.act_xq.ptr,
+                                sx32,
+                                xsum16,
+                                eng.scratch.logits_raw.ptr,
+                                SCREEN_DENSE_VOCAB as i32,
+                                out_rows as i32,
+                                out_pad as i32,
+                                stream,
+                            );
+                            glimmer_logit_softcap_topk(
+                                eng.scratch.logits_raw.ptr,
+                                eng.scratch.topk_tmp_ids.as_mut_ptr(), eng.scratch.topk_tmp_vals.as_mut_ptr(),
+                                std::ptr::null_mut(), std::ptr::null_mut(),
+                                sc.dense_ids.as_mut_ptr(), sc.dense_vals.as_mut_ptr(),
+                                std::ptr::null_mut(),
+                                out_rows as i32, SCREEN_DENSE_VOCAB as i32, DF_TOP_K as i32,
+                                1.0, 0.0, stream,
+                            );
                             glimmer_dflash_screen_forward_iq4xs(
                                 sc.w_sign.ptr, sc.row_scale.as_ptr(), sc.col_abs.as_ptr(),
                                 w.output.data.ptr,
                                 self.norm_buf.ptr, sc.h_bits.ptr, sc.h_alpha.as_mut_ptr(),
                                 sc.cand_ids.as_mut_ptr(), sc.cand_vals.as_mut_ptr(),
+                                sc.dense_ids.as_ptr(), sc.dense_vals.as_ptr(),
                                 eng.scratch.topk_ids.as_mut_ptr(), eng.scratch.topk_vals.as_mut_ptr(),
-                                out_rows as i32, sc.n_vocab as i32, c_per_warp, stream,
+                                out_rows as i32, sc.n_vocab as i32, SCREEN_DENSE_VOCAB as i32, c_per_warp, stream,
                             );
                             true
                         } else {

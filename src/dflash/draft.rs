@@ -167,13 +167,22 @@ impl DFlash2Drafter {
                     );
                 }
                 DraftWeightMat::StdQ4K(_) => {
-                    debug_assert!(!dyn_is_f16, "StdQ4K conv_side0_to_iq8 requires f32 dyn buffer");
                     let s = self.std_scratch();
-                    glimmer_dflash_conv_side0_to_iq8(
-                        h_in, self.dyn_buf.ptr as *const f32, conv_base.ptr as *const f32,
-                        s.iq_xq.ptr, s.iq_sx32.as_mut_ptr(), s.iq_xsum16.ptr,
-                        m as i32, m_pad as i32, block_len as i32, stream,
-                    );
+                    if dyn_is_f16 {
+                        // `ConvProjWeights::Qe` writes half dyn (see graph.rs);
+                        // the float iq8 entry would bit-cast half pairs as f32.
+                        glimmer_dflash_conv_side0_to_iq8_h(
+                            h_in, self.dyn_buf.ptr, conv_base.ptr as *const f32,
+                            s.iq_xq.ptr, s.iq_sx32.as_mut_ptr(), s.iq_xsum16.ptr,
+                            m as i32, m_pad as i32, block_len as i32, stream,
+                        );
+                    } else {
+                        glimmer_dflash_conv_side0_to_iq8(
+                            h_in, self.dyn_buf.ptr as *const f32, conv_base.ptr as *const f32,
+                            s.iq_xq.ptr, s.iq_sx32.as_mut_ptr(), s.iq_xsum16.ptr,
+                            m as i32, m_pad as i32, block_len as i32, stream,
+                        );
+                    }
                 }
             }
         }

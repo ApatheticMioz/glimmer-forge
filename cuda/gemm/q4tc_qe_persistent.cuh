@@ -58,6 +58,7 @@ gemm_q4tcqe_prefill_kernel(
     const int r = lane >> 2;
     const int c = lane & 3;
     const int total_nt = m_pad >> 3;
+    bool bar_live = false;
 
     for (;;) {
         if (tid == 0) s_work = (int)atomicInc(ticket, (unsigned)(total_work + gridDim.x - 1));
@@ -91,10 +92,17 @@ gemm_q4tcqe_prefill_kernel(
         const int tok_nt0 = tok_blk * NTC;
 
         if (tid == 0) {
+            if (bar_live) {
+                for (int i = 0; i < NS; ++i) {
+                    chunk_bar_inval(full + i * 8);
+                    chunk_bar_inval(empty + i * 8);
+                }
+            }
             for (int i = 0; i < NS; ++i) {
                 chunk_bar_init(full + i * 8, 256);
                 chunk_bar_init(empty + i * 8, 8);
             }
+            bar_live = true;
         }
         __syncthreads();
 
@@ -234,6 +242,7 @@ gemm_q4tcqe_prefill_kernel(
                         );
                     }
                 }
+                __syncwarp();
                 chunk_bar_arrive_lane0(empty + ci * 8, lane);
                 if (++ci == NS) { ci = 0; cs++; }
                 if (k_issued < NK) { issue((k4 + NS - 1) & 3); ++k_issued; }

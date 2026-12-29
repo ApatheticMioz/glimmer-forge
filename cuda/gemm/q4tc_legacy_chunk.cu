@@ -47,6 +47,7 @@ gemm_q4g256_tc_chunk_kernel(
     const uint32_t empty = full + NS * 8;
 
     __shared__ int s_unit;
+    bool bar_live = false;
     for (;;) {
         if (tid == 0) s_unit = (int)atomicInc(ticket, (unsigned)(n_units + gridDim.x - 1));
         __syncthreads();
@@ -63,10 +64,17 @@ gemm_q4g256_tc_chunk_kernel(
         const int tile0 = row_blk * CTA_TILES;
 
         if (tid == 0) {
+            if (bar_live) {
+                for (int i = 0; i < NS; ++i) {
+                    chunk_bar_inval(full + i * 8);
+                    chunk_bar_inval(empty + i * 8);
+                }
+            }
             for (int i = 0; i < NS; ++i) {
                 chunk_bar_init(full + i * 8, 256);
                 chunk_bar_init(empty + i * 8, 8);
             }
+            bar_live = true;
         }
         __syncthreads();
 
@@ -177,6 +185,7 @@ gemm_q4g256_tc_chunk_kernel(
                             }
                         }
                     }
+                    __syncwarp();
                     if (lane == 0) chunk_bar_arrive(empty + ci * 8);
                     if (++ci == NS) { ci = 0; cs++; }
                     const int next_k = g * 4 + k4 + NS - 1;

@@ -43,22 +43,19 @@ static __device__ __forceinline__ uint32_t iq_smem_addr(const void* p) {
     return static_cast<uint32_t>(__cvta_generic_to_shared(p));
 }
 
-static __device__ __forceinline__ void iq_cp16_pred(uint32_t s_addr, const void* g_ptr, bool p) {
-    asm volatile(
-        "{\n"
-        "  .reg .pred p;\n"
-        "  setp.ne.u32 p, %2, 0;\n"
-        "  @p cp.async.cg.shared.global [%0], [%1], 16;\n"
-        "  @!p st.shared.v4.u32 [%0], {0, 0, 0, 0};\n"
-        "}\n"
-        :: "r"(s_addr), "l"(g_ptr), "r"(static_cast<int>(p))
-        : "memory"
-    );
+static __device__ __forceinline__ void iq_cp16_pred(uint32_t s_addr, const void* g_ptr, bool valid) {
+    const int src_bytes = valid ? 16 : 0;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(s_addr), "l"(g_ptr), "r"(src_bytes) : "memory");
 }
 
 static __device__ __forceinline__ void iq_bar_init(uint64_t* bar, int count) {
     uint32_t a = iq_smem_addr(bar);
     asm volatile("mbarrier.init.shared.b64 [%0], %1;\n" :: "r"(a), "r"(count) : "memory");
+}
+
+static __device__ __forceinline__ void iq_bar_inval(uint64_t* bar) {
+    uint32_t addr = iq_smem_addr(bar);
+    asm volatile("mbarrier.inval.shared.b64 [%0];\n" :: "r"(addr) : "memory");
 }
 
 static __device__ __forceinline__ void iq_bar_wait(uint64_t* bar, int parity) {

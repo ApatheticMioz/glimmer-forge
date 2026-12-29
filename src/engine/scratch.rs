@@ -201,6 +201,10 @@ impl ScratchArena {
         unsafe {
             if !is_mixed {
                 glimmer_q4tcqe_init(std::ptr::null_mut());
+            } else {
+                // Allocate the fixed 2 MiB Q8_0 split-K buffer once at engine
+                // startup, before any CUDA graph capture.
+                glimmer_q8_splitk_init(std::ptr::null_mut());
             }
             glimmer_attn_init(std::ptr::null_mut());
         }

@@ -308,9 +308,10 @@ __device__ __forceinline__ void df_quantize_32_to_iq8(
     }
 }
 
+template <typename DynT>
 __global__ void dflash_conv_side0_to_iq8_kernel(
     const half* __restrict__ h_in,
-    const float* __restrict__ dyn,
+    const DynT* __restrict__ dyn,
     const float* __restrict__ base,
     uint2* __restrict__ xq,
     float* __restrict__ sx32,
@@ -347,8 +348,8 @@ __global__ void dflash_conv_side0_to_iq8_kernel(
     const int blk_pos = t % block_len;
     const half* h0 = h_in + (size_t)t * GL_N_EMBD;
     const half* h1 = (blk_pos >= 1) ? (h_in + (size_t)(t - 1) * GL_N_EMBD) : nullptr;
-    const float* d0 = dyn + (size_t)t * DF_CONV_DYN;
-    const float* d1 = d0 + DF_CONV_NGRP;
+    const DynT* d0 = dyn + (size_t)t * DF_CONV_DYN;
+    const DynT* d1 = d0 + DF_CONV_NGRP;
     const float* b0 = base;
     const float* b1 = base + GL_N_EMBD;
 
@@ -452,8 +453,19 @@ extern "C" void glimmer_dflash_conv_side0_to_iq8(
     int M, int m_pad, int block_len, cudaStream_t stream
 ) {
     const int gx = (M == 1) ? 1 : m_pad;
-    dflash_conv_side0_to_iq8_kernel<<<gx, 256, 0, stream>>>(
+    dflash_conv_side0_to_iq8_kernel<float><<<gx, 256, 0, stream>>>(
         (const half*)h_in, dyn, base, (uint2*)xq, sx32, (short4*)xsum16, M, m_pad, block_len
+    );
+}
+
+extern "C" void glimmer_dflash_conv_side0_to_iq8_h(
+    const void* h_in, const void* dyn_h, const float* base,
+    void* xq, float* sx32, void* xsum16,
+    int M, int m_pad, int block_len, cudaStream_t stream
+) {
+    const int gx = (M == 1) ? 1 : m_pad;
+    dflash_conv_side0_to_iq8_kernel<half><<<gx, 256, 0, stream>>>(
+        (const half*)h_in, (const half*)dyn_h, base, (uint2*)xq, sx32, (short4*)xsum16, M, m_pad, block_len
     );
 }
 

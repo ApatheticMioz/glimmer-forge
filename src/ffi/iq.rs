@@ -116,4 +116,5 @@ extern "C" {
         m_pad: c_int,
         stream: CudaStream,
     );
+    pub fn glimmer_q8_splitk_init(stream: CudaStream);
 }

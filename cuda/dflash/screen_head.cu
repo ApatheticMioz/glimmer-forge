@@ -14,8 +14,9 @@
 //
 // Stage 1 keeps only C_w tokens per warp and row, so tokens of one tile (16 neighbouring ids) evict
 // each other. The most frequent tokens have the lowest ids and sit side by side (punctuation, common
-// words); on the Q4TC_QE path the caller therefore scores ids < 16 * first_tile exactly with the normal
-// GEMM + top-k and stage 3 merges that top-16 (`dense_ids` / `dense_vals`) with the screened tail.
+// words); on both the Q4TC_QE and IQ4_XS paths the caller therefore scores ids < 16 * first_tile
+// exactly with the native GEMM + top-k and stage 3 merges that top-16 (`dense_ids` / `dense_vals`)
+// with the screened tail.
 
 static constexpr int SC_NG = 26; // 6656 / 256
 static constexpr int SC_K = 6656;
@@ -855,8 +856,9 @@ extern "C" void glimmer_dflash_screen_forward_iq4xs(
     const void* w_iq,
     const void* h_in, void* h_bits, float* h_alpha,
     int32_t* cand_ids, float* cand_vals,
+    const int32_t* dense_ids, const float* dense_vals,
     int32_t* topk_ids, float* topk_vals,
-    int out_rows, int n_vocab, int c_per_warp, cudaStream_t stream
+    int out_rows, int n_vocab, int n_dense, int c_per_warp, cudaStream_t stream
 ) {
     const int n_vtiles = (n_vocab + 15) / 16;
     const int n_bt = (out_rows <= 16) ? 2 : ((out_rows + 7) >> 3);
@@ -864,12 +866,15 @@ extern "C" void glimmer_dflash_screen_forward_iq4xs(
     dflash_screen_quant_b1_kernel<<<out_rows, 256, 0, stream>>>(
         (const half*)h_in, col_abs, (uint2*)h_bits, h_alpha, out_rows, n_bt
     );
-    sc_launch_bmma(w_sign, row_scale, h_bits, h_alpha, cand_ids, 0, n_vtiles, n_vocab, out_rows, n_bt, c_per_warp, stream);
+    // Dense top-8K merge parity with the Q4TC_QE path: Stage 1 skips the
+    // first `n_dense` ids (caller scored them exactly into dense_*), and
+    // Stage 3 merges those 16 entries with the screened tail candidates.
+    sc_launch_bmma(w_sign, row_scale, h_bits, h_alpha, cand_ids, n_dense / 16, n_vtiles, n_vocab, out_rows, n_bt, c_per_warp, stream);
     dim3 rgrid((v_cand + 31) / 32, out_rows);
     dflash_screen_rescore_iq4xs_kernel<<<rgrid, 256, 0, stream>>>(
         (const uint8_t*)w_iq, (const half*)h_in, cand_ids, cand_vals, out_rows, v_cand
     );
     dflash_screen_topk16_kernel<<<out_rows, 256, 0, stream>>>(
-        cand_ids, cand_vals, nullptr, nullptr, topk_ids, topk_vals, out_rows, v_cand
+        cand_ids, cand_vals, dense_ids, dense_vals, topk_ids, topk_vals, out_rows, v_cand
     );
 }

@@ -24,7 +24,7 @@ mod weights;
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 use config::ModelConfig;
-use engine::{GlimmerEngine, ModelBackend, SwaKvType};
+use engine::{resolve_min_free_vram_mib, GlimmerEngine, ModelBackend, SwaKvType};
 use gguf::GgufFile;
 use std::path::PathBuf;
 use tokenizer::Tokenizer;
@@ -67,6 +67,13 @@ struct Cli {
 
     #[arg(long, env = "GLIMMER_DRAFT_MIN_JOINT_P", default_value_t = 0.0)]
     draft_min_joint_p: f32,
+
+    /// Minimum free VRAM (MiB) required after weights, KV, and scratch
+    /// allocation; 0 disables the check. Overrides
+    /// GLIMMER_MIN_FREE_VRAM_MIB. Defaults to 512 MiB on Windows and
+    /// 256 MiB on other platforms.
+    #[arg(long, value_name = "MIB")]
+    min_free_vram_mib: Option<usize>,
 
     #[command(subcommand)]
     cmd: Cmd,
@@ -149,6 +156,10 @@ fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    // Resolve before loading the model so an invalid
+    // GLIMMER_MIN_FREE_VRAM_MIB fails fast; the CLI flag strictly
+    // overrides the environment variable.
+    let min_free_vram_mib = resolve_min_free_vram_mib(cli.min_free_vram_mib)?;
     let model_path = cli.model.clone().ok_or_else(|| {
         anyhow::anyhow!("missing required model path: pass --model <PATH> or set GLIMMER_MODEL")
     })?;
@@ -242,7 +253,13 @@ fn main() -> Result<()> {
     };
     let lora = TargetLora::load(&lora_specs, &cfg, cli.max_batch)?;
     let mut eng = GlimmerEngine::new_with_lora(
-        backend, lora, cli.max_ctx, cli.max_slots, cli.max_batch, cli.swa_kv_type,
+        backend,
+        lora,
+        cli.max_ctx,
+        cli.max_slots,
+        cli.max_batch,
+        cli.swa_kv_type,
+        min_free_vram_mib,
     )?;
     // Clone the paths the Serve runner needs before `cli.cmd` is moved by the match.
     let serve_draft = cli.draft.clone();

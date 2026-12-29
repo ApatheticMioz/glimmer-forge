@@ -137,7 +137,7 @@ iq_1wt_ldg_mma_kernel(
             }
             #pragma unroll
             for (int c = 0; c < 4; ++c) {
-                s_w[wid][ks][(r_d << 2) | c] = make_uint4(wr[c], wh[c], wr[c + 4], wh[c + 4]);
+                s_w[wid][ks][(r_d << 2) | (c ^ (r_d >> 1))] = make_uint4(wr[c], wh[c], wr[c + 4], wh[c + 4]);
             }
             s_sc[wid][ks][r_d] = make_float4(s0_r, s1_r, s0_h, s1_h);
             if constexpr (KIND == IQ_KIND_Q2K) {
@@ -149,7 +149,7 @@ iq_1wt_ldg_mma_kernel(
 
             #pragma unroll
             for (int k = 0; k < 4; ++k) {
-                const uint4 a = s_w[wid][k][lane];
+                const uint4 a = s_w[wid][k][(r_m << 2) | (c_m ^ (r_m >> 1))];
                 const float4 sc = s_sc[wid][k][r_m];
                 [[maybe_unused]] float4 mn = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                 [[maybe_unused]] float4 mnh = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -383,7 +383,7 @@ iq_4ws_full_mma_kernel(
                 }
                 #pragma unroll
                 for (int c = 0; c < 4; ++c) {
-                    s_w[wid][ks][(r_d << 2) | c] = make_uint4(wr[c], wh[c], wr[c + 4], wh[c + 4]);
+                    s_w[wid][ks][(r_d << 2) | (c ^ (r_d >> 1))] = make_uint4(wr[c], wh[c], wr[c + 4], wh[c + 4]);
                 }
                 s_sc[wid][ks][r_d] = make_float4(s0_r, s1_r, s0_h, s1_h);
                 if constexpr (KIND == IQ_KIND_Q2K) s_mn[wid][ks][r_d] = make_float4(m0_r, m1_r, m0_h, m1_h);
@@ -392,7 +392,7 @@ iq_4ws_full_mma_kernel(
 
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
-                    const uint4 a = s_w[wid][k][lane];
+                    const uint4 a = s_w[wid][k][(r_m << 2) | (c_m ^ (r_m >> 1))];
                     const float4 sc = s_sc[wid][k][r_m];
                     [[maybe_unused]] float4 mn = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                     [[maybe_unused]] float4 mnh = make_float4(0.0f, 0.0f, 0.0f, 0.0f);

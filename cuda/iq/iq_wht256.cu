@@ -221,9 +221,13 @@ iq_dequant_wht256_to_i8_kernel(
     }
     __syncthreads();
 
-    // Pass C: streaming uint2 stores to W_i8 (bypass L2 pollute so IQ slabs stay hot!)
+    // Pass C: uint2 stores to W_i8.  Small outputs stay cacheable
+    // for the following cublasGemmEx; large outputs stream
+    // (bypass L2 pollute so IQ slabs stay hot!).
     const float inv0 = (s_max0[0] > 0.0f) ? (127.0f / s_max0[0]) : 0.0f;
     const float inv1 = (s_max1[0] > 0.0f) ? (127.0f / s_max1[0]) : 0.0f;
+    const bool cacheable_store =
+        (static_cast<size_t>(rows) * static_cast<size_t>(cols) <= 4ULL * 1024 * 1024);
     for (int g = wid; g < n_groups; g += 8) {
         const int off = g * 256 + lane * 8;
         auto write_row = [&](const __half* src, int row, float inv) {
@@ -240,7 +244,12 @@ iq_dequant_wht256_to_i8_kernel(
                         | (static_cast<uint32_t>(static_cast<uint8_t>(iq_clamp_s8(__float2int_rn(f2.y * inv)))) << 8)
                         | (static_cast<uint32_t>(static_cast<uint8_t>(iq_clamp_s8(__float2int_rn(f3.x * inv)))) << 16)
                         | (static_cast<uint32_t>(static_cast<uint8_t>(iq_clamp_s8(__float2int_rn(f3.y * inv)))) << 24);
-            __stcs(reinterpret_cast<uint2*>(W_i8 + static_cast<size_t>(row) * cols + off), make_uint2(p0, p1));
+            uint2* dst = reinterpret_cast<uint2*>(W_i8 + static_cast<size_t>(row) * cols + off);
+            if (cacheable_store) {
+                *dst = make_uint2(p0, p1);
+            } else {
+                __stcs(dst, make_uint2(p0, p1));
+            }
         };
         if (row0 < rows) write_row(s_row0, row0, inv0);
         if (row1 < rows) write_row(s_row1, row1, inv1);
@@ -322,9 +331,17 @@ __device__ __forceinline__ void iq_fwht256_to_h2(
     for (int e = 0; e < 4; ++e) h[e] = __hmul2(h[e], sc);
 }
 
-// Single-pass register-resident half2 WHT-256 dequant (zero s_row0/s_row1 SMEM!).
-// 13 warps x 2 groups covers cols <= 6656 (exact 2 groups/warp, 3 CTAs/SM).
-// 26 warps x 3 groups covers cols <= 19968 (exact 3 groups/warp at ffn_down).
+// Register-resident half2 WHT-256 dequant (zero s_row0/s_row1 SMEM!).
+// Single-pass, holding MAX_IT groups live per warp in h0/h1:
+//   13 warps x 2 groups, MIN_BLK=3, covers cols <= 6656.
+//   13 warps x 3 groups, MIN_BLK=2, covers 27..39 groups.
+//   26 warps x 3 groups, MIN_BLK=1, covers 40..78 groups
+//   (including cols == 19968 at ffn_down).
+// Every group index is clamped to g_last before decode so all warp
+// shuffles and FWHT butterflies run unconditionally; only the final
+// global W_i8 store is guarded by g < n_groups.  A clamped duplicate
+// of the last group re-produces identical half2 values, so its
+// contribution to the per-row amax (fmax) is idempotent.
 template <int KIND, int N_WARPS, int MAX_IT, int MIN_BLK>
 __global__ void __launch_bounds__(N_WARPS * 32, MIN_BLK)
 iq_dequant_wht256_h2_reg_kernel(
@@ -357,66 +374,94 @@ iq_dequant_wht256_h2_reg_kernel(
                                   KIND == IQ_KIND_IQ2_XS || KIND == IQ_KIND_IQ2_S ||
                                   KIND == IQ_KIND_IQ1_M);
 
+    // cols < 256 has no complete WHT-256 group; preserve the original
+    // no-store, zero-scale behaviour without clamping to a group -1.
+    if (n_groups <= 0) {
+        if (tid == 0) {
+            if (row0 < rows) w_scale[row0] = 0.0f;
+            if (row1 < rows) w_scale[row1] = 0.0f;
+        }
+        return;
+    }
+    // Clamp every load to the last real group so decode, transpose and
+    // FWHT run unconditionally for all 32 lanes (no __shfl_xor_sync
+    // inside a g < n_groups branch).  Duplicate last-group results are
+    // identical, hence fmax amax accumulation is unaffected.
+    const int g_last = n_groups - 1;
+    // Small outputs fit in L2 and are re-read by cublasGemmEx; keep
+    // them cacheable instead of streaming (STG.E.EF.64) them past L2.
+    const bool cacheable_store =
+        (static_cast<size_t>(rows) * static_cast<size_t>(cols) <= 4ULL * 1024 * 1024);
+
+    // Decode one slab group and run both row FWHTs into caller buffers.
+    // All shuffles inside iq_transpose_c4_to_contig8 / iq_fwht256_to_h2
+    // execute for every lane on every call.
+    auto decode_fwht = [&](int g_load, half2 (&h0_out)[4], half2 (&h1_out)[4]) {
+        const uint8_t* slab = W + (static_cast<size_t>(tile) * n_groups + g_load) * slab_b;
+        const IqDecodedK32<KIND> dec =
+            decode_k32_codes<KIND, DO_SMEM>(slab, k32, q_lane, r, c, s_grid);
+
+        uint32_t a0, a1, b0, b1;
+        iq_transpose_c4_to_contig8(dec.a0, dec.a2, c, a0, a1);
+        iq_transpose_c4_to_contig8(dec.a1, dec.a3, c, b0, b1);
+
+        const bool hi_half = (c >= 2);
+        const float sr = (SPLIT_SCALE && hi_half) ? dec.s1_r : dec.s0_r;
+        const float sh = (SPLIT_SCALE && hi_half) ? dec.s1_hi : dec.s0_hi;
+        const float mr = (KIND == IQ_KIND_Q4K) ? dec.m0_r
+                       : (KIND == IQ_KIND_Q2K) ? (hi_half ? dec.m1_r : dec.m0_r)
+                       : (KIND == IQ_KIND_IQ1_S) ? (dec.s0_r * dec.m0_r)
+                       : (KIND == IQ_KIND_IQ1_M) ? (sr * (c == 0 ? dec.dlt0_r : c == 1 ? dec.dlt1_r : c == 2 ? dec.dlt2_r : dec.dlt3_r))
+                       : 0.0f;
+        const float mh = (KIND == IQ_KIND_Q4K) ? dec.m0_hi
+                       : (KIND == IQ_KIND_Q2K) ? (hi_half ? dec.m1_hi : dec.m0_hi)
+                       : (KIND == IQ_KIND_IQ1_S) ? (dec.s0_hi * dec.m0_hi)
+                       : (KIND == IQ_KIND_IQ1_M) ? (sh * (c == 0 ? dec.dlt0_hi : c == 1 ? dec.dlt1_hi : c == 2 ? dec.dlt2_hi : dec.dlt3_hi))
+                       : 0.0f;
+
+        // Scalar working sets (no float[8] locals): each element is
+        // the same fmaf as the former v0[e]/v1[e] loop, in the same
+        // order (a0 bytes 0..3, then a1 bytes 0..3; b0, then b1).
+        iq_fwht256_to_h2(
+            fmaf(static_cast<float>(static_cast<int8_t>((a0 >> 0) & 0xFFu)), sr, mr),
+            fmaf(static_cast<float>(static_cast<int8_t>((a0 >> 8) & 0xFFu)), sr, mr),
+            fmaf(static_cast<float>(static_cast<int8_t>((a0 >> 16) & 0xFFu)), sr, mr),
+            fmaf(static_cast<float>(static_cast<int8_t>((a0 >> 24) & 0xFFu)), sr, mr),
+            fmaf(static_cast<float>(static_cast<int8_t>((a1 >> 0) & 0xFFu)), sr, mr),
+            fmaf(static_cast<float>(static_cast<int8_t>((a1 >> 8) & 0xFFu)), sr, mr),
+            fmaf(static_cast<float>(static_cast<int8_t>((a1 >> 16) & 0xFFu)), sr, mr),
+            fmaf(static_cast<float>(static_cast<int8_t>((a1 >> 24) & 0xFFu)), sr, mr),
+            lane, h0_out);
+        iq_fwht256_to_h2(
+            fmaf(static_cast<float>(static_cast<int8_t>((b0 >> 0) & 0xFFu)), sh, mh),
+            fmaf(static_cast<float>(static_cast<int8_t>((b0 >> 8) & 0xFFu)), sh, mh),
+            fmaf(static_cast<float>(static_cast<int8_t>((b0 >> 16) & 0xFFu)), sh, mh),
+            fmaf(static_cast<float>(static_cast<int8_t>((b0 >> 24) & 0xFFu)), sh, mh),
+            fmaf(static_cast<float>(static_cast<int8_t>((b1 >> 0) & 0xFFu)), sh, mh),
+            fmaf(static_cast<float>(static_cast<int8_t>((b1 >> 8) & 0xFFu)), sh, mh),
+            fmaf(static_cast<float>(static_cast<int8_t>((b1 >> 16) & 0xFFu)), sh, mh),
+            fmaf(static_cast<float>(static_cast<int8_t>((b1 >> 24) & 0xFFu)), sh, mh),
+            lane, h1_out);
+    };
+
     half2 h0[MAX_IT][4], h1[MAX_IT][4];
     half2 am0 = __float2half2_rn(0.0f), am1 = __float2half2_rn(0.0f);
 
     #pragma unroll
     for (int it = 0; it < MAX_IT; ++it) {
         const int g = wid + it * N_WARPS;
-        if (g < n_groups) {
-            const uint8_t* slab = W + (static_cast<size_t>(tile) * n_groups + g) * slab_b;
-            const IqDecodedK32<KIND> dec =
-                decode_k32_codes<KIND, DO_SMEM>(slab, k32, q_lane, r, c, s_grid);
-
-            uint32_t a0, a1, b0, b1;
-            iq_transpose_c4_to_contig8(dec.a0, dec.a2, c, a0, a1);
-            iq_transpose_c4_to_contig8(dec.a1, dec.a3, c, b0, b1);
-
-            const bool hi_half = (c >= 2);
-            const float sr = (SPLIT_SCALE && hi_half) ? dec.s1_r : dec.s0_r;
-            const float sh = (SPLIT_SCALE && hi_half) ? dec.s1_hi : dec.s0_hi;
-            const float mr = (KIND == IQ_KIND_Q4K) ? dec.m0_r
-                           : (KIND == IQ_KIND_Q2K) ? (hi_half ? dec.m1_r : dec.m0_r)
-                           : (KIND == IQ_KIND_IQ1_S) ? (dec.s0_r * dec.m0_r)
-                           : (KIND == IQ_KIND_IQ1_M) ? (sr * (c == 0 ? dec.dlt0_r : c == 1 ? dec.dlt1_r : c == 2 ? dec.dlt2_r : dec.dlt3_r))
-                           : 0.0f;
-            const float mh = (KIND == IQ_KIND_Q4K) ? dec.m0_hi
-                           : (KIND == IQ_KIND_Q2K) ? (hi_half ? dec.m1_hi : dec.m0_hi)
-                           : (KIND == IQ_KIND_IQ1_S) ? (dec.s0_hi * dec.m0_hi)
-                           : (KIND == IQ_KIND_IQ1_M) ? (sh * (c == 0 ? dec.dlt0_hi : c == 1 ? dec.dlt1_hi : c == 2 ? dec.dlt2_hi : dec.dlt3_hi))
-                           : 0.0f;
-
-            // Scalar working sets (no float[8] locals): each element is
-            // the same fmaf as the former v0[e]/v1[e] loop, in the same
-            // order (a0 bytes 0..3, then a1 bytes 0..3; b0, then b1).
-            iq_fwht256_to_h2(
-                fmaf(static_cast<float>(static_cast<int8_t>((a0 >> 0) & 0xFFu)), sr, mr),
-                fmaf(static_cast<float>(static_cast<int8_t>((a0 >> 8) & 0xFFu)), sr, mr),
-                fmaf(static_cast<float>(static_cast<int8_t>((a0 >> 16) & 0xFFu)), sr, mr),
-                fmaf(static_cast<float>(static_cast<int8_t>((a0 >> 24) & 0xFFu)), sr, mr),
-                fmaf(static_cast<float>(static_cast<int8_t>((a1 >> 0) & 0xFFu)), sr, mr),
-                fmaf(static_cast<float>(static_cast<int8_t>((a1 >> 8) & 0xFFu)), sr, mr),
-                fmaf(static_cast<float>(static_cast<int8_t>((a1 >> 16) & 0xFFu)), sr, mr),
-                fmaf(static_cast<float>(static_cast<int8_t>((a1 >> 24) & 0xFFu)), sr, mr),
-                lane, h0[it]);
-            iq_fwht256_to_h2(
-                fmaf(static_cast<float>(static_cast<int8_t>((b0 >> 0) & 0xFFu)), sh, mh),
-                fmaf(static_cast<float>(static_cast<int8_t>((b0 >> 8) & 0xFFu)), sh, mh),
-                fmaf(static_cast<float>(static_cast<int8_t>((b0 >> 16) & 0xFFu)), sh, mh),
-                fmaf(static_cast<float>(static_cast<int8_t>((b0 >> 24) & 0xFFu)), sh, mh),
-                fmaf(static_cast<float>(static_cast<int8_t>((b1 >> 0) & 0xFFu)), sh, mh),
-                fmaf(static_cast<float>(static_cast<int8_t>((b1 >> 8) & 0xFFu)), sh, mh),
-                fmaf(static_cast<float>(static_cast<int8_t>((b1 >> 16) & 0xFFu)), sh, mh),
-                fmaf(static_cast<float>(static_cast<int8_t>((b1 >> 24) & 0xFFu)), sh, mh),
-                lane, h1[it]);
-            #pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                am0 = __hmax2(am0, __habs2(h0[it][e]));
-                am1 = __hmax2(am1, __habs2(h1[it][e]));
-            }
+        decode_fwht(min(g, g_last), h0[it], h1[it]);
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            am0 = __hmax2(am0, __habs2(h0[it][e]));
+            am1 = __hmax2(am1, __habs2(h1[it][e]));
         }
     }
 
+    // Per-row amax across all groups/warps: warp_reduce_max, then one
+    // s_max*[N_WARPS] reduction by tid 0.  Sizing by N_WARPS (13 or 26
+    // in the live instantiations) covers every warp; no group is
+    // dropped by the g clamp above.
     float fm0 = warp_reduce_max(fmaxf(__low2float(am0), __high2float(am0)));
     float fm1 = warp_reduce_max(fmaxf(__low2float(am1), __high2float(am1)));
     __shared__ float s_max0[N_WARPS], s_max1[N_WARPS];
@@ -437,26 +482,31 @@ iq_dequant_wht256_h2_reg_kernel(
 
     const float inv0 = (s_max0[0] > 0.0f) ? (127.0f / s_max0[0]) : 0.0f;
     const float inv1 = (s_max1[0] > 0.0f) ? (127.0f / s_max1[0]) : 0.0f;
+    auto wr_row = [&](const half2 h[4], int row, float inv, int off) {
+        float2 f0 = __half22float2(h[0]), f1 = __half22float2(h[1]);
+        float2 f2 = __half22float2(h[2]), f3 = __half22float2(h[3]);
+        uint32_t p0 = (static_cast<uint32_t>(static_cast<uint8_t>(iq_clamp_s8(__float2int_rn(f0.x * inv)))))
+                    | (static_cast<uint32_t>(static_cast<uint8_t>(iq_clamp_s8(__float2int_rn(f0.y * inv)))) << 8)
+                    | (static_cast<uint32_t>(static_cast<uint8_t>(iq_clamp_s8(__float2int_rn(f1.x * inv)))) << 16)
+                    | (static_cast<uint32_t>(static_cast<uint8_t>(iq_clamp_s8(__float2int_rn(f1.y * inv)))) << 24);
+        uint32_t p1 = (static_cast<uint32_t>(static_cast<uint8_t>(iq_clamp_s8(__float2int_rn(f2.x * inv)))))
+                    | (static_cast<uint32_t>(static_cast<uint8_t>(iq_clamp_s8(__float2int_rn(f2.y * inv)))) << 8)
+                    | (static_cast<uint32_t>(static_cast<uint8_t>(iq_clamp_s8(__float2int_rn(f3.x * inv)))) << 16)
+                    | (static_cast<uint32_t>(static_cast<uint8_t>(iq_clamp_s8(__float2int_rn(f3.y * inv)))) << 24);
+        uint2* dst = reinterpret_cast<uint2*>(W_i8 + static_cast<size_t>(row) * cols + off);
+        if (cacheable_store) {
+            *dst = make_uint2(p0, p1);
+        } else {
+            __stcs(dst, make_uint2(p0, p1));
+        }
+    };
     #pragma unroll
     for (int it = 0; it < MAX_IT; ++it) {
         const int g = wid + it * N_WARPS;
         if (g < n_groups) {
             const int off = g * 256 + lane * 8;
-            auto wr_row = [&](const half2 h[4], int row, float inv) {
-                float2 f0 = __half22float2(h[0]), f1 = __half22float2(h[1]);
-                float2 f2 = __half22float2(h[2]), f3 = __half22float2(h[3]);
-                uint32_t p0 = (static_cast<uint32_t>(static_cast<uint8_t>(iq_clamp_s8(__float2int_rn(f0.x * inv)))))
-                            | (static_cast<uint32_t>(static_cast<uint8_t>(iq_clamp_s8(__float2int_rn(f0.y * inv)))) << 8)
-                            | (static_cast<uint32_t>(static_cast<uint8_t>(iq_clamp_s8(__float2int_rn(f1.x * inv)))) << 16)
-                            | (static_cast<uint32_t>(static_cast<uint8_t>(iq_clamp_s8(__float2int_rn(f1.y * inv)))) << 24);
-                uint32_t p1 = (static_cast<uint32_t>(static_cast<uint8_t>(iq_clamp_s8(__float2int_rn(f2.x * inv)))))
-                            | (static_cast<uint32_t>(static_cast<uint8_t>(iq_clamp_s8(__float2int_rn(f2.y * inv)))) << 8)
-                            | (static_cast<uint32_t>(static_cast<uint8_t>(iq_clamp_s8(__float2int_rn(f3.x * inv)))) << 16)
-                            | (static_cast<uint32_t>(static_cast<uint8_t>(iq_clamp_s8(__float2int_rn(f3.y * inv)))) << 24);
-                __stcs(reinterpret_cast<uint2*>(W_i8 + static_cast<size_t>(row) * cols + off), make_uint2(p0, p1));
-            };
-            if (row0 < rows) wr_row(h0[it], row0, inv0);
-            if (row1 < rows) wr_row(h1[it], row1, inv1);
+            if (row0 < rows) wr_row(h0[it], row0, inv0, off);
+            if (row1 < rows) wr_row(h1[it], row1, inv1, off);
         }
     }
 }
@@ -472,7 +522,19 @@ static void launch_iq_dequant_wht256_kind(
             W, W_i8, w_scale, rows, cols);
         return;
     }
+    if (n_groups <= 39) {
+        // 27..39 groups: 13 warps x 3 groups/warp (416 threads), zero
+        // recompute, MIN_BLK=2 (>= 2 blocks/SM).
+        iq_dequant_wht256_h2_reg_kernel<KIND, 13, 3, 2><<<n_tiles * 8, 13 * 32, 0, stream>>>(
+            W, W_i8, w_scale, rows, cols);
+        return;
+    }
     if (n_groups <= 78) {
+        // 40..78 groups, including cols == 19968 (n_groups == 78,
+        // ffn_down): 26 warps x 3 groups/warp, single-pass, MIN_BLK=1.
+        // No recompute: re-running decode+FWHT twice regressed P2
+        // M=1024 (465 ms -> 486 ms); holding 3 groups live is the
+        // register-resident path used by the 13x2 / 13x3 launches.
         iq_dequant_wht256_h2_reg_kernel<KIND, 26, 3, 1><<<n_tiles * 8, 26 * 32, 0, stream>>>(
             W, W_i8, w_scale, rows, cols);
         return;

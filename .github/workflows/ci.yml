@@ -118,3 +118,54 @@ jobs:
           --skip qe_cross_m_bitwise_parity_tmp
           --skip attn_cross_m_parity_tmp
           --skip fpost_rope_cross_m_parity_tmp
+
+  cuda-arch-compile:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        cuda_arch: [sm_89, sm_120]
+    env:
+      GLIMMER_CUDA_ARCH: ${{ matrix.cuda_arch }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install CUDA Toolkit 13.1 (compiler + runtime subpackages)
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: '13.1.0'
+          method: 'network'
+          sub-packages: '["nvcc","crt","nvvm","thrust","cudart","cublas","cublas_dev","nvml_dev"]'
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: cuda-arch-${{ matrix.cuda_arch }}
+
+      - name: Set up MSVC 2022 Developer Environment
+        uses: ./.github/actions/msvc-env
+
+      - name: Verify toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          where.exe cl lib nvcc
+          nvcc --version
+
+      - name: Add CUDA runtime DLLs to PATH
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:CUDA_PATH 'bin\x64'
+          if (-not (Test-Path -LiteralPath $dir)) { $dir = Join-Path $env:CUDA_PATH 'bin' }
+          $dir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Compile-check CUDA kernels for ${{ matrix.cuda_arch }}
+        # No GLIMMER_CHECK_ONLY: build.rs compiles every .cu with
+        # nvcc -arch=${{ matrix.cuda_arch }}. Compile only; no GPU tests.
+        run: cargo check --release --locked

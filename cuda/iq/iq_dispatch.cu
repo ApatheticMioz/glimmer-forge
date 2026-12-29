@@ -1,10 +1,20 @@
 #include "common.cuh"
 
+// Split-K Q8_0 narrow-matrix launcher, defined in cuda/iq/iq_q8_kv.cu.
+// Declared here (not in common.cuh) to keep this change to the two
+// owning files.
+bool launch_q8_0_narrow_splitk(const uint8_t* W, int rows, int cols,
+    const uint2* xq_u2, const float* sx32, __half* Y, int y_stride,
+    int M, int m_pad, cudaStream_t stream);
+
 // Typed dispatch and the glimmer_iq_matmul entry point (moved from
 // cuda/glimmer_iq.cu). dispatch_iq_kind keeps its original template
-// signature and M/kind decision tree verbatim; each kernel launch now
-// goes through the non-templated launch_* wrappers declared in
-// common.cuh, so this unit needs no kernel template definitions.
+// signature and M/kind decision tree, except the Q8_0 narrow-matrix
+// carve-out (n_tiles <= 32, M > 8) at the top, which routes to the
+// split-K launcher in iq_q8_kv.cu instead of warpsplit/chunk. Each
+// kernel launch goes through the non-templated launch_* wrappers
+// declared in common.cuh, so this unit needs no kernel template
+// definitions.
 // Carveout flags (set_carveout) are passed only on the branches that
 // set the attribute in the original dispatch; the wrappers set it at
 // most once per template instantiation.
@@ -16,6 +26,14 @@ static void dispatch_iq_kind(
     __half* Y, int y_stride, int M, int m_pad, cudaStream_t stream
 ) {
     const int n_tiles = (rows + 15) >> 4;
+    // Q8_0 narrow matrices (attn_k/attn_v, rows <= 512): the generic paths
+    // below launch 2-8 CTAs at M = 17..64 for n_tiles <= 32. Split-K over
+    // n_groups fills >= 128 CTAs via launch_q8_0_narrow_splitk; when it
+    // returns false (splits <= 1 or no partials buffer) fall through to
+    // the existing direct paths below. M <= 8, M > 64, and wider
+    // matrices keep their existing paths. cols >= 256 is required for
+    // n_groups >= 1 (the Q8_0 slab covers 256 columns).
+    if (KIND == IQ_KIND_Q8_0 && M > 8 && M <= 64 && n_tiles <= 32 && cols >= 256 && launch_q8_0_narrow_splitk(W, rows, cols, xq_u2, sx32, Y, y_stride, M, m_pad, stream)) return;
     constexpr bool IS_FULL_K32 = (KIND != IQ_KIND_Q8_0 && KIND != IQ_KIND_Q4K && KIND != IQ_KIND_IQ4_XS);
     constexpr bool IS_SIMPLE_FULL = (KIND == IQ_KIND_IQ3_S || KIND == IQ_KIND_IQ3_XXS ||
                                      KIND == IQ_KIND_IQ2_XXS || KIND == IQ_KIND_Q2_0);

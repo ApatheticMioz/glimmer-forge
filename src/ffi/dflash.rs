@@ -95,6 +95,18 @@ extern "C" {
         block_len: c_int,
         stream: CudaStream,
     );
+    pub fn glimmer_dflash_conv_side0_to_iq8_h(
+        h_in: *const c_void,
+        dyn_h: *const c_void,
+        base: *const f32,
+        xq: *mut c_void,
+        sx32: *mut f32,
+        xsum16: *mut c_void,
+        m: c_int,
+        m_pad: c_int,
+        block_len: c_int,
+        stream: CudaStream,
+    );
     pub fn glimmer_dflash_conv_side1_add(
         delta: *const c_void,
         dyn_buf: *const f32,
@@ -236,10 +248,13 @@ extern "C" {
         h_alpha: *mut f32,
         cand_ids: *mut i32,
         cand_vals: *mut f32,
+        dense_ids: *const i32,
+        dense_vals: *const f32,
         topk_ids: *mut i32,
         topk_vals: *mut f32,
         out_rows: c_int,
         n_vocab: c_int,
+        n_dense: c_int,
         c_per_warp: c_int,
         stream: CudaStream,
     );

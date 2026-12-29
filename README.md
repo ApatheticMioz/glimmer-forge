@@ -147,8 +147,8 @@ Independent user reports across Windows and native Linux hardware (recorded verb
 
 | Reporter & Source | Hardware & OS | Setup | Reported Field Results |
 |---|---|---|---|
-| `@paciox` / `tracagnotto` ([Issue #12](https://github.com/ApatheticMioz/glimmer-forge/issues/12), `r/LocalLLaMA`) | **RTX A4500 20 GB** (`sm_86`), Windows 11 | Meta INT4 `Q4_K` + DFlash-2, `500K` KV pool, `1` slot, `xhigh` in OpenCode | `136` turns Rust main agent: **`92 tok/s`** up to `271K` (`311K` compaction in `5m 18s`); `1,144` turns subagents: **`103 tok/s`** up to `273K` (`99.7%` cache hit, `~0.5 s` median TTFT); `87` turns C++: **`78 tok/s`** up to `211K`. (`v0.3.1` 58-request trace isolated the `v0.3.2` `SnapCache`/`HiDraft` fix; `v0.3.1`/`v0.3.3` `1M`-over-`500K` multi-session report at `86-121 tok/s` motivated `v0.3.5` `SnapCache` tiering and opt-in RAM/disk KV tiers. A `v0.3.5` disk-KV field report and on-disk header scan drove the `v0.3.6` disk-KV recovery fixes.) |
-| `@mkjplayer` ([Issue #12](https://github.com/ApatheticMioz/glimmer-forge/issues/12), [PR #16](https://github.com/ApatheticMioz/glimmer-forge/pull/16)) | **RTX 3090 24 GB** (`280 W`), native Linux (Debian 12 PVE LXC, CUDA `13.2`) | Unbound INT4 `Q4_K` + `mmproj`, `1M` pool (`-np 4`), `swa q4_1` | Cold prefill: `64K` **`2,741.4`**, `128K` **`2,424.9`**, `256K` **`1,940.6`**, `2x488.3K` (`976.6K`, `93.1%` pool) **`1,454-1,460 tok/s`** with **`99.99%`** concurrent warm resume (`791/947 ms` TTFT); `94K` warm decode **`304.0 tok/s`**; speculative JSON **`181.6-330.0 tok/s`**; post-1M 2-image PNG **`138.4 tok/s`** (`1,469 MiB` free). |
+| `@paciox` / `tracagnotto` ([Issue #12](https://github.com/ApatheticMioz/glimmer-forge/issues/12), `r/LocalLLaMA`) | **RTX A4500 20 GB** (`sm_86`), Windows 11 | Meta INT4 `Q4_K` + DFlash-2, `500K` KV pool, `1` slot, `xhigh` in OpenCode | `136` turns Rust main agent: **`92 tok/s`** up to `271K` (`311K` compaction in `5m 18s`); `1,144` turns subagents: **`103 tok/s`** up to `273K` (`99.7%` cache hit, `~0.5 s` median TTFT); `87` turns C++: **`78 tok/s`** up to `211K`. (`v0.3.1` 58-request trace isolated the `v0.3.2` `SnapCache`/`HiDraft` fix; `v0.3.1`/`v0.3.3` `1M`-over-`500K` multi-session report at `86-121 tok/s` motivated `v0.3.5` `SnapCache` tiering and opt-in RAM/disk KV tiers. A `v0.3.5` disk-KV field report and on-disk header scan drove the `v0.3.6` disk-KV recovery fixes, and Windows RTX A4500 20 GiB disk-tier verification followed.) |
+| `@mkjplayer` ([Issue #12](https://github.com/ApatheticMioz/glimmer-forge/issues/12), [PR #16](https://github.com/ApatheticMioz/glimmer-forge/pull/16)) | **RTX 3090 24 GB** (`280 W`), native Linux (Debian 12 PVE LXC, CUDA `13.2`); **RTX 5060 Ti 16 GiB** (`sm_120`, Blackwell), native Linux eGPU | Unbound INT4 `Q4_K` + `mmproj`, `1M` pool (`-np 4`), `swa q4_1`; RTX 5060 Ti `512K` pool (`-np 2`) and `mbarrier.inval` work | Cold prefill: `64K` **`2,741.4`**, `128K` **`2,424.9`**, `256K` **`1,940.6`**, `2x488.3K` (`976.6K`, `93.1%` pool) **`1,454-1,460 tok/s`** with **`99.99%`** concurrent warm resume (`791/947 ms` TTFT); `94K` warm decode **`304.0 tok/s`**; speculative JSON **`181.6-330.0 tok/s`**; post-1M 2-image PNG **`138.4 tok/s`** (`1,469 MiB` free). |
 | `@ChriZzn` ([PR #8](https://github.com/ApatheticMioz/glimmer-forge/pull/8), [PR #15](https://github.com/ApatheticMioz/glimmer-forge/pull/15)) | **RTX 3090 & RTX 3090 Ti 24 GB**, native Linux (Ubuntu 24.04, CUDA `13.3`) | Meta INT4 `Q4_K` + DFlash-2 | Full-pool 4-stream admission: `141 -> 351 tok/s` (`23.5 s -> 0.3 s` slowest TTFT); `8x32K` concurrent reuse: `4/8 -> 8/8` (`49.5 s -> 2.4 s` max TTFT); `6.4K` shared system prompt with short message: `1.91 s (0 cached) -> 0.35 s (6,448 cached)`. |
 
 ### Table 3: Production HTTP Serving and Quality (262.5 W, Meta sampling)
@@ -363,6 +363,7 @@ Pass `--model`, `--draft`, and `--mmproj`, or set `GLIMMER_MODEL`, `GLIMMER_DRAF
 | --swa-kv-type | q8_0 | SWA KV quantization: `q8_0` or `q4_1` (q8_0 = 42.73 MiB/slot; q4_1 = 25.14 MiB/slot; saves 2.20 GiB at N=128) |
 | --max-batch | 6144 | Max prefill chunk per step (2048 on P2 enables 168 MiB C_i32) |
 | --draft-min-joint-p | 0.0 | Minimum joint draft probability |
+| --min-free-vram-mib / GLIMMER_MIN_FREE_VRAM_MIB | 512 MiB (Windows) / 256 MiB (Linux) | Minimum free VRAM after weights, KV, and scratch allocation; `0` disables the check; the flag overrides the environment variable |
 | serve --host / --port | 127.0.0.1 / 18020 | HTTP bind address and port |
 | serve --alias | muse-glimmer-1.5-30b | Model ID returned by /v1/models |
 | serve --api-key / GLIMMER_API_KEY | unset | Optional Bearer / `x-api-key` authentication |
@@ -386,7 +387,8 @@ Disk KV format: `v0.3.8` writes header-authenticated format v2 files. On first s
 | Variable | Default | Effect |
 |---|---|---|
 | CUDA_PATH / CUDA_HOME | auto-detect | CUDA Toolkit root for [`build.rs`](build.rs) |
-| GLIMMER_CUDA_ARCH | sm_86 | Target SM architecture at compile time |
+| GLIMMER_CUDA_ARCH | sm_86 | Target SM architecture at compile time: Ampere `sm_86` (default), Ada `sm_89` (RTX 40-series), or Blackwell `sm_120` (RTX 50-series) |
+| GLIMMER_MIN_FREE_VRAM_MIB | 512 (Windows) / 256 (Linux) | Minimum free VRAM in MiB after weights, KV, and scratch allocation; `0` disables the check; `--min-free-vram-mib` overrides this variable |
 | GLIMMER_CHECK_ONLY | unset | Set 1 to skip nvcc compilation during check-only builds |
 | GLIMMER_QE | 1 | Enable (1) or disable (0) Q4TC_QE repacked kernels on Profile 1 |
 | GLIMMER_IQ_W8A8 | 1 | Enable (1) or disable (0) WHT-256 INT8 prefill on Profile 2 (for KLD A/B) |
@@ -410,6 +412,8 @@ Disk KV format: `v0.3.8` writes header-authenticated format v2 files. On first s
 
 Requirements: Rust 1.87+, CUDA Toolkit 12.x or 13.x (nvcc), and MSVC Build Tools 2022 on Windows or gcc / g++ / ar on Linux.
 
+`GLIMMER_CUDA_ARCH` selects the target SM architecture at compile time: Ampere `sm_86` (default), Ada `sm_89` (RTX 40-series), or Blackwell `sm_120` (RTX 50-series). Set `--min-free-vram-mib` or `GLIMMER_MIN_FREE_VRAM_MIB` to change the minimum free VRAM required after allocation (512 MiB on Windows, 256 MiB on Linux by default; `0` disables the check).
+
 ```powershell
 # Windows (x64 Native Tools Command Prompt for VS 2022)
 git clone https://github.com/ApatheticMioz/glimmer-forge.git
@@ -425,6 +429,8 @@ cargo test --release
 git clone https://github.com/ApatheticMioz/glimmer-forge.git
 cd glimmer-forge
 GLIMMER_CUDA_ARCH=sm_86 cargo build --release
+# Ada (RTX 40-series): GLIMMER_CUDA_ARCH=sm_89 cargo build --release
+# Blackwell (RTX 50-series): GLIMMER_CUDA_ARCH=sm_120 cargo build --release
 cargo test --release
 ```
 
@@ -460,7 +466,7 @@ Earlier releases (`v0.1.0–v0.3.2`), full historical results, binary lineage, a
 | Area | Statement |
 |---|---|
 | Model scope | Muse Glimmer 1.5 30B GGUF layouts only. |
-| Hardware | Verified on Windows 11 (RTX 3090 24 GB, `sm_86`, CUDA 13.1; community field-tested on RTX A4500 20 GB `500K` pool) and native Linux (Ubuntu 24.04 / Debian 12, RTX 3090 & RTX 3090 Ti, CUDA 13.2/13.3, up to `1M` pool; WSL2 CUDA 12.4). |
+| Hardware | Verified on Windows 11 (RTX 3090 24 GB, `sm_86`, CUDA 13.1; RTX A4500 20 GB disk-tier verification by `@paciox`) and native Linux (Ubuntu 24.04 / Debian 12, RTX 3090 & RTX 3090 Ti, CUDA 13.2/13.3, up to `1M` pool; WSL2 CUDA 12.4; Blackwell `sm_120` RTX 5060 Ti 16 GiB eGPU `512K` / `-np 2` by `@mkjplayer`). |
 | Auth | serve binds 127.0.0.1 with optional Bearer / `x-api-key` authentication (`--api-key` / `GLIMMER_API_KEY`). Configure an API key or authenticating reverse proxy before exposing beyond localhost. |
 
 ## Contributors
@@ -470,8 +476,8 @@ Code fixes, kernel work, bug reports, traces, and independent hardware testing f
 | Contributor | Role | Contributions |
 |---|---|---|
 | [@ChriZzn](https://github.com/ChriZzn) | Core contributor, Linux 3090 / 3090 Ti tester | Full-KV-pool admission ([#7](https://github.com/ApatheticMioz/glimmer-forge/issues/7), [#8](https://github.com/ApatheticMioz/glimmer-forge/pull/8)), bounded CUDA graph cache ([#9](https://github.com/ApatheticMioz/glimmer-forge/pull/9)), LRU vision cache ([#10](https://github.com/ApatheticMioz/glimmer-forge/pull/10)), host-RAM vision & default reasoning effort ([#11](https://github.com/ApatheticMioz/glimmer-forge/pull/11)), DFlash FP16 overflow guard ([#13](https://github.com/ApatheticMioz/glimmer-forge/pull/13)), multi-stream/prefill profiling & wins ([#14](https://github.com/ApatheticMioz/glimmer-forge/pull/14)), short-message system-prompt retention ([#15](https://github.com/ApatheticMioz/glimmer-forge/pull/15)), speculative JSON decoding ([#16](https://github.com/ApatheticMioz/glimmer-forge/pull/16)), JSON whitespace bound ([#18](https://github.com/ApatheticMioz/glimmer-forge/pull/18)), and Q4TC `SpecGovernor` pause threshold ([#19](https://github.com/ApatheticMioz/glimmer-forge/pull/19)) |
-| [@mkjplayer](https://github.com/mkjplayer) | Native Linux 3090 field tester & reporter | Native Linux (Debian 12, CUDA 13.2) 64K-1M testing, DFlash error 700 / MP4 / `12x32K` SnapCache isolation ([#12](https://github.com/ApatheticMioz/glimmer-forge/issues/12)), and reported `llguidance` top-64 abort / fallback bug fixed in `v0.3.6` ([#17](https://github.com/ApatheticMioz/glimmer-forge/issues/17)) |
-| [@paciox](https://github.com/paciox) (`tracagnotto`) | RTX A4500 20 GB field tester & reporter | 1,367-turn OpenCode RTX A4500 20 GB benchmarks, 58-request `v0.3.1` cache-eviction trace ([#12](https://github.com/ApatheticMioz/glimmer-forge/issues/12)), and `r/LocalLLaMA` `v0.3.1`/`v0.3.3` pool-overflow report driving `v0.3.5` `SnapCache` tiering and opt-in RAM/disk KV tiers, plus `v0.3.5` disk-KV field report ([#20](https://github.com/ApatheticMioz/glimmer-forge/issues/20)) and on-disk header scan driving `v0.3.6` disk-KV recovery fixes and restore diagnostics |
+| [@mkjplayer](https://github.com/mkjplayer) | Native Linux field tester & reporter (3090 and Blackwell `sm_120`) | Native Linux (Debian 12, CUDA 13.2) 64K-1M testing, DFlash error 700 / MP4 / `12x32K` SnapCache isolation ([#12](https://github.com/ApatheticMioz/glimmer-forge/issues/12)), reported `llguidance` top-64 abort / fallback bug fixed in `v0.3.6` ([#17](https://github.com/ApatheticMioz/glimmer-forge/issues/17)), and native Linux Blackwell `sm_120` RTX 5060 Ti 16 GiB eGPU testing (`512K` pool, `-np 2`, `mbarrier.inval`) |
+| [@paciox](https://github.com/paciox) (`tracagnotto`) | RTX A4500 20 GB field tester & reporter | 1,367-turn OpenCode RTX A4500 20 GB benchmarks, 58-request `v0.3.1` cache-eviction trace ([#12](https://github.com/ApatheticMioz/glimmer-forge/issues/12)), and `r/LocalLLaMA` `v0.3.1`/`v0.3.3` pool-overflow report driving `v0.3.5` `SnapCache` tiering and opt-in RAM/disk KV tiers, plus `v0.3.5` disk-KV field report ([#20](https://github.com/ApatheticMioz/glimmer-forge/issues/20)), on-disk header scan driving `v0.3.6` disk-KV recovery fixes and restore diagnostics, and Windows RTX A4500 20 GiB disk-tier verification |
 | [@Johnniedarkoo](https://github.com/Johnniedarkoo) | Contributor & reporter | Turn checkpointing before `<\|eot\|>` / generation header ([#5](https://github.com/ApatheticMioz/glimmer-forge/pull/5)) and `prompt_progress.processed` alignment ([#6](https://github.com/ApatheticMioz/glimmer-forge/issues/6)) |
 | [@marvinhinz](https://github.com/marvinhinz) | Contributor, Linux/WSL2 3090 Ti tester | Multibyte UTF-8 stream buffering ([#3](https://github.com/ApatheticMioz/glimmer-forge/pull/3)) and `Q4TC_QE` `warpsplit` / parity work ([#4](https://github.com/ApatheticMioz/glimmer-forge/pull/4)) |
 | [@plantpalboy](https://github.com/plantpalboy) | Early contributor | Uniform `Q4_K` load validation and Windows CUDA auto-detection ([#1](https://github.com/ApatheticMioz/glimmer-forge/pull/1)) |

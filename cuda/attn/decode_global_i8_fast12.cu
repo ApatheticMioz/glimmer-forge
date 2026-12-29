@@ -182,6 +182,7 @@ __device__ __forceinline__ void load_and_widen_full_tile(
             o[32] = __byte_perm(lo, hi, 0x7632u) ^ 0x80808080u;
         }
     }
+    __syncwarp();
     gi8::bar_arrive_flat(s_full);
 }
 
@@ -415,7 +416,10 @@ gqa16_global_i8_fast_kernel(
         for (int n = 0; n < 16; n += 2) {
             const uint4 va = *reinterpret_cast<const uint4*>(sl_p + 8192 + gi8::v_base(n, lane) + n * 512);
             const uint4 vb = *reinterpret_cast<const uint4*>(sl_p + 8192 + gi8::v_base(n + 1, lane) + (n + 1) * 512);
-            if (n == 14) gi8::bar_arrive_flat(&s_empty[sl]);
+            if (n == 14) {
+                __syncwarp();
+                gi8::bar_arrive_flat(&s_empty[sl]);
+            }
             uint32_t ca[4], cb[4];
             gi8f::mma_u8_0(ca, P[0], va.x, va.y, FA8_IMAGIC);
             gi8f::mma_u8_0(cb, P[0], vb.x, vb.y, FA8_IMAGIC);

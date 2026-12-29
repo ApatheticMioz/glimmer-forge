@@ -116,6 +116,9 @@ __device__ __forceinline__ float ex2(float x) {
 __device__ __forceinline__ void bar_init(uint64_t* b, int count) {
     asm volatile("mbarrier.init.shared.b64 [%0], %1;\n" :: "r"(attn_smem_addr(b)), "r"(count) : "memory");
 }
+__device__ __forceinline__ void bar_inval_a(uint32_t addr) {
+    asm volatile("mbarrier.inval.shared.b64 [%0];\n" :: "r"(addr) : "memory");
+}
 __device__ __forceinline__ void bar_arrive_a(uint32_t a) {
     [[maybe_unused]] uint64_t tok;
     asm volatile("mbarrier.arrive.shared.b64 %0, [%1];\n" : "=l"(tok) : "r"(a) : "memory");

@@ -232,6 +232,8 @@ impl DFlash2Drafter {
         let use_qe = qe_enabled()?;
         let mut n_q4tc = 0usize;
         let mut n_std = 0usize;
+        let mut any_qe = false;
+        let mut any_conv_qe = false;
 
         let (fc_bytes, fc_uniform) = read_q4k_draft_bytes(&g, "fc.weight")?;
         let fc = pack_draft_q4k_group(
@@ -241,6 +243,7 @@ impl DFlash2Drafter {
             &mut n_q4tc,
             &mut n_std,
         )?;
+        any_qe |= fc.is_qe();
         drop(fc_bytes);
         let enc_norm_v = g.tensor_f32("enc.output_norm.weight")?;
         let enc_output_norm = DevBuf::from_slice(&enc_norm_v)?;
@@ -280,12 +283,14 @@ impl DFlash2Drafter {
                 &mut n_q4tc,
                 &mut n_std,
             )?;
+            any_qe |= qkv.is_qe();
             drop(wq);
             kv_all5_owned.push((wk, kv_dim, wk_uniform));
             kv_all5_owned.push((wv, kv_dim, wv_uniform));
 
             let (wo_b, wo_uniform) = read_q4k_draft_bytes(&g, &format!("{}.attn_output.weight", p))?;
             let wo = pack_draft_q4k_group(&[(wo_b.as_slice(), cfg.n_embd, wo_uniform)], q_dim, use_qe, &mut n_q4tc, &mut n_std)?;
+            any_qe |= wo.is_qe();
             drop(wo_b);
 
             let (fg, fg_uniform) = read_q4k_draft_bytes(&g, &format!("{}.ffn_gate.weight", p))?;
@@ -297,28 +302,35 @@ impl DFlash2Drafter {
                 &mut n_q4tc,
                 &mut n_std,
             )?;
+            any_qe |= ffn_gu.is_qe();
             drop((fg, fu));
 
             let (fd, fd_uniform) = read_q4k_draft_bytes(&g, &format!("{}.ffn_down.weight", p))?;
             let ffn_down = pack_draft_q4k_group(&[(fd.as_slice(), cfg.n_embd, fd_uniform)], cfg.n_ff, use_qe, &mut n_q4tc, &mut n_std)?;
+            any_qe |= ffn_down.is_qe();
             drop(fd);
 
             let acp = tensor_bf16_bytes(&g, &format!("{}.attn_conv_proj.weight", p))?;
             let fcp = tensor_bf16_bytes(&g, &format!("{}.ffn_conv_proj.weight", p))?;
             let kn_vec = g.tensor_f32(&format!("{}.attn_k_norm.weight", p))?;
             k_norms_flat.extend_from_slice(&kn_vec);
+            let attn_conv_proj = pack_bf16_conv_proj(&acp, 1664, 6656, use_qe)?;
+            let ffn_conv_proj = pack_bf16_conv_proj(&fcp, 1664, 6656, use_qe)?;
+            any_conv_qe |= matches!(attn_conv_proj, ConvProjWeights::Qe(_))
+                || matches!(ffn_conv_proj, ConvProjWeights::Qe(_));
+            any_qe |= any_conv_qe;
 
             layers.push(DraftLayerWeights {
                 attn_norm: DevBuf::from_slice(&g.tensor_f32(&format!("{}.attn_norm.weight", p))?)?,
                 attn_conv_base: load_conv_base(&g, &format!("{}.attn_conv_base", p))?,
-                attn_conv_proj: pack_bf16_conv_proj(&acp, 1664, 6656, use_qe && qkv.is_qe())?,
+                attn_conv_proj,
                 qkv,
                 q_norm: DevBuf::from_slice(&g.tensor_f32(&format!("{}.attn_q_norm.weight", p))?)?,
                 k_norm: DevBuf::from_slice(&kn_vec)?,
                 wo,
                 ffn_norm: DevBuf::from_slice(&g.tensor_f32(&format!("{}.ffn_norm.weight", p))?)?,
                 ffn_conv_base: load_conv_base(&g, &format!("{}.ffn_conv_base", p))?,
-                ffn_conv_proj: pack_bf16_conv_proj(&fcp, 1664, 6656, use_qe && ffn_gu.is_qe())?,
+                ffn_conv_proj,
                 ffn_gu,
                 ffn_down,
             });
@@ -326,6 +338,7 @@ impl DFlash2Drafter {
         let kv_all5_parts: Vec<(&[u8], usize, bool)> =
             kv_all5_owned.iter().map(|(v, r, u)| (v.as_slice(), *r, *u)).collect();
         let kv_ctx_all5 = pack_draft_q4k_group(&kv_all5_parts, cfg.n_embd, use_qe, &mut n_q4tc, &mut n_std)?;
+        any_qe |= kv_ctx_all5.is_qe();
         drop(kv_all5_owned);
         tracing::info!(
             "DFlash-2 drafter packed: {} Q4Tc mats, {} StdQ4K mats",
@@ -417,6 +430,12 @@ impl DFlash2Drafter {
             draft_graphs: Mutex::new(HashMap::new()),
         };
 
+        // Pre-initialize the static Q4TC_QE workspace (idempotent; guarded
+        // in dispatch.cu) before the headroom check so that allocation is
+        // counted in the free-VRAM guard below.
+        if any_qe {
+            unsafe { crate::ffi::glimmer_q4tcqe_init(std::ptr::null_mut()); }
+        }
         let (free, total) = vram_info()?;
         const MIN_FREE_AFTER_DRAFTER: usize = 768 * 1024 * 1024;
         if free < MIN_FREE_AFTER_DRAFTER {
@@ -427,7 +446,7 @@ impl DFlash2Drafter {
             );
         }
         tracing::info!(
-            "Loaded DFlash2Drafter (5L, {} ring slots, {}, fused 5L ctx KV, FP16 TC conv) in {:.2}s | VRAM used {:.2}/{:.2} GiB (free {:.2} GiB, >= 0.75 GiB WDDM guard OK)",
+            "Loaded DFlash2Drafter (5L, {} ring slots, {}, fused 5L ctx KV, {}) in {:.2}s | VRAM used {:.2}/{:.2} GiB (free {:.2} GiB, >= 0.75 GiB WDDM guard OK)",
             max_slots,
             if n_std == 0 {
                 "Uniform Q4TC"
@@ -436,6 +455,7 @@ impl DFlash2Drafter {
             } else {
                 "Mixed Q4Tc/StdQ4K"
             },
+            if any_conv_qe { "Q4TC_QE conv" } else { "FP16 TC conv" },
             t0.elapsed().as_secs_f64(),
             (total - free) as f64 / (1024.0 * 1024.0 * 1024.0),
             total as f64 / (1024.0 * 1024.0 * 1024.0),

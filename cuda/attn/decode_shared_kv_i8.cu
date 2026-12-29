@@ -40,6 +40,7 @@ gqa16_global_i8_persistent_kernel(
         s_ctx[9] = blockIdx.x;
     }
     __syncthreads();
+    bool bar_live = false;
 
     for (; s_ctx[9] < plan->total_split_units; ) {
         const int uid = s_ctx[9];
@@ -65,11 +66,19 @@ gqa16_global_i8_persistent_kernel(
             s_ctx[6] = hkv;
             s_ctx[7] = n_splits;
             s_ctx[8] = uid;
+            if (bar_live) {
+                #pragma unroll
+                for (int s = 0; s < gi8::A_S; ++s) {
+                    gi8::bar_inval(&s_full[s]);
+                    gi8::bar_inval(&s_empty[s]);
+                }
+            }
             #pragma unroll
             for (int s = 0; s < gi8::A_S; ++s) {
                 gi8::bar_init(&s_full[s], gi8::THREADS_LD);
                 gi8::bar_init(&s_empty[s], gi8::A_W);
             }
+            bar_live = true;
         }
         __syncthreads();
 

@@ -42,6 +42,9 @@ fa8_v2_chunk_kernel(
     auto bar_init = [](uint32_t at, int n) {
         asm volatile("mbarrier.init.shared.b64 [%0], %1;" :: "r"(at), "r"(n) : "memory");
     };
+    auto bar_inval = [](uint32_t addr) {
+        asm volatile("mbarrier.inval.shared.b64 [%0];\n" :: "r"(addr) : "memory");
+    };
     auto bar_wait = [](uint32_t at, uint32_t par) {
         uint32_t ok;
         do {
@@ -56,6 +59,7 @@ fa8_v2_chunk_kernel(
     auto bar_sent = [](uint32_t at) {
         asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];" :: "r"(at) : "memory");
     };
+    bool bar_live = false;
 
     for (;;) {
         if (tid == 0) s_work = (int)atomicInc(ticket, (unsigned)(total_work + gridDim.x - 1));
@@ -119,10 +123,17 @@ fa8_v2_chunk_kernel(
         }
 
         if (tid == 0) {
+            if (bar_live) {
+                for (int i = 0; i < RING; ++i) {
+                    bar_inval(bars + i * 8);
+                    bar_inval(bars + (RING + i) * 8);
+                }
+            }
             for (int i = 0; i < RING; ++i) {
                 bar_init(bars + i * 8, 256);
                 bar_init(bars + (RING + i) * 8, 8);
             }
+            bar_live = true;
         }
         __syncthreads();
         uint32_t qw[4][4];
