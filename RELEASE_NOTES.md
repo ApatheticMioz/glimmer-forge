@@ -21,7 +21,7 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
 - **Restart-safe request ids:**
   - `EngineSchedulerHandle::next_req_id` is now seeded by `initial_req_id()` from the wall clock and process id, with a floor of `1_000_000`, so `call_<req_id>_<idx>` ids minted after a server restart do not collide with legacy low ids on resumed sessions.
 
-**Release assets (pre-tag, `pending-ci-build`):** slim `glimmer-forge-v0.3.7-win-x64-sm86.zip` plus optional `cuda131-runtime-dlls-win-x64.zip` and `SHA256SUMS.txt`, to be built and provenance-attested by GitHub Actions after this tag. Exact CI run IDs and binary hashes will be filled in right after the GitHub Release completes.
+**Release assets (`4d17874`, GitHub Actions release run `52527709871`, CI run `52526573019`):** slim `glimmer-forge-v0.3.7-win-x64-sm86.zip` (`11,927,332 B`, SHA-256 `9842e685228649febd21bcc9aff1dde069be8a534ae9d1318ef71b1c4f6970b1`; inner `glimmer-forge.exe` `27,559,936 B`, SHA-256 `0D8C291C851533DC72E48CF8461CC594F26363E9C1E4494532F988906BA3C531`), optional `cuda131-runtime-dlls-win-x64.zip` (`403,887,915 B`, SHA-256 `3dd338d8beca1ab87cbe659363442623f2e56b436f0cfdee7677a18478672d33`), and `SHA256SUMS.txt` (`205 B`, SHA-256 `d9a601d22ad07767a1c25ce68303afb3d7c4e09619e759805b10dee3e609f64e`). Source commits: `4d17874` (v0.3.7 tag) and `274af34` (ci(release): pass --allow-pending). Release run `52527709871` is provenance-attested (`actions/attest-build-provenance@v4`) and reported `253 passed, 5 skipped`.
 
 ## Verification (v0.3.7)
 
