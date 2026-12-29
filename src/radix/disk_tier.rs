@@ -92,15 +92,15 @@ extern "system" {
 }
 #[cfg(target_os = "linux")]
 #[repr(C)]
-struct StatVfs { f_bsize: u64, f_frsize: u64, f_blocks: u64, f_bfree: u64, f_bavail: u64, _rest: [u8; 64] }
+struct StatVfs { f_bsize: u64, f_frsize: u64, f_blocks: u64, f_bfree: u64, f_bavail: u64, _rest: [u8; 128] }
 #[cfg(target_os = "linux")]
 extern "C" { fn statvfs(path: *const c_char, buf: *mut StatVfs) -> c_int; }
 #[cfg(target_os = "linux")]
 fn linux_volume_space(path: &Path) -> Option<(u64, u64)> {
     let c_path = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str())).ok()?;
-    let mut statvfs: StatVfs = unsafe { std::mem::zeroed() };
-    if unsafe { statvfs(c_path.as_ptr(), &mut statvfs) } != 0 { return None; }
-    Some((statvfs.f_bavail.saturating_mul(statvfs.f_frsize), statvfs.f_blocks.saturating_mul(statvfs.f_frsize)))
+    let mut st: StatVfs = unsafe { std::mem::zeroed() };
+    if unsafe { statvfs(c_path.as_ptr(), &mut st) } != 0 { return None; }
+    Some((st.f_bavail.saturating_mul(st.f_frsize), st.f_blocks.saturating_mul(st.f_frsize)))
 }
 pub struct OsFreeSpaceProvider;
 impl FreeSpaceProvider for OsFreeSpaceProvider {
@@ -112,7 +112,8 @@ impl FreeSpaceProvider for OsFreeSpaceProvider {
             let rc = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, &mut total, std::ptr::null_mut()) };
             if rc != 0 { Some((free, total)) } else { None }
         }
-        #[cfg(target_os = "linux")] { return linux_volume_space(path); }
+        #[cfg(target_os = "linux")]
+        { linux_volume_space(path) }
         #[cfg(not(any(windows, target_os = "linux")))]
         { let _ = path; None }
     }
