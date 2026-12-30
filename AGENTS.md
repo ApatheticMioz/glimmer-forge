@@ -48,7 +48,7 @@ Route by area; do not re-derive contracts from history — read the linked file 
   `doc_recipe_tests`); reproduce client-reported bugs against the real client
   before tagging; and always build the release binary after the release
   commit (or rebuild post-commit) so its mtime passes the stale-binary guard.
-- **Contributors table:** entry bar = merged PR, `Co-authored-by:`, or verified report that shipped a fix; 1 row max per person, GitHub handle only; `README.md` caps at 10 rows / 180 chars/row (overflow & full history in `CONTRIBUTORS.md`, per-release credits in `RELEASE_NOTES.md` & git trailers); enforced by `check_hygiene.py`.
+- **Contributors table:** every qualifying contributor stays listed (entry bar = merged PR, `Co-authored-by:`, or verified report that shipped a fix; 1 row max per person, GitHub handle only, `<= 180` chars/row, full history in `CONTRIBUTORS.md`, per-release credits in `RELEASE_NOTES.md` & git trailers); once the `README.md` table grows past ~12 rows, wrap it in a `<details><summary>Contributors (N)</summary>` collapsible block instead of dropping anyone; enforced by `check_hygiene.py`.
 - `build.rs` compiles `cuda/**/*.cu` in parallel; keep `GLIMMER_CHECK_ONLY=1` working without CUDA and delete stray `*.log` files.
 
 ## Release & Public-Facing Check

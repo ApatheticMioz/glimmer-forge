@@ -50,7 +50,6 @@ SPACED_SPECIAL_TOK_RE = re.compile(r"<\s+\\?\|(?:eot|eom)\\?\|>")
 CI_ATTESTED_SPAM_RE = re.compile(r"ci-{1,2}attested", re.IGNORECASE)
 RELEASE_HISTORY_MAX_ROWS = 3
 RELEASE_HISTORY_MAX_ROW_CHARS = 320
-CONTRIBUTORS_MAX_ROWS = 10
 CONTRIBUTORS_MAX_ROW_CHARS = 180
 TABLE_DIVIDER_RE = re.compile(r"^\|?(?:\s*:?-{3,}:?\s*\|)+$")
 NEGATIVE_MULTIPLIER_RE = re.compile(r"-\d+(?:\.\d+)?\s*[x×]")
@@ -509,13 +508,6 @@ def check_anti_drift(allow_pending: bool) -> bool:
                     contrib_rows.append((off, ln))
                 elif in_contrib_table:
                     break
-        if len(contrib_rows) > CONTRIBUTORS_MAX_ROWS:
-            print(
-                f"FAIL: README.md: Contributors table has {len(contrib_rows)} rows "
-                f"(max {CONTRIBUTORS_MAX_ROWS}; full history belongs in CONTRIBUTORS.md)",
-                file=sys.stderr,
-            )
-            failed = True
         for row_lineno, row_text in contrib_rows:
             if len(row_text) > CONTRIBUTORS_MAX_ROW_CHARS:
                 print(

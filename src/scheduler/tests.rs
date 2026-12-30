@@ -68,7 +68,7 @@ fn test_seq(prompt_tokens: Vec<u32>, pos: usize) -> (ActiveSeq, mpsc::UnboundedR
         t_http_recv: Instant::now(), t_prep_done: None, t_queue_enter: Instant::now(), t_admit: Instant::now(),
         t_restore_start: None, t_restore_done: None, t_prefill_done: None, t_last_tok: None, t_finish: None,
         prefix_hash_1k: None, restore_tier: "none", restore_initial_structural_tokens: 0, restore_effective_tokens: 0,
-        restore_retries: 0, restore_reason: "", restore_missing_page_idx: None, spec_proposed: 0, spec_accepted: 0, spec_steps: 0,
+        restore_retries: 0, restore_reason: "none", restore_missing_page_idx: None, spec_proposed: 0, spec_accepted: 0, spec_steps: 0,
         seen_thinking_switch: false,
         started_in_thinking: true,
         stopped_by_emit: false,

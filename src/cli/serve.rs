@@ -51,7 +51,7 @@ pub struct ServeArgs {
     /// Model ID returned by `/v1/models` and accepted on requests.
     #[arg(long, default_value = "muse-glimmer-1.5-30b", help_heading = "Core")]
     pub alias: String,
-    /// Host-RAM budget (MiB) for SWA+DFlash prefix-cache snapshots (default 384).
+    /// Host-RAM budget (MiB) for SWA+DFlash prefix-cache snapshots (default 384; use 2048-4096 for multiple alternating sessions).
     #[arg(long, env = "GLIMMER_SNAPSHOT_CACHE_MIB", help_heading = "KV Cache & Memory")]
     pub snapshot_cache_mib: Option<usize>,
     /// Host-RAM KV tier budget in MiB beyond VRAM (0 disables).
@@ -118,8 +118,8 @@ pub struct ServeArgs {
     /// Validate and alias diagnostics records (on by default).
     #[arg(long, default_value_t = true, help_heading = "Diagnostics")]
     pub diagnostics_sanitize: bool,
-    /// Console summary interval in seconds (0 disables).
-    #[arg(long, default_value_t = 0, help_heading = "Diagnostics")]
+    /// Console summary interval in seconds (0 disables; reserved for future wiring).
+    #[arg(long, default_value_t = 0, hide = true)]
     pub diagnostics_console_interval_s: u64,
     /// Bounded request queue capacity; overflow is rejected with HTTP 503.
     #[arg(long, default_value_t = 256, help_heading = "Advanced")]

@@ -21,10 +21,20 @@ pub const ENDPOINTS: &[&str] = &["openai_chat", "anthropic_messages"];
 /// Allowlisted `outcome` values.
 pub const OUTCOMES: &[&str] = &["stop", "length", "tool_calls", "cancelled", "error"];
 /// Allowlisted `restore_tier` values.
-pub const RESTORE_TIERS: &[&str] = &["none", "resident", "ram", "disk", "snap", "radix"];
+pub const RESTORE_TIERS: &[&str] = &[
+    "none", "cold", "vram", "resident", "ram", "disk", "snap", "radix",
+];
 /// Allowlisted `restore_reason` values.
 pub const RESTORE_REASONS: &[&str] = &[
     "none",
+    "ok",
+    "cold",
+    "no_snap_match",
+    "snap_missing",
+    "transient",
+    "spilled_page_missing",
+    "partial_missing",
+    "snap_length_mismatch",
     "hit",
     "miss",
     "partial",
@@ -48,6 +58,12 @@ pub const PRUNE_REASONS: &[&str] = &[
     "missing_page",
     "evicted",
     "error",
+    "disk_dropped",
+    "disk_evicted",
+    "spilled",
+    "no_disk_tier",
+    "disk_unrecoverable",
+    "deferred_cap_full",
 ];
 
 pub fn is_valid_endpoint(value: &str) -> bool {

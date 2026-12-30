@@ -101,7 +101,11 @@ impl GlimmerEngine {
             }
         }
         let after = vram_info()?.0;
-        tracing::info!("graph cache: dropped {} of {} graphs, free VRAM {} -> {} MiB", n - keep, n, before >> 20, after >> 20);
+        if n - keep <= 2 {
+            tracing::debug!("graph cache: dropped {} of {} graphs, free VRAM {} -> {} MiB", n - keep, n, before >> 20, after >> 20);
+        } else {
+            tracing::info!("graph cache: dropped {} of {} graphs, free VRAM {} -> {} MiB", n - keep, n, before >> 20, after >> 20);
+        }
         Ok(())
     }
 
@@ -130,7 +134,15 @@ impl GlimmerEngine {
                 tracing::info!("graph cache: limited to {} graphs, free VRAM {} MiB", n, free >> 20);
                 st.cap = n;
             }
-            if self.graphs.len() >= st.cap { Some(st.cap / 2) } else { None }
+            if self.graphs.len() >= st.cap {
+                if free < GRAPH_MIN_FREE_BYTES {
+                    Some(st.cap / 2)
+                } else {
+                    Some(st.cap.saturating_sub(1))
+                }
+            } else {
+                None
+            }
         };
         if let Some(keep) = drop_to {
             self.drop_lru_graphs(keep)?;

@@ -440,4 +440,56 @@ mod tests {
         assert_eq!(rec["outcome"], "cancelled");
         assert!(rec["ttft_ms"].is_null());
     }
+
+    #[test]
+    fn summary_mode_records_non_slow_done_requests_with_real_restore_values() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("diag.jsonl");
+        let sink = DiagnosticsSink::new(DiagnosticsConfig {
+            mode: DiagnosticsMode::Summary,
+            file: Some(path.clone()),
+            slow_ms: 10_000,
+            sanitize: true,
+            ..DiagnosticsConfig::default()
+        })
+        .unwrap()
+        .unwrap();
+        let diag = Some(sink.clone());
+        let cases = [
+            (1u64, "cold", "cold", "stop", 120.0),
+            (2u64, "vram", "ok", "stop", 85.0),
+            (3u64, "ram", "ok", "length", 210.0),
+            (4u64, "disk", "ok", "tool_calls", 450.0),
+            (5u64, "cold", "no_snap_match", "stop", 150.0),
+            (6u64, "disk", "spilled_page_missing", "stop", 320.0),
+        ];
+        for (req_id, tier, reason, outcome, total_ms) in cases {
+            let t = RequestTimings {
+                queue_wait_ms: 5.0,
+                prefill_ms: 40.0,
+                decode_ms: 35.0,
+                total_ms,
+                ttft_ms: Some(50.0),
+                restore_tier: tier,
+                restore_reason: reason,
+                ..RequestTimings::default()
+            };
+            record_diag_request_summary(
+                &diag, req_id, "openai_chat", true, outcome, 128, 64, 16, Some(&t),
+            );
+        }
+        sink.flush_and_shutdown();
+        let lines: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), cases.len(), "every non-slow Done request must be recorded");
+        for (rec, (_, tier, reason, outcome, _)) in lines.iter().zip(cases.iter()) {
+            assert_eq!(rec["event_type"], "request_summary");
+            assert_eq!(rec["restore_tier"], *tier);
+            assert_eq!(rec["restore_reason"], *reason);
+            assert_eq!(rec["outcome"], *outcome);
+        }
+    }
 }
