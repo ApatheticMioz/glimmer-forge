@@ -16,13 +16,13 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
   - End-to-end RTX 3090 (`262.5 W`) Profile 2 wins vs `v0.3.8`: `M=1` `17.31 ms` (`57.8 tok/s`, beating P1 `17.99 ms`), `M=8` `-14.5%` (`25.10 ms`), `M=16` `-19.8%` (`30.35 ms`), `M=32` `-17.4%` (`44.37 ms`), `M=64` `-12.1%` (`72.39 ms`), `M=128` `-20.3%` (`115.64 ms`, `1,106.8 tok/s`), `M=256` `-9.4%` (`217.89 ms`), `M=512` `-7.1%` (`326.18 ms`), `M=1024` `-6.6%` (`454.19 ms`, `2,254.6 tok/s`), `CODE GEN` `+52.1%` (`97.1 -> 147.7 tok/s`), `CODE EDIT` `+19.4%` (`499.7 -> 596.6 tok/s`), `production_gate` `c=8` aggregate decode `+45.7%` (`246.1 -> 358.5 tok/s`), Asym short TTFT p50 `-47.6%` (`634.8 -> 332.6 ms`).
 - **Chat template fix:** OpenAI consecutive `tool` messages now terminate with `<|eot|>` instead of `<|eom|>`.
 
-**Release assets (pre-tag, `pending-ci-build`):** slim `glimmer-forge-v0.3.9-win-x64-sm86.zip` plus optional `cuda131-runtime-dlls-win-x64.zip` and `SHA256SUMS.txt`, to be built and provenance-attested by GitHub Actions after this tag. Exact CI run IDs and binary hashes will be filled in right after the GitHub Release completes.
+**Release assets (`3c37494`, GitHub Actions release run `52692441408`, CI run `52692441391`):** slim `glimmer-forge-v0.3.9-win-x64-sm86.zip` (`11,588,956 B`, SHA-256 `9c55445b7f6d59c34167b5d26b5df8e249852bf7c32e208dfd4d8347e11436af`; inner `glimmer-forge.exe` `27,379,712 B`, SHA-256 `68C717B3F89E4B8117179458F8C1F97CA8E26996A85790DBFC68923E8B422F17`), optional `cuda131-runtime-dlls-win-x64.zip` (`403,887,915 B`, SHA-256 `3dd338d8beca1ab87cbe659363442623f2e56b436f0cfdee7677a18478672d33`), and `SHA256SUMS.txt` (`205 B`, SHA-256 `2b1797ea6d2f53cf764d56361e0f9e6fa231d3827f7c05518a9f4c85cd809a79`). Source commit: `3c37494` (v0.3.9 tag). Release run `52692441408` is provenance-attested (`actions/attest-build-provenance@v4`) and reported `334 passed, 5 skipped`.
 
 ## Verification (v0.3.9)
 
 Verified on RTX 3090 (`262.5 W`, Windows 11).
 
-- `python -I scripts/check_hygiene.py --allow-pending`: `hygiene: OK`.
+- `python -I scripts/check_hygiene.py`: `hygiene: OK`.
 - `cargo clippy --release --locked --all-targets -- -D warnings`: 0 warnings.
 - `cargo test --release --locked --bin glimmer-forge`: `339/339` passed (including `doc_recipe_tests`).
 - `cuda-arch-compile` `sm_89` (Ada) and `sm_120` (Blackwell): clean compile.
