@@ -48,22 +48,11 @@ Route by area; do not re-derive contracts from history — read the linked file 
   `doc_recipe_tests`); reproduce client-reported bugs against the real client
   before tagging; and always build the release binary after the release
   commit (or rebuild post-commit) so its mtime passes the stale-binary guard.
-- `build.rs` compiles every `cuda/**/*.cu` (recursive, sorted) in parallel;
-  `GLIMMER_CHECK_ONLY=1` must keep working without a CUDA toolkit.
-- No stray `*.log` files (`*.log` is gitignored; delete strays, do not commit).
+- **Contributors table:** entry bar = merged PR, `Co-authored-by:`, or verified report that shipped a fix; 1 row max per person, GitHub handle only; `README.md` caps at 10 rows / 180 chars/row (overflow & full history in `CONTRIBUTORS.md`, per-release credits in `RELEASE_NOTES.md` & git trailers); enforced by `check_hygiene.py`.
+- `build.rs` compiles `cuda/**/*.cu` in parallel; keep `GLIMMER_CHECK_ONLY=1` working without CUDA and delete stray `*.log` files.
 
 ## Release & Public-Facing Check
-
-ICM Invariant #6: before pushing, read back every edited public doc in full —
-`README.md`, `RELEASE_NOTES.md`, and `results/MANIFEST.json` — and check
-`.github/workflows/*.yml` whenever test/script filenames change.
-
-A release is incomplete until all 6 surfaces match:
-
-1. Version files: `Cargo.toml` / `Cargo.lock` / `results/MANIFEST.json`.
-2. `README.md` + `RELEASE_NOTES.md`: valid links, verified math/units,
-   plain prose (enforced by `check_hygiene.py`), zero internal dev noise.
-3. Prebuilt zip uploaded to the GitHub Release.
-4. Git tag + `main` pushed.
-5. Repo short description updated.
-6. GitHub Actions CI green.
+Read back `README.md`, `RELEASE_NOTES.md`, `results/MANIFEST.json`, and changed `.github/workflows/*.yml` before pushing. A release requires all 6 surfaces to match:
+1. Version files (`Cargo.toml`, `Cargo.lock`, `results/MANIFEST.json`).
+2. `README.md` + `RELEASE_NOTES.md`: valid links, verified units, plain prose, zero dev noise.
+3. Prebuilt zip uploaded to the GitHub Release; 4. tag + `main` pushed; 5. repo description updated; 6. CI green.
