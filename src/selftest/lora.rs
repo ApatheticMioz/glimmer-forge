@@ -223,6 +223,195 @@ pub(crate) fn run_activation_lora_section(eng: &mut GlimmerEngine, next_u32: &mu
         0.05,
     )?;
 
+    // 6. Direct oracle for the fused fast path (`lora_group_fused_ab_kernel`
+    //    via `glimmer_lora_apply_group_fast`): M <= 16 across TM = 1/4/8,
+    //    gy = 1/2, multiple tiles and partial 64-row output tiles.
+    check_lora_fast_ab(
+        stream,
+        next_u32,
+        &[1usize, 3, 5, 8, 12, 16],
+        64,
+        &[8, 16],
+        &[96, 80],
+        &[0.75, -0.5],
+        0.01,
+        0.01,
+    )?;
+    check_lora_fast_ab(
+        stream,
+        next_u32,
+        &[1usize, 4, 9, 16],
+        128,
+        &[8, 8, 8],
+        &[40, 70, 64],
+        &[0.75, -0.5, 1.25],
+        0.01,
+        0.01,
+    )?;
+
+    Ok(())
+}
+
+/// Direct oracle for the fused LoRA fast path (`glimmer_lora_apply_group_fast`
+/// -> `lora_group_fused_ab_kernel<TM>`): `M <= 16` across TM = 1/4/8 and
+/// gy = ceil(M/TM) = 1/2, multi-slice and partial 64-row output tiles.
+/// Compares Y against a CPU FP64 reference (the kernel rounds H to FP16, so
+/// the tolerance covers that single rounding); untouched trailing columns
+/// must stay bit-exact.
+#[allow(clippy::too_many_arguments)]
+fn check_lora_fast_ab(
+    stream: &crate::cuda::Stream,
+    next_u32: &mut dyn FnMut() -> u32,
+    m_list: &[usize],
+    k_in: usize,
+    ranks: &[usize],
+    out_dims: &[usize],
+    eff_scales: &[f32],
+    rel_tol: f64,
+    abs_tol: f32,
+) -> Result<()> {
+    assert_eq!(ranks.len(), out_dims.len());
+    assert_eq!(ranks.len(), eff_scales.len());
+    assert!(!ranks.is_empty() && ranks.len() <= 4);
+    let total_rank: usize = ranks.iter().sum();
+    let out_total: usize = out_dims.iter().sum();
+    let y_stride = out_total + 8; // trailing columns must stay untouched
+    let a_stacked_host: Vec<u16> = (0..total_rank * k_in)
+        .map(|_| f16::from_f32(((next_u32() % 200) as f32 / 1000.0) - 0.1).to_bits())
+        .collect();
+    let b_hosts: Vec<Vec<u16>> = out_dims
+        .iter()
+        .zip(ranks)
+        .map(|(out_dim, rank)| {
+            (0..out_dim * rank)
+                .map(|_| f16::from_f32(((next_u32() % 200) as f32 / 1000.0) - 0.1).to_bits())
+                .collect()
+        })
+        .collect();
+    let a_dev = DevBuf::from_slice(&a_stacked_host)?;
+    let b_devs: Vec<DevBuf> = b_hosts
+        .iter()
+        .map(|b| DevBuf::from_slice(b))
+        .collect::<Result<_>>()?;
+    let mut rank_offsets = Vec::with_capacity(ranks.len());
+    let mut out_offsets = Vec::with_capacity(ranks.len());
+    let mut rank_offset = 0usize;
+    let mut out_offset = 0usize;
+    for (&rank, &out_dim) in ranks.iter().zip(out_dims) {
+        rank_offsets.push(rank_offset);
+        out_offsets.push(out_offset);
+        rank_offset += rank;
+        out_offset += out_dim;
+    }
+
+    for &m in m_list {
+        ensure!((1..=16).contains(&m), "LORA-FAST oracle expects M <= 16, got {}", m);
+        let x_host: Vec<u16> = (0..m * k_in)
+            .map(|_| f16::from_f32(((next_u32() % 1000) as f32 / 1000.0) - 0.5).to_bits())
+            .collect();
+        let y_init: Vec<u16> = (0..m * y_stride)
+            .map(|_| f16::from_f32(((next_u32() % 500) as f32 / 500.0) - 0.5).to_bits())
+            .collect();
+        let x_dev = DevBuf::from_slice(&x_host)?;
+        let h_f16_dev = DevBuf::alloc(m * total_rank * 2)?;
+        let y_dev = DevBuf::from_slice(&y_init)?;
+        let empty = LoraSliceDesc {
+            b: std::ptr::null(),
+            out_dim: 0,
+            rank: 0,
+            rank_offset: 0,
+            out_offset: 0,
+            eff_scale: 0.0,
+        };
+        let mut slices = [empty; 4];
+        let mut total_n_tiles = 0i32;
+        for i in 0..ranks.len() {
+            slices[i] = LoraSliceDesc {
+                b: b_devs[i].ptr,
+                out_dim: out_dims[i] as i32,
+                rank: ranks[i] as i32,
+                rank_offset: rank_offsets[i] as i32,
+                out_offset: out_offsets[i] as i32,
+                eff_scale: eff_scales[i],
+            };
+            total_n_tiles += out_dims[i].div_ceil(32) as i32;
+        }
+        let desc = LoraGroupDesc {
+            n_slices: ranks.len() as i32,
+            total_n_tiles,
+            slices,
+        };
+        let rc = unsafe {
+            glimmer_lora_apply_group_fast(
+                a_dev.ptr,
+                x_dev.ptr,
+                h_f16_dev.as_mut_ptr(),
+                y_dev.ptr,
+                m as i32,
+                total_rank as i32,
+                k_in as i32,
+                y_stride as i32,
+                &desc,
+                stream.raw,
+            )
+        };
+        ensure!(
+            rc != 0,
+            "LORA-FAST oracle: glimmer_lora_apply_group_fast declined M={} (ranks={:?}, out_dims={:?})",
+            m,
+            ranks,
+            out_dims
+        );
+        stream.sync()?;
+        let mut y_gpu = vec![0u16; m * y_stride];
+        y_dev.copy_to_host(bytemuck::cast_slice_mut(&mut y_gpu))?;
+
+        let mut got = Vec::with_capacity(m * out_total);
+        let mut refr = Vec::with_capacity(m * out_total);
+        for t in 0..m {
+            for c in out_total..y_stride {
+                ensure!(
+                    y_gpu[t * y_stride + c] == y_init[t * y_stride + c],
+                    "LORA-FAST corrupted untouched column {} (M={})",
+                    c,
+                    m
+                );
+            }
+            let mut h_ref = vec![0.0f64; total_rank];
+            for r in 0..total_rank {
+                h_ref[r] = (0..k_in)
+                    .map(|k| {
+                        f16::from_bits(a_stacked_host[r * k_in + k]).to_f32() as f64
+                            * f16::from_bits(x_host[t * k_in + k]).to_f32() as f64
+                    })
+                    .sum();
+            }
+            for (si, &out_dim) in out_dims.iter().enumerate() {
+                for n in 0..out_dim {
+                    let dot: f64 = (0..ranks[si])
+                        .map(|r| {
+                            f16::from_bits(b_hosts[si][n * ranks[si] + r]).to_f32() as f64
+                                * h_ref[rank_offsets[si] + r]
+                        })
+                        .sum();
+                    let base =
+                        f16::from_bits(y_init[t * y_stride + out_offsets[si] + n]).to_f32() as f64;
+                    refr.push((base + eff_scales[si] as f64 * dot) as f32);
+                    got.push(
+                        f16::from_bits(y_gpu[t * y_stride + out_offsets[si] + n]).to_f32(),
+                    );
+                }
+            }
+        }
+        let tm = if m == 1 { 1 } else if m <= 4 { 4 } else { 8 };
+        let gy = m.div_ceil(tm);
+        let label = format!(
+            "LORA-FAST (K={}, ranks={:?}, out_dims={:?}, M={}, gy={})",
+            k_in, ranks, out_dims, m, gy
+        );
+        let (max_err, rel_l2) = check_finite_and_acc(&label, &got, &refr, rel_tol, abs_tol)?;
+        println!("  {} max_err={:.4} rel_l2={:.5} [PASS]", label, max_err, rel_l2);
+    }
     Ok(())
 }
 

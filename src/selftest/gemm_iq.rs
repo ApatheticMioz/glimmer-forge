@@ -237,8 +237,8 @@ pub(crate) fn run_iq_section(eng: &mut GlimmerEngine, next_u32: &mut dyn FnMut()
         // used before (cols = 6656). All 13 kinds are therefore always
         // exercised: IQ3_XXS, IQ3_S, IQ2_S, Q3_K, IQ2_XS, IQ4_XS,
         // Q2_K, IQ2_XXS, IQ1_S, IQ1_M, Q2_0, Q8_0, Q4_K.
-        // M in [8, 16, 32, 64, 128] covers warpsplit TN = 1, 2, 4
-        // (M = 8, 16, 32) and the persistent 128x64 / 128x128 paths
+        // M in [8, 16, 24, 32, 64, 128] covers warpsplit TN = 1, 2, 3, 4
+        // (M = 8, 16, 24, 32) and the persistent 128x64 / 128x128 paths
         // (M = 64, 128); the 256x64 probes below cover the remaining
         // persistent shape. Q8_0 / Q4_K are warpsplit-only in the CUDA
         // dispatch (TN capped at 4 with an mb loop), so their M = 64 /
@@ -287,7 +287,7 @@ pub(crate) fn run_iq_section(eng: &mut GlimmerEngine, next_u32: &mut dyn FnMut()
         let qe_xs8_dev = DevBuf::alloc((max_test_cols / 256) * max_m_pad * 64)?;
         let qe_sx_dev = DevBuf::alloc(max_m_pad * 4)?;
         // One synthetic matrix is generated per kind and reused across
-        // all five M values (only the activation is regenerated).
+        // all M values (only the activation is regenerated).
         let check_qe = |mat: &MixedMatrix, ref_w: &[f32], m: usize, y_stride: usize,
                         rng: &mut dyn FnMut() -> u32| -> Result<()> {
             let rows_qe = mat.rows;
@@ -382,7 +382,7 @@ pub(crate) fn run_iq_section(eng: &mut GlimmerEngine, next_u32: &mut dyn FnMut()
             let rows_qe = if *real_cols > 8192 { 32 } else { 64 };
             let (raw_qe, ref_w_qe) = make_iq_synth(*kind, rows_qe, *real_cols, next_u32)?;
             let mat_qe = MixedMatrix::from_raw(&raw_qe, rows_qe, *real_cols, *kind)?;
-            for &m in &[8usize, 16, 32, 64, 128] {
+            for &m in &[8usize, 16, 24, 32, 64, 128] {
                 // Sentinel y_stride on one warpsplit (M = 16) and one
                 // persistent (M = 64) shape for every kind.
                 let y_stride = if m == 16 || m == 64 { rows_qe + 64 } else { rows_qe };
