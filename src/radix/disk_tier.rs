@@ -347,8 +347,12 @@ fn scan_namespace(ns_dir: &Path) -> (Vec<DiscoveredBlock>, Vec<u64>, u64, DiskIn
     let mut used = 0u64;
     let mut index = DiskIndex { entries: FxHashMap::default(), next_seq: 1 };
     let mut purged: u64 = 0;
+    let (mut checked, mut accepted) = (0u64, 0u64);
+    let (started, mut last_progress) = (std::time::Instant::now(), std::time::Instant::now());
     let Ok(entries) = fs::read_dir(ns_dir) else { return (blocks, snaps, used, index) };
+    tracing::info!(dir = %ns_dir.display(), "scanning disk KV namespace");
     for entry in entries.flatten() {
+        checked += 1;
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with(".tmp-") { let _ = fs::remove_file(&path); continue; }
@@ -364,31 +368,39 @@ fn scan_namespace(ns_dir: &Path) -> (Vec<DiscoveredBlock>, Vec<u64>, u64, DiskIn
             Err(_) => continue,
         };
         let Ok(md) = entry.metadata() else { continue };
-        // Version first (8-byte prefix): purge foreign versions even when
-        // the file is too short to hold a full v2 header.
-        let mut prefix = [0u8; 8];
-        if read_at_exact(&file, &mut prefix, 0).is_err() { continue; }
-        if prefix[0..4] != FGKV_MAGIC { continue; }
-        if u32::from_le_bytes(prefix[4..8].try_into().unwrap()) != KV_DISK_FORMAT_VERSION {
+        // One header read covers both the version prefix and the v2 header;
+        // fall back to an 8-byte prefix read only for short/legacy files.
+        let mut hdr = [0u8; HEADER_LEN];
+        if read_at_exact(&file, &mut hdr, 0).is_err() {
+            let mut prefix = [0u8; 8];
+            if read_at_exact(&file, &mut prefix, 0).is_err() || prefix[0..4] != FGKV_MAGIC { continue; }
+            if u32::from_le_bytes(prefix[4..8].try_into().unwrap()) != KV_DISK_FORMAT_VERSION {
+                let _ = fs::remove_file(&path); purged += 1;
+            }
+            continue;
+        }
+        if hdr[0..4] != FGKV_MAGIC { continue; }
+        if u32::from_le_bytes(hdr[4..8].try_into().unwrap()) != KV_DISK_FORMAT_VERSION {
             let _ = fs::remove_file(&path); purged += 1; continue;
         }
-        let mut hdr = [0u8; HEADER_LEN];
-        if read_at_exact(&file, &mut hdr, 0).is_err() { continue; }
         let Some(header) = parse_header(&hdr) else { continue };
         if header.kind != kind || header.hash != hash || md.len() != HEADER_LEN as u64 + header.payload_len as u64 { continue; }
-        used += md.len();
+        used += md.len(); accepted += 1;
         let insert_seq = index.take_seq();
         index.insert(IndexEntry { path, is_snap: kind == DiskRecordKind::SwaSnap, hash, block_idx: header.block_idx, len: md.len(), mtime: md.modified().unwrap_or(UNIX_EPOCH), insert_seq });
         match kind {
             DiskRecordKind::Page => blocks.push(DiscoveredBlock { hash, parent_hash: header.parent_hash, block_idx: header.block_idx, block_len: header.block_len }),
             DiskRecordKind::SwaSnap => snaps.push(hash),
         }
+        if checked.is_multiple_of(4096) && last_progress.elapsed().as_secs() >= 2 {
+            tracing::info!(dir = %ns_dir.display(), checked, accepted, purged, elapsed_ms = started.elapsed().as_millis() as u64, "disk KV namespace scan progress");
+            last_progress = std::time::Instant::now();
+        }
     }
     blocks.sort_by_key(|b| (b.block_idx, b.hash));
     snaps.sort_unstable();
-    if purged > 0 {
-        tracing::info!(dir = %ns_dir.display(), purged, "purged disk KV files with unsupported format version");
-    }
+    if purged > 0 { tracing::info!(dir = %ns_dir.display(), purged, "purged disk KV files with unsupported format version"); }
+    tracing::info!(dir = %ns_dir.display(), checked, accepted, purged, used_bytes = used, blocks = blocks.len(), snaps = snaps.len(), elapsed_ms = started.elapsed().as_millis() as u64, "disk KV namespace scan complete");
     (blocks, snaps, used, index)
 }
 fn lock_map<'a, K, V>(map: &'a Mutex<FxHashMap<K, V>>) -> MutexGuard<'a, FxHashMap<K, V>> where K: Eq + std::hash::Hash {

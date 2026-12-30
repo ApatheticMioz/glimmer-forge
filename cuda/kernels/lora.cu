@@ -404,7 +404,9 @@ lora_group_fused_ab_kernel(
     int cached_si = -1;
     int cached_t0 = -1;
 
-    for (int work = blockIdx.x; work < n_b_work; work += gridDim.x) {
+    const int work_begin = (int)(((long long)blockIdx.x * n_b_work) / gridDim.x);
+    const int work_end = (int)(((long long)(blockIdx.x + 1) * n_b_work) / gridDim.x);
+    for (int work = work_begin; work < work_end; ++work) {
         const int gtile = work % desc.total_n_tiles;
         const int t0 = (work / desc.total_n_tiles) * TM;
         int si = 0;

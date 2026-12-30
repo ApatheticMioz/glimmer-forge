@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   changes:
     runs-on: ubuntu-latest
@@ -58,10 +62,10 @@ jobs:
           python3 scripts/check_hygiene.py
       - name: Verify cross-platform build.rs syntax
         run: rustc --edition 2021 --crate-type bin build.rs -o /tmp/check_build_rs && rm -f /tmp/check_build_rs
-      - name: Check Rust compilation without CUDA toolkit (type-check + unit test compile)
-        env:
-          GLIMMER_CHECK_ONLY: "1"
-        run: cargo check --all-targets
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: hygiene
       - name: Clippy (deny warnings) without CUDA toolkit
         env:
           GLIMMER_CHECK_ONLY: "1"
@@ -76,18 +80,34 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Restore CUDA 13.1 toolkit
+        id: cuda-cache
+        uses: actions/cache@v4
+        with:
+          path: C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.1
+          key: cuda-13.1.0-win64-nvcc-crt-nvvm-thrust-cudart-cublas-cublas_dev-nvml_dev-v1
+
       - name: Install CUDA Toolkit 13.1 (compiler + runtime subpackages)
+        if: steps.cuda-cache.outputs.cache-hit != 'true'
         uses: Jimver/cuda-toolkit@v0.2.36
         with:
           cuda: '13.1.0'
           method: 'network'
           sub-packages: '["nvcc","crt","nvvm","thrust","cudart","cublas","cublas_dev","nvml_dev"]'
 
+      - name: Export CUDA_PATH on cache hit
+        if: steps.cuda-cache.outputs.cache-hit == 'true'
+        shell: pwsh
+        run: |
+          "CUDA_PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.1" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: win-cuda-sm86
 
       - name: Set up MSVC 2022 Developer Environment
         uses: ./.github/actions/msvc-env
@@ -133,12 +153,26 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Restore CUDA 13.1 toolkit
+        id: cuda-cache
+        uses: actions/cache@v4
+        with:
+          path: C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.1
+          key: cuda-13.1.0-win64-nvcc-crt-nvvm-thrust-cudart-cublas-cublas_dev-nvml_dev-v1
+
       - name: Install CUDA Toolkit 13.1 (compiler + runtime subpackages)
+        if: steps.cuda-cache.outputs.cache-hit != 'true'
         uses: Jimver/cuda-toolkit@v0.2.36
         with:
           cuda: '13.1.0'
           method: 'network'
           sub-packages: '["nvcc","crt","nvvm","thrust","cudart","cublas","cublas_dev","nvml_dev"]'
+
+      - name: Export CUDA_PATH on cache hit
+        if: steps.cuda-cache.outputs.cache-hit == 'true'
+        shell: pwsh
+        run: |
+          "CUDA_PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.1" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable

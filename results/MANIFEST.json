@@ -5,7 +5,7 @@
   "hardware": "NVIDIA GeForce RTX 3090 24 GB (sm_86, 262.5 W / 350 W), Windows 11, CUDA 13.1, MSVC 19.44",
   "release_source_commit": "289d5ae (v0.3.10 tag) / cb7e3a5 (ci: skip GPU-only stage_resident_ancestors test on CPU runners)",
   "release_run": "52850164672",
-  "ci_run": "52850164456 (cuda-tests + cuda-arch-compile sm_89/sm_120 PASS; hygiene finalized on main)",
+  "ci_run": "52850164456 (cuda-tests + cuda-arch-compile sm_89/sm_120 PASS; hygiene failed there, fixed in cb7e3a5; green CI 52851652379)",
   "release_archive_note": "v0.3.10 Windows release ships split archives built and provenance-attested by GitHub Actions (.github/workflows/release.yml, run 52850164672): slim glimmer-forge-v0.3.10-win-x64-sm86.zip (11,977,919 B, glimmer-forge.exe + docs), optional cuda131-runtime-dlls-win-x64.zip (403,887,915 B, cublas64_13.dll, cublasLt64_13.dll, cudart64_13.dll), and SHA256SUMS.txt (206 B).",
   "locked_binary": {
     "filename": "glimmer-forge.exe",
@@ -26,7 +26,7 @@
   },
   "v0310_verification_262w": {
     "commit": "289d5ae (v0.3.10 tag) / cb7e3a5 (ci: skip GPU-only stage_resident_ancestors test on CPU runners)",
-    "ci_run": "52850164456 (cuda-tests + cuda-arch-compile sm_89/sm_120 PASS; hygiene finalized on main)",
+    "ci_run": "52850164456 (cuda-tests + cuda-arch-compile sm_89/sm_120 PASS; hygiene failed there, fixed in cb7e3a5; green CI 52851652379)",
     "release_run": "52850164672: provenance-attested, 439 passed, 6 skipped",
     "unit_tests": "445/445 passed locally (dev-release; includes #24 LoRA and terminal UI suites); 439 passed, 6 skipped on Windows CUDA CI (release run 52850164672)",
     "cuda_arch_compile": "sm_89 and sm_120 clean compile",

@@ -139,16 +139,10 @@ pub(crate) fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Constant-time byte slice comparison (does not short-circuit on mismatching bytes or length).
+/// Constant-time byte slice comparison via `subtle`.
 pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let max_len = a.len().max(b.len());
-    let mut diff = a.len() ^ b.len();
-    for i in 0..max_len {
-        let x = a.get(i).copied().unwrap_or(0);
-        let y = b.get(i).copied().unwrap_or(0);
-        diff |= (x ^ y) as usize;
-    }
-    std::hint::black_box(diff) == 0
+    use subtle::ConstantTimeEq;
+    a.ct_eq(b).into()
 }
 
 fn extract_request_api_key(headers: &HeaderMap) -> Option<&str> {
@@ -293,22 +287,34 @@ pub fn build_router_with_options(state: Arc<AppState>, opts: ServerOptions) -> R
         .route("/v1/health", get(health_handler))
         .route("/metrics", get(metrics_handler));
 
+    let small_body = || DefaultBodyLimit::max(4 * 1024 * 1024);
     let protected = Router::new()
         .route("/v1/models", get(models_handler))
         .route("/v1/chat/completions", post(chat_completions_handler))
         .route("/v1/messages", post(anthropic_messages_handler))
         .route(
             "/v1/messages/count_tokens",
-            post(anthropic_count_tokens_handler),
+            post(anthropic_count_tokens_handler).layer(small_body()),
         )
         .route("/props", get(props_handler))
         .route("/slots", get(slots_handler))
-        .route("/tokenize", post(tokenize_handler))
-        .route("/detokenize", post(detokenize_handler))
+        .route("/tokenize", post(tokenize_handler).layer(small_body()))
+        .route("/detokenize", post(detokenize_handler).layer(small_body()))
         .route_layer(middleware::from_fn_with_state(ctx.clone(), auth_middleware));
+
+    use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
+    use tower_http::set_header::SetResponseHeaderLayer;
+    use tower_http::trace::TraceLayer;
 
     open.merge(protected)
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
+        .layer(SetResponseHeaderLayer::overriding(
+            axum::http::header::X_CONTENT_TYPE_OPTIONS,
+            axum::http::HeaderValue::from_static("nosniff"),
+        ))
+        .layer(TraceLayer::new_for_http())
+        .layer(PropagateRequestIdLayer::x_request_id())
+        .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
         .with_state(ctx)
 }
 

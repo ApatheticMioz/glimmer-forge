@@ -3,9 +3,9 @@
 //! and `POST /v1/messages/count_tokens`.
 
 use super::types::{
-    anthropic_error_response, anthropic_invalid_request, openai_error_response,
-    openai_invalid_request, parse_anthropic_thinking_with_default, AnthropicCountTokensReq, DetokenizeReq,
-    TokenizeReq,
+    anthropic_error_response, anthropic_invalid_request, anthropic_rejection_response,
+    openai_error_response, openai_rejection_response, parse_anthropic_thinking_with_default,
+    AnthropicCountTokensReq, DetokenizeReq, TokenizeReq,
 };
 use super::HttpState;
 use crate::chat::{render_muse_chat_chunks_with_replay, ChatMessage, PromptPart};
@@ -52,7 +52,7 @@ pub(crate) async fn tokenize_handler(
 ) -> Response {
     let Json(req) = match payload {
         Ok(j) => j,
-        Err(rej) => return openai_invalid_request(&rej.body_text(), None),
+        Err(rej) => return openai_rejection_response(&rej, None),
     };
     let Some(tok) = st.tok.as_ref() else {
         return openai_error_response(
@@ -93,7 +93,7 @@ pub(crate) async fn detokenize_handler(
 ) -> Response {
     let Json(req) = match payload {
         Ok(j) => j,
-        Err(rej) => return openai_invalid_request(&rej.body_text(), None),
+        Err(rej) => return openai_rejection_response(&rej, None),
     };
     let Some(tok) = st.tok.as_ref() else {
         return openai_error_response(
@@ -114,7 +114,7 @@ pub(crate) async fn anthropic_count_tokens_handler(
 ) -> Response {
     let Json(req) = match payload {
         Ok(j) => j,
-        Err(rej) => return anthropic_invalid_request(&rej.body_text()),
+        Err(rej) => return anthropic_rejection_response(&rej),
     };
     let (anth_thinking, anth_strength) =
         match parse_anthropic_thinking_with_default(

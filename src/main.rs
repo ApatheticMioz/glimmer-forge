@@ -280,12 +280,12 @@ fn run() -> Result<()> {
     cuda::init_blocking_sync();
     let startup_t0 = std::time::Instant::now();
     let vram_before: Option<(usize, usize)> = cuda::vram_info().ok();
-    tracing::debug!("Opening GGUF: {}", model_path.display());
+    tracing::info!("Opening GGUF: {}", model_path.display());
     let (cfg, tok, backend) = {
         let gguf = GgufFile::open(&model_path, true)?;
         let cfg = ModelConfig::from_gguf(&gguf)?;
         let tok = Tokenizer::from_gguf(&gguf)?;
-        tracing::debug!(
+        tracing::info!(
             "Config: {}L d={} ff={} H={}/{} D={} vocab={} SWA={} softcap={}",
             cfg.n_layer,
             cfg.n_embd,

@@ -340,6 +340,19 @@ pub(crate) fn openai_invalid_request(message: &str, param: Option<&str>) -> Resp
     )
 }
 
+pub(crate) fn openai_rejection_response(
+    rej: &axum::extract::rejection::JsonRejection,
+    param: Option<&str>,
+) -> Response {
+    openai_error_response(
+        rej.status(),
+        &rej.body_text(),
+        "invalid_request_error",
+        param,
+        None,
+    )
+}
+
 pub(crate) fn openai_scheduler_error(message: &str) -> Response {
     if is_context_length_error(message) {
         return openai_error_response(
@@ -379,6 +392,12 @@ pub(crate) fn anthropic_error_response(
 
 pub(crate) fn anthropic_invalid_request(message: &str) -> Response {
     anthropic_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", message)
+}
+
+pub(crate) fn anthropic_rejection_response(
+    rej: &axum::extract::rejection::JsonRejection,
+) -> Response {
+    anthropic_error_response(rej.status(), "invalid_request_error", &rej.body_text())
 }
 
 pub(crate) fn anthropic_scheduler_error(message: &str) -> Response {

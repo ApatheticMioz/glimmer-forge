@@ -812,6 +812,32 @@ async fn bearer_and_x_api_key_auth_middleware() {
     handle.abort();
 }
 
+#[tokio::test]
+async fn small_endpoints_reject_oversized_body_with_413() {
+    let (state, _rx) = make_test_state();
+    let (addr, handle) = spawn_server(
+        state,
+        ServerOptions {
+            tok: Some(make_test_tokenizer()),
+            ..ServerOptions::default()
+        },
+    )
+    .await;
+    let big = format!("{{\"content\":\"{}\"}}", "a".repeat(5 * 1024 * 1024));
+    let (s, _, b) = http_req(
+        addr,
+        "POST",
+        "/tokenize",
+        &[("Content-Type", "application/json")],
+        Some(&big),
+    )
+    .await;
+    assert_eq!(s, 413, "oversized /tokenize body must return 413: {b}");
+    let err: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(err["error"]["type"], "invalid_request_error");
+    handle.abort();
+}
+
 #[test]
 fn json_schema_meta_validation_rejects_non_bool_strict_and_empty_name() {
     assert!(validate_json_schema_meta(&json!({"type": "json_schema"})).is_ok());

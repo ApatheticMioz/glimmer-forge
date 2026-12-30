@@ -2,7 +2,8 @@
 
 use super::types::{
     count_reasoning_tokens, openai_error_response, openai_invalid_request,
-    openai_scheduler_error, parse_openai_logprobs_params, parse_reasoning_effort_with_default,
+    openai_rejection_response, openai_scheduler_error, parse_openai_logprobs_params,
+    parse_reasoning_effort_with_default,
     parse_stops, validate_unsupported_openai_params, ChatCompletionReq,
 };
 use axum::http::StatusCode;
@@ -103,7 +104,7 @@ pub(crate) async fn chat_completions_handler(
             } else {
                 None
             };
-            return openai_invalid_request(&msg, param);
+            return openai_rejection_response(&rej, param);
         }
     };
 

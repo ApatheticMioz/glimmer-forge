@@ -2,8 +2,8 @@
 
 use super::openai::atem_tool_grammar_lark;
 use super::types::{
-    anthropic_error_response, anthropic_invalid_request, anthropic_scheduler_error,
-    parse_anthropic_thinking_with_default, AnthropicReq,
+    anthropic_error_response, anthropic_invalid_request, anthropic_rejection_response,
+    anthropic_scheduler_error, parse_anthropic_thinking_with_default, AnthropicReq,
 };
 use axum::http::StatusCode;
 use super::telemetry::{diag_outcome_from_finish_reason, record_diag_request_summary};
@@ -30,7 +30,7 @@ pub(crate) async fn anthropic_messages_handler(
     let t_http_recv = std::time::Instant::now();
     let Json(req) = match payload {
         Ok(j) => j,
-        Err(rej) => return anthropic_invalid_request(&rej.body_text()),
+        Err(rej) => return anthropic_rejection_response(&rej),
     };
 
     let (anth_thinking, anth_strength) =
