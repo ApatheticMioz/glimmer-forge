@@ -864,9 +864,8 @@ pub(super) fn admit_waiting(
         let queue_wait_ms = prefill_start.saturating_duration_since(t_queue_enter).as_millis() as u64;
         metrics.queue_wait_ms_total.fetch_add(queue_wait_ms, Ordering::Relaxed);
         metrics.queue_wait_ms_last.store(queue_wait_ms, Ordering::Relaxed);
-        telemetry
-            .request_queue_time_seconds
-            .observe_seconds(queue_wait_ms as f64 / 1000.0);
+        telemetry.request_queue_time_seconds.observe_seconds(queue_wait_ms as f64 / 1000.0);
+        let _ = req.tx.send(StreamEvent::PromptInfo { total: prompt_len, cache: matched });
         if req.return_progress && matched > 0 {
             let _ = req.tx.send(StreamEvent::PromptProgress {
                 total: prompt_len,

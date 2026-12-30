@@ -43,6 +43,12 @@ pub struct GenRequest {
 
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
+    /// Internal prompt token counts emitted unconditionally on admission so
+    /// cancel/error telemetry reports real values even when `return_progress` is false.
+    PromptInfo {
+        total: usize,
+        cache: usize,
+    },
     PromptProgress {
         total: usize,
         cache: usize,

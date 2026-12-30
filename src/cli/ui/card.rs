@@ -103,9 +103,9 @@ pub(crate) fn vram_bar_cells_width(
 }
 
 #[rustfmt::skip]
-const CHEVRONS: [[&str; 6]; 2] = [
-    ["#=+: .", "##=+: .", "###=+:.", "##=+: .", "#=+: .", "#=+: ."],
-    ["█▓▒░ ·", "██▓▒░ ·", "███▓▒░·", "██▓▒░ ·", "█▓▒░ ·", "█▓▒░ ·"],
+const CHEVRONS: [[&str; 5]; 2] = [
+    ["#=+: .", "##=+: .", "###=+:.", "##=+: .", "#=+: ."],
+    ["█▓▒░ ·", "██▓▒░ ·", "███▓▒░·", "██▓▒░ ·", "█▓▒░ ·"],
 ];
 
 fn paint_chevron(s: &str, color: bool) -> String {
@@ -125,7 +125,9 @@ fn paint_chevron(s: &str, color: bool) -> String {
 }
 
 fn chevron_left(idx: usize, unicode: bool, color: bool) -> String {
-    let row = CHEVRONS[unicode as usize][idx.min(5)];
+    let Some(row) = CHEVRONS[unicode as usize].get(idx) else {
+        return " ".repeat(GUTTER);
+    };
     let mut out = paint_chevron(row, color);
     out.push_str(&" ".repeat(GUTTER.saturating_sub(row.chars().count())));
     out
@@ -156,12 +158,17 @@ fn render_legend(
     budget: usize,
 ) -> String {
     let [g0, g1, g2, g3] = glyphs;
-    let plain = format!("{g0} wt {w:.1}  {g1} kv {k:.1}  {g2} other {o:.1}  {g3} free {free:.1} GiB");
+    let wide = format!("{g0} wt {w:.1}   {g1} kv {k:.1}   {g2} other {o:.1}   {g3} free {free:.1} GiB");
+    let (gap, plain) = if wide.chars().count() <= budget {
+        ("   ", wide)
+    } else {
+        ("  ", format!("{g0} wt {w:.1}  {g1} kv {k:.1}  {g2} other {o:.1}  {g3} free {free:.1} GiB"))
+    };
     if !color || plain.chars().count() > budget {
         return truncate_visible(&plain, budget);
     }
     format!(
-        "{AMBER}{g0}{RESET} {MUTED}wt {w:.1}{RESET}  {KV_BLUE}{g1}{RESET} {MUTED}kv {k:.1}{RESET}  {OTHER_ORANGE}{g2}{RESET} {MUTED}other {o:.1}{RESET}  {FREE_DARK}{g3}{RESET} {MUTED}free {free:.1} GiB{RESET}"
+        "{AMBER}{g0}{RESET} {MUTED}wt {w:.1}{RESET}{gap}{KV_BLUE}{g1}{RESET} {MUTED}kv {k:.1}{RESET}{gap}{OTHER_ORANGE}{g2}{RESET} {MUTED}other {o:.1}{RESET}{gap}{FREE_DARK}{g3}{RESET} {MUTED}free {free:.1} GiB{RESET}"
     )
 }
 
@@ -240,15 +247,10 @@ fn render_ready_card_flags(card: &StartupCard, color: bool, unicode: bool, width
         );
     }
 
-    let disk = card
-        .disk_kv_gib
-        .map_or_else(|| "none".to_string(), |g| format_mib_compact(g * 1024));
-    let cache = format!(
-        "snap {}{sep}ram {}{sep}disk {disk}",
-        format_mib_compact(card.snap_mib as u64),
-        format_mib_compact(card.ram_kv_mib as u64)
-    );
-    push_row(&mut lines, chevron_left(5, unicode, color), "cache", cache, false);
+    let tier = |mib: u64| if mib == 0 { "off".to_string() } else { format_mib_compact(mib) };
+    let disk = card.disk_kv_gib.filter(|&g| g > 0).map_or_else(|| "off".into(), |g| format_mib_compact(g * 1024));
+    let cache = format!("snap {}{sep}ram {}{sep}disk {disk}", tier(card.snap_mib as u64), tier(card.ram_kv_mib as u64));
+    push_row(&mut lines, " ".repeat(GUTTER), "cache", cache, false);
 
     // VRAM: the bar takes whatever column budget remains after the numeric
     // suffix, so 8 GiB and 192 GiB suffixes both fit at every width.
@@ -305,7 +307,7 @@ pub fn print_ready_card(card: &StartupCard) {
     startup_clear();
     let c = caps();
     let width = terminal_width();
-    eprintln!("\n{}", render_ready_card_width(card, &c, width));
+    eprintln!("\n{}\n", render_ready_card_width(card, &c, width));
 }
 
 #[cfg(test)]
@@ -330,25 +332,13 @@ mod tests {
 
     fn sample_card() -> StartupCard {
         card! {
-            version: "0.3.10",
-            ready_secs: 1.2,
+            version: "0.3.10", ready_secs: 1.2,
             model_label: "Glimmer-1.5-30B-InQ4TC-very-long-model-name".into(),
-            profile_tag: "Profile 2 MixedIq".into(),
-            n_layers: 32,
-            lora_label: "my-lora-adapter".into(),
-            kv_ctx: 1_048_576,
-            max_slots: 8,
-            swa_kv_type: "q8_0".into(),
-            drafter_label: "DFlash-2".into(),
-            vision_label: "ViT-G/14".into(),
-            snap_mib: 512,
-            ram_kv_mib: 4096,
-            disk_kv_gib: Some(42),
-            vram_weights_gib: 18.5,
-            vram_kv_gib: 4.2,
-            vram_other_gib: 1.3,
-            vram_used_gib: 24.0,
-            vram_total_gib: 24.0,
+            profile_tag: "Profile 2 MixedIq".into(), n_layers: 32, lora_label: "my-lora-adapter".into(),
+            kv_ctx: 1_048_576, max_slots: 8, swa_kv_type: "q8_0".into(),
+            drafter_label: "DFlash-2".into(), vision_label: "ViT-G/14".into(),
+            snap_mib: 512, ram_kv_mib: 4096, disk_kv_gib: Some(42),
+            vram_weights_gib: 18.5, vram_kv_gib: 4.2, vram_other_gib: 1.3, vram_used_gib: 24.0, vram_total_gib: 24.0,
             listen_addr: "127.0.0.1:8080".into(),
             alias: "a-very-long-alias-that-should-be-truncated-gracefully-without-breaking".into(),
             auth_enabled: true,
@@ -621,26 +611,29 @@ mod tests {
     }
 
     #[test]
-    fn ready_card_preview() {
-        let card = realistic_card();
-        let uni_plain = render_ready_card(&card, false, true);
-        let ascii_plain = render_ready_card(&card, false, false);
-        let uni_color = render_ready_card(&card, true, true);
-        assert_eq!(strip_ansi(&uni_color), uni_plain);
-        println!("--- UNICODE (ANSI-stripped) ---\n{uni_plain}\n--- ASCII (plain) ---\n{ascii_plain}");
+    fn chevron_symmetry_cache_off_and_legend_spacing() {
+        let mut card = gpu_card(24.0, 14.3, 4.4, 3.0, 21.7);
+        card.ram_kv_mib = 0;
+        card.disk_kv_gib = None;
+        let plain: Vec<String> = render_ready_card_width(&card, &caps_for(false, true), 78)
+            .lines().map(strip_ansi).collect();
+        let widths = [1, 2, 3, 2, 1];
+        for (i, &n) in widths.iter().enumerate() {
+            assert_eq!(plain[i].chars().take_while(|&c| c == '█').count(), n, "row {i}: {}", plain[i]);
+        }
+        assert!(plain[5].starts_with("        cache"), "row 5 gutter: {}", plain[5]);
+        assert!(plain[5].contains("snap 4.0 GiB · ram off · disk off"), "{}", plain[5]);
+        assert!(plain[7].contains("█ wt 14.3   ▓ kv 4.4   ▒ other 3.0   · free 2.3 GiB"), "{}", plain[7]);
+        card.snap_mib = 0;
+        let off_line = strip_ansi(render_ready_card(&card, false, true).lines().nth(5).unwrap());
+        assert!(off_line.contains("snap off · ram off · disk off"), "{off_line}");
     }
 
     #[test]
-    fn ready_card_preview_8_24_96() {
-        for (total, w, k, o, used) in [
-            (8.0, 5.2, 1.0, 0.9, 7.1),
-            (24.0, 18.1, 2.3, 2.5, 22.9),
-            (96.0, 68.0, 12.0, 8.5, 88.5),
-        ] {
-            println!(
-                "--- {total} GiB @78 ---\n{}",
-                render_ready_card_width(&gpu_card(total, w, k, o, used), &caps_for(false, true), 78)
-            );
-        }
+    fn ready_card_preview() {
+        let card = realistic_card();
+        let uni_plain = render_ready_card(&card, false, true);
+        let uni_color = render_ready_card(&card, true, true);
+        assert_eq!(strip_ansi(&uni_color), uni_plain);
     }
 }

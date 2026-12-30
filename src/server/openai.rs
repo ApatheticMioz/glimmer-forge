@@ -360,6 +360,7 @@ pub(crate) async fn chat_completions_handler(
             want_logprobs,
             include_usage,
             tools_owned,
+            t_http_recv,
         );
     }
 
@@ -376,7 +377,7 @@ pub(crate) async fn chat_completions_handler(
     let mut saw_done = false;
     while let Some(ev) = rx.recv().await {
         match ev {
-            StreamEvent::PromptProgress { .. } => {}
+            StreamEvent::PromptInfo { .. } | StreamEvent::PromptProgress { .. } => {}
             StreamEvent::Token { id, text, .. } => tokens.push((id, text)),
             StreamEvent::Done {
                 prompt_tokens: pt,

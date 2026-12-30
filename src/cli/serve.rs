@@ -444,7 +444,7 @@ pub fn run_serve(
     let card_vision_label = if args.no_vision {
         "off".to_string()
     } else if let Some(pv) = &parked_vision {
-        format!("parked ({} MiB RAM)", pv.weight_bytes() >> 20)
+        format!("parked ({} RAM)", ui::format_mib_compact((pv.weight_bytes() >> 20) as u64))
     } else if vision.is_some() {
         "resident".to_string()
     } else if mmproj_swap_path.is_some() {

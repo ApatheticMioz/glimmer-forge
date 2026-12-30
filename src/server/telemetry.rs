@@ -147,7 +147,7 @@ pub(crate) fn record_diag_request_summary(
         prompt_tokens,
         cached_tokens,
         completion_tokens,
-        ttft_ms: timings.and_then(|t| t.ttft_ms).unwrap_or(0.0),
+        ttft_ms: timings.and_then(|t| t.ttft_ms),
         decode_tps: (decode_ms > 0.0 && completion_tokens > 0).then_some(decode_tps),
         wall_ms: total_ms,
         finish_reason,

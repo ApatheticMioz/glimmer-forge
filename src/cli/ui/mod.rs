@@ -17,6 +17,7 @@ pub use card::{format_mib_compact, print_ready_card, render_ready_card, render_r
 pub use progress::{log_request_summary, render_request_line, startup_begin, startup_clear, startup_progress, RequestLog};
 
 use std::io::IsTerminal;
+#[cfg(not(windows))]
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::{fmt, registry::LookupSpan};
@@ -85,6 +86,19 @@ pub fn caps() -> TermCaps {
 }
 
 #[cfg(windows)]
+#[repr(C)]
+struct SystemTimeWin {
+    w_year: u16,
+    w_month: u16,
+    w_day_of_week: u16,
+    w_day: u16,
+    w_hour: u16,
+    w_minute: u16,
+    w_second: u16,
+    w_milliseconds: u16,
+}
+
+#[cfg(windows)]
 extern "system" {
     fn GetStdHandle(n_std_handle: i32) -> *mut std::ffi::c_void;
     fn GetConsoleMode(handle: *mut std::ffi::c_void, mode: *mut u32) -> i32;
@@ -94,6 +108,7 @@ extern "system" {
         handle: *mut std::ffi::c_void,
         info: *mut ConsoleScreenBufferInfo,
     ) -> i32;
+    fn GetLocalTime(lp_system_time: *mut SystemTimeWin);
 }
 
 #[cfg(windows)]
@@ -190,8 +205,45 @@ const TIOCGWINSZ: u64 = 0x4008_7467;
 const TIOCGWINSZ: u64 = 0x5413;
 
 #[cfg(not(windows))]
+#[repr(C)]
+struct Tm {
+    tm_sec: i32,
+    tm_min: i32,
+    tm_hour: i32,
+    _rest: [u64; 8],
+}
+
+#[cfg(not(windows))]
 extern "C" {
     fn ioctl(fd: i32, request: u64, arg: *mut WinSize) -> i32;
+    fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
+}
+
+/// Format the current local wall-clock time as `HH:MM:SS` (UTC fallback).
+pub(crate) fn local_hhmmss_now() -> String {
+    #[cfg(windows)]
+    unsafe {
+        let mut st: SystemTimeWin = std::mem::zeroed();
+        GetLocalTime(&mut st);
+        format!("{:02}:{:02}:{:02}", st.w_hour, st.w_minute, st.w_second)
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(d) = SystemTime::now().duration_since(UNIX_EPOCH) {
+            let t = d.as_secs() as i64;
+            let mut tm: Tm = unsafe { std::mem::zeroed() };
+            let ptr = unsafe { localtime_r(&t, &mut tm) };
+            if !ptr.is_null() {
+                return format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec);
+            }
+        }
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let day = secs % 86_400;
+        format!("{:02}:{:02}:{:02}", day / 3600, (day % 3600) / 60, day % 60)
+    }
 }
 
 #[cfg(not(windows))]
@@ -304,12 +356,7 @@ where
         let level = *event.metadata().level();
         let level_padded = format!("{level:<5}");
         let target = format!("{:<6}", short_target(event.metadata().target()));
-        let secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let day = secs % 86_400;
-        let time_raw = format!("{:02}:{:02}:{:02}", day / 3600, (day % 3600) / 60, day % 60);
+        let time_raw = local_hhmmss_now();
         let (time, level_str, target_str) = if self.color {
             let level_col = match level {
                 Level::ERROR => RED,
@@ -424,6 +471,7 @@ mod tests {
     #[test]
     fn win32_csbi_layout_matches_abi() {
         assert_eq!(std::mem::size_of::<ConsoleScreenBufferInfo>(), 22);
+        assert_eq!(std::mem::size_of::<SystemTimeWin>(), 16);
         let dummy = ConsoleScreenBufferInfo {
             dw_size: Coord { x: 0, y: 0 },
             dw_cursor_position: Coord { x: 0, y: 0 },
@@ -434,6 +482,10 @@ mod tests {
         let base = &dummy as *const _ as usize;
         let win_off = &dummy.sr_window as *const _ as usize - base;
         assert_eq!(win_off, 10);
+        let ts = local_hhmmss_now();
+        assert_eq!(ts.len(), 8, "bad local_hhmmss_now: {ts}");
+        assert_eq!(&ts[2..3], ":");
+        assert_eq!(&ts[5..6], ":");
     }
 
     #[test]

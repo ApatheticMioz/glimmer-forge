@@ -165,6 +165,7 @@ pub(crate) async fn anthropic_messages_handler(
             anth_thinking,
             has_tools,
             tools_owned,
+            t_http_recv,
         );
     }
 
@@ -178,7 +179,7 @@ pub(crate) async fn anthropic_messages_handler(
     let mut saw_done = false;
     while let Some(ev) = rx.recv().await {
         match ev {
-            StreamEvent::PromptProgress { .. } => {}
+            StreamEvent::PromptInfo { .. } | StreamEvent::PromptProgress { .. } => {}
             StreamEvent::Token { id, text, .. } => tokens.push((id, text)),
             StreamEvent::Done {
                 prompt_tokens: pt,

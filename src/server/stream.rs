@@ -25,10 +25,13 @@ struct SseCancelGuard {
     diagnostics: Option<Arc<DiagnosticsSink>>,
     req_id: u64,
     endpoint: &'static str,
+    started_at: Instant,
     armed: Cell<bool>,
     prompt_tokens: Cell<usize>,
     cached_tokens: Cell<usize>,
     completion_tokens: Cell<usize>,
+    ttft_ms: Cell<Option<f64>>,
+    last_tok_at: Cell<Option<Instant>>,
 }
 
 impl SseCancelGuard {
@@ -36,15 +39,19 @@ impl SseCancelGuard {
         diagnostics: Option<Arc<DiagnosticsSink>>,
         req_id: u64,
         endpoint: &'static str,
+        started_at: Instant,
     ) -> Self {
         Self {
             diagnostics,
             req_id,
             endpoint,
+            started_at,
             armed: Cell::new(true),
             prompt_tokens: Cell::new(0),
             cached_tokens: Cell::new(0),
             completion_tokens: Cell::new(0),
+            ttft_ms: Cell::new(None),
+            last_tok_at: Cell::new(None),
         }
     }
 
@@ -57,15 +64,40 @@ impl SseCancelGuard {
         self.cached_tokens.set(cache);
     }
 
-    fn note_token(&self) {
-        self.completion_tokens.set(self.completion_tokens.get() + 1);
+    fn note_token(&self, now: Instant) {
+        let prev = self.completion_tokens.get();
+        if prev == 0 && self.ttft_ms.get().is_none() {
+            let ms = now.saturating_duration_since(self.started_at).as_secs_f64() * 1000.0;
+            self.ttft_ms.set(Some(ms));
+        }
+        self.last_tok_at.set(Some(now));
+        self.completion_tokens.set(prev + 1);
     }
 
-    fn snapshot(&self) -> (usize, usize, usize) {
+    fn snapshot(&self) -> (usize, usize, usize, crate::scheduler::RequestTimings) {
+        let wall_ms = self.started_at.elapsed().as_secs_f64() * 1000.0;
+        let ttft_ms = self.ttft_ms.get();
+        let completion_tokens = self.completion_tokens.get();
+        let decode_ms = match (ttft_ms, self.last_tok_at.get()) {
+            (Some(ttft), Some(last)) if completion_tokens > 1 => {
+                (last.saturating_duration_since(self.started_at).as_secs_f64() * 1000.0 - ttft)
+                    .max(0.0)
+            }
+            _ => 0.0,
+        };
+        let timings = crate::scheduler::RequestTimings {
+            ttft_ms,
+            decode_ms,
+            total_ms: wall_ms,
+            restore_tier: "none",
+            restore_reason: "none",
+            ..crate::scheduler::RequestTimings::default()
+        };
         (
             self.prompt_tokens.get(),
             self.cached_tokens.get(),
-            self.completion_tokens.get(),
+            completion_tokens,
+            timings,
         )
     }
 }
@@ -73,7 +105,7 @@ impl SseCancelGuard {
 impl Drop for SseCancelGuard {
     fn drop(&mut self) {
         if self.armed.get() {
-            let (prompt_tokens, cached_tokens, completion_tokens) = self.snapshot();
+            let (prompt_tokens, cached_tokens, completion_tokens, timings) = self.snapshot();
             record_diag_request_summary(
                 &self.diagnostics,
                 self.req_id,
@@ -83,7 +115,7 @@ impl Drop for SseCancelGuard {
                 prompt_tokens,
                 cached_tokens,
                 completion_tokens,
-                None,
+                Some(&timings),
             );
         }
     }
@@ -174,6 +206,7 @@ pub(crate) fn openai_sse(
     want_logprobs: bool,
     include_usage: bool,
     tools_owned: Option<Vec<Value>>,
+    t_http_recv: Instant,
 ) -> axum::response::Response {
     let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
     let st_bg = st.clone();
@@ -187,7 +220,7 @@ pub(crate) fn openai_sse(
             MuseStreamParser::new_with_control_ids(start_thinking, has_tools, ctrl_ids);
         let mut pending_lps: Vec<crate::scheduler::TokenLogprob> = Vec::new();
         let mut last_tok_at: Option<Instant> = None;
-        let cancel_guard = SseCancelGuard::new(st_bg.diagnostics.clone(), req_id, "openai_chat");
+        let cancel_guard = SseCancelGuard::new(st_bg.diagnostics.clone(), req_id, "openai_chat", t_http_recv);
 
         let send_delta =
             |key: &str, val: &str, lps: Option<Vec<crate::scheduler::TokenLogprob>>| -> bool {
@@ -223,8 +256,8 @@ pub(crate) fn openai_sse(
                     Some(ev) => ev,
                     None => {
                         cancel_guard.disarm();
-                        let (pt, ct, gt) = cancel_guard.snapshot();
-                        record_diag_request_summary(&st_bg.diagnostics, req_id, "openai_chat", true, "error", pt, ct, gt, None);
+                        let (pt, ct, gt, t) = cancel_guard.snapshot();
+                        record_diag_request_summary(&st_bg.diagnostics, req_id, "openai_chat", true, "error", pt, ct, gt, Some(&t));
                         tracing::error!("SSE request stream closed without a terminal event (req {})", req_id);
                         let err = openai_error_json("request stream closed unexpectedly", "server_error", None, None);
                         let _ = sse_tx.send(Ok(Event::default().data(err.to_string())));
@@ -234,6 +267,9 @@ pub(crate) fn openai_sse(
                 }
             };
             match ev {
+                StreamEvent::PromptInfo { total, cache } => {
+                    cancel_guard.note_prompt(total, cache);
+                }
                 StreamEvent::PromptProgress {
                     total,
                     cache,
@@ -257,7 +293,7 @@ pub(crate) fn openai_sse(
                             .observe_seconds(now.duration_since(prev).as_secs_f64());
                     }
                     last_tok_at = Some(now);
-                    cancel_guard.note_token();
+                    cancel_guard.note_token(now);
                     tokens.push((id, text.clone()));
                     if let Some(lp) = logprob {
                         pending_lps.push(lp);
@@ -455,8 +491,8 @@ pub(crate) fn openai_sse(
                 }
                 StreamEvent::Error(e) => {
                     cancel_guard.disarm();
-                    let (pt, ct, gt) = cancel_guard.snapshot();
-                    record_diag_request_summary(&st_bg.diagnostics, req_id, "openai_chat", true, "error", pt, ct, gt, None);
+                    let (pt, ct, gt, t) = cancel_guard.snapshot();
+                    record_diag_request_summary(&st_bg.diagnostics, req_id, "openai_chat", true, "error", pt, ct, gt, Some(&t));
                     tracing::error!("SSE request error: {}", e);
                     let err = if is_context_length_error(&e) {
                         openai_error_json(
@@ -490,12 +526,13 @@ pub(crate) fn anthropic_sse(
     anth_thinking: bool,
     has_tools: bool,
     tools_owned: Option<Vec<Value>>,
+    t_http_recv: Instant,
 ) -> axum::response::Response {
     let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
     let st_bg = st.clone();
     let ctrl_ids = st.app.control_ids;
     tokio::spawn(async move {
-        let cancel_guard = SseCancelGuard::new(st_bg.diagnostics.clone(), req_id, "anthropic_messages");
+        let cancel_guard = SseCancelGuard::new(st_bg.diagnostics.clone(), req_id, "anthropic_messages", t_http_recv);
         let start_ev = json!({
             "type": "message_start",
             "message": {
@@ -615,8 +652,8 @@ pub(crate) fn anthropic_sse(
                     Some(ev) => ev,
                     None => {
                         cancel_guard.disarm();
-                        let (pt, ct, gt) = cancel_guard.snapshot();
-                        record_diag_request_summary(&st_bg.diagnostics, req_id, "anthropic_messages", true, "error", pt, ct, gt, None);
+                        let (pt, ct, gt, t) = cancel_guard.snapshot();
+                        record_diag_request_summary(&st_bg.diagnostics, req_id, "anthropic_messages", true, "error", pt, ct, gt, Some(&t));
                         tracing::error!("Anthropic SSE stream closed without a terminal event (req {})", req_id);
                         let err = json!({"type":"error","error":{"type":"api_error","message":"request stream closed unexpectedly"}});
                         let _ = sse_tx.send(Ok(Event::default().event("error").data(err.to_string())));
@@ -625,7 +662,8 @@ pub(crate) fn anthropic_sse(
                 }
             };
             match ev {
-                StreamEvent::PromptProgress { total, cache, .. } => {
+                StreamEvent::PromptInfo { total, cache }
+                | StreamEvent::PromptProgress { total, cache, .. } => {
                     cancel_guard.note_prompt(total, cache);
                 }
                 StreamEvent::Token { id, text, .. } => {
@@ -637,7 +675,7 @@ pub(crate) fn anthropic_sse(
                             .observe_seconds(now.duration_since(prev).as_secs_f64());
                     }
                     last_tok_at = Some(now);
-                    cancel_guard.note_token();
+                    cancel_guard.note_token(now);
                     tokens.push((id, text.clone()));
                     if !emit_deltas(
                         parser.push_token(id, &text),
@@ -751,8 +789,8 @@ pub(crate) fn anthropic_sse(
                 }
                 StreamEvent::Error(e) => {
                     cancel_guard.disarm();
-                    let (pt, ct, gt) = cancel_guard.snapshot();
-                    record_diag_request_summary(&st_bg.diagnostics, req_id, "anthropic_messages", true, "error", pt, ct, gt, None);
+                    let (pt, ct, gt, t) = cancel_guard.snapshot();
+                    record_diag_request_summary(&st_bg.diagnostics, req_id, "anthropic_messages", true, "error", pt, ct, gt, Some(&t));
                     let etype = if is_context_length_error(&e) {
                         "invalid_request_error"
                     } else {
@@ -769,4 +807,76 @@ pub(crate) fn anthropic_sse(
     Sse::new(stream)
         .keep_alive(KeepAlive::default())
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diagnostics::{DiagnosticsConfig, DiagnosticsMode};
+    use std::time::Duration;
+
+    fn read_single_diag_rec(path: &std::path::Path) -> Value {
+        let text = std::fs::read_to_string(path).unwrap();
+        serde_json::from_str(text.trim()).unwrap()
+    }
+
+    #[test]
+    fn cancel_guard_preserves_real_metrics_after_tokens() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("diag.jsonl");
+        let sink = DiagnosticsSink::new(DiagnosticsConfig {
+            mode: DiagnosticsMode::Summary,
+            file: Some(path.clone()),
+            sanitize: true,
+            ..DiagnosticsConfig::default()
+        })
+        .unwrap()
+        .unwrap();
+        {
+            let guard = SseCancelGuard::new(Some(sink.clone()), 7, "openai_chat", Instant::now());
+            guard.note_prompt(414, 352);
+            std::thread::sleep(Duration::from_millis(5));
+            guard.note_token(Instant::now());
+            std::thread::sleep(Duration::from_millis(5));
+            guard.note_token(Instant::now());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        sink.flush_and_shutdown();
+        let rec = read_single_diag_rec(&path);
+        assert_eq!(rec["outcome"], "cancelled");
+        assert_eq!(rec["prompt_tokens"], 414);
+        assert_eq!(rec["cached_tokens"], 352);
+        assert_eq!(rec["completion_tokens"], 2);
+        let ttft = rec["ttft_ms"].as_f64().expect("ttft_ms must be present after first token");
+        assert!(ttft > 0.0, "ttft_ms={ttft}");
+        assert!(rec["total_ms"].as_u64().unwrap() > 0, "total_ms={rec}");
+        assert!(rec["decode_ms"].as_u64().unwrap() > 0, "decode_ms={rec}");
+    }
+
+    #[test]
+    fn cancel_guard_pre_ttft_has_null_ttft_and_real_wall() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("diag.jsonl");
+        let sink = DiagnosticsSink::new(DiagnosticsConfig {
+            mode: DiagnosticsMode::Summary,
+            file: Some(path.clone()),
+            sanitize: true,
+            ..DiagnosticsConfig::default()
+        })
+        .unwrap()
+        .unwrap();
+        {
+            let guard = SseCancelGuard::new(Some(sink.clone()), 8, "anthropic_messages", Instant::now());
+            guard.note_prompt(256, 0);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        sink.flush_and_shutdown();
+        let rec = read_single_diag_rec(&path);
+        assert_eq!(rec["outcome"], "cancelled");
+        assert_eq!(rec["prompt_tokens"], 256);
+        assert_eq!(rec["cached_tokens"], 0);
+        assert_eq!(rec["completion_tokens"], 0);
+        assert!(rec["ttft_ms"].is_null(), "pre-TTFT cancel must have null ttft_ms: {rec}");
+        assert!(rec["total_ms"].as_u64().unwrap() > 0, "total_ms={rec}");
+    }
 }
