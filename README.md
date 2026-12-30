@@ -11,7 +11,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License: MIT"></a>
   <a href="#build-from-source"><img src="https://img.shields.io/badge/CUDA-12%2F13%20sm__86-76B900.svg" alt="CUDA 12/13 sm_86"></a>
   <a href="#profiles"><img src="https://img.shields.io/badge/KV-1M%20%2F%202M-orange.svg" alt="1M / 2M KV"></a>
-  <a href="#verification"><img src="https://img.shields.io/badge/tests-414%2F414-success.svg" alt="414/414 tests"></a>
+  <a href="#verification"><img src="https://img.shields.io/badge/tests-440%2F440-success.svg" alt="440/440 tests"></a>
 </p>
 
 <p align="center">
@@ -323,7 +323,7 @@ flowchart LR
 | [`src/dflash/`](src/dflash/) | DFlash-2 draft / graph / HiDraft weights and draft execution |
 | [`src/weights/`](src/weights/) | GGUF tensor validation, Q4TC_QE repacking, [`q4k_qe.rs`](src/weights/q4k_qe.rs) Q4K-QE packer, multi-LoRA split loader |
 | [`src/iq/`](src/iq/) | MixedIq packing, dequant reference, CPU reference parity |
-| [`src/cli/`](src/cli/) | serve, selftest, bench, spec-bench, long-ctx-bench, vision-test, generate subcommands |
+| [`src/cli/`](src/cli/) | serve, selftest, bench, spec-bench, long-ctx-bench, vision-test, generate subcommands, and [`ui/`](src/cli/ui/) (Ready Card, live startup progress bar, per-request summary logs) |
 | [`src/selftest/`](src/selftest/) | CPU-vs-GPU parity, graph parity, LM-head chunk, SWA Q4, LoRA, DFlash conv, global INT8 attention checks |
 | [`cuda/attn/`](cuda/attn/) | fa8_v2 paged attention, 0-spill `mbarrier` global `Q4_1` / SWA `q8_0` (and `q4_1`) KV paths, INT8 TC shared-KV verification |
 | [`cuda/gemm/`](cuda/gemm/) | Q4TC Tensor Core GEMM (`mma.sync.aligned.m16n8k16`), unified `uint4` `xq4` persistent `Q4TC_QE` decode/prefill, Q4K-QE non-uniform Tensor-Core drafter, fused RMSNorm / SwiGLU -> Q8 |
@@ -361,7 +361,7 @@ Pass `--model`, `--draft`, and `--mmproj`, or set `GLIMMER_MODEL`, `GLIMMER_DRAF
 | --mmproj / GLIMMER_MMPROJ | none | Vision projector GGUF |
 | --lora / GLIMMER_LORA | none | LoRA adapter GGUF (repeatable) |
 | --lora-scale | 1.0 | Shared scale for --lora flags |
-| --lora-scaled | none | Per-adapter `<path>:<scale>` (repeatable) |
+| --lora-scaled | none | Per-adapter `<path>:<scale>` (repeatable). Profile 1/3 LoRA supports `output.weight` `lm_head` adapters and `alpha=0.0` fallback to `rank` with a startup warning (#24) |
 | --max-ctx | 131072 | Unified global KV capacity (1048576 on P1 / P3, 2097152 on P2) |
 | --max-slots | 8 | Max concurrent SWA-2048 sequence slots |
 | --swa-kv-type | q8_0 | SWA KV quantization: `q8_0` or `q4_1` (q8_0 = 42.73 MiB/slot; q4_1 = 25.14 MiB/slot; saves 2.20 GiB at N=128) |
@@ -411,6 +411,9 @@ Disk KV format: `v0.3.8` writes header-authenticated format v2 files. On first s
 | GLIMMER_FFMPEG_TIMEOUT_SECS | 30 | Timeout in seconds (`1..=600`) for external `ffmpeg`/`ffprobe` extraction |
 | GLIMMER_ATEM_GRAMMAR | 0 | Set 1 to enforce opt-in `llguidance` Lark grammar on declared ATEM tool calls |
 | GLIMMER_KV_DISK_MIN_FREE_MIB | unset | MiB env fallback for serve --kv-cache-disk-min-free-gib when the flag is unset |
+| NO_COLOR / FORCE_COLOR | unset | Disable or force ANSI colors in stderr Ready Card, progress bar, and request summary logs |
+| COLUMNS | auto | Override detected terminal width (clamped to `68..=104`) for Ready Card and progress bar layout |
+| RUST_LOG | info | When set, switches stderr from compact TTY UX (Ready Card, live progress bar, request summary line) to plain `tracing` logs |
 
 ---
 
@@ -448,7 +451,7 @@ cargo test --release
 |---|---|
 | `python -I` [`scripts/check_hygiene.py`](scripts/check_hygiene.py) | OK |
 | `GLIMMER_CHECK_ONLY=1 cargo clippy --all-targets -- -D warnings` | 0 warnings |
-| `cargo test --release --locked --bin glimmer-forge` (`v0.3.10`) | 414/414 passed (`0` clippy warnings, including `doc_recipe_tests`) |
+| `cargo test --profile dev-release --target-dir target\staging` (`v0.3.10`) | 440/440 passed (`0` clippy warnings, including `doc_recipe_tests`, LoRA `#24`, and terminal UI suites) |
 | `cargo test --profile dev-release --locked --bin glimmer-forge` Windows CUDA CI (`v0.3.9`) | 334 passed, 5 skipped (release run `52692441408`; `339/339` passed locally) |
 | `selftest` (P1 and P2) & live GPU verification (`v0.3.10`) | P1 `selftest` PASS (`max_logit_diff = 0.00000`, `16/16` exact graph parity), `production_gate.py` `6/6` PASS on P1, and live `#23` `3/3` JSONL diagnostics smoke PASS (`v0.3.9` P2 `selftest` `366/366` and `sm_89`/`sm_120` compile retained) |
 
@@ -456,7 +459,7 @@ Release history (full changelog and SHA-256 hashes in [RELEASE_NOTES.md](RELEASE
 
 | Version | Commit | Highlights |
 |---|---|---|
-| [v0.3.10](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.3.10) | `pending` | Disk/radix ([#22](https://github.com/ApatheticMioz/glimmer-forge/issues/22)); JSONL diag ([#23](https://github.com/ApatheticMioz/glimmer-forge/issues/23)); `TOK=40`/`N=8` fairness; `--snapshot-cache-mib` |
+| [v0.3.10](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.3.10) | `pending` | [#22](https://github.com/ApatheticMioz/glimmer-forge/issues/22) radix; [#23](https://github.com/ApatheticMioz/glimmer-forge/issues/23) diag; [#24](https://github.com/ApatheticMioz/glimmer-forge/issues/24) LoRA; UI v2 |
 | [v0.3.9](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.3.9) | `3c37494` | `sm_120`/`sm_89` PTX hardening & `--min-free-vram-mib` ([#21](https://github.com/ApatheticMioz/glimmer-forge/issues/21)); native `Q4K-QE` drafter; 13-kind `IQ-QE` engine; tool `<\|eot\|>` fix |
 | [v0.3.8](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.3.8) | `8ed0a7d` | Disk-tier reserve eviction, commit-after-write, restore pinning, format v2 & `--kv-cache-disk-min-free-gib` ([#20](https://github.com/ApatheticMioz/glimmer-forge/issues/20)); multi-agent hardening |
 

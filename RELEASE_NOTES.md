@@ -14,6 +14,13 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
   - Fixed `vllm:request_prefill_time_seconds` (now independent of TTFT), split phase timers (`queue_wait_ms`, `decode_ms` before D2H, no bogus `0 ms` TTFT on cancels or `max_tokens == 0`), `"cancelled"` outcome with mid-prefill disconnect cancellation, bounded `req_tx` with HTTP `503` backpressure, `with_graceful_shutdown`, and bounded-label disk/diagnostics Prometheus metrics.
 - **Issue #21 - `sm_120` `Check B` `MixedIq` tolerance ([#21](https://github.com/ApatheticMioz/glimmer-forge/issues/21)):**
   - Combined `row64_tol` / `lse64_tol` bound for `MixedIq` in `lm_head_chunk.rs` with explicit missing-top-64 diagnostics (no misleading `inf`).
+- **Issue #24 - `alpha=0.0` fallback and `output.weight` `lm_head` LoRA (`f860a37`, [#24](https://github.com/ApatheticMioz/glimmer-forge/issues/24)):**
+  - `adapter.lora.alpha == 0.0` now falls back to `rank` with an explicit startup `WARN` log (`eff_scale == user_scale`), matching `llama.cpp` behavior while still surfacing missing explicit alpha values.
+  - Added `output.weight.lora_{a,b}` support via `map_lora_module_name()`, `TargetLora::lm_head`, and `enqueue_lm_head_slice()`, reusing `lora.x_buf` on the fused QE `output_norm` path (or normalizing standalone on the non-QE path) with zero overhead when no `lm_head` adapter is loaded.
+- **Terminal UX v2 (`04a9acb`, `198ad83`, `src/cli/ui/`):**
+  - Replaced plain startup logs on interactive terminals with the Option B ember Ready Card (dedicated unclipped `vision` row directly under `drafter`, dynamic `8-192+ GiB` stacked VRAM bar sized to remaining row width, Win32/Unix width detection clamped `68..=104`, and `COLUMNS` override).
+  - Added a TTY-gated live `%` startup progress bar (`loading` target layers `0-72%`, `kv pool` / `scratch` `73-78%`, `drafter` layers `79-88%`, `vision` layers `89-95%`, `starting` scheduler/bind `97-99%`) scoped by `STARTUP_ACTIVE` so runtime vision swaps never overwrite the terminal, and cleared cleanly before the Ready Card and on error exits.
+  - Added single-line per-request completion summaries (`HH:MM:SS  req  200  in ... (85% hit) -> out ...  ttft ...  decode ... tok/s  ...s`, amber `cancel` on disconnects, red status on errors) with automatic fallback to plain `tracing::info!` / ASCII when piped, `NO_COLOR`, or `RUST_LOG` is set.
 - **Performance, usability, and docs:**
   - Native `TOK=40` persistent `Q4TC_QE` tiles (`256x40 NS=8` / `128x40 NS=8`), `gqa16_combine_gate_to_qe_split_kernel` restricted to `m_pad 32..=64`, `N=8` `spec_grow` fairness, and pinned draft H2D staging (`multiproj N=8` wall `103.39 s`, peak2s `811.0 tok/s`, steady `586.5 tok/s`, `100.0 MiB` WDDM shared).
   - Exposed `--snapshot-cache-mib` directly on `serve`, hid unimplemented `--diagnostics-console-interval-s`, and fixed `graph.rs` soft-cap eviction to drop 1 LRU graph instead of thrashing 16 of 32 when free VRAM hovers near parked-vision headroom.
@@ -26,8 +33,8 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
 Verified on RTX 3090 (`262.5 W`, Windows 11).
 
 - `python -I scripts/check_hygiene.py --allow-pending`: `hygiene: OK`.
-- `cargo clippy --release --locked --all-targets -- -D warnings`: 0 warnings.
-- `cargo test --release --locked --bin glimmer-forge`: `414/414` passed.
+- `cargo clippy --all-targets -- -D warnings` (`GLIMMER_CHECK_ONLY=1`): 0 warnings.
+- `cargo test --profile dev-release --target-dir target\staging`: `440/440` passed (including LoRA `#24` and terminal UI suites; previous pre-`#24` `--release --locked` run passed `414/414`).
 - P1 `selftest`: PASS (`max_logit_diff = 0.00000`, `16/16` exact graph parity).
 - Live `#23` 3-request smoke (`--diagnostics summary`, `--kv-ram-mib 1024 --kv-cache-disk-gib 4`): `REQ1` (long `max_tokens: 3500`), `REQ2` (warm follow-up), and `REQ3` (early cancel) recorded `3/3` lines in `diag.jsonl`; `vllm:request_prefill_time_seconds_sum != vllm:time_to_first_token_seconds_sum`; `diagnostics export --sanitize` exited 0 with `records_written=3`.
 - `production_gate.py` P1 (`--gates sse,prefix,asymmetric,saturation,soak,agentic`): `6/6 PASS`.

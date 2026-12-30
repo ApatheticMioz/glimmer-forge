@@ -116,9 +116,14 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
 - `cli/` (via `src/cli/mod.rs`, which holds `format_chat` and
   `run_spec_generate`): `generate` (`run_generate`), `spec_bench`
   (`run_spec_bench`), `long_ctx` (`run_long_ctx_bench`), `vision`
-  (`run_vision_test`), `serve` (`run_serve`), `ui` (Option B ember Ready Card,
-  24-cell stacked VRAM bar, compact TTY logging via `CompactFormat`, and
-  pure-ASCII / `NO_COLOR` / piped fallback), plus `tests.rs` and `qe_tests.rs`
+  (`run_vision_test`), `serve` (`run_serve`), `ui/` (directory module:
+  `mod.rs` capability detection, Win32/Unix dynamic terminal width clamped
+  `68..=104`, and compact TTY logging via `CompactFormat`; `card.rs` Option B
+  ember Ready Card with dedicated unclipped `vision` row and adaptive stacked
+  VRAM bar sized for `8-192+ GiB`; `progress.rs` TTY-gated live startup `%`
+  progress bar with `STARTUP_ACTIVE` scoping and single-line per-request
+  completion summaries via `record_diag_request_summary`, with pure-ASCII /
+  `NO_COLOR` / `RUST_LOG` / piped fallback), plus `tests.rs` and `qe_tests.rs`
   parity suites and `doc_recipe_tests.rs` (clap parsing of all `README.md` and `docs/SERVING_PROFILES.md` CLI snippets). The `Bench` subcommand is a one-line `run_fast_roi_bench`
   dispatch in `main.rs`.
 - `selftest/` (via `src/selftest/mod.rs`, which holds `run_selftest` and the
