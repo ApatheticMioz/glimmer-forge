@@ -520,6 +520,13 @@ impl GlimmerEngine {
                     // (QE layout when `output` is `WeightMat::Qe`, Q8G256
                     // when `GLIMMER_QE=0` legacy).
                     if matches!(ctx.weights.output, crate::weights::WeightMat::Qe(_)) {
+                        // lm_head LoRA: fused output_norm write to x_buf;
+                        // null_mut() (the <false> specialization) when
+                        // there is no lm_head group.
+                        let lm_head_x = match &self.lora {
+                            Some(l) if l.lm_head.is_some() => l.x_buf.ptr,
+                            _ => std::ptr::null_mut(),
+                        };
                         glimmer_post_norm_add_rmsnorm_to_qe(
                             self.scratch.proj_out.ptr,
                             layer.post_ffn_norm_f16.as_ptr(),
@@ -534,7 +541,7 @@ impl GlimmerEngine {
                             ctx.cfg.post_norm_eps,
                             ctx.cfg.rms_eps,
                             ctx.tap_t0,
-                            std::ptr::null_mut(),
+                            lm_head_x,
                             self.stream.raw,
                         );
                     } else {

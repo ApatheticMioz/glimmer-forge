@@ -178,10 +178,10 @@ impl ModelBackend {
         }
 
         if all_q4k {
-            tracing::info!("Detected Profile 1 (uniform Q4_K) model backend");
+            tracing::debug!("Detected Profile 1 (uniform Q4_K) model backend");
             Ok(Self::Q4Tc(TargetWeights::load(g, cfg)?))
         } else if all_mixed_supported {
-            tracing::info!("Detected Profile 2 (MixedIq BF16-host-embd + mixed IQ/K) model backend");
+            tracing::debug!("Detected Profile 2 (MixedIq BF16-host-embd + mixed IQ/K) model backend");
             Ok(Self::MixedIq(MixedIqWeights::load(g, cfg)?))
         } else {
             bail!(
@@ -249,7 +249,7 @@ impl GlimmerEngine {
                     min_free_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                 );
             }
-            tracing::info!(
+            tracing::debug!(
                 "VRAM headroom after weights+KV+scratch: {:.2}/{:.2} GiB free (>= {} MiB / {:.2} GiB minimum free VRAM OK)",
                 free_after as f64 / (1024.0 * 1024.0 * 1024.0),
                 total_after as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -257,7 +257,7 @@ impl GlimmerEngine {
                 min_free_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             );
         } else {
-            tracing::info!(
+            tracing::debug!(
                 "VRAM headroom check disabled (--min-free-vram-mib / GLIMMER_MIN_FREE_VRAM_MIB = 0): {:.2}/{:.2} GiB free after weights+KV+scratch",
                 free_after as f64 / (1024.0 * 1024.0 * 1024.0),
                 total_after as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -332,6 +332,45 @@ impl GlimmerEngine {
                 return;
             }
         }
+        let use_tc = group.use_tensor_core(m) as i32;
+        unsafe {
+            glimmer_lora_a_stacked(
+                group.a_stacked.ptr,
+                lora.x_buf.ptr,
+                lora.h_f16_buf.as_mut_ptr(),
+                lora.h_f32_buf.as_mut_ptr(),
+                m as i32,
+                group.total_rank as i32,
+                group.in_dim as i32,
+                use_tc,
+                self.stream.raw,
+            );
+            for s in &group.slices {
+                glimmer_lora_b_add_slice(
+                    s.b.ptr,
+                    lora.h_f16_buf.as_ptr(),
+                    lora.h_f32_buf.as_ptr(),
+                    y_ptr,
+                    m as i32,
+                    s.out_dim as i32,
+                    s.rank as i32,
+                    s.rank_offset as i32,
+                    group.total_rank as i32,
+                    y_stride as i32,
+                    s.out_offset as i32,
+                    s.eff_scale,
+                    use_tc,
+                    self.stream.raw,
+                );
+            }
+        }
+    }
+
+    /// Sequential `lm_head` apply: one `glimmer_lora_a_stacked`, then one
+    /// `glimmer_lora_b_add_slice` per slice. Bypasses
+    /// `glimmer_lora_apply_group_fast` so stacked `output.weight` adapters
+    /// (`out_offset == 0`) serialize instead of racing; stream-only, graph-safe.
+    pub(super) fn apply_lora_group_seq(&self, lora: &TargetLora, group: &LoraGroup, y_ptr: *mut c_void, y_stride: usize, m: usize) {
         let use_tc = group.use_tensor_core(m) as i32;
         unsafe {
             glimmer_lora_a_stacked(

@@ -130,6 +130,13 @@ impl GlimmerEngine {
                         // single per-token `sx`) when `output` is
                         // `WeightMat::Qe`, Q8G256 otherwise (`GLIMMER_QE=0`).
                         if matches!(weights.output, WeightMat::Qe(_)) {
+                            // lm_head LoRA: fused output_norm write to
+                            // x_buf; null_mut() (the <false> specialization)
+                            // when there is no lm_head group.
+                            let lm_head_x = match &self.lora {
+                                Some(l) if l.lm_head.is_some() => l.x_buf.ptr,
+                                _ => std::ptr::null_mut(),
+                            };
                             glimmer_rmsnorm_to_qe(
                                 res_ptr,
                                 weights.output_norm_f16.as_ptr(),
@@ -139,7 +146,7 @@ impl GlimmerEngine {
                                 count as i32,
                                 cnt_pad as i32,
                                 cfg.rms_eps,
-                                std::ptr::null_mut(),
+                                lm_head_x,
                                 self.stream.raw,
                             );
                         } else {
@@ -213,6 +220,32 @@ impl GlimmerEngine {
             match &self.backend {
                 ModelBackend::Q4Tc(weights) => {
                     self.launch_mat(&weights.output, self.scratch.logits_raw.ptr, count, cnt_pad);
+                    if let Some(ref lora) = self.lora {
+                        if let Some(ref group) = lora.lm_head {
+                            // x_buf already holds the output_norm F16
+                            // [count, n_embd] on the QE paths (fused
+                            // rmsnorm_to_qe above, or the final-layer
+                            // post-norm when skip_norm); the legacy Q8
+                            // rmsnorm_to_q8 has no lora_x_out, so norm
+                            // the slice standalone from residual.
+                            if !matches!(weights.output, WeightMat::Qe(_)) {
+                                let res_ptr = (self.scratch.residual.ptr as *const u8)
+                                    .add(start_row * cfg.n_embd * 2) as *const c_void;
+                                glimmer_rmsnorm_f16(
+                                    res_ptr,
+                                    weights.output_norm.as_ptr(),
+                                    lora.x_buf.ptr,
+                                    count as i32,
+                                    cfg.n_embd as i32,
+                                    cfg.rms_eps,
+                                    self.stream.raw,
+                                );
+                            }
+                            self.apply_lora_group_seq(
+                                lora, group, self.scratch.logits_raw.ptr, cfg.n_vocab, count,
+                            );
+                        }
+                    }
                 }
                 ModelBackend::MixedIq(mixed) => {
                     if count >= 5 {

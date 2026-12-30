@@ -205,7 +205,185 @@ pub(crate) fn run_activation_lora_section(eng: &mut GlimmerEngine, next_u32: &mu
         0.02,
         0.05,
     )?;
+    // Overlapping stacked lm_head LoRA: two output.weight adapters both
+    // at out_offset 0 (ranks [2, 2]), applied sequentially — the
+    // apply_lora_group_seq shape — so the shared columns accumulate
+    // instead of racing in the fused fast kernel. M=1..72 spans the
+    // decode and chunked-prefill slice sizes.
+    check_overlapping_lora_group(
+        stream,
+        next_u32,
+        &[1usize, 4, 32, 72],
+        64,
+        &[2, 2],
+        &[16, 16],
+        &[0, 0],
+        &[0.75, 1.25],
+        0.01,
+        0.05,
+    )?;
 
+    Ok(())
+}
+
+/// Overlapping stacked-group LoRA check (the `lm_head` / `apply_lora_group_seq`
+/// shape): multiple adapters may target identical `out_offset` columns, so
+/// `glimmer_lora_b_add_slice` runs sequentially per slice on the same stream
+/// rather than via `glimmer_lora_apply_group_fast`. Verified against a CPU
+/// FP64 reference summing every slice's contribution into the shared output
+/// columns, plus bit-exact untouched trailing columns.
+#[allow(clippy::too_many_arguments)]
+fn check_overlapping_lora_group(
+    stream: &crate::cuda::Stream,
+    next_u32: &mut dyn FnMut() -> u32,
+    m_list: &[usize],
+    k_in: usize,
+    ranks: &[usize],
+    out_dims: &[usize],
+    out_offsets: &[usize],
+    eff_scales: &[f32],
+    rel_tol: f64,
+    abs_tol: f32,
+) -> Result<()> {
+    assert_eq!(ranks.len(), out_dims.len());
+    assert_eq!(ranks.len(), out_offsets.len());
+    assert_eq!(ranks.len(), eff_scales.len());
+    let total_rank: usize = ranks.iter().sum();
+    let out_total = out_offsets
+        .iter()
+        .zip(out_dims)
+        .map(|(o, d)| o + d)
+        .max()
+        .unwrap_or(0);
+    let y_stride = out_total + 8; // trailing columns must stay untouched
+    let a_stacked_host: Vec<u16> = (0..total_rank * k_in)
+        .map(|_| f16::from_f32(((next_u32() % 200) as f32 / 1000.0) - 0.1).to_bits())
+        .collect();
+    let b_hosts: Vec<Vec<u16>> = out_dims
+        .iter()
+        .zip(ranks)
+        .map(|(out_dim, rank)| {
+            (0..out_dim * rank)
+                .map(|_| f16::from_f32(((next_u32() % 200) as f32 / 1000.0) - 0.1).to_bits())
+                .collect()
+        })
+        .collect();
+    let a_dev = DevBuf::from_slice(&a_stacked_host)?;
+    let b_devs: Vec<DevBuf> = b_hosts
+        .iter()
+        .map(|b| DevBuf::from_slice(b))
+        .collect::<Result<_>>()?;
+    let mut rank_offset = 0usize;
+    let slice_offsets: Vec<(usize, usize)> = ranks
+        .iter()
+        .zip(out_offsets)
+        .map(|(rank, &out_off)| {
+            let pair = (rank_offset, out_off);
+            rank_offset += rank;
+            pair
+        })
+        .collect();
+
+    for &m in m_list {
+        let x_host: Vec<u16> = (0..m * k_in)
+            .map(|_| f16::from_f32(((next_u32() % 1000) as f32 / 1000.0) - 0.5).to_bits())
+            .collect();
+        let y_init: Vec<u16> = (0..m * y_stride)
+            .map(|_| f16::from_f32(((next_u32() % 500) as f32 / 500.0) - 0.5).to_bits())
+            .collect();
+        let x_dev = DevBuf::from_slice(&x_host)?;
+        let h_f16_dev = DevBuf::alloc(m * total_rank * 2)?;
+        let h_f32_dev = DevBuf::alloc(m * total_rank * 4)?;
+        let y_dev = DevBuf::from_slice(&y_init)?;
+        // Mirror LoraGroup::use_tensor_core exactly (batch gate included).
+        let use_tc = (m >= 32
+            && m.is_multiple_of(16)
+            && total_rank.is_multiple_of(8)
+            && k_in.is_multiple_of(8)
+            && ranks.iter().all(|r| r.is_multiple_of(8))
+            && out_dims.iter().all(|o| o.is_multiple_of(8))) as i32;
+        unsafe {
+            glimmer_lora_a_stacked(
+                a_dev.ptr,
+                x_dev.ptr,
+                h_f16_dev.as_mut_ptr(),
+                h_f32_dev.as_mut_ptr(),
+                m as i32,
+                total_rank as i32,
+                k_in as i32,
+                use_tc,
+                stream.raw,
+            );
+            for (si, b_dev) in b_devs.iter().enumerate() {
+                let (rank_off, out_off) = slice_offsets[si];
+                glimmer_lora_b_add_slice(
+                    b_dev.ptr,
+                    h_f16_dev.as_ptr(),
+                    h_f32_dev.as_ptr(),
+                    y_dev.ptr,
+                    m as i32,
+                    out_dims[si] as i32,
+                    ranks[si] as i32,
+                    rank_off as i32,
+                    total_rank as i32,
+                    y_stride as i32,
+                    out_off as i32,
+                    eff_scales[si],
+                    use_tc,
+                    stream.raw,
+                );
+            }
+        }
+        stream.sync()?;
+        let mut y_gpu = vec![0u16; m * y_stride];
+        y_dev.copy_to_host(bytemuck::cast_slice_mut(&mut y_gpu))?;
+
+        let mut got = Vec::with_capacity(m * out_total);
+        let mut refr = Vec::with_capacity(m * out_total);
+        for t in 0..m {
+            for c in out_total..y_stride {
+                ensure!(
+                    y_gpu[t * y_stride + c] == y_init[t * y_stride + c],
+                    "overlapping LoRA corrupted untouched column {} (M={})",
+                    c,
+                    m
+                );
+            }
+            let mut h_ref = vec![0.0f64; total_rank];
+            for r in 0..total_rank {
+                h_ref[r] = (0..k_in)
+                    .map(|k| {
+                        f16::from_bits(a_stacked_host[r * k_in + k]).to_f32() as f64
+                            * f16::from_bits(x_host[t * k_in + k]).to_f32() as f64
+                    })
+                    .sum();
+            }
+            let mut row_ref: Vec<f64> = (0..out_total)
+                .map(|c| f16::from_bits(y_init[t * y_stride + c]).to_f32() as f64)
+                .collect();
+            for (si, &(rank_off, out_off)) in slice_offsets.iter().enumerate() {
+                for n in 0..out_dims[si] {
+                    let dot: f64 = (0..ranks[si])
+                        .map(|r| {
+                            f16::from_bits(b_hosts[si][n * ranks[si] + r]).to_f32() as f64
+                                * h_ref[rank_off + r]
+                        })
+                        .sum();
+                    row_ref[out_off + n] += eff_scales[si] as f64 * dot;
+                }
+            }
+            for c in 0..out_total {
+                refr.push(row_ref[c] as f32);
+                got.push(f16::from_bits(y_gpu[t * y_stride + c]).to_f32());
+            }
+        }
+        let label = format!(
+            "LORA-OVERLAP (K={}, ranks={:?}, offsets={:?}, M={}, use_tc={})",
+            k_in, ranks, out_offsets, m, use_tc
+        );
+        let (max_err, rel_l2) = check_finite_and_acc(&label, &got, &refr, rel_tol, abs_tol)?;
+        println!("  {} max_err={:.4} rel_l2={:.5} [PASS]", label, max_err, rel_l2);
+    }
     Ok(())
 }
 

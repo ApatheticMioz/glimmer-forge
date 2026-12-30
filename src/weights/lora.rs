@@ -17,6 +17,7 @@ pub enum LoraTarget {
     Wo,
     FfnGu,
     FfnDown,
+    LmHead,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +30,17 @@ pub struct LoraModuleMapping {
 }
 
 pub fn map_lora_module_name(tensor_base: &str, cfg: &ModelConfig) -> Result<LoraModuleMapping> {
+    // Final lm_head tensor: not a block tensor, so handle it before the
+    // `blk.` prefix check below.
+    if tensor_base == "output.weight" {
+        return Ok(LoraModuleMapping {
+            layer: 0,
+            target: LoraTarget::LmHead,
+            out_offset: 0,
+            in_dim: cfg.n_embd,
+            out_dim: cfg.n_vocab,
+        });
+    }
     // Expected format: blk.<layer>.<module>.weight
     let Some(rest) = tensor_base.strip_prefix("blk.") else {
         bail!(
@@ -119,8 +131,14 @@ pub fn compute_lora_eff_scale(alpha: Option<f32>, rank: usize, user_scale: f32) 
         bail!("non-finite user LoRA scale {}", user_scale);
     }
     let a = alpha.ok_or_else(|| anyhow!("missing required adapter.lora.alpha metadata in LoRA GGUF"))?;
-    if !a.is_finite() || a <= 0.0 {
-        bail!("invalid adapter.lora.alpha={} (must be finite and > 0)", a);
+    if !a.is_finite() || a < 0.0 {
+        bail!("invalid adapter.lora.alpha={} (must be finite and >= 0)", a);
+    }
+    if a == 0.0 {
+        // llama.cpp fallback (`llama-adapter.h:55`): alpha == 0 means
+        // alpha == rank, so eff_scale is just the user scale. `== 0.0`
+        // matches both +0.0 and -0.0.
+        return Ok(user_scale);
     }
     Ok(user_scale * (a / (rank as f32)))
 }
@@ -268,6 +286,7 @@ pub struct LayerLora {
 
 pub struct TargetLora {
     pub layers: Vec<LayerLora>,
+    pub lm_head: Option<LoraGroup>,
     pub x_buf: DevBuf, // [max_batch, n_ff] F16
     pub h_f16_buf: DevBuf, // [max_batch, max_total_rank] F16 (tensor-core H)
     pub h_f32_buf: DevBuf, // [max_batch, max_total_rank] F32 (tiled-kernel H)
@@ -289,6 +308,7 @@ impl TargetLora {
         let t0 = std::time::Instant::now();
         let mut pending: Vec<PendingLayer> =
             (0..cfg.n_layer).map(|_| PendingLayer::empty()).collect();
+        let mut pending_lm_head: Vec<PendingSlice> = Vec::new();
         let mut total_weight_bytes = 0usize;
         let mut adapter_descs = Vec::with_capacity(specs.len());
 
@@ -326,6 +346,14 @@ impl TargetLora {
                 .get("adapter.lora.alpha")
                 .or_else(|| g.metadata.get("adapter.lora_alpha"))
                 .and_then(|v| v.as_f32());
+            if let Some(a) = alpha {
+                if a == 0.0 {
+                    tracing::warn!(
+                        "LoRA adapter '{}' has adapter.lora.alpha == 0.0; applying llama.cpp fallback (eff_scale = user_scale, as if alpha == rank)",
+                        spec.path.display()
+                    );
+                }
+            }
 
             let mut a_names: Vec<String> = g
                 .tensors
@@ -388,6 +416,7 @@ impl TargetLora {
                     LoraTarget::Wo => pending[mapping.layer].wo.push(pending_slice),
                     LoraTarget::FfnGu => pending[mapping.layer].ffn_gu.push(pending_slice),
                     LoraTarget::FfnDown => pending[mapping.layer].ffn_down.push(pending_slice),
+                    LoraTarget::LmHead => pending_lm_head.push(pending_slice),
                 }
                 n_loaded += 1;
             }
@@ -426,6 +455,14 @@ impl TargetLora {
             });
         }
 
+        let lm_head = build_lora_group(pending_lm_head)?;
+        if let Some(ref g) = lm_head {
+            max_total_rank = max_total_rank.max(g.total_rank);
+            // B bytes were already counted per-slice above; only the
+            // stacked A bytes are new here, as for layer groups.
+            total_weight_bytes += g.a_stacked.bytes;
+        }
+
         let x_buf = DevBuf::alloc(max_batch * cfg.n_ff * 2)?;
         let h_f16_buf = DevBuf::alloc(max_batch * max_total_rank * 2)?;
         let h_f32_buf = DevBuf::alloc(max_batch * max_total_rank * 4)?;
@@ -433,7 +470,7 @@ impl TargetLora {
         let summary = adapter_descs.join(" + ");
 
         let (free, total) = vram_info()?;
-        tracing::info!(
+        tracing::debug!(
             "Loaded LoRA [{}] in {:.2}s | LoRA VRAM {:.1} MiB ({:.1} MiB weights + {:.1} MiB scratch) | VRAM used {:.2}/{:.2} GiB (free {:.2} GiB)",
             summary,
             t0.elapsed().as_secs_f64(),
@@ -447,6 +484,7 @@ impl TargetLora {
 
         Ok(Some(Self {
             layers,
+            lm_head,
             x_buf,
             h_f16_buf,
             h_f32_buf,
@@ -507,8 +545,13 @@ mod tests {
         assert_eq!((fu.target, fu.out_offset, fu.in_dim, fu.out_dim), (LoraTarget::FfnGu, 19968, 6656, 19968));
         let fd = map_lora_module_name("blk.9.ffn_down.weight", &cfg).unwrap();
         assert_eq!((fd.target, fd.out_offset, fd.in_dim, fd.out_dim), (LoraTarget::FfnDown, 0, 19968, 6656));
+        let lm = map_lora_module_name("output.weight", &cfg).unwrap();
+        assert_eq!(
+            (lm.target, lm.layer, lm.out_offset, lm.in_dim, lm.out_dim),
+            (LoraTarget::LmHead, 0, 0, 6656, 202048)
+        );
         assert!(map_lora_module_name("token_embd.weight", &cfg).is_err());
-        assert!(map_lora_module_name("output.weight", &cfg).is_err());
+        assert!(map_lora_module_name("blk.52.attn_q.weight", &cfg).is_err());
         assert!(map_lora_module_name("blk.52.attn_output.weight", &cfg).is_err());
     }
 
@@ -555,9 +598,36 @@ mod tests {
     fn lora_alpha_scale_rejects_invalid_and_computes_positive() {
         assert!((compute_lora_eff_scale(Some(32.0), 32, 1.0).unwrap() - 1.0).abs() < 1e-6);
         assert!((compute_lora_eff_scale(Some(16.0), 32, 0.8).unwrap() - 0.4).abs() < 1e-6);
-        assert!(compute_lora_eff_scale(Some(0.0), 2, 1.5).is_err());
+        // llama.cpp fallback: alpha == 0 (either sign) means alpha == rank,
+        // so the effective scale is the user scale unchanged.
+        assert_eq!(compute_lora_eff_scale(Some(0.0), 2, 1.5).unwrap(), 1.5);
+        assert_eq!(compute_lora_eff_scale(Some(-0.0), 2, 1.5).unwrap(), 1.5);
         assert!(compute_lora_eff_scale(Some(-4.0), 16, 1.0).is_err());
         assert!(compute_lora_eff_scale(Some(f32::NAN), 16, 1.0).is_err());
+        assert!(compute_lora_eff_scale(Some(f32::INFINITY), 16, 1.0).is_err());
         assert!(compute_lora_eff_scale(None, 16, 0.75).is_err());
+        assert!(compute_lora_eff_scale(Some(16.0), 0, 1.0).is_err());
+    }
+
+    #[test]
+    fn lm_head_stacking_two_output_weight_slices() {
+        // Two output.weight (LmHead) slices: ranks [2, 2], in_dim ==
+        // n_embd (6656), out_dim == n_vocab (202048). Stacked total_rank
+        // is the sum of slice ranks and offsets are cumulative.
+        let mk = |rank: usize, fill: u16| PendingSliceData {
+            a_f16: vec![fill; rank * 6656],
+            rank,
+            in_dim: 6656,
+            out_dim: 202048,
+            out_offset: 0,
+            eff_scale: 1.0,
+        };
+        let slices = [mk(2, 0), mk(2, 1)];
+        let refs: Vec<&PendingSliceData> = slices.iter().collect();
+        let (stacked, total_rank, offsets) = stack_a_matrices(&refs).unwrap();
+        assert_eq!(total_rank, 4);
+        assert_eq!(offsets, vec![0, 2]);
+        assert_eq!(stacked.len(), 4 * 6656);
+        assert_eq!(&stacked[2 * 6656..], &slices[1].a_f16[..]);
     }
 }
