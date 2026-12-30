@@ -109,7 +109,7 @@ jobs:
 
       - name: Run unit tests with CUDA (dev-release profile)
         # Release builds (--release --locked) run in release.yml.
-        # GPU-only parity tests and the ISTA GGUF fixture test cannot run on
+        # GPU-only tests and the ISTA GGUF fixture test cannot run on
         # the CPU runner and are gated by local Tier 3 GPU verification.
         run: >-
           cargo test --profile dev-release --locked --
@@ -118,6 +118,7 @@ jobs:
           --skip qe_cross_m_bitwise_parity_tmp
           --skip attn_cross_m_parity_tmp
           --skip fpost_rope_cross_m_parity_tmp
+          --skip stage_resident_ancestors_partial_chunk_reads_exact_slots
 
   cuda-arch-compile:
     needs: changes
