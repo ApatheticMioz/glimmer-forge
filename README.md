@@ -361,7 +361,7 @@ Pass `--model`, `--draft`, and `--mmproj`, or set `GLIMMER_MODEL`, `GLIMMER_DRAF
 | --mmproj / GLIMMER_MMPROJ | none | Vision projector GGUF |
 | --lora / GLIMMER_LORA | none | LoRA adapter GGUF (repeatable) |
 | --lora-scale | 1.0 | Shared scale for --lora flags |
-| --lora-scaled | none | Per-adapter `<path>:<scale>` (repeatable). Profile 1/3 LoRA supports `output.weight` `lm_head` adapters and `alpha=0.0` fallback to `rank` with a startup warning (#24) |
+| --lora-scaled | none | Per-adapter `<path>:<scale>` (repeatable). Profile 1/3 LoRA supports `output.weight` `lm_head` adapters and `alpha=0.0` fallback to `rank` with a startup warning ([#24](https://github.com/ApatheticMioz/glimmer-forge/issues/24)) |
 | --max-ctx | 131072 | Unified global KV capacity (1048576 on P1 / P3, 2097152 on P2) |
 | --max-slots | 8 | Max concurrent SWA-2048 sequence slots |
 | --swa-kv-type | q8_0 | SWA KV quantization: `q8_0` or `q4_1` (q8_0 = 42.73 MiB/slot; q4_1 = 25.14 MiB/slot; saves 2.20 GiB at N=128) |
@@ -451,9 +451,9 @@ cargo test --release
 |---|---|
 | `python -I` [`scripts/check_hygiene.py`](scripts/check_hygiene.py) | OK |
 | `GLIMMER_CHECK_ONLY=1 cargo clippy --all-targets -- -D warnings` | 0 warnings |
-| `cargo test --profile dev-release --target-dir target\staging` (`v0.3.10`) | 445/445 passed (`0` clippy warnings, including `doc_recipe_tests`, LoRA `#24`, and terminal UI suites) |
+| `cargo test --profile dev-release --target-dir target\staging` (`v0.3.10`) | 445/445 passed (`0` clippy warnings, including `doc_recipe_tests`, LoRA [#24](https://github.com/ApatheticMioz/glimmer-forge/issues/24), and terminal UI suites) |
 | `cargo test --profile dev-release --locked --bin glimmer-forge` Windows CUDA CI (`v0.3.9`) | 334 passed, 5 skipped (release run `52692441408`; `339/339` passed locally) |
-| `selftest` (P1 and P2) & live GPU verification (`v0.3.10`) | P1 `selftest` PASS (`max_logit_diff = 0.00000`, `16/16` exact graph parity), `production_gate.py` `6/6` PASS on P1, and live `#23` `3/3` JSONL diagnostics smoke PASS (`v0.3.9` P2 `selftest` `366/366` and `sm_89`/`sm_120` compile retained) |
+| `selftest` (P1 and P2) & live GPU verification (`v0.3.10`) | P1 `selftest` PASS (`max_logit_diff = 0.00000`, `16/16` exact graph parity), `production_gate.py` `6/6` PASS on P1, and live [#23](https://github.com/ApatheticMioz/glimmer-forge/issues/23) `3/3` JSONL diagnostics smoke PASS (`v0.3.9` P2 `selftest` `366/366` and `sm_89`/`sm_120` compile retained) |
 
 Release history (full changelog and SHA-256 hashes in [RELEASE_NOTES.md](RELEASE_NOTES.md) and [results/MANIFEST.json](results/MANIFEST.json)):
 
@@ -483,13 +483,13 @@ Full PR, issue, and hardware-test history lives in [CONTRIBUTORS.md](CONTRIBUTOR
 |---|---|
 | [@ChriZzn](https://github.com/ChriZzn) | KV admission, graph/vision caches, DFlash guard, JSON decoding, Linux 3090/3090 Ti testing |
 | [@mkjplayer](https://github.com/mkjplayer) | Native Linux 3090 and Blackwell `sm_120` testing, CUDA hardening, `--min-free-vram-mib` |
-| [@paciox](https://github.com/paciox) | RTX A4500 20 GB traces, `SnapCache` tiering, disk-KV (#20, #22), diagnostics spec (#23) |
+| [@paciox](https://github.com/paciox) | RTX A4500 20 GB traces, `SnapCache` tiering, disk-KV backpressure, diagnostics spec |
 | [@Johnniedarkoo](https://github.com/Johnniedarkoo) | Turn checkpointing and `prompt_progress.processed` alignment |
 | [@marvinhinz](https://github.com/marvinhinz) | Multibyte UTF-8 streaming and `Q4TC_QE` `warpsplit` / parity |
 | [@plantpalboy](https://github.com/plantpalboy) | Uniform `Q4_K` load validation and Windows CUDA auto-detection |
 | [@ShockWave2048](https://github.com/ShockWave2048) | Missing `cublas64_13.dll` report prompting the optional CUDA 13.1 runtime pack |
-| [@Supio](https://github.com/Supio) | `alpha=0.0` LoRA fallback & `output.weight` `lm_head` LoRA spec (#24) |
+| [@Supio](https://github.com/Supio) | `alpha=0.0` LoRA fallback and `output.weight` `lm_head` LoRA spec |
 
 ## License and Attributions
 
-Licensed under the MIT License; see [LICENSE](LICENSE). [`src/planner.rs`](src/planner.rs) adapts `HybridDraftPlanner`, `DraftEcho`, and `DRAFT_ODDS_TABLE` from [oscarsantanaarias/Sneo](https://github.com/oscarsantanaarias/Sneo) (MIT). Full attributions for OrtariaCore/Glimmer-3090, fjlmcm/glimmer-apex, lxe/mgx, HiDraft, ashhalliants/ninfer-3090, ggml-org/llama.cpp, and turboderp/exllamav3 are in [NOTICE](NOTICE).
+Licensed under the MIT License; see [LICENSE](LICENSE). [`src/planner.rs`](src/planner.rs) adapts `HybridDraftPlanner`, `DraftEcho`, and `DRAFT_ODDS_TABLE` from [oscarsantanaarias/Sneo](https://github.com/oscarsantanaarias/Sneo) (MIT). Full attributions for [OrtariaCore/Glimmer-3090](https://github.com/OrtariaCore/Glimmer), [fjlmcm/glimmer-apex](https://github.com/fjlmcm/glimmer-apex), [lxe/mgx](https://github.com/lxe/mgx), HiDraft, [ashalliants/ninfer-3090](https://github.com/ashalliants/ninfer-3090), [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp), and [turboderp-org/exllamav3](https://github.com/turboderp-org/exllamav3) are in [NOTICE](NOTICE).

@@ -4,17 +4,17 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
 
 ## Highlights
 
-- **Issue #22 - Disk-tier and radix backpressure hardening ([#22](https://github.com/ApatheticMioz/glimmer-forge/issues/22)):**
+- **[Issue #22](https://github.com/ApatheticMioz/glimmer-forge/issues/22) - Disk-tier and radix backpressure hardening:**
   - `forward_page_evictions` now promotes durable-copy pages and routes transient write pressure through a deferred queue instead of dropping valid prefixes.
   - Leaf-first eviction with real snap `block_idx` tie-breaking and LRU touch, atomic `in_flight` guard, delete-retry ordering, `O(N)` `children` index, and `stage_resident_ancestors` indexed ring-slot fix.
   - Single-pass prefix hashing with `Arc<SwaTailSnap>` zero-clone restore, structured `RestoreReport` with `WARN` on collapse (`>= 4,096` tokens lost), and the `snaps.rs` stale-`System` fix (`system_count >= 2 && turn_tick > sys_tick`) preventing 7 stale `System` snaps from evicting the active turn's `TurnCkpt` under `384 MiB`.
-- **Issue #23 - Opt-in JSONL diagnostics and accurate phase telemetry ([#23](https://github.com/ApatheticMioz/glimmer-forge/issues/23)):**
+- **[Issue #23](https://github.com/ApatheticMioz/glimmer-forge/issues/23) - Opt-in JSONL diagnostics and accurate phase telemetry:**
   - Off-by-default structured JSONL diagnostics (`--diagnostics off|summary|trace`, bounded async rotated writer, strict allowlist sanitizer, `glimmer-forge diagnostics export --sanitize`).
   - Fixed sanitizer allowlists to accept real `RestoreReport` tiers/reasons (`cold`, `vram`, `ok`, `no_snap_match`, `spilled_page_missing`, etc.) and `disk_prune` reasons so `Summary` mode records every completed, errored, and cancelled request instead of dropping normal completions.
   - Fixed `vllm:request_prefill_time_seconds` (now independent of TTFT), split phase timers (`queue_wait_ms`, `decode_ms` before D2H, no bogus `0 ms` TTFT on cancels or `max_tokens == 0`), `"cancelled"` outcome with mid-prefill disconnect cancellation, bounded `req_tx` with HTTP `503` backpressure, `with_graceful_shutdown`, and bounded-label disk/diagnostics Prometheus metrics.
-- **Issue #21 - `sm_120` `Check B` `MixedIq` tolerance ([#21](https://github.com/ApatheticMioz/glimmer-forge/issues/21)):**
+- **[Issue #21](https://github.com/ApatheticMioz/glimmer-forge/issues/21) - `sm_120` `Check B` `MixedIq` tolerance:**
   - Combined `row64_tol` / `lse64_tol` bound for `MixedIq` in `lm_head_chunk.rs` with explicit missing-top-64 diagnostics (no misleading `inf`).
-- **Issue #24 - `alpha=0.0` fallback and `output.weight` `lm_head` LoRA (`f860a37`, [#24](https://github.com/ApatheticMioz/glimmer-forge/issues/24)):**
+- **[Issue #24](https://github.com/ApatheticMioz/glimmer-forge/issues/24) - `alpha=0.0` fallback and `output.weight` `lm_head` LoRA (`f860a37`):**
   - `adapter.lora.alpha == 0.0` now falls back to `rank` with an explicit startup `WARN` log (`eff_scale == user_scale`), matching `llama.cpp` behavior while still surfacing missing explicit alpha values.
   - Added `output.weight.lora_{a,b}` support via `map_lora_module_name()`, `TargetLora::lm_head`, and `enqueue_lm_head_slice()`, reusing `lora.x_buf` on the fused QE `output_norm` path (or normalizing standalone on the non-QE path) with zero overhead when no `lm_head` adapter is loaded.
 - **Terminal UX v2 (`04a9acb`, `198ad83`, `src/cli/ui/`):**
@@ -34,9 +34,9 @@ Verified on RTX 3090 (`262.5 W`, Windows 11).
 
 - `python -I scripts/check_hygiene.py --allow-pending`: `hygiene: OK`.
 - `cargo clippy --all-targets -- -D warnings` (`GLIMMER_CHECK_ONLY=1`): 0 warnings.
-- `cargo test --profile dev-release --target-dir target\staging`: `445/445` passed (including LoRA `#24` and terminal UI suites; previous pre-`#24` `--release --locked` run passed `414/414`).
+- `cargo test --profile dev-release --target-dir target\staging`: `445/445` passed (including LoRA [#24](https://github.com/ApatheticMioz/glimmer-forge/issues/24) and terminal UI suites; previous pre-[#24](https://github.com/ApatheticMioz/glimmer-forge/issues/24) `--release --locked` run passed `414/414`).
 - P1 `selftest`: PASS (`max_logit_diff = 0.00000`, `16/16` exact graph parity).
-- Live `#23` 3-request smoke (`--diagnostics summary`, `--kv-ram-mib 1024 --kv-cache-disk-gib 4`): `REQ1` (long `max_tokens: 3500`), `REQ2` (warm follow-up), and `REQ3` (early cancel) recorded `3/3` lines in `diag.jsonl`; `vllm:request_prefill_time_seconds_sum != vllm:time_to_first_token_seconds_sum`; `diagnostics export --sanitize` exited 0 with `records_written=3`.
+- Live [#23](https://github.com/ApatheticMioz/glimmer-forge/issues/23) 3-request smoke (`--diagnostics summary`, `--kv-ram-mib 1024 --kv-cache-disk-gib 4`): `REQ1` (long `max_tokens: 3500`), `REQ2` (warm follow-up), and `REQ3` (early cancel) recorded `3/3` lines in `diag.jsonl`; `vllm:request_prefill_time_seconds_sum != vllm:time_to_first_token_seconds_sum`; `diagnostics export --sanitize` exited 0 with `records_written=3`.
 - `production_gate.py` P1 (`--gates sse,prefix,asymmetric,saturation,soak,agentic`): `6/6 PASS`.
 
 ---
@@ -47,7 +47,7 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
 
 ## Highlights
 
-- **Issue #21 - Blackwell (`sm_120`) / Ada (`sm_89`) CUDA hardening and configurable VRAM headroom (crediting [@mkjplayer](https://github.com/mkjplayer) / [#21](https://github.com/ApatheticMioz/glimmer-forge/issues/21)):**
+- **[Issue #21](https://github.com/ApatheticMioz/glimmer-forge/issues/21) - Blackwell (`sm_120`) / Ada (`sm_89`) CUDA hardening and configurable VRAM headroom (crediting [@mkjplayer](https://github.com/mkjplayer)):**
   - PTX-compliant `bool bar_live = false` + `mbarrier.inval.shared.b64` across all persistent kernels (`iq_qe_*`, `decode_global_i8_48k`, `decode_shared_kv_i8`, `prefill_fa8`, `q4tc_legacy_chunk`, `q4tc_qe_persistent`) and 4 missing `__syncwarp()` fixes before lane-0 `mbarrier.arrive`, plus the `iq_cp16_pred` async-proxy fix.
   - Configurable `--min-free-vram-mib` / `GLIMMER_MIN_FREE_VRAM_MIB` (defaults: `512 MiB` Windows / `256 MiB` Linux; `0` disables).
   - Parallel GitHub Actions `cuda-arch-compile` check for `sm_89` (Ada) and `sm_120` (Blackwell) on every code PR/push.
@@ -81,7 +81,7 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
 
 ## Highlights
 
-- **Issue #20 disk-tier and restore overhaul:**
+- **[Issue #20](https://github.com/ApatheticMioz/glimmer-forge/issues/20) disk-tier and restore overhaul:**
   - When volume free space drops below the reserve while cache usage can cover the deficit, the disk writer now actively evicts oldest leaf-first files up to the deficit so writes keep flowing instead of dropping every new write with zero evictions.
   - On a shared volume where an unwinnable deficit cannot be recovered by evicting the cache, existing disk cache is preserved and only the incoming write is dropped, with a 60 s throttled `WARN`.
   - Disk writes use a `PendingDisk` commit-after-write handoff: a block stays pending until the writer acknowledges the commit, so a write is not promoted to `Disk` before it is durable.
@@ -161,12 +161,12 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
 
 ## Highlights
 
-- **Full-vocab `logits_raw` masked top-k fallback for `llguidance` (fixing #17, thanks `@mkjplayer`):**
+- **Full-vocab `logits_raw` masked top-k fallback for `llguidance` (fixing [#17](https://github.com/ApatheticMioz/glimmer-forge/issues/17), thanks [@mkjplayer](https://github.com/mkjplayer)):**
   - `json_schema`, `json_object`, and ATEM grammar enforcement now fall back to a full-vocab masked top-k scan over `logits_raw` when no candidate in the top-64 row is allowed, in both single-token decoding and speculative DFlash-2 `GuardedTreeRows`.
   - The fallback restores reachable `Matcher::rollback(1)` depth-first search, keeps exact pre-mask full-vocab `logprobs` for fallback tokens, and sets `errored = true` per sequence in batched steps so one failed sequence does not poison the others.
-- **64-char inter-token JSON whitespace bound via `x-guidance` (adapted from PR #18 by `@ChriZzn`):**
+- **64-char inter-token JSON whitespace bound via `x-guidance` (adapted from [PR #18](https://github.com/ApatheticMioz/glimmer-forge/pull/18) by [@ChriZzn](https://github.com/ChriZzn)):**
   - The `JSON_WHITESPACE` pattern bounds runs of inter-token whitespace to 64 characters, which stops blank-line runaways without changing string contents. A user-supplied `x-guidance` value still wins over the default.
-- **Lowered Q4TC `SpecGovernor` pause threshold from `1.75` to `1.4` tokens/step (adapted from PR #19 by `@ChriZzn`):**
+- **Lowered Q4TC `SpecGovernor` pause threshold from `1.75` to `1.4` tokens/step (adapted from [PR #19](https://github.com/ApatheticMioz/glimmer-forge/pull/19) by [@ChriZzn](https://github.com/ChriZzn)):**
   - `SpecGovernor::new(is_mixed)` uses `1.4` for the Q4TC path and keeps `1.75` for MixedIq.
 - **Disk-KV prefix-recovery fixes:**
   - Removed the per-page `sync_all()` fsync bottleneck in `disk_tier`, and changed bounded channel `Full` backpressure from subtree amputation to a blocking `send`.
@@ -177,7 +177,7 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
   - `cuda/kernels/sampling_topk.cu` now matches `±Inf` handling before the transform, and `release.yml` runs pre-publish tag, hygiene, and test gates before publishing.
   - Doc and comment accuracy fixes were included across the affected modules.
 
-Credits: `@mkjplayer` (#17), `@ChriZzn` (#18, #19), and `@paciox` (`tracagnotto`) for the `v0.3.5` disk-KV field report and on-disk header scan that drove the `v0.3.6` disk-KV recovery fixes.
+Credits: [@mkjplayer](https://github.com/mkjplayer) ([#17](https://github.com/ApatheticMioz/glimmer-forge/issues/17)), [@ChriZzn](https://github.com/ChriZzn) ([#18](https://github.com/ApatheticMioz/glimmer-forge/pull/18), [#19](https://github.com/ApatheticMioz/glimmer-forge/pull/19)), and [@paciox](https://github.com/paciox) (`tracagnotto`) for the `v0.3.5` disk-KV field report and on-disk header scan that drove the `v0.3.6` disk-KV recovery fixes.
 
 **Release assets (`eea5cff`, GitHub Actions release run `52509856866`, CI run `52509856783`):** slim `glimmer-forge-v0.3.6-win-x64-sm86.zip` (`11,925,302 B`, SHA-256 `a5b9c34a5d0b69a0d8949e039392ceb45308e7973e2258094b3f3dabe8f06d79`; inner `glimmer-forge.exe` `27,556,864 B`, SHA-256 `C4EBCA31534C0254A24DB2ECFB1CE6EA8BCCFF0B0A3DB91570703C25B4D8CA94`), optional `cuda131-runtime-dlls-win-x64.zip` (`403,887,915 B`, SHA-256 `3dd338d8beca1ab87cbe659363442623f2e56b436f0cfdee7677a18478672d33`), and `SHA256SUMS.txt` (`205 B`, SHA-256 `458122f93eb0bc6a4fa8d33850cbeba6e955d6695a93e2a6bdaae021d957b8a4`). Source commits: `eea5cff` (release) and `5f918bd` (CI CUDA DLL PATH fix). Release run `52509856866` is provenance-attested (`actions/attest-build-provenance@v4`) and CI run `52509856783` reported `243 passed, 5 skipped`.
 
@@ -189,7 +189,7 @@ Verified on RTX 3090 (`262.5 W`, Windows 11).
 - `cargo clippy --release --locked --all-targets -- -D warnings`: 0 warnings.
 - `cargo test --release --locked`: `248/248` passed locally. Windows CUDA CI CPU runner (CI run `52509856783`): `243` passed, `5` skipped.
 - P1 `selftest`: PASS (`16/16` exact graph parity, `max_logit_diff = 0.00000`, `LOGIT_TOPK+FULL_LSE` `err = 7.89e-6`).
-- Issue #17 live suite (P1, `json_schema` without field names in prompt): `T=0.0` (`222 ms`), `T=0.4` (`194 ms`), `logprobs: true` (`27` tokens, `222 ms`, exact finite logprobs), concurrent `c=4` `json_schema` + `logprobs` (`4/4` HTTP 200 in `403-493 ms`, all exact values), and 5/5 malformed `response_format` checks returned HTTP 400.
+- [Issue #17](https://github.com/ApatheticMioz/glimmer-forge/issues/17) live suite (P1, `json_schema` without field names in prompt): `T=0.0` (`222 ms`), `T=0.4` (`194 ms`), `logprobs: true` (`27` tokens, `222 ms`, exact finite logprobs), concurrent `c=4` `json_schema` + `logprobs` (`4/4` HTTP 200 in `403-493 ms`, all exact values), and 5/5 malformed `response_format` checks returned HTTP 400.
 - 4-conversation single-slot disk-KV repro (`--max-ctx 131072 --max-slots 1 --draft-slots 1 --swa-kv-type q4_1 --kv-ram-mib 512 --kv-cache-disk-gib 4`, `GLIMMER_SNAPSHOT_CACHE_MIB=512`, 3 alternating rounds across `112.8K / 75.2K / 62.6K / 62.6K = 313K` tokens): `99.94%-99.97%` prefix reuse across all 4 conversations on rounds 2 and 3 (`112.8K` restored from NVMe disk in `914-1003 ms`), `5,735` disk writes, `4,589` disk restores, `0` disk drops, `0` disk errors, `0` `miss_no_snap`.
 
 ---
@@ -200,7 +200,7 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
 
 ## Highlights
 
-- **Prefix-Cache Retention & `SnapCache` Tiering (Zero Extra RAM by Default; thanks `@paciox` / `tracagnotto` for the RTX A4500 OpenCode reports):**
+- **Prefix-Cache Retention & `SnapCache` Tiering (Zero Extra RAM by Default; thanks [@paciox](https://github.com/paciox) / `tracagnotto` for the RTX A4500 OpenCode reports):**
   - Added three-tier priority (`SnapTier::{Reply, TurnCkpt, System}`) and DFlash-strip-before-evict in `src/radix/snaps.rs`, expanding the lean `384 MiB` default `SnapCache` from `4 -> 8` Q8_0 (or `5 -> 15` Q4_1) snapshots at `0` extra host RAM while keeping system-prompt boundaries protected last.
   - Fixed `is_system_end` in `src/scheduler/prefill.rs` to match the first `<|eot|>` (so resumed multi-turn sessions cache their system prompt), added `32,768`-token strided SWA-only intermediate checkpoints on `>= 48K` prompts, separated `df_ring_seeded` from `df_taps_seeded` for HiDraft, unified cold HiDraft admission against `hidraft_budget_bytes()`, prevented degraded drafter-less snaps from shadowing turn checkpoints, and raised `RawTurnCache` per-entry limits (`256 KiB` value / `512 KiB` key under a `16 MiB` total cap).
   - Fixed ATEM streaming closing-tag partial-prefix leak (`</atem:parameter>`, `</atem:invoke>`, `</atem:function_calls>`) in `src/chat/stream.rs` while preserving ordinary HTML closing tags.
@@ -274,15 +274,15 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
 
 ## Highlights
 
-- **Speculative Decoding in JSON Mode (`src/scheduler/json_rows.rs`, PR `#16`; thanks `@ChriZzn`):**
+- **Speculative Decoding in JSON Mode (`src/scheduler/json_rows.rs`, [PR #16](https://github.com/ApatheticMioz/glimmer-forge/pull/16); thanks [@ChriZzn](https://github.com/ChriZzn)):**
   - Added `GuardedTreeRows` to run speculative DFlash-2 tree verification while enforcing strict `json_guard.rs` grammar state row-by-row.
   - Excludes silent `openai.rs` prompt-tail schema injection so caller prompts remain unmodified.
   - Within 0.5% of plain DFlash-2 throughput with strict JSON output validation intact.
-- **Short-Message System-Prompt Boundary Snapshot & Cache Budget (PR `#15`; thanks `@ChriZzn` and `@mkjplayer`):**
+- **Short-Message System-Prompt Boundary Snapshot & Cache Budget ([PR #15](https://github.com/ApatheticMioz/glimmer-forge/pull/15); thanks [@ChriZzn](https://github.com/ChriZzn) and [@mkjplayer](https://github.com/mkjplayer)):**
   - Saves the system-prompt boundary snapshot (`keep`) before short user messages instead of dropping short prefixes from snapshot retention, while preserving decoupled `SnapCache`, `GLIMMER_HIDRAFT_SNAP_MIB`, and slot fairness.
   - Reaches 98.8% cache hit on short follow-ups.
   - Added strictly validated `GLIMMER_SNAPSHOT_CACHE_MIB` (default `384` MiB; invalid values fail loudly at startup).
-- **Default Reasoning Effort & Pageable Host-RAM `ParkedVision` (PR `#11`; thanks `@ChriZzn`):**
+- **Default Reasoning Effort & Pageable Host-RAM `ParkedVision` ([PR #11](https://github.com/ApatheticMioz/glimmer-forge/pull/11); thanks [@ChriZzn](https://github.com/ChriZzn)):**
   - Added strictly validated `GLIMMER_DEFAULT_REASONING_EFFORT` (default `xhigh`; invalid values fail loudly at startup) for requests that omit `reasoning_effort`.
   - Moved `ParkedVision` weights to pageable host RAM (`Vec<u8>`), saving 1.80 GiB VRAM while keeping Windows WDDM shared memory flat at 100.0 MiB.
 
@@ -303,18 +303,18 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
 
 ## Highlights
 
-- **Cache, Vision & Stability Fixes (thanks `@ChriZzn`, `@mkjplayer`, and `@paciox`):**
-  - Decoupled `SnapCache` (`384 MiB` for SWA/DFlash) from HiDraft host snapshots with `GLIMMER_HIDRAFT_SNAP_MIB` (`1024 MiB` default, LRU-stripping `hidraft_q8` without evicting parent tail snapshots), addressing the `cached_tokens: 0` cache-eviction traces reported in Issue `#12` (`@mkjplayer`, `@paciox`).
-  - Restored `finish_seq` reply caching (`99.96%` alternating `59K` cache hit), added CoW self-eviction pinning, and integrated PR `#8` `pin_children` (`@ChriZzn`).
+- **Cache, Vision & Stability Fixes (thanks [@ChriZzn](https://github.com/ChriZzn), [@mkjplayer](https://github.com/mkjplayer), and [@paciox](https://github.com/paciox)):**
+  - Decoupled `SnapCache` (`384 MiB` for SWA/DFlash) from HiDraft host snapshots with `GLIMMER_HIDRAFT_SNAP_MIB` (`1024 MiB` default, LRU-stripping `hidraft_q8` without evicting parent tail snapshots), addressing the `cached_tokens: 0` cache-eviction traces reported in [Issue #12](https://github.com/ApatheticMioz/glimmer-forge/issues/12) ([@mkjplayer](https://github.com/mkjplayer), [@paciox](https://github.com/paciox)).
+  - Restored `finish_seq` reply caching (`99.96%` alternating `59K` cache hit), added CoW self-eviction pinning, and integrated [PR #8](https://github.com/ApatheticMioz/glimmer-forge/pull/8) `pin_children` ([@ChriZzn](https://github.com/ChriZzn)).
   - `VisionSwap` preserves `hidraft_q8`; byte-budgeted `VisCache`, aspect-ratio clamp, and alpha-to-white compositing in `src/vision.rs`.
-  - Integrated PR `#13` FP16 saturation and `>= 0` guard in DFlash and PR `#9` LRU-half graph eviction (`@ChriZzn`).
+  - Integrated [PR #13](https://github.com/ApatheticMioz/glimmer-forge/pull/13) FP16 saturation and `>= 0` guard in DFlash and [PR #9](https://github.com/ApatheticMioz/glimmer-forge/pull/9) LRU-half graph eviction ([@ChriZzn](https://github.com/ChriZzn)).
 - **API, Observability, CLI & Video:**
   - Replaced JSON counters with Prometheus `/metrics` (`vllm:*` + `forge_*`; `/metrics.json` removed).
   - Added `/props`, `/slots`, `/tokenize`, `/detokenize`, `/v1/messages/count_tokens`, and enriched `/v1/models`.
   - Added `stream_options.include_usage`, `ignore_eos`, `cache_prompt`, and optional Bearer / `x-api-key` auth (`--api-key` / `GLIMMER_API_KEY`).
   - Portable CLI (no hardcoded local model/draft/mmproj defaults; default `--alias muse-glimmer-1.5-30b`), external `ffmpeg`/`ffprobe` MP4 frame extraction (`--video-ffmpeg-dir` / `GLIMMER_VIDEO_FFMPEG_DIR`, `--max-video-frames`, `--video-fps`), and strict `src/chat/json_guard.rs`.
 - **Kernel & Scheduler Speedups (RTX 3090, `262.5 W`, `--release --locked`):**
-  - PR `#14` core wins (`@ChriZzn`): exact top-8K screen merge, host-planned `kv_groups`, vectorized planner, and `256x64` GEMM tiles.
+  - [PR #14](https://github.com/ApatheticMioz/glimmer-forge/pull/14) core wins ([@ChriZzn](https://github.com/ChriZzn)): exact top-8K screen merge, host-planned `kv_groups`, vectorized planner, and `256x64` GEMM tiles.
   - Zero-spill `fast12`/`fast8`/`fast4x2` long-context decode plus `13.4×` FP16-TC HiDraft page scorer: `lc480k` **`28.26 / 28.87 ms/step`** and `lc900k` **`34.28 / 37.25 ms/step`** (beating `QEngine v2.7.1` at `32.65 / 32.63` and `38.51 / 38.83 ms/step`).
   - `M=64 -> 128` safety unlock with `M96/M128` `selftest` parity, DFlash `bidir_attn` wave-fill (`-1.24 ms/step`), and `M=32` `N=8` scheduler improvements.
   - Native `TOK=48` persistent `Q4TC_QE` tiles, `NS=5` `256x64`, and exact 202K `lm_head` for `out_rows > 16`: `club_t06` **`233.5 tok/s`**, `multiproj N=8` **`113.1 s` wall / `989.2` e2e combined / `100 MiB` WDDM shared**.
@@ -340,10 +340,10 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
 
 ## Highlights
 
-- **Full KV Pool Admission Fix (#8, closes #7; thanks `@ChriZzn`!):**
+- **Full KV Pool Admission Fix ([#8](https://github.com/ApatheticMioz/glimmer-forge/pull/8), closes [#7](https://github.com/ApatheticMioz/glimmer-forge/issues/7); thanks [@ChriZzn](https://github.com/ChriZzn)!):**
   - Admission now counts every unpinned page held by the radix cache as evictable instead of only leaf blocks, matching `alloc_pages` leaf-by-leaf eviction.
   - RTX 3090 measurements: full-pool 4-stream throughput `141 -> 351 tok/s`, slowest first token `23.5 s -> 0.3 s` (`v0.2.5`; `332 tok/s` full-pool on `v0.3.0` with the fix).
-- **Vision Cache LRU Eviction (#10; thanks `@ChriZzn`!):**
+- **Vision Cache LRU Eviction ([#10](https://github.com/ApatheticMioz/glimmer-forge/pull/10); thanks [@ChriZzn](https://github.com/ChriZzn)!):**
   - The encoded-image cache keeps up to 128 entries and evicts only the least recently used image instead of clearing the whole cache when a 17th unique image arrives.
   - Prevents repeated re-encoding and mmproj reload stalls in long screenshot/multi-turn conversations; adds a `VisCache` unit test.
 - **CI & Release Hardening:**
@@ -367,9 +367,9 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
 
 ## Highlights
 
-- **Contributor Fixes (thanks `@Johnniedarkoo`!):**
-  - Integrated turn checkpointing before closing `<|eot|>` and the 6-token generation header (from PR #5), plus fixed four deeper cache-miss bugs: unified packed-prefill (`512..=4096`) turn checkpointing, aligned `SNAP_MIN_TOKENS = 512`, replaced count-only `MAX_SWA_SNAPS` with a `384 MiB` byte-budgeted `SnapCache` (`src/radix/{mod,blocks,snaps,restore}.rs`), and enabled warm-turn checkpointing & `df_taps_seeded == 0` snap upgrades. Multi-turn prose cache hit verified at **`99.22%`** (`1.3K→4.8K`) and **`99.93%`** (`18.6K→30K`).
-  - Fixed `prompt_progress.processed` to include cached tokens matching `llama.cpp` across all 5 emission sites (`admission.rs`, `prefill.rs`, `prefill_pack.rs` ×2, `spec_batch.rs`) with regression coverage (fixes #6).
+- **Contributor Fixes (thanks [@Johnniedarkoo](https://github.com/Johnniedarkoo)!):**
+  - Integrated turn checkpointing before closing `<|eot|>` and the 6-token generation header (from [PR #5](https://github.com/ApatheticMioz/glimmer-forge/pull/5)), plus fixed four deeper cache-miss bugs: unified packed-prefill (`512..=4096`) turn checkpointing, aligned `SNAP_MIN_TOKENS = 512`, replaced count-only `MAX_SWA_SNAPS` with a `384 MiB` byte-budgeted `SnapCache` (`src/radix/{mod,blocks,snaps,restore}.rs`), and enabled warm-turn checkpointing & `df_taps_seeded == 0` snap upgrades. Multi-turn prose cache hit verified at **`99.22%`** (`1.3K→4.8K`) and **`99.93%`** (`18.6K→30K`).
+  - Fixed `prompt_progress.processed` to include cached tokens matching `llama.cpp` across all 5 emission sites (`admission.rs`, `prefill.rs`, `prefill_pack.rs` ×2, `spec_batch.rs`) with regression coverage (fixes [#6](https://github.com/ApatheticMioz/glimmer-forge/issues/6)).
 - **Zero-Spill `T4_B` Contiguous 64-Key Global `Q4_1` KV & `fast12`/`48k` Attention (`50c4a51`, `dd253fd`, `418bcf8`):**
   - Packed global `Q4_1` pages into contiguous `10,240 B` 64-key `T4_B` tiles with pre-packed integer-widen `(m, sb, c_u)` words across all 10 CUDA readers/writers (zero extra VRAM).
   - Added zero-spill `decode_global_i8_48k` (`2 CTAs/SM` for `M=1..8`, `ALD=4` `16 rows/CTA` for `M=9..64`) and `decode_global_i8_fast12` (`TILE=64`, 4-slot `mbarrier`, `JG=2`), deleted dead `prefill_fa8_chunk.cu`, fixed SWA `N=8` wave-tail occupancy (`39× SWA` @ `kv=9600`: `6.13 → 3.64 ms`), and routed `M=64, grp=8` to `C8`.
@@ -381,7 +381,7 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
   - Added zero-spill `lora_group_fused_ab_kernel<TM>` (`TM ∈ {1,4,8,16}`) and `WRITE_LORA_X` SwiGLU fusion, cutting LoRA op time **-67%** at `M=1/4` (`2.97 → 0.98 ms`), dropping P3 `M=1` overhead to `+4.2%`, and lifting P3 Spec ZE **`+59.1%`** (`164.0 → 261.0 tok/s`, `EXACT_MATCH=true`).
 - **Build, Test & Packaging Speedups (`1639878`, `084e7ed`):**
   - Added transitive `#include` incremental CUDA stamps + dynamic work-stealing `nvcc` pool in `build.rs`, `[profile.dev-release]`, and parallel `cargo test --release` (`113/113` in `1.23 s`).
-  - Updated `.github/workflows/release.yml` to ship split CI-attested Windows release archives: a slim `~11 MB` `glimmer-forge-v0.3.0-win-x64-sm86.zip` (`glimmer-forge.exe` + docs) plus a separate optional `cuda131-runtime-dlls-win-x64.zip` (`cublas64_13.dll`, `cublasLt64_13.dll`, `cudart64_13.dll`, preventing Issue #2 on machines without CUDA 13.1 SDK installed while keeping future upgrades lightweight).
+  - Updated `.github/workflows/release.yml` to ship split CI-attested Windows release archives: a slim `~11 MB` `glimmer-forge-v0.3.0-win-x64-sm86.zip` (`glimmer-forge.exe` + docs) plus a separate optional `cuda131-runtime-dlls-win-x64.zip` (`cublas64_13.dll`, `cublasLt64_13.dll`, `cudart64_13.dll`, preventing [Issue #2](https://github.com/ApatheticMioz/glimmer-forge/issues/2) on machines without CUDA 13.1 SDK installed while keeping future upgrades lightweight).
 - **Auditable Same-Box H2H vs `QEngine v2.7.1` (`6c62e6d`, `262.5 W` RTX 3090, Win11, 32 GB RAM):**
   - **Forge P1 wins:** Narrative 3–0 sweep (`164.3 / 177.1 / 169.6` vs `161.8 / 153.4 / 141.1 tok/s`), 480K/900K warm TTFT (`74.4 / 328.7` vs `92.3 / 352.5 ms`), `N=8` peak 2s decode (`767.9` vs `764.7 tok/s`), WDDM `process_shared` **`98.0 MiB`** flat vs `6,724–7,748 MiB` (**68.6–79.1× less**), post-`N=8` WorkingSet **`1,034.8 MiB`** vs `7,743.5 MiB` (**7.48× less**), free VRAM @ 900K **`1,486–1,510 MiB`** vs `301 MiB` (**5.0×**).
   - **QEngine `v2.7.1` leads:** Code (`208.3–218.7` vs `150.7–169.5 tok/s`), 480K/900K decode (`82.7–85.2` / `64.5–74.2` vs `74.5–74.6` / `53.8–54.5 tok/s`), `N=8` steady aggregate (`742.1` vs `473.0 tok/s`).
@@ -402,9 +402,9 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
 
 ## v0.2.5 (`948aa35`)
 
-- **Contributor Improvements (thanks `@marvinhinz`!):**
-  - Buffered incomplete multibyte UTF-8 sequences across streamed tokens (`c14cbc6`, from PR #3) with non-control sentinel (`u32::MAX`) flushing before `<|eom|>`/`<|eot|>` and full `MuseStreamParser` test coverage.
-  - Extended `gemm_q4tcqe_tc_warpsplit_kernel` to `tn=5..8` (0 register spills) and added `M=48, 64, 96, 112` bitwise parity coverage (`948aa35`, from PR #4); independent Linux/WSL2 CUDA 12.4 verification on RTX 3090 Ti.
+- **Contributor Improvements (thanks [@marvinhinz](https://github.com/marvinhinz)!):**
+  - Buffered incomplete multibyte UTF-8 sequences across streamed tokens (`c14cbc6`, from [PR #3](https://github.com/ApatheticMioz/glimmer-forge/pull/3)) with non-control sentinel (`u32::MAX`) flushing before `<|eom|>`/`<|eot|>` and full `MuseStreamParser` test coverage.
+  - Extended `gemm_q4tcqe_tc_warpsplit_kernel` to `tn=5..8` (0 register spills) and added `M=48, 64, 96, 112` bitwise parity coverage (`948aa35`, from [PR #4](https://github.com/ApatheticMioz/glimmer-forge/pull/4)); independent Linux/WSL2 CUDA 12.4 verification on RTX 3090 Ti.
 
 - **Unified `uint4` `xq4` + Persistent `Q4TC_QE` Decode (`cd2ba62`):**
   - Unified `uint4` `xq4` layout and persistent `Q4TC_QE` decode kernels for `M=17..96`.

@@ -46,6 +46,10 @@ LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)(?:\s+[^)]*)?\)")
 HTML_LINK_RE = re.compile(r"""(?:href|src|srcset)=["']([^"']+)["']""", re.I)
 MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 UNLINKED_GH_REF_RE = re.compile(r"\b(?:Issue|PR)\s+#\d+\b")
+BARE_ISSUE_RE = re.compile(r"(?<![A-Za-z0-9_&#])#\d+\b")
+BARE_USER_RE = re.compile(r"(?<![A-Za-z0-9_.])@[A-Za-z][A-Za-z0-9-]*\b")
+HEX_COLOR_RE = re.compile(r"(?<![A-Za-z0-9_])#[0-9a-fA-F]{3}(?:[0-9a-fA-F]{3})?\b")
+GH_REF_DOCS = ("README.md", "CONTRIBUTORS.md", "RELEASE_NOTES.md")
 SPACED_SPECIAL_TOK_RE = re.compile(r"<\s+\\?\|(?:eot|eom)\\?\|>")
 CI_ATTESTED_SPAM_RE = re.compile(r"ci-{1,2}attested", re.IGNORECASE)
 RELEASE_HISTORY_MAX_ROWS = 3
@@ -316,6 +320,80 @@ def _walk_json_strings(value: object, prefix: str = "$") -> list[tuple[str, str]
 
 def _is_hex64(value: object) -> bool:
     return isinstance(value, str) and HEX64_RE.match(value) is not None
+
+
+def _strip_for_gh_ref_scan(line: str) -> str:
+    """Strip fences, code spans, markdown links, HTML tags, URLs, and hex colors."""
+    stripped = line.lstrip()
+    if stripped.startswith("#"):
+        line = re.sub(r"^\s*#+\s*", lambda m: " " * len(m.group(0)), line)
+    out = re.sub(r"`[^`]*`", lambda m: " " * len(m.group(0)), line)
+    out = re.sub(
+        r"\[!\[[^\]]*\]\([^)]*(?:\([^)]*\)[^)]*)*\)\]\([^)]*\)",
+        lambda m: " " * len(m.group(0)),
+        out,
+    )
+    out = re.sub(r"\[[^\]]*\]\([^)]*\)", lambda m: " " * len(m.group(0)), out)
+    out = re.sub(r"<[^>]+>", lambda m: " " * len(m.group(0)), out)
+    out = re.sub(r"https?://\S+", lambda m: " " * len(m.group(0)), out)
+    out = HEX_COLOR_RE.sub(lambda m: " " * len(m.group(0)), out)
+    return out
+
+
+def find_unlinked_gh_refs(text: str, rel: str) -> list[str]:
+    """Return error strings for bare unlinked `#N` or `@username` references."""
+    errors: list[str] = []
+    in_fence = False
+    fence_ch = ""
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        stripped = line.lstrip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            ch = stripped[:3]
+            if not in_fence:
+                in_fence = True
+                fence_ch = ch
+            elif stripped.startswith(fence_ch):
+                in_fence = False
+            continue
+        if in_fence:
+            continue
+        cleaned = _strip_for_gh_ref_scan(line)
+        for m in BARE_ISSUE_RE.finditer(cleaned):
+            errors.append(
+                f"{rel}:{lineno}: bare unlinked issue/PR reference {m.group(0)!r} "
+                "(GitHub does not autolink #N in public docs; link it explicitly)"
+            )
+        for m in BARE_USER_RE.finditer(cleaned):
+            errors.append(
+                f"{rel}:{lineno}: bare unlinked @username reference {m.group(0)!r} "
+                "(link it to https://github.com/<user>)"
+            )
+    return errors
+
+
+def check_unlinked_gh_refs() -> bool:
+    """Reject bare `#N` and `@username` refs across public markdown docs."""
+    targets: list[tuple[str, Path]] = []
+    for rel in GH_REF_DOCS:
+        p = ROOT / rel
+        if p.is_file():
+            targets.append((rel, p))
+    docs_dir = ROOT / "docs"
+    if docs_dir.is_dir():
+        for p in sorted(docs_dir.glob("*.md")):
+            if p.is_file():
+                targets.append((p.relative_to(ROOT).as_posix(), p))
+    failed = False
+    for rel, path in targets:
+        text = path.read_text(encoding="utf-8", errors="replace")
+        errs = find_unlinked_gh_refs(text, rel)
+        if errs:
+            for err in errs:
+                print(f"FAIL: {err}", file=sys.stderr)
+            failed = True
+        else:
+            print(f"OK: {rel}: no bare unlinked #N or @user refs")
+    return failed
 
 
 def check_anti_drift(allow_pending: bool) -> bool:
@@ -771,6 +849,9 @@ def main(argv: list[str] | None = None) -> int:
         failed = True
 
     if check_public_docs():
+        failed = True
+
+    if check_unlinked_gh_refs():
         failed = True
 
     if check_anti_drift(allow_pending=args.allow_pending):
