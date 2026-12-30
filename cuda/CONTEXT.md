@@ -44,8 +44,10 @@ Present-state contract for `cuda/` only. See `AGENTS.md` for global rules and
   (host-built variable-group shared-KV plan staged after `TokenMeta`),
   `decode_global_i8_48k.cuh` + `decode_global_i8_48k.cu` (INT8 TC global `M=1..64`: `M=1..4` HEAD_MODE 47,104 B 2-CTA/SM, `M=5..8` 8-row 47,488 B 2-CTA/SM `lmem==0`, `M=9..64` 16-row 95,616 B 1-CTA/SM `lmem==0`),
   `prefill_fa8.cu` (`fa8_v2` chunk), `prefill_fa8_stage.cu` (K8/V8 prepare),
-  `combine_ref.cu` (combine, gate-to-Q8/QE, FP32 reference), and `dispatch.cu` (`extern "C"` entry
-  points). `glimmer_swa_commit_stage` lives in `cuda/kernels/rope_kv.cu`.
+  `combine_ref.cu` (combine, gate-to-Q8/QE, FP32 reference), and `dispatch.cu`
+  (`extern "C"` entry points plus `gqa16_combine_gate_to_qe_split_kernel`
+  split-half combine for `m_pad` `32..=64`, grid `(m_pad, 2)`).
+  `glimmer_swa_commit_stage` lives in `cuda/kernels/rope_kv.cu`.
 - `cuda/gemm/` holds the Q4TC/Q4TC-QE GEMM units, each including
   `gemm/common.cuh` (`static __device__ __forceinline__` helpers, QE
   constants, `extern` state, non-templated `launch_*` declarations; state
@@ -54,7 +56,8 @@ Present-state contract for `cuda/` only. See `AGENTS.md` for global rules and
   prefill), `q4tc_qe_decode.cu` (QE decode/fast-TC),
   `q4tc_qe_persistent.cuh` + `q4tc_qe_decode_persistent.cu` (shared
   persistent `cp.async.cg` + `mbarrier` template and `M=9..64` decode
-  specializations), `q4tc_qe_glu.cu` (M==1 QE GEMV GLU epilogue),
+  specializations, including native `TOK=40` `256x40`/`128x40` `NS=8` tiles
+  for `m_pad == 40`), `q4tc_qe_glu.cu` (M==1 QE GEMV GLU epilogue),
   `q4tc_qe_prefill.cu` (QE persistent prefill), `q4k_qe.cu` + `q4k_qe_persistent.cuh` / `q4k_qe_persistent.cu`
   (native Q4K-QE non-uniform Tensor-Core DFlash drafter GEMMs, replacing
   the deleted legacy `StdQ4K` drafter fallback), and `dispatch.cu` (`extern "C"`

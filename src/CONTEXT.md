@@ -8,13 +8,13 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
 - Single binary crate: `src/main.rs` (thin entry point: `Cli`/`Cmd` clap
   structs, `parse_lora_scaled`, and `main()` subcommand dispatch) declares
   every top-level module (`main.rs:3-22`: `chat`, `cli`, `config`, `cuda`,
-  `dflash`, `engine`, `ffi`, `gguf`, `iq`, `planner`, `radix`, `scheduler`,
-  `selftest`, `server`, `spec`, `spec_grow`, `tokenizer`, `video` (with
-  `video_tests` as a child test module declared via `#[path]` in `video.rs`),
-  `vision`, `weights`).
+  `diagnostics`, `dflash`, `engine`, `ffi`, `gguf`, `iq`, `planner`, `radix`,
+  `scheduler`, `selftest`, `server`, `spec`, `spec_grow`, `tokenizer`, `video`
+  (with `video_tests` as a child test module declared via `#[path]` in
+  `video.rs`), `vision`, `weights`).
   Submodules live under `src/iq/`, `src/radix/`, `src/scheduler/`, `src/dflash/`,
-  `src/weights/`, `src/cli/`, `src/selftest/`, `src/chat/`, `src/server/`,
-  `src/engine/`, and `src/ffi/`.
+  `src/diagnostics/`, `src/weights/`, `src/cli/`, `src/selftest/`, `src/chat/`,
+  `src/server/`, `src/engine/`, and `src/ffi/`.
 - `chat/` (via `src/chat/mod.rs` re-exports, so `crate::chat::*` is
   unchanged): `control` (control IDs, channel segmentation), `template`
   (ATEM rendering; `render_tools::record_assistant_tool_ids` is called as
@@ -120,13 +120,19 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   `gemm_iq` (MixedIq GEMM/fused activation parity, 1E-1F), `lora`
   (activation->matmul parity 2-3 and LoRA epilogue kernels, 4), and
   `attn_logprobs`.
+- `diagnostics/` (via `src/diagnostics/mod.rs`): off-by-default structured JSONL
+  diagnostics (schema v1, `--diagnostics off|summary|trace`) with
+  `DiagnosticsSink` (`RING_CAPACITY = 128`, `CHANNEL_CAPACITY = 4096`),
+  `sanitize` (strict allowlist sanitizer and run-local opaque `AliasTable`),
+  `writer` (`BoundedWriter` bounded async rotated JSONL writer), `export`
+  (`glimmer-forge diagnostics export --sanitize`), and `tests`.
 - `radix/` (via `src/radix/mod.rs` re-exports: `hash_span`, `InFlightPrefix`,
   `RadixKvManager`, `SNAP_MIN_TOKENS`, `SNAP_SYSTEM_MIN_TOKENS` (`= 128`,
   the lower minimum for `SnapTier::System` checkpoints), `SnapTier`,
   `resolve_snap_budget_bytes`): `blocks`
   (refcounted 128-token global Q4_1 pages and 16-token sub-page radix blocks,
   with `PendingDisk` commit-after-write state while a tracked disk write is in
-  flight),
+  flight, plus `blocks_tests`),
   `snaps` (decoupled byte-budgeted LRU `SnapCache`: `SNAP_BUDGET_BYTES` /
   `GLIMMER_SNAPSHOT_CACHE_MIB` for SWA+DFlash separate from
   `GLIMMER_HIDRAFT_SNAP_MIB` HiDraft LRU-strip; `SnapCache` evictions spill SWA-only payloads to `disk_tier` when enabled, `SNAP_MIN_TOKENS = 512`, `keep`
@@ -143,12 +149,13 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   shared-volume unwinnable-deficit preservation with 60 s throttled `WARN`,
   `PendingDisk` promotion to `Disk` only on writer commit ack, dropped
   hashes reconciled out of `disk_persisted`/`disk_snaps` via
-  `reconcile_disk_drops`, with `disk_dropped()` counting drops), and
+  `reconcile_disk_drops`, with `disk_dropped()` counting drops, plus
+  `disk_tier_tests`), and
   `restore` (`find_best_match`, CoW restore, `insert_prefix*`, DFlash
   upgrade, true snap-independent `structural_prefix_len`, restore-time
   `RamKvTier` pinning via `pin_page` / `unpin_page` with pins released on
   every exit path, and bounded checkpoint retry on `spilled_page_missing`
-  (`MAX_RESTORE_RETRIES = 8`)), and `tests`
+  (`MAX_RESTORE_RETRIES = 8`), plus `restore_tests`), and `tests`
   (end-to-end radix regression: interleaved SnapCache disk-spill, structural
   prefix diag, corrupt-snap fallback, `evict_one_leaf` cleanup, and restart
   recovery).
