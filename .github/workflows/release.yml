@@ -150,7 +150,7 @@ jobs:
 
       - name: Run dev-release tests before packaging
         if: steps.ci.outputs.green != 'true'
-        run: cargo test --profile dev-release --locked -- --skip ista_gguf_header_731_tensors_and_real_block_parity_all_13_kinds --skip qe_glu_split_lora_parity --skip qe_cross_m_bitwise_parity_tmp --skip attn_cross_m_parity_tmp --skip fpost_rope_cross_m_parity_tmp --skip stage_resident_ancestors_partial_chunk_reads_exact_slots
+        run: cargo test --profile dev-release --locked -- --skip ista_gguf_header_731_tensors_and_real_block_parity_all_13_kinds --skip qe_glu_split_lora_parity --skip stage_resident_ancestors_partial_chunk_reads_exact_slots
 
       - name: Build release binary
         run: cargo build --release --locked
