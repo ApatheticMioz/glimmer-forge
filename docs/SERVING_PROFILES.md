@@ -40,6 +40,11 @@ host-first parked and copies to the GPU per image.
 If startup reports a VRAM budget error, reduce `--max-ctx` first, then
 `--max-slots`.
 
+`--min-free-vram-mib` / `GLIMMER_MIN_FREE_VRAM_MIB` sets the minimum free
+VRAM required after weights, KV, and scratch allocation (default `512 MiB`
+on Windows, `256 MiB` on Linux; `0` disables the check; the flag overrides
+the environment variable).
+
 ## 2. Serving recipes
 
 ### 24 GiB: RTX 3090 / A5000
@@ -180,3 +185,4 @@ MiB env fallback when the flag is unset.
 | `--kv-ram-mib` | KV working set exceeds VRAM and host RAM is available. |
 | `--kv-cache-dir` with `--kv-cache-disk-gib` | A disk-backed KV tier is needed beyond the host-RAM tier. |
 | `--kv-cache-disk-min-free-gib` | A fixed free-space reserve (GiB) should be defended on the disk tier volume. |
+| `--min-free-vram-mib` / `GLIMMER_MIN_FREE_VRAM_MIB` | Startup should require a minimum free VRAM headroom after weights, KV, and scratch allocation. |

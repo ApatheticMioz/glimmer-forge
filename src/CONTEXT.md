@@ -62,7 +62,10 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   auto|parked|resident` selects auto, parked, or resident placement.
 - `engine/` (via `src/engine/mod.rs`, which holds `GlimmerEngine`,
   `ModelBackend`, the `KV_*`/`MAX_TOPK` constants, constructors, and
-  `launch_*` helpers): `kv_pool`, `kv_groups` (host-built variable-group
+  `launch_*` helpers; `resolve_min_free_vram_mib` resolves
+  `--min-free-vram-mib` / `GLIMMER_MIN_FREE_VRAM_MIB` with a platform
+  default of `512 MiB` on Windows / `256 MiB` elsewhere, `0` disabling the
+  check and the flag overriding the environment): `kv_pool`, `kv_groups` (host-built variable-group
   shared-KV plan), `scratch`, `forward_q4tc` (+ `q4tc_layers` per-layer loop),
   `forward_iq`, `lm_head` (chunked `lm_head` tail reusing
   `scratch.max_logit_rows` scratch, plus `masked_topk_row` full-vocab
@@ -95,7 +98,10 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
 - `weights/` (via `src/weights/mod.rs`, which holds `TargetWeights`,
   `LayerWeights`, `WeightMat`, `Q4TcMatrix`, `Q4TcQeMatrix`, `GROUP`,
   `num_slabs`): `q4tc` (Q4_K/Q4TC tensor loading & packing), `qe_repack`
-  (`Q4TC_QE` repacking), and `lora` (`LoraSpec`, `LoraSlice`, `LoraGroup`,
+  (`Q4TC_QE` repacking), `q4k_qe` (zero-growth `Q4kQeMatrix` non-uniform
+  Q4_K-QE packer via `pack_q4k_qe_host` / `pack_q4k_qe_stacked`, with xs32
+  sub-block scales for the DFlash drafter; the legacy `StdQ4K` drafter
+  fallback is removed), and `lora` (`LoraSpec`, `LoraSlice`, `LoraGroup`,
   `LayerLora`, `TargetLora` loading & validation; slices sharing an input
   are stacked at load into one `a_stacked` per group, `glimmer_lora_init()`
   runs eagerly in `TargetLora::load`).

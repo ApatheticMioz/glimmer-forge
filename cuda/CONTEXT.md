@@ -26,7 +26,13 @@ Present-state contract for `cuda/` only. See `AGENTS.md` for global rules and
   (`dispatch_iq_kind`, `glimmer_iq_matmul` — `M=1..4` GEMV only;
   `M >= 5` fails loudly and runs on IQ-QE via `glimmer_iq_qe_matmul`).
   The legacy `M >= 5` IQ MMA units and the Q8_0 narrow-matrix split-K
-  launcher are removed; `iq_qe_*.cu` hold the native `M >= 5` IQ-QE GEMMs.
+  launcher are removed; the unified 13-kind single-pass IQ-QE GEMMs for
+  `M = 5..255` (direct-MMA-lane `warpsplit` + `persistent` + `Q8_0`/`Q4_K`
+  + fused `Q8_0` KV-pair, all 13 `MixedIq` `BlockKind`s, 0 B extra VRAM
+  and zero `s_w` SMEM transpose) live in `iq_qe_iq3.cu`, `iq_qe_other.cu`
+  (`iq_qe_other.cuh`), `iq_qe_q8_q4.cu`, `iq_qe_quant.cu`, and
+  `iq_qe_split.cu` (`iq_qe_split.cuh`), with shared headers
+  `iq_qe_persistent.cuh` and `iq_qe_warpsplit.cuh`.
 - `cuda/attn/` holds the paged-attention units, each including
   `attn/common.cuh` (device helpers as `static __device__ __forceinline__`,
   FA8 constants, `extern` state, kernel declarations; state defined once in
@@ -49,7 +55,9 @@ Present-state contract for `cuda/` only. See `AGENTS.md` for global rules and
   `q4tc_qe_persistent.cuh` + `q4tc_qe_decode_persistent.cu` (shared
   persistent `cp.async.cg` + `mbarrier` template and `M=9..64` decode
   specializations), `q4tc_qe_glu.cu` (M==1 QE GEMV GLU epilogue),
-  `q4tc_qe_prefill.cu` (QE persistent prefill), and `dispatch.cu` (`extern "C"`
+  `q4tc_qe_prefill.cu` (QE persistent prefill), `q4k_qe.cu` + `q4k_qe_persistent.cuh` / `q4k_qe_persistent.cu`
+  (native Q4K-QE non-uniform Tensor-Core DFlash drafter GEMMs, replacing
+  the deleted legacy `StdQ4K` drafter fallback), and `dispatch.cu` (`extern "C"`
   entry points). The former `q4tc_legacy_gemm` prefill kernel had zero call
   sites and was deleted; do not resurrect it without a launch site.
 - `cuda/kernels/` holds the general kernels (each including

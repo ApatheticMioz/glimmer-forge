@@ -1,3 +1,37 @@
+# Glimmer Forge v0.3.9 Release Notes
+
+Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
+
+## Highlights
+
+- **Issue #21 - Blackwell (`sm_120`) / Ada (`sm_89`) CUDA hardening and configurable VRAM headroom (crediting [@mkjplayer](https://github.com/mkjplayer) / [#21](https://github.com/ApatheticMioz/glimmer-forge/issues/21)):**
+  - PTX-compliant `bool bar_live = false` + `mbarrier.inval.shared.b64` across all persistent kernels (`iq_qe_*`, `decode_global_i8_48k`, `decode_shared_kv_i8`, `prefill_fa8`, `q4tc_legacy_chunk`, `q4tc_qe_persistent`) and 4 missing `__syncwarp()` fixes before lane-0 `mbarrier.arrive`, plus the `iq_cp16_pred` async-proxy fix.
+  - Configurable `--min-free-vram-mib` / `GLIMMER_MIN_FREE_VRAM_MIB` (defaults: `512 MiB` Windows / `256 MiB` Linux; `0` disables).
+  - Parallel GitHub Actions `cuda-arch-compile` check for `sm_89` (Ada) and `sm_120` (Blackwell) on every code PR/push.
+- **Native `Q4K-QE` non-uniform Tensor-Core DFlash drafter (`35c2514`):**
+  - Zero-growth `Q4kQeMatrix` packer + `q4k_qe.cu` / `q4k_qe_persistent.{cuh,cu}` replacing and deleting the legacy `StdQ4K` drafter fallback; cuts P2 draft latency from `5.7-6.1 ms` to `4.0-4.2 ms` (`-31%`) and frees ~200 MiB VRAM.
+  - Unlocked `ConvProjWeights::Qe` and dense-8K `IQ4_XS` screen pre-pass on P2.
+- **Unified 13-kind single-pass `IQ-QE` Tensor-Core engine and legacy `M >= 5` removal (`1448c5c`):**
+  - Direct-MMA-lane `IQ-QE` (`warpsplit` + `persistent` + `Q8_0`/`Q4_K` + fused `Q8_0` KV-pair) covering all 13 `MixedIq` `BlockKind`s with 0 B extra VRAM and zero `s_w` SMEM transpose, single-pass `M = 5..255` (`IQ_W8A8_MIN_M = 256`), and deleted superseded `iq_mma_batch.cu` / `iq_mma_chunk.cu` / legacy `M >= 5` dispatch.
+  - End-to-end RTX 3090 (`262.5 W`) Profile 2 wins vs `v0.3.8`: `M=1` `17.31 ms` (`57.8 tok/s`, beating P1 `17.99 ms`), `M=8` `-14.5%` (`25.10 ms`), `M=16` `-19.8%` (`30.35 ms`), `M=32` `-17.4%` (`44.37 ms`), `M=64` `-12.1%` (`72.39 ms`), `M=128` `-20.3%` (`115.64 ms`, `1,106.8 tok/s`), `M=256` `-9.4%` (`217.89 ms`), `M=512` `-7.1%` (`326.18 ms`), `M=1024` `-6.6%` (`454.19 ms`, `2,254.6 tok/s`), `CODE GEN` `+52.1%` (`97.1 -> 147.7 tok/s`), `CODE EDIT` `+19.4%` (`499.7 -> 596.6 tok/s`), `production_gate` `c=8` aggregate decode `+45.7%` (`246.1 -> 358.5 tok/s`), Asym short TTFT p50 `-47.6%` (`634.8 -> 332.6 ms`).
+- **Chat template fix:** OpenAI consecutive `tool` messages now terminate with `<|eot|>` instead of `<|eom|>`.
+
+**Release assets (pre-tag, `pending-ci-build`):** slim `glimmer-forge-v0.3.9-win-x64-sm86.zip` plus optional `cuda131-runtime-dlls-win-x64.zip` and `SHA256SUMS.txt`, to be built and provenance-attested by GitHub Actions after this tag. Exact CI run IDs and binary hashes will be filled in right after the GitHub Release completes.
+
+## Verification (v0.3.9)
+
+Verified on RTX 3090 (`262.5 W`, Windows 11).
+
+- `python -I scripts/check_hygiene.py --allow-pending`: `hygiene: OK`.
+- `cargo clippy --release --locked --all-targets -- -D warnings`: 0 warnings.
+- `cargo test --release --locked --bin glimmer-forge`: `339/339` passed (including `doc_recipe_tests`).
+- `cuda-arch-compile` `sm_89` (Ada) and `sm_120` (Blackwell): clean compile.
+- P1 and P2 `selftest`: `366/366 PASS` on both, including all 13 `IQ_QE` kinds, `10/10` `IQ_QE_KSPLIT_*`, and `16/16` exact graph parity.
+- `compute-sanitizer` `memcheck` and `synccheck`: `0 errors`.
+- `production_gate.py` `6/6 PASS` on P1 and P2 with `0.0 MiB` VRAM soak delta.
+
+---
+
 # Glimmer Forge v0.3.8 Release Notes
 
 Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
