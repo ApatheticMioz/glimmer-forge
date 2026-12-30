@@ -264,16 +264,21 @@ dflash_screen_b1_bmma_rt_kernel(
     __shared__ float s_hc[16];
     __shared__ uint64_t s_best[SC_WARPS][16][C_W];
 
-    for (int i = tid; i < 3 * 2 * SC_NG * 32; i += 256) {
-        const int plane_sz = 2 * SC_NG * 32;
-        const int p = i / plane_sz;
-        const int rem = i - p * plane_sz;
-        const int b_loc = rem / (SC_NG * 32);
-        const int off = rem - b_loc * (SC_NG * 32);
-        const int b_glb = bt0 + b_loc;
-        reinterpret_cast<uint2*>(s_hb)[i] = (b_glb < n_bt)
-            ? h_bits[((size_t)p * n_bt + b_glb) * SC_NG * 32 + off]
-            : make_uint2(0u, 0u);
+    // Same linear decomposition as before (i = ((p * 2 + b_loc) * 832 + off)),
+    // tracked incrementally instead of two divisions per iteration.
+    {
+        int p = 0, b_loc = 0, off = tid;
+        for (int i = tid; i < 3 * 2 * SC_NG * 32; i += 256) {
+            const int b_glb = bt0 + b_loc;
+            reinterpret_cast<uint2*>(s_hb)[i] = (b_glb < n_bt)
+                ? h_bits[((size_t)p * n_bt + b_glb) * SC_NG * 32 + off]
+                : make_uint2(0u, 0u);
+            off += 256;
+            if (off >= SC_NG * 32) {
+                off -= SC_NG * 32;
+                if (++b_loc == 2) { b_loc = 0; ++p; }
+            }
+        }
     }
     if (tid < 48) {
         const int p = tid >> 4;

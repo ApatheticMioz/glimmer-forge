@@ -22,49 +22,61 @@ pub enum VisionMode {
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct ServeArgs {
-    #[arg(long, default_value = "127.0.0.1")]
+    /// HTTP bind address.
+    #[arg(long, default_value = "127.0.0.1", help_heading = "Core")]
     pub host: String,
-    #[arg(long, default_value_t = 18020)]
+    /// HTTP listen port.
+    #[arg(long, default_value_t = 18020, help_heading = "Core")]
     pub port: u16,
-    #[arg(long, default_value = "muse-glimmer-1.5-30b")]
+    /// Model ID returned by `/v1/models` and accepted on requests.
+    #[arg(long, default_value = "muse-glimmer-1.5-30b", help_heading = "Core")]
     pub alias: String,
-    #[arg(long, default_value_t = false)]
-    pub no_draft: bool,
-    #[arg(long, default_value_t = false)]
-    pub no_vision: bool,
-    #[arg(long, default_value_t = false)]
-    pub mmproj_vram_swap: bool,
-    #[arg(long, default_value_t = 8)]
-    pub draft_slots: usize,
-    #[arg(long, default_value_t = 512)]
-    pub mixed_batch: usize,
-    #[arg(long, value_enum, default_value_t = VisionMode::Auto)]
-    pub vision_mode: VisionMode,
-    #[arg(long, env = "GLIMMER_KV_RAM_MIB", default_value_t = 0)]
+    /// Host-RAM KV tier budget in MiB beyond VRAM (0 disables).
+    #[arg(long, env = "GLIMMER_KV_RAM_MIB", default_value_t = 0, help_heading = "KV Cache & Memory")]
     pub kv_ram_mib: usize,
-    #[arg(long, env = "GLIMMER_KV_CACHE_DIR")]
+    /// Disk KV tier directory (must be set together with `--kv-cache-disk-gib`).
+    #[arg(long, env = "GLIMMER_KV_CACHE_DIR", help_heading = "KV Cache & Memory")]
     pub kv_cache_dir: Option<PathBuf>,
-    #[arg(long, env = "GLIMMER_KV_CACHE_DISK_GIB", default_value_t = 0)]
+    /// Disk KV tier cap in GiB (must be set together with `--kv-cache-dir`).
+    #[arg(long, env = "GLIMMER_KV_CACHE_DISK_GIB", default_value_t = 0, help_heading = "KV Cache & Memory")]
     pub kv_cache_disk_gib: u64,
     /// Minimum free volume space (GiB) the disk KV tier defends. When unset,
     /// defaults to 1/16 of the volume, clamped to [8 GiB, 32 GiB].
-    #[arg(long)]
+    #[arg(long, help_heading = "KV Cache & Memory")]
     pub kv_cache_disk_min_free_gib: Option<f64>,
     /// MiB fallback for `--kv-cache-disk-min-free-gib` (env only).
     #[arg(long, env = "GLIMMER_KV_DISK_MIN_FREE_MIB", hide = true)]
     pub kv_cache_disk_min_free_mib: Option<u64>,
-    /// Optional API key for HTTP authentication (wired into `server::build_router_with_key`).
-    #[arg(long, env = "GLIMMER_API_KEY")]
+    /// Optional API key for HTTP authentication (Bearer or `x-api-key`).
+    #[arg(long, env = "GLIMMER_API_KEY", help_heading = "API & Security")]
     pub api_key: Option<String>,
+    /// Disable the vision encoder entirely.
+    #[arg(long, default_value_t = false, help_heading = "Multimodal")]
+    pub no_vision: bool,
+    /// Alias for `--vision-mode parked`: park vision weights in pageable host RAM.
+    #[arg(long, default_value_t = false, help_heading = "Multimodal")]
+    pub mmproj_vram_swap: bool,
+    /// Vision placement: `auto`, `parked`, or `resident`.
+    #[arg(long, value_enum, default_value_t = VisionMode::Auto, help_heading = "Multimodal")]
+    pub vision_mode: VisionMode,
     /// Optional directory containing external `ffmpeg` and `ffprobe` binaries for MP4 frame extraction.
-    #[arg(long, env = "GLIMMER_VIDEO_FFMPEG_DIR")]
+    #[arg(long, env = "GLIMMER_VIDEO_FFMPEG_DIR", help_heading = "Multimodal")]
     pub video_ffmpeg_dir: Option<PathBuf>,
     /// Maximum number of frames extracted per input video.
-    #[arg(long, default_value_t = video::DEFAULT_MAX_VIDEO_FRAMES)]
+    #[arg(long, default_value_t = video::DEFAULT_MAX_VIDEO_FRAMES, help_heading = "Multimodal")]
     pub max_video_frames: usize,
     /// Target frame sampling rate (fps) for input video frame extraction.
-    #[arg(long, default_value_t = video::DEFAULT_VIDEO_FPS)]
+    #[arg(long, default_value_t = video::DEFAULT_VIDEO_FPS, help_heading = "Multimodal")]
     pub video_fps: f64,
+    /// Disable the DFlash-2 speculative drafter.
+    #[arg(long, default_value_t = false, help_heading = "Advanced")]
+    pub no_draft: bool,
+    /// Concurrent DFlash-2 ring slots.
+    #[arg(long, default_value_t = 8, help_heading = "Advanced")]
+    pub draft_slots: usize,
+    /// Prefill token budget while other slots decode.
+    #[arg(long, default_value_t = 512, help_heading = "Advanced")]
+    pub mixed_batch: usize,
 }
 
 impl ServeArgs {
@@ -324,3 +336,4 @@ pub fn run_serve(
     rt.block_on(server::run_http_server_with_options(addr, state, opts))?;
     Ok(())
 }
+

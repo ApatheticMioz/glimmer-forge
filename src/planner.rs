@@ -19,6 +19,20 @@ const HEADS: usize = 4;
 const ECHO_REACH: usize = 24;
 const ECHO_WINDOW: usize = 16384;
 const MAX_TEXT_VOCAB: u32 = 202048;
+// Greedy-only (T <= 1e-5) calibration: a sharp softmax over the raw draft
+// lattice scores, far sharper than the stochastic ODDS_NET heat of 1.0, so the
+// top-1 chain and close top-2/3 forks dominate low-probability tails. A strong
+// DraftEcho match (majority share, match length >= 3) donates up to this much
+// probability mass to its word, ramping from length 3 to full at length 4.
+const GREEDY_TAU: f64 = 0.35;
+const GREEDY_ECHO_MIN_SHARE: f32 = 0.5;
+const GREEDY_ECHO_MIN_LENGTH: f32 = 3.0;
+const GREEDY_ECHO_MAX_WEIGHT: f64 = 0.55;
+/// Conservative reach calibration for greedy `weigh_greedy` only, applied
+/// only at depth > 8: `GREEDY_TAU` softmax is slightly sharper than the real
+/// target match probability there, so deep child `hope`/`after` are damped by
+/// this factor per step (reach accumulation compounds it with depth).
+const GREEDY_REACH_CAL: f64 = 0.92;
 
 /// Muse Glimmer 1.5 + DFlash-2 fitted 15 -> 32 (LeakyReLU 0.1) -> 4 MLP weights (MIT: oscarsantanaarias/Sneo).
 const DRAFT_ODDS_TABLE: [f32; HIDDEN * (INPUTS + 1) + HEADS * (HIDDEN + 1)] = [
@@ -293,12 +307,12 @@ impl HybridDraftPlanner {
         }
     }
 
-    fn weigh(&self, b: &mut Branch, depth: usize, lat: &DraftLattice, before: i32, heat: f64) {
-        let mut logs = [0.0f64; WIDE];
+    fn weigh(&self, b: &mut Branch, depth: usize, lat: &DraftLattice, before: i32, heat: f64, greedy: bool) {
+        let mut raw = [0.0f64; WIDE];
         if before >= 0 && (before as usize) < WIDE {
             let p = before as usize;
             for k in 0..WIDE {
-                logs[k] = lat.scores[depth][p][k] as f64;
+                raw[k] = lat.scores[depth][p][k] as f64;
             }
         } else {
             for k in 0..WIDE {
@@ -306,10 +320,26 @@ impl HybridDraftPlanner {
                 for row in &lat.scores[depth] {
                     acc += row[k] as f64;
                 }
-                logs[k] = acc / (WIDE as f64);
+                raw[k] = acc / (WIDE as f64);
             }
         }
 
+        let vote = self.echo.ask(&b.words);
+        let said: i32 = if vote.word < 0 {
+            -1
+        } else {
+            lat.cand_ids[depth]
+                .iter()
+                .position(|&id| id == vote.word as u32)
+                .map(|p| p as i32)
+                .unwrap_or(WIDE as i32)
+        };
+        if greedy {
+            self.weigh_greedy(b, depth, lat, &raw, &vote, said);
+            return;
+        }
+
+        let mut logs = raw;
         let mut top = f64::NEG_INFINITY;
         for &v in &logs {
             if v > top { top = v; }
@@ -325,17 +355,6 @@ impl HybridDraftPlanner {
             spread -= *x * x.exp();
         }
         let top_log = -log_sum;
-
-        let vote = self.echo.ask(&b.words);
-        let said: i32 = if vote.word < 0 {
-            -1
-        } else {
-            lat.cand_ids[depth]
-                .iter()
-                .position(|&id| id == vote.word as u32)
-                .map(|p| p as i32)
-                .unwrap_or(WIDE as i32)
-        };
 
         let net = &*ODDS_NET;
         let shared = net.shared(&[
@@ -399,6 +418,48 @@ impl HybridDraftPlanner {
             c.after = if afters > 0.0 { c.after / afters } else { 0.0 };
         }
         b.children.pop(); // remove `rest` bucket
+    }
+
+    /// Greedy-only scoring: sharp `GREEDY_TAU` softmax over the raw lattice
+    /// scores, with a strong `DraftEcho` match donating probability mass.
+    /// No ODDS_NET: `draw` stays 0, `kept` is 1, and `offer` ranks by
+    /// `hope`/`after`, damped per-step by `GREEDY_REACH_CAL` at depth > 8.
+    fn weigh_greedy(&self, b: &mut Branch, depth: usize, lat: &DraftLattice, raw: &[f64; WIDE], vote: &EchoVote, said: i32) {
+        let top = raw.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let mut probs = [0.0f64; WIDE];
+        let mut sum = 0.0f64;
+        for (p, &v) in probs.iter_mut().zip(raw.iter()) {
+            *p = ((v - top) / GREEDY_TAU).exp();
+            sum += *p;
+        }
+        if !sum.is_finite() || sum <= 0.0 {
+            probs = [1.0 / WIDE as f64; WIDE];
+        } else {
+            for p in &mut probs {
+                *p /= sum;
+            }
+        }
+        let echo_mass = if vote.word >= 0 && vote.length >= GREEDY_ECHO_MIN_LENGTH && vote.share >= GREEDY_ECHO_MIN_SHARE {
+            GREEDY_ECHO_MAX_WEIGHT * vote.share as f64 * ((vote.length - 2.0) / 2.0).clamp(0.0, 1.0) as f64
+        } else {
+            0.0
+        };
+        let scale = 1.0 - echo_mass;
+        let cal = if depth > 8 { GREEDY_REACH_CAL } else { 1.0 }; // deep worth/reach only
+        b.children.clear();
+        b.children.reserve(WIDE + 1);
+        for (k, &q) in probs.iter().enumerate() {
+            let mut hope = scale * q;
+            if echo_mass > 0.0 && k as i32 == said {
+                hope += echo_mass;
+            }
+            hope *= cal;
+            b.children.push(Child { id: lat.cand_ids[depth][k] as i32, hope, draw: 0.0, kept: 1.0, after: hope, used: false });
+        }
+        if echo_mass > 0.0 && said == WIDE as i32 {
+            // Strong echo word absent from the lattice: add it as a child.
+            b.children.push(Child { id: vote.word, hope: echo_mass * cal, draw: 0.0, kept: 1.0, after: echo_mass * cal, used: false });
+        }
     }
 
     fn offer(b: &mut Branch) {
@@ -475,7 +536,7 @@ impl HybridDraftPlanner {
         let most = max_nodes.clamp(2, 32);
         let max_depth = (lat.block_len.saturating_sub(1)).min(ROWS);
         let greedy = params.temperature <= 1e-5;
-        let heat = if greedy { 1.0f64 } else { params.temperature as f64 };
+        let heat = if greedy { GREEDY_TAU } else { params.temperature as f64 };
 
         self.echo.follow(history, anchor);
 
@@ -529,7 +590,7 @@ impl HybridDraftPlanner {
                 worth: 0.0,
             };
             if depth < max_depth {
-                planner.weigh(&mut b, depth, lat, before, heat);
+                planner.weigh(&mut b, depth, lat, before, heat, greedy);
                 let n_draw = b.children.iter().filter(|c| c.draw > 0.0 && c.id >= 0 && (c.id as u32) < MAX_TEXT_VOCAB).count();
                 b.draws = !greedy && n_draw > 1;
                 Self::offer(&mut b);
@@ -808,5 +869,122 @@ mod tests {
         let tree = planner.build_tree_with_cutoff(1, &lat, &params, 32, [0.0; 3], &[1], 0.30);
         assert!(tree.tokens.len() < 32);
         assert!(tree.tokens.len() >= 4 && tree.tokens.len().is_multiple_of(4));
+    }
+
+    #[test]
+    fn stochastic_tpos_path_unchanged_snapshot() {
+        let mut lat = DraftLattice {
+            block_len: 16,
+            cand_ids: [[0; 16]; 15],
+            scores: [[[0.0; 16]; 16]; 15],
+        };
+        for e in 0..15 {
+            for c in 0..16 {
+                lat.cand_ids[e][c] = (e * 100 + c + 10) as u32;
+                for (p, row) in lat.scores[e].iter_mut().enumerate() {
+                    row[c] = -0.35 * c as f32 - 0.05 * p as f32;
+                }
+            }
+        }
+        let params = SampleParams {
+            temperature: 1.0,
+            top_p: 0.95,
+            top_k: 16,
+            min_p: 0.0,
+            seed: 42,
+        };
+        let mut planner = HybridDraftPlanner::new(42);
+        let (tree, worths) = planner.build_tree_with_worths(1, &lat, &params, 32, [0.0; 3], &[1], 0.0);
+        // Golden snapshot: any change to the T>0 ODDS_NET path moves order/worths.
+        assert_eq!(tree.tokens, vec![1, 13, 111, 10, 11, 12, 14, 15, 16, 17, 18, 211, 111, 112, 111, 19, 117, 20, 112, 112, 110, 113, 21, 114, 110, 115, 22, 115, 116, 23, 315, 111]);
+        assert_eq!(tree.depths, vec![0, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 3, 2, 2, 2, 1, 2, 1, 2, 2, 2, 2, 1, 2, 2, 2, 1, 2, 2, 1, 4, 2]);
+        assert_eq!(tree.drawn, vec![1, 2, 11, 12, 13, 14, 16, 18, 24, 27, 31, 30, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]);
+        assert_eq!(tree.odds[0].len(), 10);
+        assert_eq!(worths.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), vec![1065353216, 1049757243, 1032104223, 1032002195, 1031951714, 1030816657, 1027630918, 1025294564, 1023013660, 1019779381, 1017074533, 1016755895, 1016014431, 1015959310, 1015256147, 1014702622, 1012012274, 1011144594, 1009461251, 1008869366, 1008497863, 1008438547, 1008316868, 1007579820, 1007187248, 1006601386, 1005542339, 1004210084, 1003515044, 1002047285, 1001698706, 1001256708]);
+    }
+
+    #[test]
+    fn greedy_tree_puts_budget_on_primary_chain_and_strong_echo() {
+        // Ambiguity lattice: top 0, close forks -0.4/-0.8, tail -5.
+        let mut lat = DraftLattice { block_len: 16, cand_ids: [[0; 16]; 15], scores: [[[0.0; 16]; 16]; 15] };
+        for e in 0..15 {
+            for c in 0..16 {
+                lat.cand_ids[e][c] = (e * 100 + c + 10) as u32;
+                for row in lat.scores[e].iter_mut() { row[c] = [0.0f32, -0.4, -0.8, -5.0][c.min(3)]; }
+            }
+        }
+        let params = SampleParams { temperature: 0.0, top_p: 1.0, top_k: 16, min_p: 0.0, seed: 42 };
+        let mut planner = HybridDraftPlanner::new(42);
+        let (tree, worths) = planner.build_tree_with_worths(1, &lat, &params, 32, [0.0; 3], &[1], 0.0);
+        assert_eq!(tree.tokens.len(), 32);
+        // First four expansions follow the top-1 chain; worths[2] is a chain step.
+        assert_eq!(&tree.tokens[1..5], &[10, 110, 210, 310]);
+        assert!(worths[2] > 0.4, "worths={worths:?}");
+        for d in 0..=8 {
+            assert!(tree.tokens.contains(&(d * 100 + 10)), "primary chain missing slot {d}");
+        }
+        // Deep (>8) calibration: pure top-1 chain, worths[10] is 0.92 (not 1.0).
+        let mut deep = lat.clone();
+        for depth in deep.scores.iter_mut() { for row in depth.iter_mut() { row.iter_mut().skip(1).for_each(|v| *v = -20.0); } }
+        let mut planner = HybridDraftPlanner::new(42);
+        let (_, deep_w) = planner.build_tree_with_worths(1, &deep, &params, 16, [0.0; 3], &[1], 0.0);
+        assert!(deep_w.len() >= 11 && deep_w[10] > 0.9 && deep_w[10] < 0.95, "deep_w={deep_w:?}");
+        assert!(tree.tokens.contains(&11) && tree.tokens.contains(&12)); // genuine forks kept
+        assert!(!tree.tokens.contains(&13)); // -5 tail pruned
+        assert!(tree.drawn.iter().all(|&d| d == -1));
+        // Strong echo: history repeats 100,200,300 -> length 4, share 1.0.
+        let history = [100, 200, 300, 400, 100, 200, 300];
+        let mut lat2 = lat.clone();
+        for (c, id) in lat2.cand_ids[0].iter_mut().enumerate() { *id = 900 + c as u32; }
+        let mut planner = HybridDraftPlanner::new(42);
+        let tree = planner.build_tree_with_cutoff(400, &lat2, &params, 8, [0.0; 3], &history, 0.0);
+        assert_eq!(tree.tokens[1], 100); // echo word absent from the lattice
+        assert!(tree.drawn.iter().all(|&d| d == -1));
+        // Resident echo: lattice second choice boosted above the top choice.
+        let mut lat3 = lat.clone();
+        lat3.cand_ids[0][0] = 900; lat3.cand_ids[0][1] = 100;
+        for (c, id) in lat3.cand_ids[0].iter_mut().enumerate().skip(2) { *id = 900 + c as u32; }
+        let mut planner = HybridDraftPlanner::new(42);
+        let tree = planner.build_tree_with_cutoff(400, &lat3, &params, 8, [0.0; 3], &history, 0.0);
+        assert_eq!(tree.tokens[1], 100);
+        // Weak echo (no repeated pair ending at the anchor): no boost.
+        let mut planner = HybridDraftPlanner::new(42);
+        let tree = planner.build_tree_with_cutoff(400, &lat2, &params, 8, [0.0; 3], &[100, 200, 300, 400, 500], 0.0);
+        assert_eq!(tree.tokens[1], 900);
+    }
+
+    #[test]
+    fn greedy_verify_tree_is_bit_exact_argmax() {
+        let params = SampleParams { temperature: 0.0, top_p: 1.0, top_k: 16, min_p: 0.0, seed: 42 };
+        let tree = DraftTree {
+            tokens: vec![1, 10, 20, 30],
+            depths: vec![0, 1, 1, 2],
+            masks: vec![1, 3, 5, 7],
+            children: vec![vec![1, 2], vec![3], vec![], vec![]],
+            drawn: vec![-1; 4],
+            odds: vec![Vec::new(); 4],
+        };
+        // Rows are (argmax, ...): root hits 10, its child hits 30, leaf misses 42.
+        let ids = vec![10, 20, 30, 40, 30, 10, 20, 40, 99, 10, 20, 30, 42, 10, 20, 30];
+        let mut planner = HybridDraftPlanner::new(7);
+        let (path, accepted, bonus) = planner.verify_tree(&tree, &ids, &[0.0; 16], 4, &params);
+        assert_eq!((path, accepted, bonus), (vec![0, 1, 3], vec![10, 30], 42));
+        let ids = vec![99, 10, 20, 30, 99, 10, 20, 30, 99, 10, 20, 30, 99, 10, 20, 30]; // miss -> bonus
+        let mut planner = HybridDraftPlanner::new(7);
+        let (path, accepted, bonus) = planner.verify_tree(&tree, &ids, &[0.0; 16], 4, &params);
+        assert_eq!((path, accepted, bonus), (vec![0], Vec::new(), 99));
+        // Same on a tree actually built by the greedy planner (77 is in no row's children).
+        let mut lat = DraftLattice { block_len: 16, cand_ids: [[0; 16]; 15], scores: [[[0.0; 16]; 16]; 15] };
+        for e in 0..15 {
+            for c in 0..16 {
+                lat.cand_ids[e][c] = (e * 100 + c + 10) as u32;
+                for row in lat.scores[e].iter_mut() { row[c] = -0.4 * c as f32; }
+            }
+        }
+        let mut planner = HybridDraftPlanner::new(42);
+        let tree = planner.build_tree_with_cutoff(1, &lat, &params, 8, [0.0; 3], &[1], 0.0);
+        let ids: Vec<i32> = (0..tree.tokens.len()).flat_map(|_| [77, 10, 20, 30]).collect();
+        let mut planner = HybridDraftPlanner::new(7);
+        assert_eq!(planner.verify_tree(&tree, &ids, &vec![0.0; ids.len()], 4, &params), (vec![0], Vec::new(), 77));
     }
 }

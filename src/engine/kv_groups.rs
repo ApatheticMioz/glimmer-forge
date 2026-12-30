@@ -33,10 +33,32 @@ fn is_dummy(tm: &TokenMeta) -> bool {
     tm.swa_slot < 0 || tm.page_off < 0 || tm.kv_len <= 0
 }
 
-/// `16 / 12 / 8 / 4 / 2` when all rows form equal groups on one KV cache each, `-n` for variable groups
-/// (`n` blocks cover all of them, see [`with_group_table`]), `1` when no rows share a cache.
+/// `m` when all `m <= 16` rows share one KV cache, `16 / 12 / 8 / 4 / 2` when all rows form equal groups on
+/// one KV cache each, `-n` for variable groups (`n` blocks cover all of them, see [`with_group_table`]),
+/// `1` when no rows share a cache.
 pub(crate) fn detect_kv_group_size(meta: &[TokenMeta]) -> i32 {
     let m = meta.len();
+    // One shared KV cache for the whole small batch (optionally followed by
+    // trailing `dummy_token_meta()` padding from `single_verify_pad_m`): every
+    // real row shares `swa_slot`, `page_off`, and `tree_base_kv >= 0`, and all
+    // dummy rows sit strictly at the tail. Returning `m` itself (not a divisor
+    // such as 2, and not 1) routes padded and unpadded M=2..=12 to `fast12` /
+    // `swa_shared_m2_12` and M=13..=16 to the single ROW_CAP=16 group of 48k.
+    // Every kernel on those paths explicitly skips dummy rows.
+    if (2..=16).contains(&m) {
+        let first = &meta[0];
+        let real_len = meta.iter().take_while(|tm| !is_dummy(tm)).count();
+        if real_len >= 1
+            && meta[real_len..].iter().all(is_dummy)
+            && meta[..real_len].iter().all(|tm| {
+                tm.swa_slot == first.swa_slot
+                    && tm.page_off == first.page_off
+                    && (tm.tree_base_kv >= 0) == (first.tree_base_kv >= 0)
+            })
+        {
+            return m as i32;
+        }
+    }
     for g in [16usize, 12, 8, 4, 2] {
         if m >= g && m.is_multiple_of(g) && meta.chunks(g).all(|ch| {
             let first = &ch[0];
@@ -49,7 +71,11 @@ pub(crate) fn detect_kv_group_size(meta: &[TokenMeta]) -> i32 {
             return g as i32;
         }
     }
-    let shares = |w: &[TokenMeta]| !is_dummy(&w[0]) && !is_dummy(&w[1]) && w[0].swa_slot == w[1].swa_slot;
+    let shares = |w: &[TokenMeta]| {
+        !is_dummy(&w[0]) && !is_dummy(&w[1])
+            && w[0].swa_slot == w[1].swa_slot
+            && w[0].page_off == w[1].page_off
+    };
     if (16..=MAX_ROWS).contains(&m) && meta.windows(2).any(shares) {
         // Rounded up so that the CUDA graph cache sees few distinct values.
         let n = group_table(meta).n_groups as usize;
@@ -69,7 +95,9 @@ fn group_table(meta: &[TokenMeta]) -> KvGroupTable {
             i += 1;
             continue;
         }
-        let n = meta[i..].iter().take(ROWS_PER_GROUP).take_while(|tm| !is_dummy(tm) && tm.swa_slot == meta[i].swa_slot).count();
+        let n = meta[i..].iter().take(ROWS_PER_GROUP).take_while(|tm| {
+            !is_dummy(tm) && tm.swa_slot == meta[i].swa_slot && tm.page_off == meta[i].page_off
+        }).count();
         let g = t.n_groups as usize;
         (t.beg[g], t.cnt[g]) = (i as u8, n as u8);
         t.n_groups += 1;
@@ -100,6 +128,43 @@ mod tests {
         let meta = [rows(0, 16), rows(1, 16)].concat();
         assert_eq!(detect_kv_group_size(&meta), 16);
         assert_eq!(detect_kv_group_size(&(0..32).flat_map(|s| rows(s, 1)).collect::<Vec<_>>()), 1);
+    }
+
+    #[test]
+    fn odd_single_sequence_batches_report_their_whole_batch_as_one_group() {
+        for m in [3usize, 5, 6, 7, 9, 10, 11, 13, 14, 15] {
+            assert_eq!(detect_kv_group_size(&rows(7, m)), m as i32, "m={m}");
+        }
+        // A shared negative tree base is still one shared cache.
+        let mut meta = rows(7, 7);
+        for tm in &mut meta {
+            tm.tree_base_kv = -1;
+        }
+        assert_eq!(detect_kv_group_size(&meta), 7);
+        // Differing page_off, tree-base flag, or a dummy row breaks the group.
+        let mut meta = rows(7, 7);
+        meta[3].page_off = 1;
+        assert_eq!(detect_kv_group_size(&meta), 1);
+        let mut meta = rows(7, 7);
+        meta[3].tree_base_kv = -1;
+        assert_eq!(detect_kv_group_size(&meta), 1);
+        // Trailing dummy padding keeps the shared batch fast path (every kernel
+        // on M=2..=16 skips dummy rows); a dummy in the middle breaks it.
+        assert_eq!(detect_kv_group_size(&[rows(7, 6), dummies(1)].concat()), 7);
+        assert_eq!(detect_kv_group_size(&[rows(7, 3), dummies(1), rows(7, 3)].concat()), 1);
+        assert_eq!(detect_kv_group_size(&dummies(5)), 1);
+    }
+
+    #[test]
+    fn sixteen_distinct_sequences_are_not_a_shared_group() {
+        assert_eq!(
+            detect_kv_group_size(&(0..16).flat_map(|s| rows(s, 1)).collect::<Vec<_>>()),
+            1
+        );
+        // 13 + 3 rows share adjacent caches, but no divisor chunking aligns
+        // with the boundary, so the variable-group path reports 3 groups
+        // rounded up to -4.
+        assert_eq!(detect_kv_group_size(&[rows(3, 13), rows(5, 3)].concat()), -4);
     }
 
     #[test]

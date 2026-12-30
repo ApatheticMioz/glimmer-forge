@@ -72,6 +72,103 @@ pub struct ScratchArena {
     pub w8a8_c_budget: usize,
 }
 
+/// Dynamic SMEM of `fa8_v2_chunk_kernel` (RING=4): 4*(8192+8192+256+256)
+/// ring bytes plus 4*16 barrier bytes. Must stay <= 101,376 B (sm_120 cap).
+pub(crate) const FA8_V2_SMEM_BYTES: usize = 4 * (8192 + 8192 + 256 + 256) + 4 * 16;
+/// `fa8_scratch` allocation. Must cover the 32K-chunk global need
+/// (K8 8,388,608 + V8 8,388,608 + SK/SV 524,288 = 17,301,504 B) and the
+/// SWA need at max_batch=2048 (4 MiB stage + K8/V8 2,097,152 + SK/SV
+/// 65,536 = 6,356,992 B); 18 MiB covers both with headroom.
+pub(crate) const FA8_SCRATCH_BYTES: usize = 18 * 1024 * 1024;
+/// `attn_pick_ksplit` cap in dispatch.cu: at most 512 K-slice pieces.
+pub(crate) const FA8_V2_MAX_SLICES: usize = 512;
+/// Head rows per K-slice piece: 8 warps x 16 head rows.
+pub(crate) const FA8_V2_HEAD_ROWS_PER_SLICE: usize = 8 * 16;
+/// Head rows per `part_o`/`part_l` unit (GL_N_HEAD).
+pub(crate) const FA8_V2_HEAD_ROWS_PER_UNIT: usize = 32;
+/// Slack units beyond `max_batch` in `max_splits_total_for`: 512 slices
+/// x 128 head rows / 32 head rows per unit = 2048 units.
+pub(crate) const FA8_V2_SLACK_UNITS: usize =
+    FA8_V2_MAX_SLICES * FA8_V2_HEAD_ROWS_PER_SLICE / FA8_V2_HEAD_ROWS_PER_UNIT;
+const _: () = assert!(FA8_V2_SMEM_BYTES == 67_648 && FA8_V2_SMEM_BYTES <= 101_376);
+const _: () = assert!(FA8_SCRATCH_BYTES == 18 * 1024 * 1024);
+const _: () = assert!(FA8_SCRATCH_BYTES >= 8_388_608 + 8_388_608 + 524_288);
+const _: () = assert!(FA8_SCRATCH_BYTES >= 4 * 1024 * 1024 + 1_048_576 + 1_048_576 + 65_536);
+const _: () = assert!(FA8_V2_SLACK_UNITS == 2048);
+
+/// `part_o`/`part_l` capacity in units. The +2048 slack beyond `max_batch`
+/// is what guarantees the fa8_v2 K-slice workspace (see
+/// [`fa8_v2_head_row_slack`]); keeping this as the single formula used by
+/// both `ScratchArena::new` and the byte estimate prevents the two from
+/// drifting.
+pub(crate) fn max_splits_total_for(max_batch: usize) -> usize {
+    (max_batch + FA8_V2_SLACK_UNITS).max(FA8_V2_SLACK_UNITS)
+}
+
+/// Rows of `taps_buf`. Capped at `DF_RING_CAP` (2592) because the tap
+/// ring keeps no more history than that; keeping the cap at
+/// `max_batch.min(DF_RING_CAP)` (rather than always 2048) preserves
+/// `mixed_batch_budget <= taps_rows` after the scheduler's
+/// `.min(max_batch).min(taps_rows)` clamp, and at `max_batch=2048` the
+/// result is the full 2048 rows anyway.
+pub(crate) fn taps_rows_for(max_batch: usize) -> usize {
+    max_batch.min(crate::dflash::DF_RING_CAP)
+}
+
+/// Head-row slack in `part_o`/`part_l` beyond the persistent `M * 32`
+/// region. For every `max_batch` this is exactly 2048 * 32 = 65,536
+/// head rows = 512 slices * 128, i.e. the full `FA8_V2_MAX_SLICES`
+/// K-slice workspace with zero slack left over and none missing.
+pub(crate) fn fa8_v2_head_row_slack(max_batch: usize) -> usize {
+    max_splits_total_for(max_batch)
+        .saturating_sub(max_batch)
+        .saturating_mul(FA8_V2_HEAD_ROWS_PER_UNIT)
+}
+
+/// Pure-math estimate of the unconditional device (`DevBuf`) bytes
+/// allocated by `ScratchArena::new`, before the optional W8A8 and lazy
+/// LSE allocations and excluding pinned host buffers. Mirrors every
+/// `DevBuf::alloc` in `new` exactly (double-buffered input staging
+/// included, Profile-2 `iq_*` only when `is_mixed`), so a test pinning
+/// these totals guards the VRAM math at `max_batch = 1024, 2048, 6144`.
+pub(crate) fn scratch_dev_bytes_estimate(
+    max_batch: usize,
+    max_logit_rows: usize,
+    page_tbl_cap: usize,
+    is_mixed: bool,
+) -> usize {
+    let max_m_pad = max_batch.div_ceil(8) * 8;
+    let max_nt = max_m_pad / 8;
+    let max_splits_total = max_splits_total_for(max_batch);
+    let taps_rows = taps_rows_for(max_batch);
+    let ptbl_bytes = page_tbl_cap.max(131072) * 4;
+    let mut total = 2 * (max_batch * 4)
+        + 2 * ((max_batch + KV_GROUP_TABLE_ROWS) * std::mem::size_of::<TokenMeta>())
+        + 2 * ptbl_bytes
+        + max_batch * 6656 * 2
+        + max_batch * 8704 * 2
+        + max_batch * 4096 * 2
+        + max_batch * 4096 * 2
+        + max_batch * 6656 * 2
+        + max_batch * 39936 * 2
+        + 78 * max_nt * 256 * 8
+        + 78 * max_m_pad * 4
+        + 3 * max_m_pad * 4
+        + 3 * max_nt * 64 * 8
+        + max_splits_total * 32 * 128 * 4
+        + max_splits_total * 32 * 2 * 4
+        + FA8_SCRATCH_BYTES
+        + max_batch * 64 * 8
+        + max_logit_rows * 202048 * 2
+        + 2 * (max_logit_rows * 64 * MAX_TOPK * 4)
+        + 2 * (max_logit_rows * MAX_TOPK * 4)
+        + taps_rows * 5 * 6656 * 2;
+    if is_mixed {
+        total += 624 * max_m_pad * 4 + 624 * max_m_pad * 8;
+    }
+    total
+}
+
 impl ScratchArena {
     pub fn new(max_batch: usize, max_logit_rows: usize, page_tbl_cap: usize, is_mixed: bool) -> Result<Self> {
         let max_m_pad = max_batch.div_ceil(8) * 8;
@@ -79,7 +176,14 @@ impl ScratchArena {
         let max_splits = 256usize;
         // Size part_o/part_l for >= 2048 (M*n_splits) so M=16 hits exact n_splits=82 (2.00 full waves on 82 SMs!).
         // +2048 rows of slack beyond max_batch guarantees >=512 fa8_v2 K-slice workspace slices ((slack*32)/128).
-        let max_splits_total = (max_batch + 2048).max(2048);
+        let max_splits_total = max_splits_total_for(max_batch);
+        tracing::debug!(
+            "ScratchArena device estimate: {max_batch} tokens, {max_logit_rows} logit rows, \
+             {page_tbl_cap} page-table cap, is_mixed={is_mixed}: {} MiB, fa8_v2 K-slice head-row \
+             slack {} (excludes pinned host, optional W8A8 and lazy LSE scratch)",
+            scratch_dev_bytes_estimate(max_batch, max_logit_rows, page_tbl_cap, is_mixed) / (1024 * 1024),
+            fa8_v2_head_row_slack(max_batch)
+        );
 
         let (iq_sx32, iq_xsum16) = if is_mixed {
             (
@@ -93,7 +197,7 @@ impl ScratchArena {
         let ptbl_bytes = page_tbl_cap.max(131072) * 4;
         let tok_bytes = max_batch * 4;
         let meta_bytes = (max_batch + KV_GROUP_TABLE_ROWS) * std::mem::size_of::<TokenMeta>();
-        let taps_rows = max_batch.min(crate::dflash::DF_RING_CAP);
+        let taps_rows = taps_rows_for(max_batch);
         let arena = Self {
             max_batch,
             max_splits,
@@ -122,7 +226,7 @@ impl ScratchArena {
             act_sums: DevBuf::alloc(3 * max_nt * 64 * 8)?,
             part_o: DevBuf::alloc(max_splits_total * 32 * 128 * 4)?,
             part_l: DevBuf::alloc(max_splits_total * 32 * 2 * 4)?,
-            fa8_scratch: DevBuf::alloc(18 * 1024 * 1024)?,
+            fa8_scratch: DevBuf::alloc(FA8_SCRATCH_BYTES)?,
             rope_tab: DevBuf::alloc(max_batch * 64 * 8)?,
             max_logit_rows,
             logits_raw: DevBuf::alloc(max_logit_rows * 202048 * 2)?,
@@ -285,5 +389,71 @@ impl ScratchArena {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn max_splits_total_and_fa8_v2_slack_invariant() {
+        assert_eq!(max_splits_total_for(0), 2048);
+        assert_eq!(max_splits_total_for(1024), 3072);
+        assert_eq!(max_splits_total_for(2048), 4096);
+        assert_eq!(max_splits_total_for(6144), 8192);
+        // The +2048-unit slack is exactly 512 K-slice pieces of 128
+        // head rows at every batch size, so part_o/part_l never run
+        // past the K-slice workspace for any M up to max_batch.
+        for max_batch in [1024usize, 2048, 6144] {
+            assert_eq!(fa8_v2_head_row_slack(max_batch), 65_536);
+            assert_eq!(
+                fa8_v2_head_row_slack(max_batch),
+                FA8_V2_MAX_SLICES * FA8_V2_HEAD_ROWS_PER_SLICE
+            );
+            assert!(max_splits_total_for(max_batch) * FA8_V2_HEAD_ROWS_PER_UNIT
+                >= max_batch * FA8_V2_HEAD_ROWS_PER_UNIT + FA8_V2_MAX_SLICES * FA8_V2_HEAD_ROWS_PER_SLICE);
+        }
+    }
+
+    #[test]
+    fn taps_rows_stays_at_or_below_batch_and_ring_cap() {
+        assert_eq!(taps_rows_for(1024), 1024);
+        assert_eq!(taps_rows_for(2048), 2048);
+        assert_eq!(taps_rows_for(6144), crate::dflash::DF_RING_CAP);
+        for max_batch in [1024usize, 2048, 6144] {
+            let taps_rows = taps_rows_for(max_batch);
+            assert!(taps_rows <= max_batch);
+            assert!(taps_rows <= crate::dflash::DF_RING_CAP);
+            // Scheduler clamp: budget.max(512).min(max_batch).min(taps_rows)
+            // can never exceed taps_rows, so tap capture stays in bounds.
+            for budget in [1usize, 512, 1024, 2048, 6144] {
+                assert!(budget.max(512).min(max_batch).min(taps_rows) <= taps_rows);
+            }
+            // +65 MiB of taps_buf from 1024 -> 2048, the only cost of
+            // keeping the full 2048 rows at Profile 1.
+            assert_eq!(
+                (2048 * 5 * 6656 * 2) - (1024 * 5 * 6656 * 2),
+                65 * 1024 * 1024
+            );
+        }
+    }
+
+    // FA8_V2_SMEM_BYTES / FA8_SCRATCH_BYTES bounds are compile-time
+    // `const` assertions above the helpers, not runtime tests.
+
+    #[test]
+    fn scratch_dev_bytes_estimate_profile1_and_mixed() {
+        // max_logit_rows=128, page_tbl_cap=131072, as in engine/mod.rs.
+        assert_eq!(scratch_dev_bytes_estimate(1024, 128, 131072, false), 360_411_712);
+        assert_eq!(scratch_dev_bytes_estimate(2048, 128, 131072, false), 610_837_056);
+        assert_eq!(scratch_dev_bytes_estimate(6144, 128, 131072, false), 1_376_117_312);
+        assert_eq!(scratch_dev_bytes_estimate(2048, 128, 131072, true), 626_172_480);
+        // Profile 1 at 2048 stays well under 1 GiB of device scratch;
+        // the remainder of VRAM is weights + KV pool, guarded separately
+        // by the min-free-VRAM check in GlimmerEngine::new_with_lora.
+        assert!(scratch_dev_bytes_estimate(2048, 128, 131072, false) < 1024 * 1024 * 1024);
+        assert!(scratch_dev_bytes_estimate(2048, 128, 131072, false)
+            > scratch_dev_bytes_estimate(1024, 128, 131072, false));
     }
 }

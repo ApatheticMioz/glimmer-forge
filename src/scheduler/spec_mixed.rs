@@ -6,7 +6,7 @@ use super::spec_batch::step_batched_spec;
 use super::spec_single::step_single_spec;
 use super::state::{flush_hidraft_pending, ActiveSeq, ServerMetrics, StreamEvent};
 use crate::cuda::{cudaMemcpyAsync, cuda_check, CUDA_MEMCPY_DEVICE_TO_DEVICE};
-use crate::dflash::{DFlash2Drafter, DF_RING_CAP, HD_LOCAL_TOKENS, HD_PAGE};
+use crate::dflash::{DFlash2Drafter, DF_RING_CAP};
 use crate::engine::GlimmerEngine;
 use crate::radix::RadixKvManager;
 use crate::tokenizer::Tokenizer;
@@ -14,6 +14,8 @@ use anyhow::Result;
 
 /// D2D-pack `n_keep` tap rows from `taps_buf` at `off` to `pack_cursor`.
 /// Callers pack in strictly increasing `off` order with `pack_cursor <= off`.
+/// No-op when `pack_cursor == off` or `n_keep == 0` (no D2D issued); a
+/// non-overlapping range uses one bulk memcpy, an overlapping range one row at a time.
 pub(super) fn pack_tap_rows(
     taps_ptr: *mut std::ffi::c_void,
     stream: *mut std::ffi::c_void,
@@ -76,7 +78,9 @@ pub(super) fn prepare_hidraft_ctx(
     need_room: usize,
 ) -> Result<(usize, usize, usize)> {
     let dslot = seq.dflash_slot.unwrap();
-    if seq.hidraft_enabled && seq.pos >= HD_LOCAL_TOKENS + HD_PAGE {
+    // Stay purely in the native ring below DF_RING_CAP - 128 (2,464): HiDraft
+    // scoring/staging syncs and H2D would otherwise bubble every short wave.
+    if seq.hidraft_enabled && seq.pos >= DF_RING_CAP - 128 {
         if seq.hidraft_staged_len == 0 || seq.hidraft_staged_len + need_room > DF_RING_CAP - 32 {
             if seq.hidraft_pending_bytes > 0 {
                 flush_hidraft_pending(eng, df, seq, true)?;

@@ -110,6 +110,10 @@ impl SpecWaveProf {
     }
 }
 
+/// Mean per-stream EMA below which a wide batched wave falls back to plain
+/// decode (A/B-proven threshold; no env override).
+const BATCH_MIN_EMA: f32 = 1.35;
+
 fn spec_wave_prof_enabled() -> bool {
     static EN: OnceLock<bool> = OnceLock::new();
     *EN.get_or_init(|| std::env::var_os("GLIMMER_PROFILE").is_some())
@@ -201,27 +205,18 @@ pub(super) fn step_batched_spec_wave(
 
     static USE_ZE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let use_ze = *USE_ZE.get_or_init(|| std::env::var("GLIMMER_TREE_MODE").ok().as_deref() == Some("ze"));
-    static MIN_EMA_SPEC: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    let min_ema_spec = *MIN_EMA_SPEC.get_or_init(|| {
-        std::env::var("GLIMMER_BATCH_MIN_EMA")
-            .ok()
-            .and_then(|s| s.parse::<f32>().ok())
-            .unwrap_or(1.35)
-    });
     let avg_ema = spec_idx.iter().map(|&i| active[i].df_ema as f32).sum::<f32>() / n_spec as f32;
     let low_ema_fallback = piggy_pf.is_none()
         && n_spec >= 8
         && spec_idx.iter().all(|&i| active[i].decode_steps >= 4 && active[i].suffix.is_none())
-        && avg_ema < min_ema_spec;
+        && avg_ema < BATCH_MIN_EMA;
     if low_ema_fallback {
         flush_all_hidraft_pending(eng, Some(df), active, true)?;
         let mut wave_idx = spec_idx.to_vec();
         wave_idx.extend_from_slice(plain_idx);
         return step_batched_decode_plain(eng, Some(df), rkv, active, &wave_idx, tok, eos, eot, eom, metrics, df.max_slots);
     }
-    static FORCE_NO_GROW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let force_no_grow = *FORCE_NO_GROW.get_or_init(|| std::env::var("GLIMMER_BATCH_USE_GROW").ok().as_deref() == Some("0"));
-    let use_grow = piggy_pf.is_some() || (!force_no_grow && !use_ze && !eng.backend.is_mixed() && n_spec >= 2);
+    let use_grow = piggy_pf.is_some() || (!use_ze && !eng.backend.is_mixed() && n_spec >= 2);
     let max_spec_pos = spec_idx.iter().map(|&i| active[i].pos).max().unwrap_or(0);
 
     let k_blk = if use_grow {
@@ -688,21 +683,21 @@ pub(super) fn step_batched_spec_wave(
     if let (Some(pidx), true) = (piggy_pf, pf_take > 0) {
         let seq = &mut active[pidx];
         if let Some(dslot) = seq.dflash_slot {
-            let prompt_len = seq.prompt_len;
-            for j in 0..pf_take {
-                let abs_p = seq.pos + j;
-                if abs_p + DF_RING_CAP >= prompt_len {
-                    pack_tap_rows(eng.scratch.taps_buf.ptr, eng.stream.raw, pack_cursor, pf_off + j, 1, tap_row_bytes)?;
-                    pack_cursor += 1;
+            // Tail-ring rows form a suffix (`abs_p + DF_RING_CAP >= prompt_len`
+            // is monotone in j): pack them with one coalesced D2D instead of
+            // one per row. The shared inject below writes the ring.
+            let first_tail = seq.prompt_len.saturating_sub(DF_RING_CAP).saturating_sub(seq.pos);
+            if first_tail < pf_take {
+                pack_tap_rows(eng.scratch.taps_buf.ptr, eng.stream.raw, pack_cursor, pf_off + first_tail, pf_take - first_tail, tap_row_bytes)?;
+                let seed_ring_start = seq.df_taps_seeded == 0;
+                for (n, j) in (first_tail..pf_take).enumerate() {
+                    let abs_p = seq.pos + j;
                     all_tap_pos.push(abs_p as i32);
                     all_tap_slots.push(dslot as i32);
-                    if seq.df_taps_seeded == 0 {
+                    if n == 0 && seed_ring_start {
                         seq.df_ring_start = abs_p;
                     }
                     seq.df_taps_seeded += 1;
-                    // Only tail-ring positions (`abs_p + DF_RING_CAP >=
-                    // prompt_len`) are packed above, and the shared inject
-                    // below writes the ring.
                     seq.df_ring_seeded += 1;
                 }
             }

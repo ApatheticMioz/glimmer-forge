@@ -4,7 +4,7 @@ use super::json_rows::GuardedTreeRows;
 use super::logprobs::{emit_seq_token_isolated, LogitRow};
 use super::prefill::{ensure_seq_pages, sample_with_guard};
 use super::state::{flush_hidraft_pending, ActiveSeq, ServerMetrics};
-use crate::dflash::{DFlash2Drafter, DF_RING_CAP, HD_LOCAL_TOKENS, HD_PAGE};
+use crate::dflash::{DFlash2Drafter, DF_RING_CAP};
 use crate::engine::{GlimmerEngine, MAX_TOPK};
 use crate::ffi::{glimmer_compact_tree, glimmer_hidraft_commit_q_path, TokenMeta};
 use crate::radix::RadixKvManager;
@@ -14,10 +14,12 @@ use anyhow::Result;
 use std::sync::atomic::Ordering;
 
 pub(super) fn warmup_draft_graphs(eng: &mut GlimmerEngine, drafter: &DFlash2Drafter, rkv: &mut RadixKvManager) {
-    // Pre-capture hottest canonical tree-verify graphs (M=8,16,24,32 @ 256 & 1024 + M=16 @ 16384)
+    // Pre-capture hottest canonical tree-verify graphs (M=8,12,16,24,32 @ 256 & 1024 + M=16 @ 16384)
     // so short/med/long requests hit peak decode with zero WDDM stalls and minimal short-ctx splits!
+    // M=12 covers the 480K/900K fast12 override path (pos >= 131072); the
+    // default long-context verify is fast8 (M=8).
     if let Ok(wp) = rkv.alloc_pages(&mut eng.kv, 1) {
-        for &wm in &[8usize, 16, 24, 32] {
+        for &wm in &[8usize, 12, 16, 24, 32] {
             let wtoks = vec![1i32; wm];
             let wmeta: Vec<TokenMeta> = (0..wm)
                 .map(|j| TokenMeta {
@@ -58,10 +60,32 @@ pub(super) fn planner_tree_floors(is_mixed: bool) -> [f32; 3] {
     }
 }
 
+/// Position-aware variant of `planner_tree_floors`. At `pos >= 131_072` Q4TC
+/// uses the long-context floors `[0.01, 0.08, 0.25]` so growth past the first
+/// 8 nodes stays productive (the fast8 default, or the 12/16 verify overrides);
+/// short-context Q4TC keeps `[0.01, 0.14, 0.32]` and MixedIq keeps
+/// `[0.01, 0.5, 0.8]` at every position.
+pub(super) fn planner_tree_floors_for(is_mixed: bool, pos: usize) -> [f32; 3] {
+    if !is_mixed && pos >= 131_072 {
+        [0.01, 0.08, 0.25]
+    } else {
+        planner_tree_floors(is_mixed)
+    }
+}
+
+/// Long-context (`pos >= 131_072`) Q4TC verify cap: the zero-spill 1-launch
+/// TILE=64 fast8 kernel (8 query rows sharing ONE global KV scan, `m_pad=8`).
+/// Baked constant from the long-context A/B: 12/16 did not beat 8 at 480K/900K.
+const LONG_CTX_Q4TC_MAX_N: usize = 8;
+/// Long-context (`pos >= 131_072`) Q4TC draft-block cap. Baked constant from
+/// the long-context A/B: 12/16 draft blocks did not beat 8 at 480K/900K.
+const LONG_CTX_Q4TC_DRAFT_K: usize = 8;
+
 /// Base maximum tree size for single-stream speculative verify.
 /// MixedIq: 16 below 32K, 12 at/above 32K. Q4TC: 32 below 64K, 24 in [64K, 128K),
-/// and 8 at/above 128K so 480K-1M fits inside 1x 8-warp global KV group (fast8)
-/// and avoids 12->16 GEMM padding across all 52 layers.
+/// and `LONG_CTX_Q4TC_MAX_N` (8) at/above 128K so 480K/900K verify uses the
+/// zero-spill 1-launch TILE=64 fast8 kernel (8 query rows sharing ONE global
+/// KV scan, `m_pad=8`).
 pub(super) fn single_spec_base_max_n(is_mixed: bool, pos: usize) -> usize {
     if is_mixed {
         if pos < 32768 { 16 } else { 12 }
@@ -70,14 +94,56 @@ pub(super) fn single_spec_base_max_n(is_mixed: bool, pos: usize) -> usize {
     } else if pos < 131072 {
         24
     } else {
-        8
+        LONG_CTX_Q4TC_MAX_N
     }
+}
+
+/// Verify width (`logit_rows` / `M`) for a single-seq tree: the real node
+/// count, padded with `dummy_token_meta()` rows to the next size in
+/// `{8, 12, 16, 24, 32}` when `n_nodes` is not already in
+/// `{1, 8, 12, 16, 24, 32}` and does not exceed the backend limit
+/// (`32` for Q4TC, `16` for MixedIq). Sizes above the limit (e.g. large
+/// suffix trees) are returned unchanged.
+///
+/// Non-canonical `M` values miss every pre-captured CUDA Graph in
+/// `engine::graph` (`is_canonical_m`) and run eager; padding makes the
+/// first such step capture a graph that every later step of that size
+/// reuses. Padding is kernel-neutral, not just graph-neutral: in
+/// `detect_kv_group_size` (`engine/kv_groups.rs`) real rows form uniform
+/// chunks and dummy rows form uniform sentinel chunks, so the detected
+/// group size is the largest of `{16, 12, 8, 4, 2}` dividing both
+/// `n_nodes` and `pad_m` — identical to the unpadded detection for every
+/// `n_nodes` except `13`/`15`, where it improves from `1` to `-2`
+/// (variable-group SWA shared-KV instead of per-row). Dummy rows are
+/// strict no-ops in every KV store and attention kernel, so the extra
+/// rows add no KV writes. Callers must still slice top-k / LSE results
+/// back to the real `0..n_nodes` rows.
+pub(super) fn single_verify_pad_m(n_nodes: usize, is_mixed: bool) -> usize {
+    if n_nodes == 0 || matches!(n_nodes, 1 | 8 | 12 | 16 | 24 | 32) {
+        return n_nodes;
+    }
+    let limit = if is_mixed { 16 } else { 32 };
+    if n_nodes > limit {
+        return n_nodes;
+    }
+    [8usize, 12, 16, 24, 32]
+        .into_iter()
+        .find(|&pad_m| pad_m >= n_nodes)
+        .unwrap_or(n_nodes)
 }
 
 /// Adaptive draft block length `K ∈ {4, 8, 12, 16}` keyed on EMA accepted
 /// tokens, context length, backend, and remaining token/context budget.
-/// Low-acceptance prose and long-context (480K/900K) avoid paying full 16-row
-/// draft/lm_head/lattice cost, while code/ZE stay at K=16.
+/// There is no K=4 starvation cliff: EMA alone never drops Q4TC below 12
+/// below 131K, never below 8 at/above 131K, and never drops MixedIq below 8.
+/// Only the remaining token/context budget can quantize `K` down to 4/8.
+///
+/// Q4TC below 131072: K=16 when `ema_committed >= 2.0`, else 12.
+/// Q4TC at/above 131072: capped at `LONG_CTX_Q4TC_DRAFT_K` (8); the EMA
+/// tier (K=12 when `ema_committed >= 1.8`, else the K=8 floor) is then
+/// clamped to that cap, so EMA alone never drops K below 8.
+/// MixedIq: cap 12 at `pos >= 32768`, 16 below; EMA tiers floor at 8
+/// (`< 3.5` -> 8, `< 4.5` -> 12, else 16).
 pub(super) fn adaptive_draft_k(
     ema_committed: f64,
     pos: usize,
@@ -85,21 +151,23 @@ pub(super) fn adaptive_draft_k(
     rem_tokens: usize,
     rem_ctx: usize,
 ) -> usize {
-    let base_cap = if is_mixed {
-        if pos >= 32_768 { 12 } else { 16 }
+    let (base_cap, ema_k) = if is_mixed {
+        let cap = if pos >= 32_768 { 12 } else { 16 };
+        let k = if ema_committed < 3.5 {
+            8
+        } else if ema_committed < 4.5 {
+            12
+        } else {
+            16
+        };
+        (cap, k)
     } else if pos >= 131_072 {
-        8
+        // Cap is the baked 8; the 12 tier clamps to it, preserving the
+        // >= 8 starvation floor (only the rem budget below can go lower).
+        let k = if ema_committed >= 1.8 { 12 } else { 8 };
+        (LONG_CTX_Q4TC_DRAFT_K, k)
     } else {
-        16
-    };
-    let ema_k = if ema_committed < 2.2 {
-        4
-    } else if ema_committed < 3.5 {
-        8
-    } else if ema_committed < 4.5 {
-        12
-    } else {
-        16
+        (16, if ema_committed >= 2.0 { 16 } else { 12 })
     };
     let rem_cap = rem_tokens.min(rem_ctx);
     let raw = ema_k.min(base_cap).min(rem_cap);
@@ -181,7 +249,10 @@ pub(super) fn step_single_spec(
         let draft_k = adaptive_draft_k(
             seq.gov.ema_committed, seq.pos, eng.backend.is_mixed(), rem_tokens, rem_ctx,
         );
-        let (df_pos0, df_ctx_len, df_ctx_beg) = if seq.hidraft_enabled && seq.pos >= HD_LOCAL_TOKENS + HD_PAGE {
+        // HiDraft only once the native ring can no longer hold the full
+        // history: below `DF_RING_CAP - 128` the ring already holds it with
+        // zero scoring/H2D overhead.
+        let (df_pos0, df_ctx_len, df_ctx_beg) = if seq.hidraft_enabled && seq.pos >= DF_RING_CAP - 128 {
             if seq.hidraft_staged_len == 0 || seq.hidraft_staged_len + draft_k > DF_RING_CAP - 32 {
                 flush_hidraft_pending(eng, df, seq, true)?;
                 let hd_base: &[u8] = seq.hidraft_base.as_deref().map(|v| v.as_slice()).unwrap_or(&[]);
@@ -210,16 +281,16 @@ pub(super) fn step_single_spec(
         let tree_cand = if use_ze {
             build_ze_tree(seq.anchor, &lat, seq.pos + 1, &seq.params, draft_k, seq.pos)
         } else {
-            // Dynamic 8/16/24/32 hybrid tree with the conservative
-            // `planner_tree_floors` ([0.01, 0.5, 0.8] for both backends).
-            // `single_spec_base_max_n` caps Q4TC at 16 at pos >= 32768 so
-            // long-context verify stays on the `M=16` shared-KV path.
+            // Dynamic 8/16/24/32 hybrid tree. `planner_tree_floors_for`
+            // uses the long-context Q4TC floors at pos >= 131072 so all
+            // `single_spec_base_max_n` slots stay productive; MixedIq keeps
+            // the conservative [0.01, 0.5, 0.8] floors.
             let base_max_n = single_spec_base_max_n(eng.backend.is_mixed(), seq.pos);
             let max_n = base_max_n
                 .min(rem_tokens.max(1))
                 .min(rem_ctx.max(1));
             prof_max_n = max_n;
-            seq.planner.build_tree(seq.anchor, &lat, &seq.params, max_n, planner_tree_floors(eng.backend.is_mixed()), &seq.history)
+            seq.planner.build_tree(seq.anchor, &lat, &seq.params, max_n, planner_tree_floors_for(eng.backend.is_mixed(), seq.pos), &seq.history)
         };
         if prof {
             prof_plan_ms = t_p.elapsed().as_secs_f64() * 1000.0;
@@ -232,9 +303,11 @@ pub(super) fn step_single_spec(
 
     if let Some(tree) = tree_opt {
         let n_nodes = tree.tokens.len();
+        // `ensure_seq_pages` and the `kv_len` below stay on the real
+        // `n_nodes`: dummy rows write no KV and need no pages.
         ensure_seq_pages(eng, rkv, seq, n_nodes + 1, metrics.max_ctx)?;
-        let toks_i32: Vec<i32> = tree.tokens.iter().map(|&x| x as i32).collect();
-        let meta: Vec<TokenMeta> = (0..n_nodes)
+        let mut toks_i32: Vec<i32> = tree.tokens.iter().map(|&x| x as i32).collect();
+        let mut meta: Vec<TokenMeta> = (0..n_nodes)
             .map(|j| TokenMeta {
                 pos: (seq.pos + tree.depths[j]) as i32,
                 kv_pos: (seq.pos + j) as i32,
@@ -245,22 +318,34 @@ pub(super) fn step_single_spec(
                 tree_mask: tree.masks[j],
             })
             .collect();
+        // Pad non-canonical tree sizes to a graph-capturable width with
+        // strict no-op dummy rows (`single_verify_pad_m`); `pad_m` is
+        // only the `M`/`logit_rows` argument, never the KV length.
+        let pad_m = single_verify_pad_m(n_nodes, eng.backend.is_mixed());
+        if pad_m > n_nodes {
+            toks_i32.resize(pad_m, 0);
+            meta.resize(pad_m, crate::spec_grow::dummy_token_meta());
+        }
 
         let need_lse = seq.logprobs_top_n.is_some();
         let t_v = std::time::Instant::now();
         let (ti, tv) = eng.forward_step_ex_with_lse(
-            &toks_i32, &meta, &seq.page_tbl, seq.pos + n_nodes, n_nodes, true, true, need_lse,
+            &toks_i32, &meta, &seq.page_tbl, seq.pos + n_nodes, pad_m, true, true, need_lse,
         )?;
+        // Only rows `0..n_nodes` are real tree rows; dummy rows
+        // `n_nodes..pad_m` must never be read as top-k / LSE results.
+        let ti = &ti[..n_nodes * MAX_TOPK];
+        let tv = &tv[..n_nodes * MAX_TOPK];
         let prof_verify_ms = t_v.elapsed().as_secs_f64() * 1000.0;
         // `forward_step_ex` already synced `eng.stream` -> flush any deferred HiDraft capture (e.g. suffix burst path) with 0 syncs!
         flush_hidraft_pending(eng, df, seq, false)?;
         let guarded = if seq.json_guard.enabled {
             let mut fallback = |node: usize, mask: &llguidance::toktrie::SimpleVob| eng.masked_topk_row(node, mask, MAX_TOPK);
-            Some(GuardedTreeRows::new(&tree, &ti, &tv, MAX_TOPK, &seq.json_guard, Some(&mut fallback))?)
+            Some(GuardedTreeRows::new(&tree, ti, tv, MAX_TOPK, &seq.json_guard, Some(&mut fallback))?)
         } else {
             None
         };
-        let (row_ids, row_vals) = guarded.as_ref().map_or((&ti[..], &tv[..]), |g| (&g.ids[..], &g.vals[..]));
+        let (row_ids, row_vals) = guarded.as_ref().map_or((ti, tv), |g| (&g.ids[..], &g.vals[..]));
         let (path, accepted, bonus) = if use_ze {
             verify_ze_tree(&tree, row_ids, row_vals, MAX_TOPK, seq.pos + 1, &seq.params)
         } else {
@@ -344,6 +429,9 @@ pub(super) fn step_single_spec(
         }
 
         seq.history.push(seq.anchor);
+        // LSE entries exist only for the `pad_m` verified rows; restrict
+        // to the real `0..n_nodes` prefix (path indices are real nodes).
+        let real_lse: &[f32] = if need_lse { &eng.last_topk_lse[..n_nodes] } else { &[] };
         let mut stopped = false;
         for (acc_i, &t) in accepted.iter().enumerate() {
             seq.history.push(t);
@@ -354,7 +442,7 @@ pub(super) fn step_single_spec(
                 Some(LogitRow {
                     ids: rids,
                     vals: rvals,
-                    row_lse: eng.last_topk_lse[node_idx],
+                    row_lse: real_lse[node_idx],
                     emitted_logit: guarded.as_ref().and_then(|g| g.emitted_logit(node_idx, t)),
                 })
             } else {
@@ -386,7 +474,7 @@ pub(super) fn step_single_spec(
                 Some(LogitRow {
                     ids: rids,
                     vals: rvals,
-                    row_lse: eng.last_topk_lse[last_node],
+                    row_lse: real_lse[last_node],
                     emitted_logit: guarded.as_ref().and_then(|g| g.emitted_logit(last_node, bonus)),
                 })
             } else {
@@ -451,21 +539,54 @@ pub(super) fn step_single_spec(
 
 #[cfg(test)]
 mod tests {
-    use super::{adaptive_draft_k, planner_tree_floors, single_spec_base_max_n};
+    use super::{
+        adaptive_draft_k, planner_tree_floors, planner_tree_floors_for, single_spec_base_max_n,
+        single_verify_pad_m, LONG_CTX_Q4TC_DRAFT_K, LONG_CTX_Q4TC_MAX_N,
+    };
+    use crate::ffi::TokenMeta;
+    use crate::spec_grow::dummy_token_meta;
 
     #[test]
     fn adaptive_draft_k_scales_with_ema_and_context() {
-        assert_eq!(adaptive_draft_k(1.8, 100, false, 128, 1024), 4);
-        assert_eq!(adaptive_draft_k(2.8, 100, false, 128, 1024), 8);
-        assert_eq!(adaptive_draft_k(4.0, 100, false, 128, 1024), 12);
+        // Q4TC below 131072: no K=4 starvation cliff; 12 below EMA 2.0, 16 at/above.
+        assert_eq!(adaptive_draft_k(0.0, 100, false, 128, 1024), 12);
+        assert_eq!(adaptive_draft_k(1.8, 100, false, 128, 1024), 12);
+        assert_eq!(adaptive_draft_k(1.99, 100, false, 128, 1024), 12);
+        assert_eq!(adaptive_draft_k(2.0, 100, false, 128, 1024), 16);
+        assert_eq!(adaptive_draft_k(2.8, 100, false, 128, 1024), 16);
         assert_eq!(adaptive_draft_k(5.5, 100, false, 128, 1024), 16);
-        // Long context caps Q4TC at 8 (pos >= 131072) and MixedIq at 12 (pos >= 32768).
-        assert_eq!(adaptive_draft_k(7.0, 480_000, false, 128, 1024), 8);
+        // Boundary: still short-context rules at 131071.
+        assert_eq!(adaptive_draft_k(1.5, 131_071, false, 128, 1024), 12);
+        assert_eq!(adaptive_draft_k(2.4, 131_071, false, 128, 1024), 16);
+        // MixedIq: floor 8, cap 12 at pos >= 32768, 16 below.
+        assert_eq!(adaptive_draft_k(0.0, 100, true, 128, 1024), 8);
+        assert_eq!(adaptive_draft_k(3.4, 100, true, 128, 1024), 8);
+        assert_eq!(adaptive_draft_k(3.5, 100, true, 128, 1024), 12);
+        assert_eq!(adaptive_draft_k(4.5, 100, true, 128, 1024), 16);
+        assert_eq!(adaptive_draft_k(7.0, 32_767, true, 128, 1024), 16);
         assert_eq!(adaptive_draft_k(7.0, 32_768, true, 128, 1024), 12);
-        // Remaining budget clamps down to nearest {4, 8, 12, 16}.
+        // Remaining budget (only) clamps down to nearest {4, 8, 12, 16}.
         assert_eq!(adaptive_draft_k(7.0, 100, false, 10, 1024), 8);
         assert_eq!(adaptive_draft_k(7.0, 100, false, 5, 1024), 4);
         assert_eq!(adaptive_draft_k(7.0, 100, false, 2, 1024), 4);
+        assert_eq!(adaptive_draft_k(7.0, 100, false, 128, 10), 8);
+        assert_eq!(adaptive_draft_k(7.0, 100, false, 128, 5), 4);
+    }
+
+    #[test]
+    fn adaptive_draft_k_long_ctx_caps_and_floor() {
+        // Baked caps: verify and draft-K both pinned at 8 (fast8).
+        assert_eq!(LONG_CTX_Q4TC_MAX_N, 8);
+        assert_eq!(LONG_CTX_Q4TC_DRAFT_K, 8);
+        // At/above 131072 Q4TC: EMA never drops K below 8 (the 12 tier
+        // clamps to the cap of 8) and never raises it above 8.
+        assert_eq!(adaptive_draft_k(0.0, 131_072, false, 128, 1024), 8);
+        assert_eq!(adaptive_draft_k(1.79, 480_000, false, 128, 1024), 8);
+        assert_eq!(adaptive_draft_k(1.8, 480_000, false, 128, 1024), 8);
+        assert_eq!(adaptive_draft_k(7.0, 900_000, false, 128, 1024), 8);
+        // Only the remaining budget can quantize K below 8.
+        assert_eq!(adaptive_draft_k(7.0, 480_000, false, 10, 1024), 8);
+        assert_eq!(adaptive_draft_k(7.0, 480_000, false, 5, 1024), 4);
     }
 
     #[test]
@@ -475,18 +596,116 @@ mod tests {
     }
 
     #[test]
+    fn planner_tree_floors_for_long_ctx_q4tc() {
+        assert_eq!(planner_tree_floors_for(true, 0), [0.01, 0.5, 0.8]);
+        assert_eq!(planner_tree_floors_for(true, 480_000), [0.01, 0.5, 0.8]);
+        assert_eq!(planner_tree_floors_for(false, 0), [0.01, 0.14, 0.32]);
+        assert_eq!(planner_tree_floors_for(false, 131_071), [0.01, 0.14, 0.32]);
+        assert_eq!(planner_tree_floors_for(false, 131_072), [0.01, 0.08, 0.25]);
+        assert_eq!(planner_tree_floors_for(false, 480_000), [0.01, 0.08, 0.25]);
+        assert_eq!(planner_tree_floors_for(false, 900_000), [0.01, 0.08, 0.25]);
+    }
+
+    #[test]
     fn single_spec_base_max_n_boundaries() {
-        // MixedIq: 16 below 32K, 12 at/above 32K.
+        // MixedIq: 16 below 32K, 12 at/above 32K (public, cap-independent).
         assert_eq!(single_spec_base_max_n(true, 0), 16);
         assert_eq!(single_spec_base_max_n(true, 32767), 16);
         assert_eq!(single_spec_base_max_n(true, 32768), 12);
         assert_eq!(single_spec_base_max_n(true, 480_000), 12);
-        // Q4TC: 32 below 64K, 24 in [64K, 128K), 8 at/above 128K.
+        // Q4TC short/mid boundaries (cap-independent).
         assert_eq!(single_spec_base_max_n(false, 0), 32);
         assert_eq!(single_spec_base_max_n(false, 65535), 32);
         assert_eq!(single_spec_base_max_n(false, 65536), 24);
         assert_eq!(single_spec_base_max_n(false, 131071), 24);
-        assert_eq!(single_spec_base_max_n(false, 131072), 8);
-        assert_eq!(single_spec_base_max_n(false, 480_000), 8);
+        // Q4TC long-context: baked fast8 cap at every >= 131072 position.
+        assert_eq!(single_spec_base_max_n(false, 131_072), LONG_CTX_Q4TC_MAX_N);
+        assert_eq!(single_spec_base_max_n(false, 480_000), LONG_CTX_Q4TC_MAX_N);
+        assert_eq!(single_spec_base_max_n(false, 900_000), LONG_CTX_Q4TC_MAX_N);
+    }
+
+    #[test]
+    fn single_verify_pad_m_pads_non_canonical_sizes() {
+        // Q4TC (limit 32): canonical sizes stay, others pad to the next
+        // size in {8, 12, 16, 24, 32}; above the limit, unchanged.
+        assert_eq!(single_verify_pad_m(0, false), 0);
+        assert_eq!(single_verify_pad_m(1, false), 1);
+        for n in 2..=7 {
+            assert_eq!(single_verify_pad_m(n, false), 8, "n={n}");
+        }
+        assert_eq!(single_verify_pad_m(8, false), 8);
+        for n in 9..=11 {
+            assert_eq!(single_verify_pad_m(n, false), 12, "n={n}");
+        }
+        assert_eq!(single_verify_pad_m(12, false), 12);
+        for n in 13..=15 {
+            assert_eq!(single_verify_pad_m(n, false), 16, "n={n}");
+        }
+        assert_eq!(single_verify_pad_m(16, false), 16);
+        for n in 17..=23 {
+            assert_eq!(single_verify_pad_m(n, false), 24, "n={n}");
+        }
+        assert_eq!(single_verify_pad_m(24, false), 24);
+        for n in 25..=31 {
+            assert_eq!(single_verify_pad_m(n, false), 32, "n={n}");
+        }
+        assert_eq!(single_verify_pad_m(32, false), 32);
+        assert_eq!(single_verify_pad_m(33, false), 33);
+        assert_eq!(single_verify_pad_m(64, false), 64);
+        // MixedIq (limit 16): pad only up to 16; canonical sizes stay,
+        // and sizes above the limit are returned unchanged.
+        assert_eq!(single_verify_pad_m(1, true), 1);
+        for n in 2..=7 {
+            assert_eq!(single_verify_pad_m(n, true), 8, "n={n}");
+        }
+        assert_eq!(single_verify_pad_m(8, true), 8);
+        for n in 9..=11 {
+            assert_eq!(single_verify_pad_m(n, true), 12, "n={n}");
+        }
+        for n in 13..=15 {
+            assert_eq!(single_verify_pad_m(n, true), 16, "n={n}");
+        }
+        assert_eq!(single_verify_pad_m(16, true), 16);
+        for n in 17..=23 {
+            assert_eq!(single_verify_pad_m(n, true), n, "n={n}");
+        }
+        assert_eq!(single_verify_pad_m(24, true), 24);
+        assert_eq!(single_verify_pad_m(31, true), 31);
+        assert_eq!(single_verify_pad_m(32, true), 32);
+    }
+
+    #[test]
+    fn dummy_padding_preserves_detect_kv_group_size() {
+        // Real single-seq rows all share one page_off / swa_slot with
+        // tree_base_kv >= 0, exactly as built in `step_single_spec`.
+        let real_meta = |n: usize| -> Vec<TokenMeta> {
+            (0..n)
+                .map(|j| TokenMeta {
+                    pos: (100 + j) as i32,
+                    kv_pos: (100 + j) as i32,
+                    kv_len: (100 + n) as i32,
+                    page_off: 0,
+                    swa_slot: 7,
+                    tree_base_kv: 100,
+                    tree_mask: 1,
+                })
+                .collect()
+        };
+        for n in 1..=32usize {
+            let pad_m = single_verify_pad_m(n, false);
+            let mut padded = real_meta(n);
+            padded.resize(pad_m, dummy_token_meta());
+            let before = crate::engine::detect_kv_group_size(&real_meta(n));
+            let after = crate::engine::detect_kv_group_size(&padded);
+            if (2..=16).contains(&n) {
+                // Single-seq batches padded to {8, 12, 16} preserve full-batch
+                // shared-KV routing (`kv_group_size == pad_m`), keeping fast12 /
+                // swa_shared_m2_12 / 48k ROW_CAP=16 active.
+                assert_eq!(before, n as i32, "n={n}");
+                assert_eq!(after, pad_m as i32, "n={n} pad_m={pad_m}");
+            } else {
+                assert_eq!(after, before, "n={n} pad_m={pad_m}");
+            }
+        }
     }
 }

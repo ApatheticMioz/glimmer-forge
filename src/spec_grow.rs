@@ -8,36 +8,18 @@ use crate::spec::DraftTree;
 /// avoiding low-value tail nodes that bloat `M`.
 pub const GROW_TAIL_LAMBDA: f32 = 0.04;
 
-/// Maximum verify batch size for speculative waves (`GLIMMER_BATCH_MAX_M` override in
-/// `{24, 32, 40, 48, 56, 64, 80, 96, 112, 128}`). Defaults to `64` for `n_spec <= 4`
-/// (keeps `k=16` trees) and `48` for `n_spec >= 5` (native `256x48`/`128x48` QE tiles
-/// with exact `lm_head` for `out_rows > 16`).
+/// Maximum verify batch size for speculative waves: `64` for `n_spec <= 4`
+/// (exact 1:1 with `k_blk=16`/`8`; paired with the 2-CTA/SM `Cfg<8,8>` global
+/// attention and `256x64`/`128x64` persistent GEMM) and `40` for `n_spec >= 5`
+/// (the `M=40 K=6` A/B winner on `multiproj N=8`).
 pub fn batch_max_m_for(n_spec: usize) -> usize {
-    static MAX_M_OVR: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    let ovr = *MAX_M_OVR.get_or_init(|| {
-        match std::env::var("GLIMMER_BATCH_MAX_M")
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-        {
-            Some(m @ (24 | 32 | 40 | 48 | 56 | 64 | 80 | 96 | 112 | 128)) => Some(m),
-            _ => None,
-        }
-    });
-    ovr.unwrap_or(if n_spec >= 5 { 48 } else { 64 })
+    if n_spec <= 4 { 64 } else { 40 }
 }
 
-/// Runtime override for `GROW_TAIL_LAMBDA` (`GLIMMER_GROW_TAIL_LAMBDA`).
-/// Defaults to `0.0` for `n_spec >= 5` (fill the compact `M=32` verify wave)
-/// and `GROW_TAIL_LAMBDA` (`0.04`) for `n_spec <= 4`.
+/// Tail-marginal floor for `grow_together`: `0.0` for `n_spec >= 5` (fill the
+/// compact `M=32` verify wave) and `GROW_TAIL_LAMBDA` (`0.04`) for `n_spec <= 4`.
 pub fn grow_tail_lambda_for(n_spec: usize) -> f32 {
-    static LAM_OVR: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
-    let ovr = *LAM_OVR.get_or_init(|| {
-        std::env::var("GLIMMER_GROW_TAIL_LAMBDA")
-            .ok()
-            .and_then(|s| s.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite() && *v >= 0.0)
-    });
-    ovr.unwrap_or(if n_spec >= 5 { 0.0 } else { GROW_TAIL_LAMBDA })
+    if n_spec >= 5 { 0.0 } else { GROW_TAIL_LAMBDA }
 }
 
 /// Canonical padded batch size for `grow_together` / piggybacked prefill waves.
@@ -77,25 +59,20 @@ pub fn dummy_token_meta() -> TokenMeta {
 }
 
 /// Draft-lattice block length for `grow_together` waves.
-/// Uses `16` when `n_spec <= 8` and `n_spec * 16` fits inside `df_max_m` and `max_verify_m`,
+/// For `5..=8` streams: `4` when `max_verify_m <= 32` (exact `8 * 4 = 32` 1:1,
+/// the `M=32 K=4` A/B tier), else `6` when `max_verify_m <= 48` (the `M=40/48 K=6`
+/// tier), each only when `n_spec * k` fits inside `df_max_m`; else `16` when
+/// `n_spec <= 8` and `n_spec * 16` fits inside `df_max_m` and `max_verify_m`,
 /// else `8` for `n_spec <= 8`, else `4` for `n_spec <= 16`.
 pub fn choose_grow_k_draft_for(n_spec: usize, df_max_m: usize, max_verify_m: usize) -> usize {
     if n_spec == 0 || n_spec > 16 {
         return 0;
     }
-    static K_OVERRIDE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    let k_ovr = *K_OVERRIDE.get_or_init(|| {
-        std::env::var("GLIMMER_BATCH_K_DRAFT")
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .filter(|&k| matches!(k, 2 | 3 | 4 | 5 | 6 | 8 | 12 | 16))
-    });
-    if let Some(k) = k_ovr {
-        if n_spec * k <= df_max_m {
-            return k;
-        }
-    }
-    if n_spec <= 8 && n_spec * 16 <= df_max_m && (n_spec <= 4 || max_verify_m >= 96) {
+    if (5..=8).contains(&n_spec) && max_verify_m <= 32 && n_spec * 4 <= df_max_m {
+        4
+    } else if (5..=8).contains(&n_spec) && max_verify_m <= 48 && n_spec * 6 <= df_max_m {
+        6
+    } else if n_spec <= 8 && n_spec * 16 <= df_max_m && (n_spec <= 4 || max_verify_m >= 96) {
         16
     } else if n_spec <= 8 && n_spec * 8 <= df_max_m && (n_spec <= 4 || max_verify_m >= 48) {
         8
@@ -354,6 +331,8 @@ mod tests {
 
     #[test]
     fn choose_grow_k_draft_matches_spec_tiers() {
+        // `choose_grow_k_draft` pins max_verify_m=64, so >=5 streams take 8
+        // there (the <=32 / <=48 rules are exercised via the `_for` form).
         assert_eq!(choose_grow_k_draft(1, 64), 16);
         assert_eq!(choose_grow_k_draft(4, 64), 16);
         assert_eq!(choose_grow_k_draft(5, 64), 8);
@@ -365,9 +344,47 @@ mod tests {
         assert_eq!(choose_grow_k_draft_for(8, 128, 128), 16);
         assert_eq!(choose_grow_k_draft_for(8, 128, 96), 16);
         assert_eq!(choose_grow_k_draft_for(8, 128, 64), 8);
-        assert_eq!(choose_grow_k_draft_for(8, 128, 32), 6);
+        // M=32: k=4 for 5..=8 streams (8*4=32 exact 1:1).
+        assert_eq!(choose_grow_k_draft_for(8, 128, 32), 4);
+        assert_eq!(choose_grow_k_draft_for(8, 128, 24), 4);
+        assert_eq!(choose_grow_k_draft_for(5, 64, 32), 4);
+        assert_eq!(choose_grow_k_draft_for(8, 32, 32), 4);
+        assert_eq!(choose_grow_k_draft_for(5, 20, 32), 4);
+        // M=40/48: k=6 for 5..=8 streams (the default M=40 tier).
+        assert_eq!(choose_grow_k_draft_for(8, 128, 40), 6);
+        assert_eq!(choose_grow_k_draft_for(5, 64, 40), 6);
+        assert_eq!(choose_grow_k_draft_for(8, 128, 48), 6);
+        assert_eq!(choose_grow_k_draft_for(5, 64, 48), 6);
+        assert_eq!(choose_grow_k_draft_for(8, 64, 48), 6);
+        // Default M=40 pairs with K=6 for 5..=8 streams.
+        assert_eq!(choose_grow_k_draft_for(8, 128, batch_max_m_for(8)), 6);
+        // <=4 streams are unaffected by the <=32 / <=48 rules (k=16 tier
+        // has no max_verify_m gate for n_spec <= 4).
+        assert_eq!(choose_grow_k_draft_for(4, 128, 32), 16);
+        assert_eq!(choose_grow_k_draft_for(4, 128, 48), 16);
+        assert_eq!(choose_grow_k_draft_for(1, 64, 48), 16);
+        // >8 streams still fall through to k=4 at M=32 / M=48.
+        assert_eq!(choose_grow_k_draft_for(9, 128, 32), 4);
+        assert_eq!(choose_grow_k_draft_for(9, 128, 48), 4);
+        // The <=32 / <=48 rules require the draft batch to fit; a too-small
+        // df_max_m falls back instead of returning an over-cap k.
+        assert_eq!(choose_grow_k_draft_for(8, 24, 32), 0);
+        assert_eq!(choose_grow_k_draft_for(8, 40, 48), 4);
+        assert_eq!(batch_max_m_for(0), 64);
+        assert_eq!(batch_max_m_for(1), 64);
         assert_eq!(batch_max_m_for(4), 64);
-        assert_eq!(batch_max_m_for(8), 48);
+        assert_eq!(batch_max_m_for(5), 40);
+        assert_eq!(batch_max_m_for(8), 40);
+        assert_eq!(batch_max_m_for(9), 40);
+        assert_eq!(batch_max_m_for(16), 40);
+    }
+
+    #[test]
+    fn grow_tail_lambda_baked_by_stream_count() {
+        assert_eq!(grow_tail_lambda_for(0), GROW_TAIL_LAMBDA);
+        assert_eq!(grow_tail_lambda_for(4), GROW_TAIL_LAMBDA);
+        assert_eq!(grow_tail_lambda_for(5), 0.0);
+        assert_eq!(grow_tail_lambda_for(16), 0.0);
     }
 
     #[test]

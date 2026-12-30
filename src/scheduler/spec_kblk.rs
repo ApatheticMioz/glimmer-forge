@@ -20,18 +20,6 @@ pub(super) fn choose_batched_k_blk_with_cap(
     if n_spec == 0 || n_spec > 16 {
         return 0;
     }
-    static K_OVERRIDE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    let k_ovr = *K_OVERRIDE.get_or_init(|| {
-        std::env::var("GLIMMER_BATCH_K_DRAFT")
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .filter(|&k| matches!(k, 2 | 3 | 4 | 5 | 6 | 8 | 12 | 16))
-    });
-    if let Some(k) = k_ovr {
-        if n_spec * k + n_plain <= max_verify_m && n_spec * k <= df_max_m {
-            return k;
-        }
-    }
     if is_mixed {
         if (n_spec <= 4 || (n_spec <= 8 && max_pos >= 32768))
             && n_spec * 8 + n_plain <= max_verify_m

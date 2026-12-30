@@ -1,6 +1,6 @@
 //! HiDraft host tap staging and GPU page scoring/staging into the draft ring.
 
-use super::{HD_LOCAL_TOKENS, HD_MAX_SCORE_PAGES, HD_PAGE, HD_PAGE_Q8_BYTES, HD_STAGE_CHUNK_TOKS, HD_TOP_PAGES, HD_TOK_Q8_BYTES, DFlash2Drafter};
+use super::{DF_RING_CAP, HD_LOCAL_TOKENS, HD_MAX_SCORE_PAGES, HD_PAGE, HD_PAGE_Q8_BYTES, HD_STAGE_CHUNK_TOKS, HD_TOP_PAGES, HD_TOK_Q8_BYTES, DFlash2Drafter};
 use crate::cuda::{
     cudaMemcpyAsync, cudaStreamSynchronize, cuda_check, CUDA_MEMCPY_DEVICE_TO_HOST,
     CUDA_MEMCPY_HOST_TO_DEVICE,
@@ -78,12 +78,21 @@ impl DFlash2Drafter {
     }
 
     /// Native Glimmer Forge HiDraft (arXiv:2612.14420):
-    ///   1. Score all far 64-token pages using target layer-27 NoPE Q-ring against global Q4_1 KV (<0.2 ms!).
-    ///   2. Select top-23 far pages in ascending position order; skip H2D if top-23 set is unchanged!
-    ///   3. Stage changed far pages (0..n_sel*64-1) + trailing 512 local tokens (n_sel*64..n_sel*64+511)
-    ///      directly into `ring_k/ring_v` with contiguous synthetic NeoX RoPE positions!
+    ///   1. Score all far `HD_PAGE`-token pages using target layer-27 NoPE
+    ///      Q-ring against global Q4_1 KV.
+    ///   2. Select the top `HD_TOP_PAGES` far pages in ascending position
+    ///      order; skip the far H2D when the top-page set is unchanged
+    ///      (`far_unchanged`).
+    ///   3. Stage selected far pages followed by the trailing
+    ///      `HD_LOCAL_TOKENS` local tokens directly into `ring_k/ring_v`
+    ///      with contiguous synthetic NeoX RoPE positions.
     ///
-    /// Returns `n_staged` (`<= 1,984`) so caller can lazy-append up to 48 new tokens before next rescore!
+    /// Activation is gated on `valid_tokens >= DF_RING_CAP - 128`: below
+    /// that the native draft ring already holds the full history with zero
+    /// scoring or H2D overhead, so this returns `Ok(0)` and the caller
+    /// falls back to the ring path. Returns `n_staged`
+    /// (`<= HD_TOP_PAGES * HD_PAGE + HD_LOCAL_TOKENS`) so the caller can
+    /// lazy-append new tokens before the next rescore.
     pub fn hidraft_score_and_stage(
         &self,
         eng: &GlimmerEngine,
@@ -96,7 +105,8 @@ impl DFlash2Drafter {
         planned_pages: &mut Vec<i32>,
         far_staged: &mut bool,
     ) -> Result<usize> {
-        if valid_tokens < HD_LOCAL_TOKENS + HD_PAGE {
+        // Native ring holds the full history below the activation threshold.
+        if valid_tokens < DF_RING_CAP - 128 {
             return Ok(0);
         }
         let stored_toks = (hd_base.len() + hd_tail.len()) / HD_TOK_Q8_BYTES;
@@ -267,7 +277,10 @@ impl DFlash2Drafter {
             *far_staged = true;
         }
 
-        // Stage trailing 512 local tokens at synthetic positions [take*64 .. take*64 + 512)
+        // Far pages are skipped above when `far_unchanged`; the trailing
+        // local window must still be restaged because `local_start`
+        // advances with `valid_tokens` on every call reaching here.
+        // Stage trailing local tokens at synthetic positions [take*HD_PAGE .. take*HD_PAGE + HD_LOCAL_TOKENS).
         self.stage_hd_range_to_ring(hd_base, hd_tail, local_start, HD_LOCAL_TOKENS, dslot, take * HD_PAGE, stream)?;
         Ok(take * HD_PAGE + HD_LOCAL_TOKENS)
     }

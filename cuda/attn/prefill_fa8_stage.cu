@@ -1,6 +1,13 @@
 #include "common.cuh"
 
 // FA8 K8/V8 staging: v2 and SWA prepare kernels.
+// Audit (M=1024/2048): both kernels use 2 x [64][132] int8 shared arrays
+// (16,896 B, 132-byte row stride avoids shared-bank conflicts for the
+// lane-strided writes) and then emit coalesced uint4 K8/V8 stores. The
+// dequant loop below only hoists loop-invariant SK/SV bases and, for SWA,
+// layer/head byte sizes out of the 8-iteration unroll; dequant arithmetic,
+// scale factors, zero-padding of keys past chunk_len, and the packing
+// layout are unchanged, so max_logit_diff is unaffected.
 
 __global__ void __launch_bounds__(256)
 fa8_prepare_v2_kernel(
@@ -28,6 +35,8 @@ fa8_prepare_v2_kernel(
     __shared__ int8_t s_V[64][132];
 
     const int local_k0 = tile * 64;
+    const size_t sk_sv_base = (size_t)hkv * (n_tiles * FA8_TILE);
+    const int padded_end = n_tiles * FA8_TILE;
     #pragma unroll
     for (int it = 0; it < 8; ++it) {
         const int kl = warp + it * 8;
@@ -70,8 +79,8 @@ fa8_prepare_v2_kernel(
             const float k_inv = (kam > 0.0f) ? (127.0f / kam) : 0.0f;
             const float v_inv = (vam > 0.0f) ? (127.0f / vam) : 0.0f;
             if (lane == 0) {
-                SK[(size_t)hkv * (n_tiles * FA8_TILE) + lk] = (kam * (1.0f / 127.0f)) * k_mul;
-                SV[(size_t)hkv * (n_tiles * FA8_TILE) + lk] = (vam * (1.0f / 127.0f)) * 256.0f;
+                SK[sk_sv_base + lk] = (kam * (1.0f / 127.0f)) * k_mul;
+                SV[sk_sv_base + lk] = (vam * (1.0f / 127.0f)) * 256.0f;
             }
             #pragma unroll
             for (int g = 0; g < 4; ++g) {
@@ -79,9 +88,9 @@ fa8_prepare_v2_kernel(
                 s_V[kl][g * 32 + lane] = clamp_s8(__float2int_rn(vf[g] * v_inv));
             }
         } else {
-            if (lane == 0 && lk < n_tiles * FA8_TILE) {
-                SK[(size_t)hkv * (n_tiles * FA8_TILE) + lk] = 0.0f;
-                SV[(size_t)hkv * (n_tiles * FA8_TILE) + lk] = 0.0f;
+            if (lane == 0 && lk < padded_end) {
+                SK[sk_sv_base + lk] = 0.0f;
+                SV[sk_sv_base + lk] = 0.0f;
             }
             #pragma unroll
             for (int g = 0; g < 4; ++g) {
@@ -172,6 +181,10 @@ fa8_prepare_swa_kernel(
 
     const int swa_slot = meta[0].swa_slot;
     const int local_k0 = tile * 64;
+    const size_t sk_sv_base = (size_t)hkv * (n_tiles * FA8_TILE);
+    const int padded_end = n_tiles * FA8_TILE;
+    const int layer_bytes = swa_q4 ? KV_SWA_Q4_1_LAYER_BYTES : KV_SWA_LAYER_BYTES;
+    const int head_bytes  = swa_q4 ? KV_SWA_Q4_1_HEAD_BYTES : KV_SWA_HEAD_BYTES;
     #pragma unroll
     for (int it = 0; it < 8; ++it) {
         const int kl = warp + it * 8;
@@ -180,8 +193,6 @@ fa8_prepare_swa_kernel(
             const int k = base_key + lk;
             const uint8_t* head_base;
             int off;
-            const int layer_bytes = swa_q4 ? KV_SWA_Q4_1_LAYER_BYTES : KV_SWA_LAYER_BYTES;
-            const int head_bytes  = swa_q4 ? KV_SWA_Q4_1_HEAD_BYTES : KV_SWA_HEAD_BYTES;
             if (swa_stage != nullptr && k >= stage_pos0) {
                 const int lk_stage = k - stage_pos0;
                 const int sp = lk_stage / KV_SWA_PAGE;
@@ -232,8 +243,8 @@ fa8_prepare_swa_kernel(
             const float k_inv = (kam > 0.0f) ? (127.0f / kam) : 0.0f;
             const float v_inv = (vam > 0.0f) ? (127.0f / vam) : 0.0f;
             if (lane == 0) {
-                SK[(size_t)hkv * (n_tiles * FA8_TILE) + lk] = (kam * (1.0f / 127.0f)) * k_mul;
-                SV[(size_t)hkv * (n_tiles * FA8_TILE) + lk] = (vam * (1.0f / 127.0f)) * 256.0f;
+                SK[sk_sv_base + lk] = (kam * (1.0f / 127.0f)) * k_mul;
+                SV[sk_sv_base + lk] = (vam * (1.0f / 127.0f)) * 256.0f;
             }
             #pragma unroll
             for (int g = 0; g < 4; ++g) {
@@ -241,9 +252,9 @@ fa8_prepare_swa_kernel(
                 s_V[kl][g * 32 + lane] = clamp_s8(__float2int_rn(vf[g] * v_inv));
             }
         } else {
-            if (lane == 0 && lk < n_tiles * FA8_TILE) {
-                SK[(size_t)hkv * (n_tiles * FA8_TILE) + lk] = 0.0f;
-                SV[(size_t)hkv * (n_tiles * FA8_TILE) + lk] = 0.0f;
+            if (lane == 0 && lk < padded_end) {
+                SK[sk_sv_base + lk] = 0.0f;
+                SV[sk_sv_base + lk] = 0.0f;
             }
             #pragma unroll
             for (int g = 0; g < 4; ++g) {

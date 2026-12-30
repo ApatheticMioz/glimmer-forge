@@ -178,6 +178,12 @@ impl DFlash2Drafter {
         if defer_capture && total > self.max_m {
             bail!("deferred hidraft capture length {} exceeds max_m {}", total, self.max_m);
         }
+        // One reserve for the whole capture (not one `extend_from_slice`
+        // realloc per `max_m` chunk). No-op on the deferred path, where
+        // `capture_out` is `None`.
+        if let Some(out) = capture_out.as_mut() {
+            out.reserve(total.saturating_mul(HD_TOK_Q8_BYTES));
+        }
         let mut off = 0usize;
         let mut deferred_bytes = 0usize;
         while off < total {
@@ -365,26 +371,33 @@ impl DFlash2Drafter {
         let prof_ops = prof_draft_ops_enabled();
         let t_d0 = std::time::Instant::now();
 
-        let mut toks = vec![self.cfg.mask_token_id as i32; m];
-        let mut pos_vec = vec![0i32; m];
-        let mut slot_vec = Vec::with_capacity(batch_size);
-        let mut ctx_vec = Vec::with_capacity(batch_size);
-        let mut beg_vec = Vec::with_capacity(batch_size);
+        // Single staging arena for the five H2D copies below (one heap
+        // allocation instead of five `Vec`s per step; the five
+        // `cudaMemcpyAsync` calls are unchanged, in the same order, so
+        // graph capture still sees only the device buffers). Layout:
+        // `[toks(m) | pos(m) | slot(B) | ctx_len(B) | ctx_beg(B)]`.
+        let mut stage = vec![0i32; 2 * m + 3 * batch_size];
+        let slot_off = 2 * m;
+        let ctx_off = slot_off + batch_size;
+        let beg_off = ctx_off + batch_size;
         for b in 0..batch_size {
-            toks[b * block_len] = anchors[b] as i32;
-            for i in 0..block_len {
-                pos_vec[b * block_len + i] = (pos0s[b] + i) as i32;
+            stage[b * block_len] = anchors[b] as i32;
+            for i in 1..block_len {
+                stage[b * block_len + i] = self.cfg.mask_token_id as i32;
             }
-            slot_vec.push(slots[b] as i32);
-            ctx_vec.push(ctx_lens[b] as i32);
-            beg_vec.push(ctx_begs[b] as i32);
+            for i in 0..block_len {
+                stage[m + b * block_len + i] = (pos0s[b] + i) as i32;
+            }
+            stage[slot_off + b] = slots[b] as i32;
+            stage[ctx_off + b] = ctx_lens[b] as i32;
+            stage[beg_off + b] = ctx_begs[b] as i32;
         }
 
-        self.tokens_dev.copy_from_host_async(bytemuck::cast_slice(&toks), stream)?;
-        self.pos_dev.copy_from_host_async(bytemuck::cast_slice(&pos_vec), stream)?;
-        self.slot_dev.copy_from_host_async(bytemuck::cast_slice(&slot_vec), stream)?;
-        self.ctx_len_dev.copy_from_host_async(bytemuck::cast_slice(&ctx_vec), stream)?;
-        self.ctx_beg_dev.copy_from_host_async(bytemuck::cast_slice(&beg_vec), stream)?;
+        self.tokens_dev.copy_from_host_async(bytemuck::cast_slice(&stage[..m]), stream)?;
+        self.pos_dev.copy_from_host_async(bytemuck::cast_slice(&stage[m..slot_off]), stream)?;
+        self.slot_dev.copy_from_host_async(bytemuck::cast_slice(&stage[slot_off..ctx_off]), stream)?;
+        self.ctx_len_dev.copy_from_host_async(bytemuck::cast_slice(&stage[ctx_off..beg_off]), stream)?;
+        self.ctx_beg_dev.copy_from_host_async(bytemuck::cast_slice(&stage[beg_off..]), stream)?;
         self.init_lm_screen_if_needed(eng)?;
         let t_prep = std::time::Instant::now();
 

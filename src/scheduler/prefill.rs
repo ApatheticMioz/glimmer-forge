@@ -109,6 +109,9 @@ pub(super) struct PrefillBoundary {
 }
 
 /// Stride (in tokens) between thinned intermediate checkpoints on long prompts.
+/// Kept at 32,768, not doubled: `THIN_CKPT_MIN_PROMPT` is 49,152, so the
+/// first thin checkpoint (32,768) is what covers 48K-64K prompts -- at
+/// 65,536 such prompts would get no thin checkpoint at all.
 pub(super) const THIN_CKPT_STRIDE: usize = 32_768;
 /// Minimum prompt length that earns thinned intermediate checkpoints (48K).
 pub(super) const THIN_CKPT_MIN_PROMPT: usize = 49_152; // 48K
@@ -289,6 +292,31 @@ pub(super) fn save_prefill_checkpoint(
     is_system_end: bool,
     is_thin_ckpt: bool,
 ) {
+    save_prefill_checkpoint_at(eng, drafter, rkv, seq, seq.pos, is_turn_ckpt, is_system_end, is_thin_ckpt);
+}
+
+/// Save a prefill checkpoint for the 16-aligned prefix ending at
+/// `snapshot_pos`. Normally `snapshot_pos == seq.pos`; the deferred
+/// turn-checkpoint path in `step_prefill_chunk` calls this after
+/// `finish_prefill_seq` with `snapshot_pos` set to `turn_ckpt_pos`
+/// while `seq.pos == prompt_len`. Only the token hash is taken from
+/// `snapshot_pos`: `snapshot_tail` copies the whole SWA/DFlash rings,
+/// and the caller guarantees the final `<=16` tokens written past
+/// `snapshot_pos` overwrote only ring slots outside the 2,048-token
+/// windows those rings serve at `matched == snapshot_pos` (see
+/// `deferred_turn_ckpt_pos`). A HiDraft tail is only taken when its
+/// length is exactly `snapshot_pos` tokens, so a deferred (non-HiDraft)
+/// call never consumes a tail that also holds final tokens.
+fn save_prefill_checkpoint_at(
+    eng: &mut GlimmerEngine,
+    drafter: Option<&DFlash2Drafter>,
+    rkv: &mut RadixKvManager,
+    seq: &mut ActiveSeq,
+    snapshot_pos: usize,
+    is_turn_ckpt: bool,
+    is_system_end: bool,
+    is_thin_ckpt: bool,
+) {
     let Some(tier) = checkpoint_tier(is_turn_ckpt, is_system_end, seq.cache_prompt) else {
         rkv.in_flight.retain(|inf| inf.req_id != seq.req_id);
         return;
@@ -296,7 +324,7 @@ pub(super) fn save_prefill_checkpoint(
     // Thinned checkpoints are SWA-only: no drafter capture, no HiDraft
     // tail, and they never satisfy the turn-checkpoint obligation.
     let thin_only = is_thin_ckpt && !is_turn_ckpt && !is_system_end;
-    let aligned = (seq.pos / 16) * 16;
+    let aligned = (snapshot_pos / 16) * 16;
     // Zero-copy Arc wrap ONLY at final turn checkpoint (never consume
     // hidraft_tail early at a system < |eot|>!). Take the tail into the
     // Arc now, but only publish it as `hidraft_base` on `Ok` below: on
@@ -319,7 +347,7 @@ pub(super) fn save_prefill_checkpoint(
         } else {
             drafter
         },
-        &seq.prompt_tokens[..seq.pos],
+        &seq.prompt_tokens[..snapshot_pos],
         &seq.page_tbl,
         seq.swa_slot,
         seq.dflash_slot,
@@ -402,6 +430,54 @@ fn note_chunk_taps(seq: &mut ActiveSeq, chunk: usize, write_ring: bool) {
     }
 }
 
+/// Largest final tail that may be folded into the turn-checkpoint chunk.
+/// `turn_ckpt_pos` leaves `1..=16` content tokens uncached by
+/// construction, so this is the whole tail for header-less prompts.
+const DEFERRED_TURN_CKPT_MAX_TAIL: usize = 16;
+
+/// Turn-checkpoint position to save *after* `finish_prefill_seq`, or
+/// `None` to keep the pre-TTFT two-pass split.
+///
+/// Deferring folds the final `1..=16` prompt tokens into the final
+/// forward pass, so token 0 is emitted before any checkpoint D2H sync
+/// instead of paying one sync plus a second forward pass. It is only
+/// bit-exact when the rings `snapshot_tail` copies at `seq.pos ==
+/// prompt_len` still serve a restore at `matched == turn_ckpt_pos`:
+/// the SWA window is 2,048 tokens in a 33x64 = 2,112-token ring, so
+/// writing `turn_ckpt_pos..prompt_len` overwrites only ring slots
+/// previously holding `turn_ckpt_pos-2112..turn_ckpt_pos-2097`, all
+/// outside the window; the DFlash ring is 2,592 wide and its bidir
+/// attention reads only the last `2,048 - block_len` positions, so
+/// those slots (`turn_ckpt_pos-2592..`) are outside it too. Global
+/// pages are hashed only up to `turn_ckpt_pos` and restore rewrites
+/// positions from there, so the tail tokens already in the frontier
+/// page are overwritten before use. HiDraft prompts are excluded:
+/// their tail must be exactly `turn_ckpt_pos` tokens when taken as the
+/// HiDraft snapshot, which a post-TTFT tail (including the final
+/// tokens) no longer is. The whole remainder must also fit in this
+/// chunk's budget, so the merged forward never exceeds `max_batch`.
+fn deferred_turn_ckpt_pos(seq: &ActiveSeq, pb: &PrefillBoundary, chunk_budget: usize, eot: u32) -> Option<usize> {
+    if seq.hidraft_enabled
+        || !seq.cache_prompt
+        || seq.turn_ckpt_saved
+        || !pb.is_turn_ckpt
+        || pb.is_thin_ckpt
+        || seq.prompt_len.saturating_sub(seq.pos) > chunk_budget
+    {
+        return None;
+    }
+    let ckpt = seq.pos.checked_add(pb.cap)?;
+    if turn_ckpt_target(&seq.prompt_tokens, eot, seq.cached_len) != Some(ckpt) {
+        return None;
+    }
+    let tail = seq.prompt_len.saturating_sub(ckpt);
+    if (1..=DEFERRED_TURN_CKPT_MAX_TAIL).contains(&tail) {
+        Some(ckpt)
+    } else {
+        None
+    }
+}
+
 pub(super) fn step_prefill_chunk(
     eng: &mut GlimmerEngine,
     drafter: Option<&DFlash2Drafter>,
@@ -417,9 +493,14 @@ pub(super) fn step_prefill_chunk(
     if pb.save_turn_ckpt_now {
         save_prefill_checkpoint(eng, drafter, rkv, seq, true, false, false);
     }
-    let chunk = pb.cap;
+    let deferred_ckpt = deferred_turn_ckpt_pos(seq, &pb, chunk_budget, eot);
+    let chunk = if deferred_ckpt.is_some() {
+        seq.prompt_len.saturating_sub(seq.pos)
+    } else {
+        pb.cap
+    };
     let is_last = seq.pos + chunk == seq.prompt_len;
-    // Capture taps for ALL chunks when HiDraft is enabled (prompt > 2K), or trailing DF_RING_CAP tokens otherwise!
+    // Capture taps for ALL chunks when HiDraft is enabled (prompt >= 32_768), or trailing DF_RING_CAP tokens otherwise!
     let in_tail_ring = chunk_writes_ring(seq.pos, chunk, seq.prompt_len);
     let capture_taps = drafter.is_some()
         && seq.dflash_slot.is_some()
@@ -483,6 +564,14 @@ pub(super) fn step_prefill_chunk(
             let slots = vec![dslot as i32; chunk];
             let write_ring = in_tail_ring;
             if seq.hidraft_enabled {
+                // Keep `inject_taps_ex` (not `inject_taps_deferred`) on
+                // prefill chunks: `df.max_m == 128`, so a 1,024-token
+                // chunk is eight `max_m` sub-captures, and `inject_taps_deferred`
+                // bails above `max_m` and stages into the single shared
+                // `hd_cap_host` buffer -- flushing it between sub-captures
+                // costs the same per-sub-capture sync `inject_taps_ex`
+                // already pays, and a non-final forward does not sync the
+                // stream, so no free sync point exists to flush at.
                 df.inject_taps_ex(
                     eng.scratch.taps_buf.ptr,
                     &positions,
@@ -517,6 +606,14 @@ pub(super) fn step_prefill_chunk(
     if is_last {
         let lse_val = if need_lse { Some(eng.last_topk_lse[0]) } else { None };
         finish_prefill_seq(eng, drafter, rkv, seq, &ti, &tv, lse_val, 0, tok, eos, eot, eom)?;
+        // Deferred turn checkpoint: token 0 is already emitted, so this
+        // D2H sync is off the TTFT path. `finish_prefill_seq` may have
+        // already inserted the full-prompt snap (tier upgrade only if
+        // its aligned length lands on `deferred_ckpt`); this inserts
+        // the turn-checkpoint hash at `deferred_ckpt` itself.
+        if let Some(ckpt) = deferred_ckpt {
+            save_prefill_checkpoint_at(eng, drafter, rkv, seq, ckpt, pb.is_turn_ckpt, pb.is_system_end, false);
+        }
     }
     Ok(())
 }
@@ -533,7 +630,7 @@ pub(super) fn ensure_seq_pages(eng: &mut GlimmerEngine, rkv: &mut RadixKvManager
 
 #[cfg(test)]
 mod tests {
-    use super::{checkpoint_tier, chunk_writes_ring, note_chunk_taps, prefill_boundary_cap, turn_ckpt_pos, turn_ckpt_target, SNAP_MIN_TOKENS, SNAP_SYSTEM_MIN_TOKENS, THIN_CKPT_MIN_PROMPT, THIN_CKPT_STRIDE};
+    use super::{checkpoint_tier, chunk_writes_ring, deferred_turn_ckpt_pos, note_chunk_taps, prefill_boundary_cap, turn_ckpt_pos, turn_ckpt_target, DEFERRED_TURN_CKPT_MAX_TAIL, SNAP_MIN_TOKENS, SNAP_SYSTEM_MIN_TOKENS, THIN_CKPT_MIN_PROMPT, THIN_CKPT_STRIDE};
     use super::super::state::ActiveSeq;
     use crate::chat::FastJsonGuard;
     use crate::planner::HybridDraftPlanner;
@@ -767,5 +864,43 @@ mod tests {
         // A zero-length chunk never seeds anything.
         note_chunk_taps(&mut seq, 0, true);
         assert_eq!(seq.df_ring_seeded, chunk);
+    }
+
+    #[test]
+    fn deferred_turn_ckpt_only_within_16_of_prompt_end() {
+        assert_eq!(DEFERRED_TURN_CKPT_MAX_TAIL, 16);
+        // No header: ckpt 592, tail 8; whole remainder (100) fits budget 128.
+        let seq = seq_at(vec![10u32; 600], 500);
+        let pb = prefill_boundary_cap(&seq, 128, EOT);
+        assert!(pb.is_turn_ckpt);
+        assert_eq!(deferred_turn_ckpt_pos(&seq, &pb, 128, EOT), Some(592));
+        // Remainder exceeding the budget must stay split.
+        assert_eq!(deferred_turn_ckpt_pos(&seq, &pb, 64, EOT), None);
+        // HiDraft tails must be exactly ckpt tokens at save time.
+        let mut hd_seq = seq_at(vec![10u32; 600], 500);
+        hd_seq.hidraft_enabled = true;
+        let pb_hd = prefill_boundary_cap(&hd_seq, 128, EOT);
+        assert_eq!(deferred_turn_ckpt_pos(&hd_seq, &pb_hd, 128, EOT), None);
+        // Uncached prompts never checkpoint.
+        let mut no_cache = seq_at(vec![10u32; 600], 500);
+        no_cache.cache_prompt = false;
+        let pb_nc = prefill_boundary_cap(&no_cache, 128, EOT);
+        assert_eq!(deferred_turn_ckpt_pos(&no_cache, &pb_nc, 128, EOT), None);
+        // Tail 16 defers; at 609 tokens the checkpoint itself advances
+        // to 608 (tail 1), so it defers too -- tail >16 only arises
+        // with a generation header, covered below.
+        let seq16 = seq_at(vec![10u32; 608], 500);
+        let pb16 = prefill_boundary_cap(&seq16, 128, EOT);
+        assert_eq!(deferred_turn_ckpt_pos(&seq16, &pb16, 128, EOT), Some(592));
+        let seq609 = seq_at(vec![10u32; 609], 500);
+        let pb609 = prefill_boundary_cap(&seq609, 128, EOT);
+        assert_eq!(deferred_turn_ckpt_pos(&seq609, &pb609, 128, EOT), Some(608));
+        // Generation header: ckpt 1168, tail 22 -- keep the split.
+        let mut hdr = vec![10u32; 1190];
+        hdr[1184] = EOT;
+        hdr[1185..].copy_from_slice(&[1, 2, 3, 4, 5]);
+        let seq_hdr = seq_at(hdr, 1130);
+        let pb_hdr = prefill_boundary_cap(&seq_hdr, 128, EOT);
+        assert_eq!(deferred_turn_ckpt_pos(&seq_hdr, &pb_hdr, 128, EOT), None);
     }
 }

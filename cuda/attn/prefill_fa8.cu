@@ -6,6 +6,16 @@
 // fa8_v2: Double-buffered cp.async.cg + persistent 82-CTA ticket + K-slice wave-tail balancing
 // Template IS_SWA: SWA causal prefill reads a per-layer staged+ring Q8->INT8 K8/V8 buffer with
 // per-query sliding window [kv_pos-(GL_SWA_WINDOW-1), kv_len) masking; Global uses full causal prefix.
+// Audit (M=1024/2048, 480K/900K): dynamic SMEM is RING*(8192+8192+256+256)
+// + RING*16 = 67,648 B, well under the 101,376 B sm_120 cap (1 CTA/SM,
+// __launch_bounds__(256, 1)); the 4-slot ring prefetches LA=2 tiles ahead.
+// mbarrier.inval is issued only by tid 0, only when a previous work unit
+// already initialised the barriers, and only after the __syncthreads() at
+// the top of the next work-unit iteration, by which point every consumer
+// has arrived at the empty barrier for the previous unit's last tile.
+// No wait or cp.async is in flight at that point, so re-initialising
+// the barriers cannot reset a parity phase mid-wait on
+// sm_86/sm_89/sm_120.
 template <bool IS_SWA>
 __global__ void __launch_bounds__(256, 1)
 fa8_v2_chunk_kernel(
@@ -15,8 +25,8 @@ fa8_v2_chunk_kernel(
     const uint2* __restrict__ V8,
     const float* __restrict__ SK,
     const float* __restrict__ SV,
-    float* __restrict__ state_O,         // [M + 384, 32, 128] f32 (0..M-1 persistent, M.. K-slice ws)
-    float* __restrict__ state_ML,        // [M + 384, 32, 2] f32
+    float* __restrict__ state_O,         // [max_splits_total, 32, 128] f32 (0..M-1 persistent, M.. K-slice ws)
+    float* __restrict__ state_ML,        // [max_splits_total, 32, 2] f32
     half* __restrict__ out,
     int M, int chunk_beg, int chunk_len, int n_tiles,
     int is_first_chunk, int is_last_chunk,
@@ -590,8 +600,8 @@ fa8_v2_chunk_kernel<false>(
     const uint2* __restrict__ V8,
     const float* __restrict__ SK,
     const float* __restrict__ SV,
-    float* __restrict__ state_O,         // [M + 384, 32, 128] f32 (0..M-1 persistent, M.. K-slice ws)
-    float* __restrict__ state_ML,        // [M + 384, 32, 2] f32
+    float* __restrict__ state_O,         // [max_splits_total, 32, 128] f32 (0..M-1 persistent, M.. K-slice ws)
+    float* __restrict__ state_ML,        // [max_splits_total, 32, 2] f32
     half* __restrict__ out,
     int M, int chunk_beg, int chunk_len, int n_tiles,
     int is_first_chunk, int is_last_chunk,
@@ -607,8 +617,8 @@ fa8_v2_chunk_kernel<true>(
     const uint2* __restrict__ V8,
     const float* __restrict__ SK,
     const float* __restrict__ SV,
-    float* __restrict__ state_O,         // [M + 384, 32, 128] f32 (0..M-1 persistent, M.. K-slice ws)
-    float* __restrict__ state_ML,        // [M + 384, 32, 2] f32
+    float* __restrict__ state_O,         // [max_splits_total, 32, 128] f32 (0..M-1 persistent, M.. K-slice ws)
+    float* __restrict__ state_ML,        // [max_splits_total, 32, 2] f32
     half* __restrict__ out,
     int M, int chunk_beg, int chunk_len, int n_tiles,
     int is_first_chunk, int is_last_chunk,

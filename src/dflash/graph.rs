@@ -121,7 +121,11 @@ impl DFlash2Drafter {
                     n_vocab as i32, stream,
                 ),
             }
-            cuda_check(cudaStreamSynchronize(stream), "screen pack sync")?;
+            // No sync here: the memset/pack kernels are ordered on `stream`
+            // before the next consumer (`enqueue_draft_block_batch`, via
+            // graph capture or direct enqueue, on the same stream), and no
+            // host code reads the packed buffers. Syncing would only stall
+            // the first draft step for no ordering gain.
         }
         let kind_label = match src {
             ScreenSrc::Qe(_) => "Q4TC_QE",
@@ -347,7 +351,7 @@ impl DFlash2Drafter {
             let used_screen = if out_rows <= 128 && lmhead_screen_enabled() {
                 let c_per_warp = if out_rows <= 16 { lmhead_screen_c_per_warp() } else { 1 };
                 match &eng.backend {
-                    ModelBackend::Q4Tc(w) if out_rows <= 16 => {
+                    ModelBackend::Q4Tc(w) => {
                         if let WeightMat::Qe(q) = &w.output {
                             let guard = self.lm_screen.lock().unwrap();
                             if let Some(sc) = guard.as_ref().filter(|s| s.output_ptr == q.w.ptr as usize && s.n_vocab == eng.cfg().n_vocab) {

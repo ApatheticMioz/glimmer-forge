@@ -60,11 +60,14 @@ pub fn resolve_muse_control_ids(tok: &Tokenizer) -> MuseControlIds {
 /// (2 with a single decoder) instead of 1 so short-worker TPOT stays
 /// near the no-prefill baseline. Small prefills keep the mixed budget
 /// and one decode step; with no decoders the full batch is prefetched
-/// and no burst runs.
-fn asymmetric_interleave_plan(
+/// and no burst runs. With >=2 concurrent prefills and
+/// `prefill_rem <= 16384` the chunk grows to at least 512 tokens so
+/// multi-project 4K-16K prompts reach steady-state decode sooner.
+fn asymmetric_interleave_plan_n_prefill(
     any_decoding: bool,
     prefill_rem: usize,
     n_decoding: usize,
+    n_prefill: usize,
     mixed_batch_budget: usize,
     max_batch: usize,
 ) -> (usize, usize) {
@@ -74,11 +77,26 @@ fn asymmetric_interleave_plan(
     if prefill_rem > 16384 {
         let burst = if n_decoding >= 2 { 4 } else { 2 };
         (mixed_batch_budget.min(128).min(max_batch), burst)
+    } else if n_prefill >= 2 {
+        (mixed_batch_budget.max(512).min(max_batch), 1)
     } else if prefill_rem > 4096 {
         (mixed_batch_budget.min(256).min(max_batch), 1)
     } else {
         (mixed_batch_budget.min(max_batch), 1)
     }
+}
+
+#[cfg(test)]
+fn asymmetric_interleave_plan(
+    any_decoding: bool,
+    prefill_rem: usize,
+    n_decoding: usize,
+    mixed_batch_budget: usize,
+    max_batch: usize,
+) -> (usize, usize) {
+    // Single-prefill wrapper: preserves the existing 5-arg unit tests.
+    // Production callers use `asymmetric_interleave_plan_n_prefill` directly.
+    asymmetric_interleave_plan_n_prefill(any_decoding, prefill_rem, n_decoding, 1, mixed_batch_budget, max_batch)
 }
 
 
@@ -418,10 +436,11 @@ pub fn spawn_scheduler(
                             }
                         } else {
                             let n_decoding = active.iter().filter(|s| s.prefill_done).count();
-                            let (chunk_budget, n_dec_burst) = asymmetric_interleave_plan(
+                            let (chunk_budget, n_dec_burst) = asymmetric_interleave_plan_n_prefill(
                                 any_decoding,
                                 prefill_rem,
                                 n_decoding,
+                                prefill_indices.len(),
                                 mixed_batch_budget,
                                 eng.scratch.max_batch,
                             );

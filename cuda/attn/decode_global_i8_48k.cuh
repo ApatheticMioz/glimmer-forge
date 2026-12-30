@@ -6,8 +6,9 @@
 //
 // Specializations (all <= SMEM limits, target lmem == 0):
 //   - Cfg<8,  4, 2, 4,  4>: M=1..4  HEAD_MODE, 320 thr, 47,104 B (2 CTAs/SM)
-//   - Cfg<8,  8, 2, 2,  8>: M=5..8  ROW_MODE,  320 thr, 47,488 B (2 CTAs/SM)
-//   - Cfg<16,16, 4, 2, 64>: M=9..64 ROW_MODE,  576 thr, 95,616 B (1 CTA/SM, halves KV reads!)
+//   - Cfg<8,  8, 2, 2,  8>: M=5..8  ROW_MODE,  320 thr, 47,616 B (2 CTAs/SM)
+//   - Cfg<8,  8, 2, 2, 16>: M=9..64 qualified (<=8 rows/grp, <=16 grps), 320 thr, 47,872 B (2 CTAs/SM)
+//   - Cfg<16,16, 4, 2, 64>: M=9..64 fallback, 576 thr, 95,616 B (1 CTA/SM, halves KV reads!)
 
 namespace gi48 {
 
@@ -70,6 +71,8 @@ struct Cfg {
 
 static_assert(Cfg<8, 4, 2, 4, 4, 2>::SMEM_BYTES <= 48128, "M=1..4 kernel exceeds 48,128 B");
 static_assert(Cfg<8, 8, 2, 2, 8, 2>::SMEM_BYTES <= 48128, "M=5..8 kernel exceeds 48,128 B");
+// 47,872 B: two CTAs fit on sm_86 (96,768 B <= 100 KiB carveout) with lmem == 0.
+static_assert(Cfg<8, 8, 2, 2, 16, 2>::SMEM_BYTES <= 48128, "M=9..64 2-CTA kernel exceeds 48,128 B");
 static_assert(Cfg<16, 16, 4, 2, 64, 4>::SMEM_BYTES <= 101376, "M=9..64 kernel exceeds 101,376 B");
 
 // 32-bit shared-memory ld/st helpers keep address arithmetic in 1 register
@@ -280,6 +283,10 @@ __device__ __forceinline__ void load_and_widen_tile32(
     bar_arrive_a(attn_smem_addr(s_full));
 }
 
+// Dummy-row predicate is identical to `is_dummy` in src/engine/kv_groups.rs
+// (swa_slot < 0 || page_off < 0 || kv_len <= 0); groups break on page_off change
+// or ROW_CAP rows, so a >ROW_CAP run splits into (8, 4)-style groups and
+// n_grps <= M always. Callers must bound n_grps <= MAX_G via kv_group_size.
 template <int ROW_CAP, int MAX_G>
 __device__ __forceinline__ void build_plan(Plan<MAX_G>* plan, const TokenMeta* __restrict__ meta, int M, int grid) {
     constexpr int PART_CAP = 2048 / ROW_CAP;

@@ -7,6 +7,13 @@
 //   - Guards WB/16 < 256 (ROWS=64) and XB/16 < 256 (TOK=16,32) in ptr init & issue
 //   - Activation layout: uint4 [g][nt][4 k4][32 lanes] = two k32 B fragments per LDS.128
 //   - 4-slot SMEM record ring for per-group scale/offset + activation sums (safe up to NS=11)
+//   - Prefill audit (M=512/1024/2048, 82 SMs): 128x128 (MR=2, NT=8) and
+//     256x64 (MR=4, NT=4), both NS=7, both MR*NT=16, use 90,224 B and
+//     91,248 B of SMEM respectively (<= 101,376 B, 1 CTA/SM). K-slice
+//     workspace is capped at rem*k <= 512 pieces, each at most 16*256
+//     uint4 = 64 KiB, inside the 32 MiB g_qe_ws allocation. Register
+//     pressure is bounded by the MR*NT<=16 static_assert below, so no
+//     layout change is needed.
 
 template <int RW, int TW, int MR, int NT, int NS>
 __global__ void __launch_bounds__(256, 1)

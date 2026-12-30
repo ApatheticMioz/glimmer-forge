@@ -3,8 +3,10 @@
 // Phase 1B INT8 TC Global Q4_1 Attention kernels (sm_86).
 //   - M=1..4:  Cfg<8,  4, 2, 4,  4>, HEAD_MODE=true,  2 CTAs/SM, o[12..15] in SMEM
 //   - M=5..8:  Cfg<8,  8, 2, 2,  8>, HEAD_MODE=false, 2 CTAs/SM, o[14..15] in SMEM (lmem == 0)
-//   - M=9..64: Cfg<16,16, 4, 2, 64>, HEAD_MODE=false, 1 CTA/SM,  o[14..15] in SMEM (lmem == 0,
-//              16 rows/CTA halves KV HBM reads at M=16/32/64 vs 8 rows/CTA).
+//   - M=9..64 qualified (kv_group_size proves <=8 rows/grp, <=16 grps):
+//              Cfg<8, 8, 2, 2, 16>, HEAD_MODE=false, 2 CTAs/SM, o[14..15] in SMEM (lmem == 0)
+//   - M=9..64 fallback: Cfg<16,16, 4, 2, 64>, HEAD_MODE=false, 1 CTA/SM, o[14..15] in SMEM
+//              (lmem == 0, 16 rows/CTA halves KV HBM reads at M=16/32/64 vs 8 rows/CTA).
 // Both QK h==0 and PV IMMA use C={0,0,0,0} (zero mq_s register cost, exact integer dot).
 
 template <int CW, int ROW_CAP, int STG, int OT_TILES, int MAX_G, bool HEAD_MODE, int ALD = 2>
@@ -534,21 +536,28 @@ gqa16_global_i8_48k_combine_kernel(
 }
 
 void global_i8_48k_configure_attrs(int* out_smem_bytes, int* out_active_blocks) {
-    using C4  = gi48::Cfg<8, 4, 2, 4, 4, 2>;
-    using C8  = gi48::Cfg<8, 8, 2, 2, 8, 2>;
-    using C16 = gi48::Cfg<16, 16, 4, 2, 64, 4>;
+    using C4   = gi48::Cfg<8, 4, 2, 4, 4, 2>;
+    using C8   = gi48::Cfg<8, 8, 2, 2, 8, 2>;
+    using C8_16 = gi48::Cfg<8, 8, 2, 2, 16, 2>;
+    using C16  = gi48::Cfg<16, 16, 4, 2, 64, 4>;
     cudaFuncSetAttribute(gqa16_global_i8_48k_kernel<8, 4, 2, 4, 4, true, 2>,   cudaFuncAttributeMaxDynamicSharedMemorySize, C4::SMEM_BYTES);
     cudaFuncSetAttribute(gqa16_global_i8_48k_kernel<8, 4, 2, 4, 4, true, 2>,   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     cudaFuncSetAttribute(gqa16_global_i8_48k_kernel<8, 8, 2, 2, 8, false, 2>,  cudaFuncAttributeMaxDynamicSharedMemorySize, C8::SMEM_BYTES);
     cudaFuncSetAttribute(gqa16_global_i8_48k_kernel<8, 8, 2, 2, 8, false, 2>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    cudaFuncSetAttribute(gqa16_global_i8_48k_kernel<8, 8, 2, 2, 16, false, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, C8_16::SMEM_BYTES);
+    cudaFuncSetAttribute(gqa16_global_i8_48k_kernel<8, 8, 2, 2, 16, false, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     cudaFuncSetAttribute(gqa16_global_i8_48k_kernel<16, 16, 4, 2, 64, false, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, C16::SMEM_BYTES);
     cudaFuncSetAttribute(gqa16_global_i8_48k_kernel<16, 16, 4, 2, 64, false, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-    int occ4 = 0, occ8 = 0, occ16 = 0;
-    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ4,  gqa16_global_i8_48k_kernel<8, 4, 2, 4, 4, true, 2>,     C4::THREADS,  C4::SMEM_BYTES);
-    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ8,  gqa16_global_i8_48k_kernel<8, 8, 2, 2, 8, false, 2>,    C8::THREADS,  C8::SMEM_BYTES);
-    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ16, gqa16_global_i8_48k_kernel<16, 16, 4, 2, 64, false, 4>, C16::THREADS, C16::SMEM_BYTES);
+    int occ4 = 0, occ8 = 0, occ8_16 = 0, occ16 = 0;
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ4,    gqa16_global_i8_48k_kernel<8, 4, 2, 4, 4, true, 2>,   C4::THREADS,   C4::SMEM_BYTES);
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ8,    gqa16_global_i8_48k_kernel<8, 8, 2, 2, 8, false, 2>,  C8::THREADS,   C8::SMEM_BYTES);
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ8_16, gqa16_global_i8_48k_kernel<8, 8, 2, 2, 16, false, 2>, C8_16::THREADS, C8_16::SMEM_BYTES);
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ16,   gqa16_global_i8_48k_kernel<16, 16, 4, 2, 64, false, 4>, C16::THREADS, C16::SMEM_BYTES);
     if (out_smem_bytes) *out_smem_bytes = C8::SMEM_BYTES;
-    if (out_active_blocks) *out_active_blocks = (occ16 >= 1) ? ((occ4 < occ8) ? occ4 : occ8) : 0;
+    if (out_active_blocks) {
+        const int occ_2cta = (occ4 < occ8) ? occ4 : occ8;
+        *out_active_blocks = (occ16 >= 1 && occ8_16 >= 2) ? ((occ_2cta < occ8_16) ? occ_2cta : occ8_16) : 0;
+    }
 }
 
 void launch_gqa16_global_i8_48k(
@@ -557,10 +566,21 @@ void launch_gqa16_global_i8_48k(
     int grid_sms, int M, int kv_group_size, int layer_idx, int n_layers, float kq_scale, cudaStream_t stream
 ) {
     const float k_mul = kq_scale * FA8_LOG2E;
-    const bool use_c8 = (M > 4 && M <= 8)
-        || (kv_group_size == 8 && M <= 64)
-        || (kv_group_size == 4 && M <= 32)
-        || (kv_group_size < 0 && -kv_group_size <= 8 && M <= 64);
+    // n_grps <= M always (one group per row at most), so MAX_G=8 covers M<=8.
+    const bool use_c8 = (M > 4 && M <= 8);
+    // 2-CTA/SM M=9..64: kv_group_size proves <=8 rows/group and <=16 groups
+    // under ROW_CAP=8 (see build_plan comment in decode_global_i8_48k.cuh).
+    // Negative counts 8-row groups (kv_groups.rs ROWS_PER_GROUP=8, rounded up).
+    // Single-sequence M=13..15 now report kv_group_size == M, so they do not
+    // match any arm below and fall through to the ROW_CAP=16 kernel as one
+    // group; kv_group_size == 1 therefore only occurs for genuinely
+    // ungrouped batches (e.g. 16 distinct sequences), where ROW_CAP=8 is
+    // still bounded by M <= 16 groups.
+    const bool use_c16 = (M >= 9 && M <= 64) && (
+        (kv_group_size < 0 && -kv_group_size <= 16)
+        || ((kv_group_size == 2 || kv_group_size == 4 || kv_group_size == 8)
+            && (M + kv_group_size - 1) / kv_group_size <= 16)
+        || (kv_group_size == 1 && M <= 16));
     if (M <= 4) {
         using C = gi48::Cfg<8, 4, 2, 4, 4, 2>;
         const int grid = grid_sms * 2, ps = (((int)sizeof(gi48::Plan<4>) + 127) / 128) * 128;
@@ -574,6 +594,13 @@ void launch_gqa16_global_i8_48k(
         gqa16_global_i8_48k_kernel<8, 8, 2, 2, 8, false, 2><<<grid, C::THREADS, C::SMEM_BYTES, stream>>>(
             Q, kv_pool, page_tbl, meta, part_O, part_L, out, M, layer_idx, n_layers, k_mul);
         gqa16_global_i8_48k_combine_kernel<8, 8><<<(M * GL_N_HEAD_KV < grid ? M * GL_N_HEAD_KV : grid), 320, ps, stream>>>(
+            meta, part_O, part_L, out, M, grid);
+    } else if (use_c16) {
+        using C = gi48::Cfg<8, 8, 2, 2, 16, 2>;
+        const int grid = grid_sms * 2, ps = (((int)sizeof(gi48::Plan<16>) + 127) / 128) * 128;
+        gqa16_global_i8_48k_kernel<8, 8, 2, 2, 16, false, 2><<<grid, C::THREADS, C::SMEM_BYTES, stream>>>(
+            Q, kv_pool, page_tbl, meta, part_O, part_L, out, M, layer_idx, n_layers, k_mul);
+        gqa16_global_i8_48k_combine_kernel<8, 16><<<(M * GL_N_HEAD_KV < grid ? M * GL_N_HEAD_KV : grid), 320, ps, stream>>>(
             meta, part_O, part_L, out, M, grid);
     } else {
         using C = gi48::Cfg<16, 16, 4, 2, 64, 4>;

@@ -43,7 +43,7 @@ __global__ void dflash_noise_qk_norm_rope_kernel(
 // ----------------------------------------------------------------------------
 // 7. Tensor-Core Split-K Bidirectional Attention (4 Q heads x 16 tokens share 16-key SMEM tile!)
 //    - 64x less K/V ring bandwidth than scalar per-(token,head) kernel!
-//    - Q pre-scaled & cached in registers (0 s_Q SMEM -> only 8.5 KB SMEM -> 4 CTAs/SM!)
+//    - Q pre-scaled & cached in registers (0 s_Q SMEM -> 8.5 KB SMEM; register-bound at 128 regs/CTA on sm_86, so 1 CTA/SM)
 //    - mma.m16n8k16.f32 for QK + FP16-accum mma.m16n8k16.f16 flushed to FP32 accO for PV!
 // ----------------------------------------------------------------------------
 __global__ void __launch_bounds__(128)
@@ -421,11 +421,13 @@ extern "C" void glimmer_dflash_bidir_attn(
         }
     }
     const int batch_size = M / block_len;
-    // Fill one 4-CTA/SM wave without spilling into a second wave (at B=8 on 82 SMs: n_parts=5 -> 320/328 CTAs).
-    const int target_pairs = (df_sms * 4) / DF_N_HEAD_KV;
-    int n_parts = (batch_size == 1) ? 8 : (target_pairs / batch_size);
+    // 1 CTA/SM (128 regs/CTA on sm_86, see kernel header): fill one wave.
+    // On 82 SMs target_pairs = 82 / 8 = 10, so B=1 -> n_parts=10 and
+    // B=8 -> n_parts=1 (no combine pass) instead of 4 waves + combine.
+    const int target_pairs = df_sms / DF_N_HEAD_KV;
+    int n_parts = target_pairs / batch_size;
     if (n_parts < 1) n_parts = 1;
-    if (n_parts > 8) n_parts = 8;
+    if (n_parts > 10) n_parts = 10; // attn_part_o / attn_part_l cap: [max_m * 10, ...]
     dim3 grid(batch_size * n_parts, DF_N_HEAD_KV);
     dflash_bidir_attn_tc_kernel<<<grid, 128, 0, stream>>>(
         (const half*)qkv, (const half*)ring_k, (const half*)ring_v,

@@ -85,6 +85,14 @@ impl VisCache {
 
 pub(super) const DRAFTER_RELOAD_COOLDOWN: Duration = Duration::from_secs(30);
 
+/// Smallest prompt that enables full-history HiDraft tap capture.
+/// Below this, prompts stay on the native 2,592-token DFlash ring:
+/// 4K-20K requests get zero HiDraft D2H capture overhead during
+/// prefill, while >=32K / 480K / 900K long-context requests keep
+/// full HiDraft. `GLIMMER_HIDRAFT=0` still forces HiDraft off at
+/// any length via `hidraft_allow` at the call sites.
+pub(super) const HIDRAFT_MIN_PROMPT: usize = 32_768;
+
 /// Whether a DFlash reload attempt may start at `now`, given the last
 /// attempt. `None` (no attempt yet, or a fresh vision swap reset it)
 /// attempts immediately; a previous attempt waits the full cooldown
@@ -794,7 +802,7 @@ pub(super) fn admit_waiting(
         let need_hd_bytes = prompt_len.saturating_add(1024).saturating_mul(HD_TOK_Q8_BYTES);
         let hd_cap = rkv.swa_snaps.hidraft_budget_bytes();
         let (hidraft_enabled, hidraft_base, hidraft_tail) = if let Some(hd_arc) = hd_restored {
-            if hidraft_allow && drafter.is_some() && df_slot.is_some() && hd_arc.len() == matched * HD_TOK_Q8_BYTES && prompt_len > DF_RING_CAP {
+            if hidraft_allow && drafter.is_some() && df_slot.is_some() && hd_arc.len() == matched * HD_TOK_Q8_BYTES && prompt_len >= HIDRAFT_MIN_PROMPT {
                 let tail_cap = (prompt_len.saturating_sub(matched) + 512) * HD_TOK_Q8_BYTES;
                 (true, Some(hd_arc), Vec::with_capacity(tail_cap))
             } else {
@@ -804,7 +812,7 @@ pub(super) fn admit_waiting(
             && drafter.is_some()
             && df_slot.is_some()
             && matched == 0
-            && prompt_len > DF_RING_CAP
+            && prompt_len >= HIDRAFT_MIN_PROMPT
             // Fresh cold tail must fit the HiDraft snap budget on its own,
             // not just the 12 GiB aggregate: `snapshot_tail` drops a tail
             // over `hd_cap`, so allocating one here would be wasted.

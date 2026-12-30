@@ -33,46 +33,58 @@ use weights::{LoraSpec, TargetLora};
 #[derive(Parser)]
 #[command(name = "glimmer-forge", about = "Glimmer Forge — High-throughput native Rust + CUDA inference engine for Muse Glimmer 1.5 30B")]
 struct Cli {
-    #[arg(long, env = "GLIMMER_MODEL")]
+    /// Target GGUF (Q4_K, UD-Q4_K_XL, or ISTA IQ3_XXS).
+    #[arg(long, env = "GLIMMER_MODEL", help_heading = "Core")]
     model: Option<PathBuf>,
 
-    #[arg(long, env = "GLIMMER_DRAFT")]
+    /// DFlash-2 drafter GGUF.
+    #[arg(long, env = "GLIMMER_DRAFT", help_heading = "Core")]
     draft: Option<PathBuf>,
 
-    #[arg(long, env = "GLIMMER_MMPROJ")]
+    /// Vision projector GGUF.
+    #[arg(long, env = "GLIMMER_MMPROJ", help_heading = "Core")]
     mmproj: Option<PathBuf>,
 
-    #[arg(long, env = "GLIMMER_LORA")]
+    /// LoRA adapter GGUF (repeatable).
+    #[arg(long, env = "GLIMMER_LORA", help_heading = "LoRA")]
     lora: Vec<PathBuf>,
 
-    #[arg(long, default_value_t = 1.0)]
+    /// Shared scale for `--lora` flags.
+    #[arg(long, default_value_t = 1.0, help_heading = "LoRA")]
     lora_scale: f32,
 
-    #[arg(long)]
+    /// Per-adapter `<path>:<scale>` (repeatable).
+    #[arg(long, help_heading = "LoRA")]
     lora_scaled: Vec<String>,
 
-    #[arg(long, default_value_t = 131072)]
+    /// Unified global KV capacity in tokens.
+    #[arg(long, default_value_t = 131072, help_heading = "Core")]
     max_ctx: usize,
 
-    #[arg(long, default_value_t = 8)]
+    /// Max concurrent SWA sequence slots.
+    #[arg(long, default_value_t = 8, help_heading = "Core")]
     max_slots: usize,
 
-    #[arg(long, default_value_t = 6144)]
+    /// Max prefill chunk (tokens) per step. The 6144 default keeps the
+    /// M=2048 `bench`/`selftest` coverage that gates on `max_batch >= 2048`;
+    /// serving recipes pass `--max-batch 1024` explicitly.
+    #[arg(long, default_value_t = 6144, help_heading = "Core")]
     max_batch: usize,
 
     /// SWA KV quantization: q8_0 (default) or q4_1 (20,480 B/layer/64-token
     /// page vs 34,816 B for q8_0; same 320 B/layer/token rate as global Q4_1).
-    #[arg(long, value_name = "TYPE", default_value = "q8_0")]
+    #[arg(long, value_name = "TYPE", default_value = "q8_0", help_heading = "Core")]
     swa_kv_type: SwaKvType,
 
-    #[arg(long, env = "GLIMMER_DRAFT_MIN_JOINT_P", default_value_t = 0.0)]
+    /// Minimum joint draft probability.
+    #[arg(long, env = "GLIMMER_DRAFT_MIN_JOINT_P", default_value_t = 0.0, help_heading = "Advanced")]
     draft_min_joint_p: f32,
 
     /// Minimum free VRAM (MiB) required after weights, KV, and scratch
     /// allocation; 0 disables the check. Overrides
     /// GLIMMER_MIN_FREE_VRAM_MIB. Defaults to 512 MiB on Windows and
     /// 256 MiB on other platforms.
-    #[arg(long, value_name = "MIB")]
+    #[arg(long, value_name = "MIB", help_heading = "Advanced")]
     min_free_vram_mib: Option<usize>,
 
     #[command(subcommand)]

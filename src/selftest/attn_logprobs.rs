@@ -7,6 +7,107 @@ use crate::ffi::*;
 use half::f16;
 use anyhow::{ensure, Result};
 
+/// Parity for the 2-CTA/SM `Cfg<8,8,2,2,16,2>` global-i8 path: `q_seqs[s]`
+/// holds the stored Q rows of sequence `s` (page-table segment `s`); the
+/// `counts[s]` tail rows are queried causally with `kv_group_size`. The
+/// reference runs each row alone at M=1 (independent fast12 path).
+fn global_i8_48k_2cta_case(
+    eng: &mut GlimmerEngine,
+    q_seqs: &[Vec<u16>],
+    counts: &[usize],
+    kv_len: usize,
+    kv_group_size: i32,
+    label: &str,
+) -> Result<()> {
+    let kq_scale = 1.0f32 / 128.0f32.sqrt();
+    let pages_per_seq = kv_len.div_ceil(KV_GLOBAL_PAGE);
+    let mut q_h = Vec::new();
+    let mut metas = Vec::new();
+    for (s, &cnt) in counts.iter().enumerate() {
+        let start = kv_len - cnt;
+        q_h.extend_from_slice(&q_seqs[s][start * 4096..kv_len * 4096]);
+        for i in 0..cnt {
+            metas.push(TokenMeta {
+                pos: (start + i) as i32,
+                kv_pos: (start + i) as i32,
+                kv_len: (start + i + 1) as i32,
+                page_off: (s * pages_per_seq) as i32,
+                swa_slot: s as i32,
+                tree_base_kv: -1,
+                tree_mask: 0,
+            });
+        }
+    }
+    let m = metas.len();
+    let q_dev = DevBuf::from_slice(&q_h)?;
+    let meta_dev = DevBuf::from_slice(&metas)?;
+    let out_got = DevBuf::alloc(m * 4096 * 2)?;
+    unsafe {
+        glimmer_paged_attn(
+            q_dev.ptr,
+            eng.kv.global_pool.ptr,
+            eng.scratch.page_tbl_dev.as_ptr(),
+            meta_dev.ptr,
+            eng.scratch.part_o.as_mut_ptr(),
+            eng.scratch.part_l.as_mut_ptr(),
+            eng.scratch.fa8_scratch.ptr,
+            0,
+            0,
+            kv_group_size,
+            out_got.ptr,
+            m as i32,
+            kv_len as i32,
+            64,
+            0,
+            0,
+            eng.kv.n_global_layers as i32,
+            kq_scale,
+            eng.kv.swa_q4(),
+            eng.stream.raw,
+        );
+    }
+    eng.stream.sync()?;
+    let mut h_got = vec![0u16; m * 4096];
+    out_got.copy_to_host(bytemuck::cast_slice_mut(&mut h_got))?;
+    let mut h_ref = vec![0u16; m * 4096];
+    let out_1 = DevBuf::alloc(4096 * 2)?;
+    for r in 0..m {
+        let qr = DevBuf::from_slice(&q_h[r * 4096..(r + 1) * 4096])?;
+        let mr = DevBuf::from_slice(&metas[r..r + 1])?;
+        unsafe {
+            glimmer_paged_attn(
+                qr.ptr,
+                eng.kv.global_pool.ptr,
+                eng.scratch.page_tbl_dev.as_ptr(),
+                mr.ptr,
+                eng.scratch.part_o.as_mut_ptr(),
+                eng.scratch.part_l.as_mut_ptr(),
+                eng.scratch.fa8_scratch.ptr,
+                0,
+                0,
+                1,
+                out_1.ptr,
+                1,
+                kv_len as i32,
+                128,
+                0,
+                0,
+                eng.kv.n_global_layers as i32,
+                kq_scale,
+                eng.kv.swa_q4(),
+                eng.stream.raw,
+            );
+        }
+        eng.stream.sync()?;
+        out_1.copy_to_host(bytemuck::cast_slice_mut(&mut h_ref[r * 4096..(r + 1) * 4096]))?;
+    }
+    let f_got: Vec<f32> = h_got.iter().map(|&b| f16::from_bits(b).to_f32()).collect();
+    let f_ref: Vec<f32> = h_ref.iter().map(|&b| f16::from_bits(b).to_f32()).collect();
+    let (max_err, rel_l2) = check_finite_and_acc(label, &f_got, &f_ref, 0.03, 0.05)?;
+    println!("  {label} (M={m}, kv={kv_len}, grp={kv_group_size}): max_err={max_err:.5} rel_l2={rel_l2:.6} [PASS]");
+    Ok(())
+}
+
 pub(crate) fn run_attn_logprobs_section(
     eng: &mut GlimmerEngine,
     next_u32: &mut dyn FnMut() -> u32,
@@ -573,6 +674,71 @@ pub(crate) fn run_attn_logprobs_section(
             }
             eng.kv.free_page_list(&pages);
         }
+    }
+
+    // 4E. 2-CTA/SM global-i8 M=48/64 parity: 8 sequences, kv=512 each.
+    {
+        let kv_len = 512usize;
+        let pages_per_seq = kv_len / KV_GLOBAL_PAGE;
+        let pages = eng.kv.alloc_pages(8 * pages_per_seq)?;
+        eng.scratch.page_tbl_dev.copy_from_host(bytemuck::cast_slice(&pages))?;
+        let (l0_qn_ptr, l0_kn_ptr) = match &eng.backend {
+            ModelBackend::Q4Tc(w) => (w.layers[0].q_norm.as_ptr(), w.layers[0].k_norm.as_ptr()),
+            ModelBackend::MixedIq(w) => (w.layers[0].q_norm.as_ptr(), w.layers[0].k_norm.as_ptr()),
+        };
+        let mut q_seqs = Vec::with_capacity(8);
+        for s in 0..8usize {
+            let poff = (s * pages_per_seq) as i32;
+            let mut all_q = vec![0u16; kv_len * 4096];
+            let mut p = 0usize;
+            while p < kv_len {
+                let cnt = (kv_len - p).min(eng.scratch.max_batch);
+                let mut qkvg_h = vec![0u16; cnt * 8704];
+                for v in qkvg_h.iter_mut() {
+                    *v = f16::from_f32(((next_u32() % 1000) as f32 / 500.0) - 1.0).to_bits();
+                }
+                let metas: Vec<TokenMeta> = (0..cnt)
+                    .map(|j| TokenMeta {
+                        pos: (p + j) as i32,
+                        kv_pos: (p + j) as i32,
+                        kv_len: (p + j + 1) as i32,
+                        page_off: poff,
+                        swa_slot: s as i32,
+                        tree_base_kv: -1,
+                        tree_mask: 0,
+                    })
+                    .collect();
+                eng.scratch.qkvg.copy_from_host(bytemuck::cast_slice(&qkvg_h))?;
+                eng.scratch.meta_dev.copy_from_host(bytemuck::cast_slice(&metas))?;
+                unsafe {
+                    glimmer_qk_norm_rope_kv_store(
+                        eng.scratch.qkvg.ptr,
+                        l0_qn_ptr,
+                        l0_kn_ptr,
+                        eng.scratch.meta_dev.ptr,
+                        eng.scratch.page_tbl_dev.as_ptr(),
+                        eng.scratch.q_buf.ptr,
+                        eng.kv.global_pool.ptr,
+                        cnt as i32,
+                        0,
+                        0,
+                        eng.kv.n_global_layers as i32,
+                        500000.0,
+                        1e-5,
+                        eng.kv.swa_q4(),
+                        eng.stream.raw,
+                    );
+                }
+                eng.stream.sync()?;
+                eng.scratch.q_buf.copy_to_host(bytemuck::cast_slice_mut(&mut all_q[p * 4096..(p + cnt) * 4096]))?;
+                p += cnt;
+            }
+            q_seqs.push(all_q);
+        }
+        eng.scratch.page_tbl_dev.copy_from_host(bytemuck::cast_slice(&pages))?;
+        global_i8_48k_2cta_case(eng, &q_seqs, &[4, 5, 6, 7, 8, 6, 6, 6], kv_len, -8, "GLOBAL_I8_2CTA_M48")?;
+        global_i8_48k_2cta_case(eng, &q_seqs, &[8; 8], kv_len, 8, "GLOBAL_I8_2CTA_M64")?;
+        eng.kv.free_page_list(&pages);
     }
 
     Ok(())

@@ -1,12 +1,16 @@
 #include "decode_shared_kv_i8.cuh"
 
-// Dedicated zero-spill, 1-launch TILE=64 INT8 TC kernels for shared-KV
+// Dedicated 1-launch TILE=64 INT8 TC kernels for shared-KV
 // single-sequence global Q4_1 attention (M = 1..12, including 480K/900K decode).
 //
-// Three exact register-tuned specializations (all 0 B stack / 0 B spills on sm_86):
-//   - fast12  (M=9..12): 12W + 4LD, A_S=4, 1 CTA/SM,  512 thr, 128 regs, SMEM LO (grid = sms)
-//   - fast8   (M=5..8) :  8W + 4LD, A_S=4, 1 CTA/SM,  384 thr, 168 regs, REG  LO (grid = sms)
-//   - fast4x2 (M=1..4) :  4W + 4LD, A_S=2, 2 CTAs/SM, 256 thr, 128 regs, SMEM LO (grid = 2*sms)
+// Three register-tailored specializations (measured at --register-usage-level=5):
+//   - fast12  (M=9..12): 12W + 4LD, A_S=4, 1 CTA/SM,  512 thr, 128 regs,
+//              0 B stack / 0 B spills on sm_86, sm_89, and sm_120
+//              (98,688 B SMEM <= 101,376 B; grid = sms).
+//   - fast8   (M=5..8) :  8W + 4LD, A_S=4, 1 CTA/SM,  384 thr, 168 regs,
+//              8 B stack / 4 B spills on sm_86/sm_89 (8 B on sm_120; grid = sms).
+//   - fast4x2 (M=1..4) :  4W + 4LD, A_S=2, 2 CTAs/SM, 256 thr, 128 regs,
+//              0 B stack / 0 B spills on sm_86 (grid = 2*sms).
 //
 // Shared design:
 //   - Main kernel runs ONLY 100% full-visible 64-key tiles [0, full_tiles).
@@ -15,6 +19,9 @@
 //   - Lossless half K-scale plane (up5() has 4-bit mantissa; k_mul folded into sq_r).
 //   - bar_wait_asleep keeps waiting warps off the SM warp scheduler.
 //   - n+=2 PV pairing, fmaf rescale, exact tail keys folded in FP32 by 4-way split combine.
+//   - Mbarriers are initialized once per launch and the tile loop is a single
+//     pass (no reuse), so no mbarrier.inval is needed before exit; the
+//     persistent siblings inval only before re-initializing on reuse.
 
 namespace gi8f {
 

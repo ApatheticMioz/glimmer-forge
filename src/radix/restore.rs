@@ -43,14 +43,8 @@ fn capture_dflash_bytes(
     unsafe {
         let src_k = (df.ring_k.ptr as *const u8).add(dflash_slot * bytes) as *const c_void;
         let src_v = (df.ring_v.ptr as *const u8).add(dflash_slot * bytes) as *const c_void;
-        cuda_check(
-            cudaMemcpyAsync(dk.as_mut_ptr() as *mut c_void, src_k, bytes, CUDA_MEMCPY_DEVICE_TO_HOST, stream),
-            "radix snapshot DFlash K",
-        )?;
-        cuda_check(
-            cudaMemcpyAsync(dv.as_mut_ptr() as *mut c_void, src_v, bytes, CUDA_MEMCPY_DEVICE_TO_HOST, stream),
-            "radix snapshot DFlash V",
-        )?;
+        cuda_check(cudaMemcpyAsync(dk.as_mut_ptr() as *mut c_void, src_k, bytes, CUDA_MEMCPY_DEVICE_TO_HOST, stream), "radix snapshot DFlash K")?;
+        cuda_check(cudaMemcpyAsync(dv.as_mut_ptr() as *mut c_void, src_v, bytes, CUDA_MEMCPY_DEVICE_TO_HOST, stream), "radix snapshot DFlash V")?;
     }
     Ok((dk, dv))
 }
@@ -251,15 +245,20 @@ impl RadixKvManager {
     /// Release pins / allocated pages when a restore fails midway.
     /// `remaining` holds pre-pinned Resident pages beyond the failure
     /// index (not yet in `page_tbl`) so their `active_refs` never leak.
-    fn rollback_restore(&mut self, kv: &mut PagedKvPool, page_tbl: &[i32], pinned: Option<i32>, extra: Option<i32>, remaining: &[i32]) {
+    fn rollback_restore(&mut self, kv: &mut PagedKvPool, page_tbl: &[i32], pinned: Option<i32>, extra: Option<i32>, remaining: &[i32], pending_staging: &mut Vec<Vec<u8>>, stream: *mut c_void) -> Result<()> {
+        // Coalesced sync: finish every staged spilled-page H2D before any
+        // page is released, so no host staging is dropped mid-DMA. Empty
+        // pending (all-Resident warm path) pays no sync at all.
+        let sync_res = if pending_staging.is_empty() { Ok(()) } else { let res = cuda_check(unsafe { cudaStreamSynchronize(stream) }, "radix restore spilled page sync"); pending_staging.clear(); res };
         self.release_pages(kv, page_tbl);
         if let Some(p) = pinned { self.release_pages(kv, &[p]); }
         if let Some(p) = extra { self.release_pages(kv, &[p]); }
         self.release_pages(kv, remaining);
+        sync_res
     }
 
     /// H2D one spilled (Ram/Disk) page into a fresh page and rebind it.
-    fn restore_spilled_page(&mut self, kv: &mut PagedKvPool, h: u64, page_bytes: usize, stream: *mut c_void) -> Result<Option<i32>> {
+    fn restore_spilled_page(&mut self, kv: &mut PagedKvPool, h: u64, page_bytes: usize, stream: *mut c_void, pending_staging: &mut Vec<Vec<u8>>) -> Result<Option<i32>> {
         // `read_page_ex` serves in-flight payloads first, before commit.
         let bytes = match self.blocks.get(&h).map(|b| b.loc) {
             Some(BlockLoc::Ram(rh)) => match self.ram_tier.get_page_checked(rh, page_bytes) {
@@ -292,24 +291,28 @@ impl RadixKvManager {
                 "radix restore spilled page",
             )
         };
-        // `bytes` is a local copy: sync before it goes out of scope.
-        let sync_res = copy_res.and_then(|_| {
-            cuda_check(unsafe { cudaStreamSynchronize(stream) }, "radix restore spilled page sync")
-        });
-        if let Err(e) = sync_res {
+        if let Err(e) = copy_res {
             // `dst` was never added to the caller's page_tbl: release it here.
             self.release_pages(kv, &[dst]);
             return Err(e);
         }
         let parent_hash = self.blocks.get(&h).map(|b| b.parent_hash);
         // `block_refs` increments only inside the `get_mut` arm: if the
-        // block vanished during `alloc_pages`, release `dst` so VRAM
-        // never leaks on a phantom binding.
+        // block vanished during `alloc_pages`, sync `stream` before
+        // releasing `dst` and dropping `bytes` so VRAM is never reused
+        // while the spilled-page H2D is still in flight.
         if let Some(blk) = self.blocks.get_mut(&h) {
+            // `bytes` is a local pageable copy: hand it to the caller, which
+            // keeps it alive until its single coalesced sync. Do not sync
+            // per page — a 1K-4K restore would pay one sync per spilled page.
+            pending_staging.push(bytes);
             blk.loc = BlockLoc::Resident(dst);
             self.block_refs[dst as usize] += 1;
         } else {
+            let sync_res = cuda_check(unsafe { cudaStreamSynchronize(stream) }, "radix restore vanished block sync");
+            drop(bytes);
             self.release_pages(kv, &[dst]);
+            sync_res?;
             return Ok(None);
         }
         if let Some(ph) = parent_hash.filter(|&ph| ph != 0) {
@@ -424,6 +427,9 @@ impl RadixKvManager {
         let diag = |restored: usize, reason: &str, failed: bool| emit_restore_diag(prompt_len, longest_structural_tokens, selected_ckpt_pos, snap_tier, restored, reason, p1k, failed);
         let (ram_pins, pinned_partial_init) = self.pin_restore_pages(&full_pages, partial);
         let mut pinned_partial = pinned_partial_init;
+        // Host staging for every spilled-page H2D in this attempt, kept
+        // alive until the single coalesced sync (success or rollback).
+        let mut pending_staging: Vec<Vec<u8>> = Vec::new();
 
         // Full pages in order: resident go straight in, spilled restored.
         let mut page_tbl: Vec<i32> = Vec::with_capacity(full_pages.len() + usize::from(partial.is_some()));
@@ -436,7 +442,7 @@ impl RadixKvManager {
                         BlockLoc::PendingDisk { hash, .. } => hash,
                         _ => unreachable!(),
                     };
-                    match self.restore_spilled_page(kv, h, page_bytes, stream) {
+                    match self.restore_spilled_page(kv, h, page_bytes, stream, &mut pending_staging) {
                         Ok(Some(dst)) => page_tbl.push(dst),
                         Ok(None) => {
                             let planned_loc = *loc;
@@ -449,8 +455,9 @@ impl RadixKvManager {
                                 tracing::debug!(missing_page_idx = i, ?planned_loc, ?current_loc, ?last_drop_reason, retry_attempt, "radix restore spilled page missing; retrying at earlier checkpoint");
                             }
                             let remaining: Vec<i32> = full_pages[i + 1..].iter().filter_map(|(_, loc)| loc.resident_page()).collect();
-                            self.rollback_restore(kv, &page_tbl, pinned_partial, None, &remaining);
+                            let rollback_res = self.rollback_restore(kv, &page_tbl, pinned_partial, None, &remaining, &mut pending_staging, stream);
                             self.unpin_ram_pins(&ram_pins);
+                            if let Err(e) = rollback_res { diag(0, "restore_error", true); return Err(e); }
                             self.miss_no_snap += 1;
                             if terminal { diag(0, "spilled_page_missing", true); return Ok((0, Vec::new(), false, None)); }
                             retry_attempt += 1;
@@ -459,7 +466,7 @@ impl RadixKvManager {
                         }
                         Err(e) => {
                             let remaining: Vec<i32> = full_pages[i + 1..].iter().filter_map(|(_, loc)| loc.resident_page()).collect();
-                            self.rollback_restore(kv, &page_tbl, pinned_partial, None, &remaining);
+                            let _ = self.rollback_restore(kv, &page_tbl, pinned_partial, None, &remaining, &mut pending_staging, stream);
                             self.unpin_ram_pins(&ram_pins);
                             diag(0, "restore_error", true);
                             return Err(e);
@@ -476,7 +483,7 @@ impl RadixKvManager {
                     let dst_page = match self.alloc_pages(kv, 1) {
                         Ok(v) => v[0],
                         Err(e) => {
-                            self.rollback_restore(kv, &page_tbl, pinned_partial, None, &[]);
+                            let _ = self.rollback_restore(kv, &page_tbl, pinned_partial, None, &[], &mut pending_staging, stream);
                             self.unpin_ram_pins(&ram_pins);
                             diag(0, "restore_error", true);
                             return Err(e);
@@ -494,7 +501,7 @@ impl RadixKvManager {
                         self.release_pages(kv, &[p]);
                     }
                     if let Err(e) = copy_res {
-                        self.rollback_restore(kv, &page_tbl, None, Some(dst_page), &[]);
+                        let _ = self.rollback_restore(kv, &page_tbl, None, Some(dst_page), &[], &mut pending_staging, stream);
                         self.unpin_ram_pins(&ram_pins);
                         diag(0, "restore_error", true);
                         return Err(e);
@@ -502,12 +509,13 @@ impl RadixKvManager {
                     page_tbl.push(dst_page);
                 }
                 BlockLoc::Ram(_) | BlockLoc::Disk(_) | BlockLoc::PendingDisk { .. } => {
-                    match self.restore_spilled_page(kv, ph, page_bytes, stream) {
+                    match self.restore_spilled_page(kv, ph, page_bytes, stream, &mut pending_staging) {
                         Ok(Some(dst)) => page_tbl.push(dst),
                         Ok(None) => {
                             tracing::debug!(missing_page_idx = full_pages.len(), planned_loc = ?loc, current_loc = ?self.blocks.get(&ph).map(|b| b.loc), last_drop_reason = ?self.disk_tier.as_ref().and_then(|d| d.last_drop_reason()), retry_attempt, "radix restore partial spilled page missing; retrying at full-page checkpoint");
-                            self.rollback_restore(kv, &page_tbl, pinned_partial, None, &[]);
+                            let rollback_res = self.rollback_restore(kv, &page_tbl, pinned_partial, None, &[], &mut pending_staging, stream);
                             self.unpin_ram_pins(&ram_pins);
+                            if let Err(e) = rollback_res { diag(0, "restore_error", true); return Err(e); }
                             self.miss_no_snap += 1;
                             if retry_attempt >= MAX_RESTORE_RETRIES { diag(0, "spilled_page_missing", true); return Ok((0, Vec::new(), false, None)); }
                             retry_attempt += 1;
@@ -515,7 +523,7 @@ impl RadixKvManager {
                             continue 'restore_retry;
                         }
                         Err(e) => {
-                            self.rollback_restore(kv, &page_tbl, pinned_partial, None, &[]);
+                            let _ = self.rollback_restore(kv, &page_tbl, pinned_partial, None, &[], &mut pending_staging, stream);
                             self.unpin_ram_pins(&ram_pins);
                             diag(0, "restore_error", true);
                             return Err(e);
@@ -533,7 +541,7 @@ impl RadixKvManager {
                 || resolved.dflash_v.as_ref().is_some_and(|dv| dv.len() != n)
         } else { false };
         if resolved.swa_bytes.len() != swa_slot_bytes || df_bad {
-            self.rollback_restore(kv, &page_tbl, pinned_partial, None, &[]);
+            let _ = self.rollback_restore(kv, &page_tbl, pinned_partial, None, &[], &mut pending_staging, stream);
             self.unpin_ram_pins(&ram_pins);
             diag(0, "snap_length_mismatch", true);
             return Ok((0, Vec::new(), false, None));
@@ -565,10 +573,23 @@ impl RadixKvManager {
             Ok(())
         };
         if let Err(e) = restore_res {
-            self.rollback_restore(kv, &page_tbl, pinned_partial, None, &[]);
+            let _ = self.rollback_restore(kv, &page_tbl, pinned_partial, None, &[], &mut pending_staging, stream);
             self.unpin_ram_pins(&ram_pins);
             diag(0, "restore_error", true);
             return Err(e);
+        }
+        // One final sync covers all spilled-page + SWA/DFlash H2Ds; it
+        // frees `pending_staging` (and `resolved`) only once DMA is done.
+        // Empty pending: skip — the all-Resident path needs no sync.
+        if !pending_staging.is_empty() {
+            if let Err(e) = cuda_check(unsafe { cudaStreamSynchronize(stream) }, "radix restore spilled page sync") {
+                pending_staging.clear();
+                let _ = self.rollback_restore(kv, &page_tbl, pinned_partial, None, &[], &mut pending_staging, stream);
+                self.unpin_ram_pins(&ram_pins);
+                diag(0, "restore_error", true);
+                return Err(e);
+            }
+            pending_staging.clear();
         }
         self.unpin_ram_pins(&ram_pins);
         let hd_restored = if !resolved.from_disk && drafter.is_some() { resolved.hidraft_q8 } else { None };
@@ -580,34 +601,12 @@ impl RadixKvManager {
     }
 
     /// Insert with an explicit tier via the engine's KV pool/stream.
-    pub fn insert_prefix_with_tier(
-        &mut self,
-        eng: &mut GlimmerEngine,
-        drafter: Option<&DFlash2Drafter>,
-        tokens: &[u32],
-        page_tbl: &[i32],
-        swa_slot: usize,
-        df_slot: Option<usize>,
-        hidraft_arc: Option<Arc<Vec<u8>>>,
-        tier: SnapTier,
-    ) -> Result<()> {
-        self.insert_prefix_impl(
-            &mut eng.kv, drafter, tokens, page_tbl, swa_slot, df_slot.unwrap_or(0), hidraft_arc, eng.stream.raw, tier,
-        )
+    pub fn insert_prefix_with_tier(&mut self, eng: &mut GlimmerEngine, drafter: Option<&DFlash2Drafter>, tokens: &[u32], page_tbl: &[i32], swa_slot: usize, df_slot: Option<usize>, hidraft_arc: Option<Arc<Vec<u8>>>, tier: SnapTier) -> Result<()> {
+        self.insert_prefix_impl(&mut eng.kv, drafter, tokens, page_tbl, swa_slot, df_slot.unwrap_or(0), hidraft_arc, eng.stream.raw, tier)
     }
 
     /// Insert a prefix as a snapshot without `keep` (full-prompt/boundary/history).
-    pub fn insert_prefix(
-        &mut self,
-        kv: &mut PagedKvPool,
-        drafter: Option<&DFlash2Drafter>,
-        tokens: &[u32],
-        page_tbl: &[i32],
-        swa_slot: usize,
-        dflash_slot: usize,
-        hidraft_arc: Option<Arc<Vec<u8>>>,
-        stream: *mut c_void,
-    ) -> Result<()> {
+    pub fn insert_prefix(&mut self, kv: &mut PagedKvPool, drafter: Option<&DFlash2Drafter>, tokens: &[u32], page_tbl: &[i32], swa_slot: usize, dflash_slot: usize, hidraft_arc: Option<Arc<Vec<u8>>>, stream: *mut c_void) -> Result<()> {
         self.insert_prefix_impl(kv, drafter, tokens, page_tbl, swa_slot, dflash_slot, hidraft_arc, stream, SnapTier::Reply)
     }
 
@@ -635,12 +634,7 @@ impl RadixKvManager {
         let mut bidx = 0usize;
         while off < aligned_len {
             let blen = (aligned_len - off).min(KV_GLOBAL_PAGE);
-            if blen < KV_GLOBAL_PAGE && off + blen != aligned_len {
-                break;
-            }
-            if bidx >= page_tbl.len() {
-                break;
-            }
+            if blen < KV_GLOBAL_PAGE && off + blen != aligned_len || bidx >= page_tbl.len() { break; }
             let h = hash_span(cur_hash, &tokens[off..off + blen]);
             let p_new = page_tbl[bidx];
             // Classify first, so no borrow is held while touching tiers.
@@ -660,14 +654,10 @@ impl RadixKvManager {
                 },
                 None => Rebind::None,
             };
-            if let Some(existing) = self.blocks.get_mut(&h) {
-                existing.last_tick = tick;
-            }
+            if let Some(existing) = self.blocks.get_mut(&h) { existing.last_tick = tick; }
             match rebind {
                 Rebind::ResidentOld(p_old) => {
-                    if let Some(existing) = self.blocks.get_mut(&h) {
-                        existing.loc = BlockLoc::Resident(p_new);
-                    }
+                    if let Some(existing) = self.blocks.get_mut(&h) { existing.loc = BlockLoc::Resident(p_new); }
                     self.block_refs[p_old as usize] = self.block_refs[p_old as usize].saturating_sub(1);
                     if self.active_refs[p_old as usize] == 0 && self.block_refs[p_old as usize] == 0 {
                         kv.free_pages.push(p_old);
@@ -682,17 +672,9 @@ impl RadixKvManager {
                     self.ram_tier.remove_page(rh);
                     self.ram_tier.remove_snap(rh);
                     let parent_hash = self.blocks.get(&h).map(|b| b.parent_hash);
-                    if let Some(existing) = self.blocks.get_mut(&h) {
-                        existing.loc = BlockLoc::Resident(p_new);
-                    }
+                    if let Some(existing) = self.blocks.get_mut(&h) { existing.loc = BlockLoc::Resident(p_new); }
                     self.block_refs[p_new as usize] += 1;
-                    if let Some(par_hash) = parent_hash {
-                        if par_hash != 0 {
-                            if let Some(par) = self.blocks.get_mut(&par_hash) {
-                                par.resident_children += 1;
-                            }
-                        }
-                    }
+                    if let Some(par) = parent_hash.filter(|&ph| ph != 0).and_then(|ph| self.blocks.get_mut(&ph)) { par.resident_children += 1; }
                 }
                 Rebind::None => {}
             }
@@ -958,7 +940,8 @@ mod tests {
         rkv.blocks.insert(42, blk(42, 0, BlockLoc::Disk(42), 0, 0, 0, 128));
         rkv.disk_persisted.insert(42); rkv.disk_snaps.insert(42);
         let mut kv = dummy_kv();
-        assert_eq!(rkv.restore_spilled_page(&mut kv, 42, 8, std::ptr::null_mut()).unwrap(), None);
+        let mut pending: Vec<Vec<u8>> = Vec::new();
+        assert_eq!(rkv.restore_spilled_page(&mut kv, 42, 8, std::ptr::null_mut(), &mut pending).unwrap(), None); assert!(pending.is_empty());
         assert!(!rkv.blocks.contains_key(&42) && !rkv.disk_persisted.contains(&42) && !rkv.disk_snaps.contains(&42));
     }
 
@@ -977,7 +960,8 @@ mod tests {
         rkv.blocks.insert(42, blk(42, 0, BlockLoc::Disk(42), 0, 0, 0, 128));
         rkv.disk_persisted.insert(42); rkv.disk_snaps.insert(42); rkv.disk_tier = Some(tier);
         let mut kv = dummy_kv();
-        assert_eq!(rkv.restore_spilled_page(&mut kv, 42, 8, std::ptr::null_mut()).unwrap(), None);
+        let mut pending: Vec<Vec<u8>> = Vec::new();
+        assert_eq!(rkv.restore_spilled_page(&mut kv, 42, 8, std::ptr::null_mut(), &mut pending).unwrap(), None); assert!(pending.is_empty());
         assert!(rkv.blocks.contains_key(&42) && rkv.disk_persisted.contains(&42) && rkv.disk_snaps.contains(&42) && path.is_dir());
         assert_eq!(rkv.disk_errors(), 0, "transient read must not count as an error");
     }
@@ -996,5 +980,16 @@ mod tests {
         assert!(matches!(rkv.resolve_snap(43, 1, 16), SnapResolution::Transient));
         assert!(rkv.disk_snaps.contains(&43) && rkv.pending_disk_snaps.contains_key(&43));
         assert_eq!(rkv.disk_errors(), 0);
+    }
+
+    #[test]
+    fn rollback_restore_empty_pending_needs_no_sync() {
+        // All-Resident warm path: no staged H2D, so rollback must return
+        // Ok without touching `stream` (null here proves no sync call).
+        let mut rkv = RadixKvManager::new(4);
+        let mut kv = dummy_kv();
+        let mut pending: Vec<Vec<u8>> = Vec::new();
+        assert!(rkv.rollback_restore(&mut kv, &[], None, None, &[], &mut pending, std::ptr::null_mut()).is_ok());
+        assert!(pending.is_empty());
     }
 }
