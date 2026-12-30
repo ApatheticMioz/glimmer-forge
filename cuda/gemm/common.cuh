@@ -99,6 +99,46 @@ static __device__ __forceinline__ void chunk_bar_sent(uint32_t a) {
 static constexpr uint32_t QE_MAGIC_U = 0x4B400000u;
 static constexpr float    QE_MAGIC_F = 12582912.0f;
 
+// Single source of truth for every Q4TC_QE persistent kernel shape
+// <RW, TW, MR, NT, NS>: glimmer_q4tcqe_init registers exactly these entries
+// (dispatch.cu), launch_q4tcqe_persistent_cfg refuses to launch any shape not
+// in this list (static_assert), and each entry has one explicit instantiation
+// across q4tc_qe_prefill.cu / q4tc_qe_decode_persistent.cu.
+struct QePersistentShape {
+    int rw, tw, mr, nt, ns;
+    const char* name;
+};
+
+constexpr QePersistentShape QE_PERSISTENT_SHAPES[] = {
+    {4, 2, 2, 8, 7,  "cudaFuncSetAttribute(prefill_128x128)"},
+    {4, 2, 4, 4, 7,  "cudaFuncSetAttribute(prefill_256x64)"},
+    {4, 2, 2, 4, 11, "cudaFuncSetAttribute(decode_128x64)"},
+    {4, 2, 4, 3, 8,  "cudaFuncSetAttribute(decode_256x48)"},
+    {4, 2, 2, 3, 11, "cudaFuncSetAttribute(decode_128x48)"},
+    {8, 1, 2, 5, 8,  "cudaFuncSetAttribute(decode_256x40)"},
+    {8, 1, 1, 5, 11, "cudaFuncSetAttribute(decode_128x40)"},
+    {4, 2, 4, 2, 9,  "cudaFuncSetAttribute(decode_256x32)"},
+    {4, 2, 4, 1, 10, "cudaFuncSetAttribute(decode_256x16)"},
+};
+constexpr int QE_PERSISTENT_SHAPE_COUNT =
+    (int)(sizeof(QE_PERSISTENT_SHAPES) / sizeof(QE_PERSISTENT_SHAPES[0]));
+
+constexpr bool qe_persistent_shape_registered(int rw, int tw, int mr, int nt, int ns) {
+    for (int i = 0; i < QE_PERSISTENT_SHAPE_COUNT; ++i) {
+        const QePersistentShape& s = QE_PERSISTENT_SHAPES[i];
+        if (s.rw == rw && s.tw == tw && s.mr == mr && s.nt == nt && s.ns == ns) return true;
+    }
+    return false;
+}
+
+constexpr int qe_persistent_smem_bytes(int rw, int tw, int mr, int nt, int ns) {
+    const int rows = rw * mr * 16;
+    const int tok = tw * nt * 8;
+    const int st = rows * 32 + tok * 64;
+    const int rb = rows * 4 + tok * 4;
+    return ns * st + 2 * ns * 8 + 4 * rb;
+}
+
 static __device__ __forceinline__ uint32_t qe_term_u32(int mma_d, int xsum, float o, float sog) {
     return __float_as_uint(fmaf(fmaf((float)xsum, o, (float)mma_d), sog, QE_MAGIC_F));
 }
