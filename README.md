@@ -2,16 +2,16 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg">
-    <img alt="Glimmer Forge v0.3.9" src="docs/assets/banner-dark.svg" width="100%">
+    <img alt="Glimmer Forge v0.3.10" src="docs/assets/banner-dark.svg" width="100%">
   </picture>
 </p>
 
 <p align="center">
-  <a href="https://github.com/ApatheticMioz/glimmer-forge/releases/latest"><img src="https://img.shields.io/badge/release-v0.3.9-blue.svg" alt="Release v0.3.9"></a>
+  <a href="https://github.com/ApatheticMioz/glimmer-forge/releases/latest"><img src="https://img.shields.io/badge/release-v0.3.10-blue.svg" alt="Release v0.3.10"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License: MIT"></a>
   <a href="#build-from-source"><img src="https://img.shields.io/badge/CUDA-12%2F13%20sm__86-76B900.svg" alt="CUDA 12/13 sm_86"></a>
   <a href="#profiles"><img src="https://img.shields.io/badge/KV-1M%20%2F%202M-orange.svg" alt="1M / 2M KV"></a>
-  <a href="#verification"><img src="https://img.shields.io/badge/tests-339%2F339-success.svg" alt="339/339 tests"></a>
+  <a href="#verification"><img src="https://img.shields.io/badge/tests-414%2F414-success.svg" alt="414/414 tests"></a>
 </p>
 
 <p align="center">
@@ -197,13 +197,13 @@ Author-reported figures for other custom RTX 3090 engines, measured under each p
 
 Prebuilt Windows releases are built from source on GitHub Actions (`windows-2022`, CUDA 13.1, `sm_86`) and signed with GitHub build-provenance attestations via `actions/attest-build-provenance@v4`. Releases ship as two split archives plus `SHA256SUMS.txt`:
 
-- `glimmer-forge-v0.3.9-win-x64-sm86.zip` (`~11.9 MB`): `glimmer-forge.exe` + `LICENSE`, `NOTICE`, `README.md` (sufficient on its own if CUDA Toolkit 13.1 is installed).
+- `glimmer-forge-v0.3.10-win-x64-sm86.zip` (`~11.6 MB`): `glimmer-forge.exe` + `LICENSE`, `NOTICE`, `README.md` (sufficient on its own if CUDA Toolkit 13.1 is installed).
 - `cuda131-runtime-dlls-win-x64.zip` (`~404 MB`, optional): `cublas64_13.dll`, `cublasLt64_13.dll`, and `cudart64_13.dll` for machines without a local CUDA 13.1 SDK install (download once and reuse across Forge releases).
 
-1. Download `glimmer-forge-v0.3.9-win-x64-sm86.zip` (and `cuda131-runtime-dlls-win-x64.zip` if you do not have CUDA Toolkit 13.1 installed) plus `SHA256SUMS.txt` from [releases](https://github.com/ApatheticMioz/glimmer-forge/releases/latest) and verify provenance:
+1. Download `glimmer-forge-v0.3.10-win-x64-sm86.zip` (and `cuda131-runtime-dlls-win-x64.zip` if you do not have CUDA Toolkit 13.1 installed) plus `SHA256SUMS.txt` from [releases](https://github.com/ApatheticMioz/glimmer-forge/releases/latest) and verify provenance:
 
 ```bash
-gh attestation verify glimmer-forge-v0.3.9-win-x64-sm86.zip --repo ApatheticMioz/glimmer-forge
+gh attestation verify glimmer-forge-v0.3.10-win-x64-sm86.zip --repo ApatheticMioz/glimmer-forge
 # Optional, if you downloaded the CUDA 13.1 runtime pack:
 gh attestation verify cuda131-runtime-dlls-win-x64.zip --repo ApatheticMioz/glimmer-forge
 ```
@@ -379,6 +379,8 @@ Pass `--model`, `--draft`, and `--mmproj`, or set `GLIMMER_MODEL`, `GLIMMER_DRAF
 | serve --mixed-batch | 512 | Prefill token budget while other slots decode |
 | serve --mmproj-vram-swap | off | Alias for `--vision-mode parked`: park vision weights in pageable host RAM and copy them to the GPU only while images are encoded |
 | serve --vision-mode | auto | Vision placement: `auto` (resident only when free VRAM is at least 4,300 MiB, about 4.20 GiB, otherwise host-first parked), `parked` (host-first `ParkedVision`), or `resident` (keep vision on GPU, falling back to parked below 3,000 MiB, about 2.93 GiB). Use with `--max-batch 1024` for the maxima in [Serving profiles](docs/SERVING_PROFILES.md) |
+| serve --snapshot-cache-mib / GLIMMER_SNAPSHOT_CACHE_MIB | 384 | Host-RAM budget (MiB) for SWA+DFlash prefix-cache snapshots (use `2048-4096` for multiple alternating sessions) |
+| serve --diagnostics | off | Opt-in structured JSONL diagnostics: `off`, `summary`, or `trace` (requires `--diagnostics-file`; export cleanly with `glimmer-forge diagnostics export --sanitize`) |
 | serve --kv-ram-mib / GLIMMER_KV_RAM_MIB | 0 | Opt-in host-RAM KV tier budget (MiB) beyond VRAM |
 | serve --kv-cache-dir / GLIMMER_KV_CACHE_DIR | unset | Opt-in disk KV tier directory |
 | serve --kv-cache-disk-gib / GLIMMER_KV_CACHE_DISK_GIB | 0 | Opt-in disk KV tier cap (GiB); must be set together with serve --kv-cache-dir |
@@ -447,19 +449,19 @@ cargo test --release
 |---|---|
 | `python -I` [`scripts/check_hygiene.py`](scripts/check_hygiene.py) | OK |
 | `GLIMMER_CHECK_ONLY=1 cargo clippy --all-targets -- -D warnings` | 0 warnings |
-| `cargo test --release --locked --bin glimmer-forge` (`v0.3.9`) | 339/339 passed (`0` clippy warnings, including `doc_recipe_tests`) |
+| `cargo test --release --locked --bin glimmer-forge` (`v0.3.10`) | 414/414 passed (`0` clippy warnings, including `doc_recipe_tests`) |
 | `cargo test --profile dev-release --locked --bin glimmer-forge` Windows CUDA CI (`v0.3.9`) | 334 passed, 5 skipped (release run `52692441408`; `339/339` passed locally) |
-| `selftest` (P1 and P2) & live GPU verification (`v0.3.9`) | P1 and P2 `selftest` PASS (`366/366`, all 13 `IQ_QE` kinds, `10/10` `IQ_QE_KSPLIT_*`, `16/16` exact graph parity), `compute-sanitizer` `memcheck` and `synccheck` `0 errors`, and `production_gate.py` `6/6` PASS on P1 and P2 with `0.0 MiB` VRAM soak delta. `sm_89` and `sm_120` clean compile via `cuda-arch-compile` |
+| `selftest` (P1 and P2) & live GPU verification (`v0.3.10`) | P1 `selftest` PASS (`max_logit_diff = 0.00000`, `16/16` exact graph parity), `production_gate.py` `6/6` PASS on P1, and live `#23` `3/3` JSONL diagnostics smoke PASS (`v0.3.9` P2 `selftest` `366/366` and `sm_89`/`sm_120` compile retained) |
 
 Release history (full changelog and SHA-256 hashes in [RELEASE_NOTES.md](RELEASE_NOTES.md) and [results/MANIFEST.json](results/MANIFEST.json)):
 
 | Version | Commit | Highlights |
 |---|---|---|
+| [v0.3.10](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.3.10) | `pending` | Disk/radix ([#22](https://github.com/ApatheticMioz/glimmer-forge/issues/22)); JSONL diag ([#23](https://github.com/ApatheticMioz/glimmer-forge/issues/23)); `TOK=40`/`N=8` fairness; `--snapshot-cache-mib` |
 | [v0.3.9](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.3.9) | `3c37494` | `sm_120`/`sm_89` PTX hardening & `--min-free-vram-mib` ([#21](https://github.com/ApatheticMioz/glimmer-forge/issues/21)); native `Q4K-QE` drafter; 13-kind `IQ-QE` engine; tool `<\|eot\|>` fix |
 | [v0.3.8](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.3.8) | `8ed0a7d` | Disk-tier reserve eviction, commit-after-write, restore pinning, format v2 & `--kv-cache-disk-min-free-gib` ([#20](https://github.com/ApatheticMioz/glimmer-forge/issues/20)); multi-agent hardening |
-| [v0.3.7](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.3.7) | `4d17874` | Disk spill for evicted `SnapCache` SWA snaps, structural prefix diagnostics, causal `tool_call_id` scoping, and restart-safe `req_id` seeding |
 
-Earlier releases (`v0.1.0–v0.3.6`), full historical results, binary lineage, and compiler audits are in [RELEASE_NOTES.md](RELEASE_NOTES.md) and [results/MANIFEST.json](results/MANIFEST.json).
+Earlier releases (`v0.1.0–v0.3.7`), full historical results, binary lineage, and compiler audits are in [RELEASE_NOTES.md](RELEASE_NOTES.md) and [results/MANIFEST.json](results/MANIFEST.json).
 
 ---
 

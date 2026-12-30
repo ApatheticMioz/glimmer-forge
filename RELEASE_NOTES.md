@@ -1,3 +1,39 @@
+# Glimmer Forge v0.3.10 Release Notes
+
+Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
+
+## Highlights
+
+- **Issue #22 - Disk-tier and radix backpressure hardening ([#22](https://github.com/ApatheticMioz/glimmer-forge/issues/22)):**
+  - `forward_page_evictions` now promotes durable-copy pages and routes transient write pressure through a deferred queue instead of dropping valid prefixes.
+  - Leaf-first eviction with real snap `block_idx` tie-breaking and LRU touch, atomic `in_flight` guard, delete-retry ordering, `O(N)` `children` index, and `stage_resident_ancestors` indexed ring-slot fix.
+  - Single-pass prefix hashing with `Arc<SwaTailSnap>` zero-clone restore, structured `RestoreReport` with `WARN` on collapse (`>= 4,096` tokens lost), and the `snaps.rs` stale-`System` fix (`system_count >= 2 && turn_tick > sys_tick`) preventing 7 stale `System` snaps from evicting the active turn's `TurnCkpt` under `384 MiB`.
+- **Issue #23 - Opt-in JSONL diagnostics and accurate phase telemetry ([#23](https://github.com/ApatheticMioz/glimmer-forge/issues/23)):**
+  - Off-by-default structured JSONL diagnostics (`--diagnostics off|summary|trace`, bounded async rotated writer, strict allowlist sanitizer, `glimmer-forge diagnostics export --sanitize`).
+  - Fixed sanitizer allowlists to accept real `RestoreReport` tiers/reasons (`cold`, `vram`, `ok`, `no_snap_match`, `spilled_page_missing`, etc.) and `disk_prune` reasons so `Summary` mode records every completed, errored, and cancelled request instead of dropping normal completions.
+  - Fixed `vllm:request_prefill_time_seconds` (now independent of TTFT), split phase timers (`queue_wait_ms`, `decode_ms` before D2H, no bogus `0 ms` TTFT on cancels or `max_tokens == 0`), `"cancelled"` outcome with mid-prefill disconnect cancellation, bounded `req_tx` with HTTP `503` backpressure, `with_graceful_shutdown`, and bounded-label disk/diagnostics Prometheus metrics.
+- **Issue #21 - `sm_120` `Check B` `MixedIq` tolerance ([#21](https://github.com/ApatheticMioz/glimmer-forge/issues/21)):**
+  - Combined `row64_tol` / `lse64_tol` bound for `MixedIq` in `lm_head_chunk.rs` with explicit missing-top-64 diagnostics (no misleading `inf`).
+- **Performance, usability, and docs:**
+  - Native `TOK=40` persistent `Q4TC_QE` tiles (`256x40 NS=8` / `128x40 NS=8`), `gqa16_combine_gate_to_qe_split_kernel` restricted to `m_pad 32..=64`, `N=8` `spec_grow` fairness, and pinned draft H2D staging (`multiproj N=8` wall `103.39 s`, peak2s `811.0 tok/s`, steady `586.5 tok/s`, `100.0 MiB` WDDM shared).
+  - Exposed `--snapshot-cache-mib` directly on `serve`, hid unimplemented `--diagnostics-console-interval-s`, and fixed `graph.rs` soft-cap eviction to drop 1 LRU graph instead of thrashing 16 of 32 when free VRAM hovers near parked-vision headroom.
+  - Detailed credits live in [`CONTRIBUTORS.md`](CONTRIBUTORS.md) and the 10-row contributor cap was removed from `scripts/check_hygiene.py` (keeping only the 180-char single-line row cap).
+
+**Release assets (pre-tag, `pending-ci-build`):** slim `glimmer-forge-v0.3.10-win-x64-sm86.zip` plus optional `cuda131-runtime-dlls-win-x64.zip` and `SHA256SUMS.txt`, to be built and provenance-attested by GitHub Actions after this tag. Exact CI run IDs and binary hashes will be filled in right after the GitHub Release completes.
+
+## Verification (v0.3.10)
+
+Verified on RTX 3090 (`262.5 W`, Windows 11).
+
+- `python -I scripts/check_hygiene.py --allow-pending`: `hygiene: OK`.
+- `cargo clippy --release --locked --all-targets -- -D warnings`: 0 warnings.
+- `cargo test --release --locked --bin glimmer-forge`: `414/414` passed.
+- P1 `selftest`: PASS (`max_logit_diff = 0.00000`, `16/16` exact graph parity).
+- Live `#23` 3-request smoke (`--diagnostics summary`, `--kv-ram-mib 1024 --kv-cache-disk-gib 4`): `REQ1` (long `max_tokens: 3500`), `REQ2` (warm follow-up), and `REQ3` (early cancel) recorded `3/3` lines in `diag.jsonl`; `vllm:request_prefill_time_seconds_sum != vllm:time_to_first_token_seconds_sum`; `diagnostics export --sanitize` exited 0 with `records_written=3`.
+- `production_gate.py` P1 (`--gates sse,prefix,asymmetric,saturation,soak,agentic`): `6/6 PASS`.
+
+---
+
 # Glimmer Forge v0.3.9 Release Notes
 
 Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).

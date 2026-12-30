@@ -52,10 +52,10 @@ the environment variable).
 P1, 1M, multi-agent:
 
 ```sh
-GLIMMER_SNAPSHOT_CACHE_MIB=4096 ./glimmer-forge.exe \
+./glimmer-forge.exe \
   --model <model.gguf> --draft <draft.gguf> --mmproj <mmproj.gguf> \
   --max-ctx 1048576 --max-slots 64 --swa-kv-type q4_1 --max-batch 1024 \
-  serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b
+  serve --host 127.0.0.1 --port 18020 --snapshot-cache-mib 4096 --alias muse-glimmer-1.5-30b
 ```
 
 P1, 1.88M (1880448), max context:
@@ -97,10 +97,10 @@ P3, LoRA, 1M:
 P1, 848K (848000) at 8 slots:
 
 ```sh
-GLIMMER_SNAPSHOT_CACHE_MIB=2048 ./glimmer-forge.exe \
+./glimmer-forge.exe \
   --model <model.gguf> --draft <draft.gguf> --mmproj <mmproj.gguf> \
   --max-ctx 848000 --max-slots 8 --swa-kv-type q4_1 --max-batch 1024 \
-  serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b --vision-mode parked
+  serve --host 127.0.0.1 --port 18020 --snapshot-cache-mib 2048 --alias muse-glimmer-1.5-30b --vision-mode parked
 ```
 
 At P1 `848K`, vision turns automatically use DFlash-swap when free VRAM
@@ -167,11 +167,14 @@ K/V halves (~25.3 MiB each) from a snapshot leaves only the SWA part, so a
 Q8_0 snapshot is about 42.7 MiB and a Q4_1 snapshot about 25.1 MiB. That
 fits 8 Q8_0 snapshots (9 would exceed 384 MiB) or 15 Q4_1 snapshots, instead
 of the 4 or 5 that unstripped snapshots would allow. Keep the default when
-host RAM is limited or the working set is small. Raise
-`GLIMMER_SNAPSHOT_CACHE_MIB` for multi-agent serving with many distinct
-prefixes. Use `--kv-ram-mib` for a host-RAM KV tier beyond VRAM, and
-`--kv-cache-dir` with `--kv-cache-disk-gib` for a disk KV tier, checking
-`forge_kv_ram_*` and `forge_kv_disk_*` in `/metrics` after enabling either.
+host RAM is limited or the working set is small. Raise `--snapshot-cache-mib` (`GLIMMER_SNAPSHOT_CACHE_MIB` env fallback) for
+multi-agent serving with many distinct prefixes. Use `--kv-ram-mib` for a
+host-RAM KV tier beyond VRAM, and `--kv-cache-dir` with
+`--kv-cache-disk-gib` for a disk KV tier, checking `forge_kv_ram_*` and
+`forge_kv_disk_*` in `/metrics` after enabling either.
+Use `--diagnostics summary|trace --diagnostics-file <path>` for opt-in
+sanitized JSONL diagnostics (off by default; offline export with
+`glimmer-forge diagnostics export --sanitize`).
 The disk tier also reports `forge_kv_disk_drops_by_reason_total{reason,kind}`,
 `forge_kv_disk_free_bytes`, and `forge_kv_disk_reserve_bytes` in `/metrics`.
 Set `serve --kv-cache-disk-min-free-gib` to defend a minimum free volume
@@ -181,7 +184,8 @@ MiB env fallback when the flag is unset.
 
 | Opt-in | Use when |
 |---|---|
-| `GLIMMER_SNAPSHOT_CACHE_MIB` | Multi-agent use with many distinct prefixes and spare host RAM. |
+| `--snapshot-cache-mib` / `GLIMMER_SNAPSHOT_CACHE_MIB` | Multi-agent use with many distinct prefixes and spare host RAM. |
+| `--diagnostics` / `--diagnostics-file` | Opt-in JSONL request/restore/disk-prune diagnostics (off by default). |
 | `--kv-ram-mib` | KV working set exceeds VRAM and host RAM is available. |
 | `--kv-cache-dir` with `--kv-cache-disk-gib` | A disk-backed KV tier is needed beyond the host-RAM tier. |
 | `--kv-cache-disk-min-free-gib` | A fixed free-space reserve (GiB) should be defended on the disk tier volume. |

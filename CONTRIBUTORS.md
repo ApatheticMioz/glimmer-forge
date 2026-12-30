@@ -1,6 +1,6 @@
 # Contributors
 
-Full community credit history for Glimmer Forge (code fixes, kernel work, bug reports, traces, and independent hardware testing). `README.md` keeps a compact summary table capped at 10 rows and 180 characters per row; this file is the single source of truth for full details.
+Full community credit history for Glimmer Forge (code fixes, kernel work, bug reports, traces, and independent hardware testing). `README.md` keeps a compact single-line summary table (180 characters per row, no contributor-count cap); this file is the single source of truth for full details.
 
 Entry bar: merged PR, `Co-authored-by:` commit trailer, or verified bug/hardware report that shipped a fix. One row per person, GitHub handle only; per-release credits also appear in [RELEASE_NOTES.md](RELEASE_NOTES.md) and git commit trailers.
 
