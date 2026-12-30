@@ -204,7 +204,7 @@ No WAIVEs: every `.rs` file is within the hard limit. Enforced by
 
 ## Verification (Tier 0–3, stop on fail)
 
-Keep `target\staging` warm across iterations; prune only at milestone close if reclaiming disk.
+Keep `target\staging` warm across iterations.
 
 ```powershell
 # Tier 0 (<5s, zero compile)
