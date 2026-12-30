@@ -321,6 +321,11 @@ extern "C" {
         desc: *const LoraGroupDesc,
         stream: CudaStream,
     ) -> c_int;
+    // Effective M ceiling for the fused fast path (GLIMMER_LORA_FAST_MAX_M,
+    // default 16). The selftest raises it to cover the TM=16 specialization
+    // even when the environment sets it below 16, then restores it.
+    pub fn glimmer_lora_fast_max_m() -> c_int;
+    pub fn glimmer_lora_set_fast_max_m(max_m: c_int);
     // Eager cuBLAS init for stacked-group LoRA; returns 0 on success.
     // Call during TargetLora::load, never lazily inside CUDA Graph capture.
     pub fn glimmer_lora_init() -> c_int;

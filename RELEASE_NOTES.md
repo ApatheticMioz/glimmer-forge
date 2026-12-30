@@ -22,7 +22,7 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
   - Added a TTY-gated live `%` startup progress bar (`loading` target layers `0-72%`, `kv pool` / `scratch` `73-78%`, `drafter` layers `79-88%`, `vision` layers `89-95%`, `starting` scheduler/bind `97-99%`) scoped by `STARTUP_ACTIVE` so runtime vision swaps never overwrite the terminal, and cleared cleanly before the Ready Card and on error exits.
   - Added single-line per-request completion summaries (`HH:MM:SS  req  200  in ... (85% hit) -> out ...  ttft ...  decode ... tok/s  ...s`, amber `cancel` on disconnects, red status on errors) with automatic fallback to plain `tracing::info!` / ASCII when piped, `NO_COLOR`, or `RUST_LOG` is set.
 - **Performance, usability, and docs:**
-  - Native `TOK=40` persistent `Q4TC_QE` tiles (`256x40 NS=8` / `128x40 NS=8`), `gqa16_combine_gate_to_qe_split_kernel` restricted to `m_pad 32..=64`, `N=8` `spec_grow` fairness, and pinned draft H2D staging (`multiproj N=8` wall `103.39 s`, peak2s `811.0 tok/s`, steady `586.5 tok/s`, `100.0 MiB` WDDM shared).
+  - Native `TOK=40` persistent `Q4TC_QE` tiles (`256x40 NS=8` / `128x40 NS=11`), `gqa16_combine_gate_to_qe_split_kernel` restricted to `m_pad 32..=64`, `N=8` `spec_grow` fairness, and pinned draft H2D staging (`multiproj N=8` wall `103.39 s`, peak2s `811.0 tok/s`, steady `586.5 tok/s`, `100.0 MiB` WDDM shared).
   - Exposed `--snapshot-cache-mib` directly on `serve`, hid unimplemented `--diagnostics-console-interval-s`, and fixed `graph.rs` soft-cap eviction to drop 1 LRU graph instead of thrashing 16 of 32 when free VRAM hovers near parked-vision headroom.
   - Detailed credits live in [`CONTRIBUTORS.md`](CONTRIBUTORS.md) and the 10-row contributor cap was removed from `scripts/check_hygiene.py` (keeping only the 180-char single-line row cap).
 
@@ -318,7 +318,7 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
   - [PR #14](https://github.com/ApatheticMioz/glimmer-forge/pull/14) core wins ([@ChriZzn](https://github.com/ChriZzn)): exact top-8K screen merge, host-planned `kv_groups`, vectorized planner, and `256x64` GEMM tiles.
   - Zero-spill `fast12`/`fast8`/`fast4x2` long-context decode plus `13.4×` FP16-TC HiDraft page scorer: `lc480k` **`28.26 / 28.87 ms/step`** and `lc900k` **`34.28 / 37.25 ms/step`** (beating `QEngine v2.7.1` at `32.65 / 32.63` and `38.51 / 38.83 ms/step`).
   - `M=64 -> 128` safety unlock with `M96/M128` `selftest` parity, DFlash `bidir_attn` wave-fill (`-1.24 ms/step`), and `M=32` `N=8` scheduler improvements.
-  - Native `TOK=48` persistent `Q4TC_QE` tiles, `NS=5` `256x64`, and exact 202K `lm_head` for `out_rows > 16`: `club_t06` **`233.5 tok/s`**, `multiproj N=8` **`113.1 s` wall / `989.2` e2e combined / `100 MiB` WDDM shared**.
+  - Native `TOK=48` persistent `Q4TC_QE` tiles, `NS=7` `256x64`, and exact 202K `lm_head` for `out_rows > 16`: `club_t06` **`233.5 tok/s`**, `multiproj N=8` **`113.1 s` wall / `989.2` e2e combined / `100 MiB` WDDM shared**.
 - **Build, Hygiene & CI:**
   - MSRV raised to `1.87`, enabled `redundant_clone` and `needless_pass_by_value` clippy lints, added CI path filters and `dev-release` CUDA tests (retaining the 5 CPU-runner skips from `0480beb`), and extended `scripts/verify_release_assets.py` to scan delay-load PE imports.
 

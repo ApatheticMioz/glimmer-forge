@@ -224,36 +224,45 @@ pub(crate) fn run_activation_lora_section(eng: &mut GlimmerEngine, next_u32: &mu
     )?;
 
     // 6. Direct oracle for the fused fast path (`lora_group_fused_ab_kernel`
-    //    via `glimmer_lora_apply_group_fast`): M <= 16 across TM = 1/4/8,
-    //    gy = 1/2, multiple tiles and partial 64-row output tiles.
-    check_lora_fast_ab(
-        stream,
-        next_u32,
-        &[1usize, 3, 5, 8, 12, 16],
-        64,
-        &[8, 16],
-        &[96, 80],
-        &[0.75, -0.5],
-        0.01,
-        0.01,
-    )?;
-    check_lora_fast_ab(
-        stream,
-        next_u32,
-        &[1usize, 4, 9, 16],
-        128,
-        &[8, 8, 8],
-        &[40, 70, 64],
-        &[0.75, -0.5, 1.25],
-        0.01,
-        0.01,
-    )?;
+    //    via `glimmer_lora_apply_group_fast`): M <= 32 across TM = 1/4/8/16,
+    //    gy = 1/2, multiple tiles and partial 64-row output tiles. Override the
+    //    M ceiling to 32 during the test so TM=16 is always exercised even if
+    //    GLIMMER_LORA_FAST_MAX_M is set below 16, then restore it.
+    let prev_fast_max_m = unsafe { glimmer_lora_fast_max_m() };
+    unsafe { glimmer_lora_set_fast_max_m(prev_fast_max_m.max(32)) };
+    let fast_ab = (|| -> Result<()> {
+        check_lora_fast_ab(
+            stream,
+            next_u32,
+            &[1usize, 3, 5, 8, 12, 16, 24, 32],
+            64,
+            &[8, 16],
+            &[96, 80],
+            &[0.75, -0.5],
+            0.01,
+            0.01,
+        )?;
+        check_lora_fast_ab(
+            stream,
+            next_u32,
+            &[1usize, 4, 9, 16, 24],
+            128,
+            &[8, 8, 8],
+            &[40, 70, 64],
+            &[0.75, -0.5, 1.25],
+            0.01,
+            0.01,
+        )?;
+        Ok(())
+    })();
+    unsafe { glimmer_lora_set_fast_max_m(prev_fast_max_m) };
+    fast_ab?;
 
     Ok(())
 }
 
 /// Direct oracle for the fused LoRA fast path (`glimmer_lora_apply_group_fast`
-/// -> `lora_group_fused_ab_kernel<TM>`): `M <= 16` across TM = 1/4/8 and
+/// -> `lora_group_fused_ab_kernel<TM>`): `M <= 32` across TM = 1/4/8/16 and
 /// gy = ceil(M/TM) = 1/2, multi-slice and partial 64-row output tiles.
 /// Compares Y against a CPU FP64 reference (the kernel rounds H to FP16, so
 /// the tolerance covers that single rounding); untouched trailing columns
@@ -305,7 +314,7 @@ fn check_lora_fast_ab(
     }
 
     for &m in m_list {
-        ensure!((1..=16).contains(&m), "LORA-FAST oracle expects M <= 16, got {}", m);
+        ensure!((1..=32).contains(&m), "LORA-FAST oracle expects M <= 32, got {}", m);
         let x_host: Vec<u16> = (0..m * k_in)
             .map(|_| f16::from_f32(((next_u32() % 1000) as f32 / 1000.0) - 0.5).to_bits())
             .collect();
@@ -334,7 +343,7 @@ fn check_lora_fast_ab(
                 out_offset: out_offsets[i] as i32,
                 eff_scale: eff_scales[i],
             };
-            total_n_tiles += out_dims[i].div_ceil(32) as i32;
+            total_n_tiles += out_dims[i].div_ceil(64) as i32;
         }
         let desc = LoraGroupDesc {
             n_slices: ranks.len() as i32,
@@ -403,7 +412,15 @@ fn check_lora_fast_ab(
                 }
             }
         }
-        let tm = if m == 1 { 1 } else if m <= 4 { 4 } else { 8 };
+        let tm = if m == 1 {
+            1
+        } else if m <= 4 {
+            4
+        } else if m <= 16 {
+            8
+        } else {
+            16
+        };
         let gy = m.div_ceil(tm);
         let label = format!(
             "LORA-FAST (K={}, ranks={:?}, out_dims={:?}, M={}, gy={})",

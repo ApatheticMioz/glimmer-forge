@@ -73,9 +73,12 @@ Present-state contract for `cuda/` only. See `AGENTS.md` for global rules and
   `sampling_topk.cu` (logit softcap + top-K + LSE), `hidraft.cu` (HiDraft
   Q-tap, commit Q path, page scoring; includes `dflash/common.cuh` for the
   `DF_*` constants), and `lora.cu` (LoRA RMSNorm/gate/SwiGLU F16 + stacked-group
-  LoRA: cuBLAS tensor-core A/B for `M >= 16` a multiple of 16,
+  LoRA: cuBLAS tensor-core A/B for `M >= 32` a multiple of 16,
   `uint4`/`half2` tiled `lora_a_proj_tiled_kernel` /
   `lora_b_add_tiled_kernel` for all other `M` (incl. `M = 72`);
+  fused `lora_group_fused_ab_kernel<TM>` fast path for `M <=
+  GLIMMER_LORA_FAST_MAX_M` (default 16; `TM=1/4/8/16`, `M` ceiling also
+  settable at runtime via `glimmer_lora_set_fast_max_m` for the selftest);
   `glimmer_lora_init()` must be called eagerly at load, never in capture).
 - `cuda/dflash/` holds the DFlash-2 drafter units, each including
   `dflash/common.cuh` (`DF_*` architecture constants): `embd_norm.cu`
