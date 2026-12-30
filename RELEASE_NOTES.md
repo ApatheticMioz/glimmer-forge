@@ -34,7 +34,7 @@ Verified on RTX 3090 (`262.5 W`, Windows 11).
 
 - `python -I scripts/check_hygiene.py --allow-pending`: `hygiene: OK`.
 - `cargo clippy --all-targets -- -D warnings` (`GLIMMER_CHECK_ONLY=1`): 0 warnings.
-- `cargo test --profile dev-release --target-dir target\staging`: `440/440` passed (including LoRA `#24` and terminal UI suites; previous pre-`#24` `--release --locked` run passed `414/414`).
+- `cargo test --profile dev-release --target-dir target\staging`: `445/445` passed (including LoRA `#24` and terminal UI suites; previous pre-`#24` `--release --locked` run passed `414/414`).
 - P1 `selftest`: PASS (`max_logit_diff = 0.00000`, `16/16` exact graph parity).
 - Live `#23` 3-request smoke (`--diagnostics summary`, `--kv-ram-mib 1024 --kv-cache-disk-gib 4`): `REQ1` (long `max_tokens: 3500`), `REQ2` (warm follow-up), and `REQ3` (early cancel) recorded `3/3` lines in `diag.jsonl`; `vllm:request_prefill_time_seconds_sum != vllm:time_to_first_token_seconds_sum`; `diagnostics export --sanitize` exited 0 with `records_written=3`.
 - `production_gate.py` P1 (`--gates sse,prefix,asymmetric,saturation,soak,agentic`): `6/6 PASS`.

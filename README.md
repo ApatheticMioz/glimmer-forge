@@ -11,7 +11,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License: MIT"></a>
   <a href="#build-from-source"><img src="https://img.shields.io/badge/CUDA-12%2F13%20sm__86-76B900.svg" alt="CUDA 12/13 sm_86"></a>
   <a href="#profiles"><img src="https://img.shields.io/badge/KV-1M%20%2F%202M-orange.svg" alt="1M / 2M KV"></a>
-  <a href="#verification"><img src="https://img.shields.io/badge/tests-440%2F440-success.svg" alt="440/440 tests"></a>
+  <a href="#verification"><img src="https://img.shields.io/badge/tests-445%2F445-success.svg" alt="445/445 tests"></a>
 </p>
 
 <p align="center">
@@ -451,7 +451,7 @@ cargo test --release
 |---|---|
 | `python -I` [`scripts/check_hygiene.py`](scripts/check_hygiene.py) | OK |
 | `GLIMMER_CHECK_ONLY=1 cargo clippy --all-targets -- -D warnings` | 0 warnings |
-| `cargo test --profile dev-release --target-dir target\staging` (`v0.3.10`) | 440/440 passed (`0` clippy warnings, including `doc_recipe_tests`, LoRA `#24`, and terminal UI suites) |
+| `cargo test --profile dev-release --target-dir target\staging` (`v0.3.10`) | 445/445 passed (`0` clippy warnings, including `doc_recipe_tests`, LoRA `#24`, and terminal UI suites) |
 | `cargo test --profile dev-release --locked --bin glimmer-forge` Windows CUDA CI (`v0.3.9`) | 334 passed, 5 skipped (release run `52692441408`; `339/339` passed locally) |
 | `selftest` (P1 and P2) & live GPU verification (`v0.3.10`) | P1 `selftest` PASS (`max_logit_diff = 0.00000`, `16/16` exact graph parity), `production_gate.py` `6/6` PASS on P1, and live `#23` `3/3` JSONL diagnostics smoke PASS (`v0.3.9` P2 `selftest` `366/366` and `sm_89`/`sm_120` compile retained) |
 

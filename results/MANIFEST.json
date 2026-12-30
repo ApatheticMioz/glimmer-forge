@@ -21,12 +21,12 @@
     "sha256sums_sha256": "2b1797ea6d2f53cf764d56361e0f9e6fa231d3827f7c05518a9f4c85cd809a79",
     "archive_note": "Pre-tag pending-release-build placeholder; v0.3.9 binary hashes (68C717B3) are superseded and retained in git history.",
     "compiler_warnings": 0,
-    "unit_tests": "440/440 passed locally (dev-release; includes #24 LoRA and terminal UI suites)",
+    "unit_tests": "445/445 passed locally (dev-release; includes #24 LoRA and terminal UI suites)",
     "selftest": "v0.3.10 P1 selftest PASS (max_logit_diff = 0.00000, 16/16 exact graph parity); production_gate 6/6 PASS on P1; live #23 diagnostics 3/3 smoke PASS"
   },
   "v0310_verification_262w": {
     "commit": "pending-tag (v0.3.10)",
-    "unit_tests": "440/440 passed locally (dev-release; includes #24 LoRA and terminal UI suites)",
+    "unit_tests": "445/445 passed locally (dev-release; includes #24 LoRA and terminal UI suites)",
     "selftest": "P1 PASS (max_logit_diff = 0.00000, 16/16 exact graph parity)",
     "production_gate": "P1 6/6 PASS",
     "diag_smoke": "live #23 summary 3/3 records + export --sanitize records_written=3",
