@@ -5,8 +5,8 @@
   "hardware": "NVIDIA GeForce RTX 3090 24 GB (sm_86, 262.5 W / 350 W), Windows 11, CUDA 13.1, MSVC 19.44",
   "release_source_commit": "3c37494",
   "release_run": "52692441408",
-  "ci_run": "52692441391",
-  "release_archive_note": "v0.3.9 Windows release (3c37494, release run 52692441408) ships split CI-attested archives built by GitHub Actions (.github/workflows/release.yml, actions/attest-build-provenance@v4): slim glimmer-forge-v0.3.9-win-x64-sm86.zip (11,588,956 B, glimmer-forge.exe + docs), optional cuda131-runtime-dlls-win-x64.zip (403,887,915 B, cublas64_13.dll, cublasLt64_13.dll, cudart64_13.dll), and SHA256SUMS.txt (205 B).",
+  "ci_run": "52693868839",
+  "release_archive_note": "v0.3.9 Windows release (3c37494, run 52692441408) ships split archives built by GitHub Actions (.github/workflows/release.yml): slim glimmer-forge-v0.3.9-win-x64-sm86.zip (11,588,956 B, glimmer-forge.exe + docs), optional cuda131-runtime-dlls-win-x64.zip (403,887,915 B, cublas64_13.dll, cublasLt64_13.dll, cudart64_13.dll), and SHA256SUMS.txt (205 B).",
   "locked_binary": {
     "filename": "glimmer-forge.exe",
     "sha256": "68C717B3F89E4B8117179458F8C1F97CA8E26996A85790DBFC68923E8B422F17",
@@ -19,15 +19,15 @@
     "cuda_runtime_archive_bytes": 403887915,
     "sha256sums_bytes": 205,
     "sha256sums_sha256": "2b1797ea6d2f53cf764d56361e0f9e6fa231d3827f7c05518a9f4c85cd809a79",
-    "archive_note": "Split slim binary zip + optional CUDA 13.1 runtime DLL pack, built and provenance-attested on GitHub Actions (run 52692441408); v0.3.8 binary hashes (4BA08CCB) are superseded and retained in git history.",
+    "archive_note": "Split slim binary zip + optional CUDA 13.1 runtime DLL pack (run 52692441408); v0.3.8 binary hashes (4BA08CCB) are superseded and retained in git history.",
     "compiler_warnings": 0,
     "unit_tests": "339/339 passed locally (--release --locked); 334 passed, 5 skipped on Windows CUDA CI (release run 52692441408)",
     "selftest": "v0.3.9 P1 and P2 selftest PASS (366/366, all 13 IQ_QE kinds, 10/10 IQ_QE_KSPLIT_*, 16/16 exact graph parity) + compute-sanitizer memcheck and synccheck 0 errors; production_gate 6/6 PASS on P1 and P2 with 0.0 MiB VRAM soak delta"
   },
   "v039_verification_262w": {
     "commit": "3c37494 (v0.3.9 tag)",
-    "ci_run": "52692441391 (cuda-tests + cuda-arch-compile sm_89/sm_120 PASS; hygiene finalized on main)",
-    "release_run": "52692441408: provenance-attested, 334 passed, 5 skipped",
+    "ci_run": "52693868839 (all 5 jobs PASS incl. cuda-arch-compile sm_89/sm_120)",
+    "release_run": "52692441408: 334 passed, 5 skipped",
     "unit_tests": "339/339 passed locally (--release --locked); 334 passed, 5 skipped on Windows CUDA CI (release run 52692441408)",
     "selftest": "P1 and P2 PASS (366/366, all 13 IQ_QE kinds, 10/10 IQ_QE_KSPLIT_*, 16/16 exact graph parity)",
     "cuda_arch_compile": "sm_89 and sm_120 clean compile",
@@ -89,7 +89,7 @@
     "production_gate": "P1 6/6, P2 6/6, P3 6/6 (soak RSS delta +144 MiB via 384 MiB SnapCache, 0 errors, 0 leaks)",
     "qengine_v271_h2h": "Narrative 3-0 sweep (164.3/177.1/169.6 vs 161.8/153.4/141.1), 480K/900K warm TTFT 74.4/328.7 vs 92.3/352.5 ms, N=8 peak 2s 767.9 vs 764.7 tok/s, multi-turn cache hit 99.22%/99.93%, WDDM process_shared 98.0 MiB flat (P1) vs 6724-7748 MiB (68.6-79.1x less), post-N=8 WorkingSet 1034.8 vs 7743.5 MiB (7.48x less), free VRAM @900K 1486-1510 vs 301 MiB (5.0x); QEngine v2.7.1 leads Code 208.3-218.7 vs 150.7-169.5, 480K decode 82.7/85.2 vs 74.5/74.6, 900K decode 64.5/74.2 vs 54.5/53.8, N=8 steady 742.1 vs 473.0 tok/s"
   },
-  "build_lineage_note": "v0.1.0 RC1 (1EE2ED85) -> RC2 (0844328F) -> RC3 (191B0409) -> RC4 (9906E753) -> v0.1.0 (8F783026) -> v0.1.1 (8CC25386) -> v0.2.0 (A16BE733) -> v0.2.1 (CEB07D2B) -> v0.2.2 (FA18842A) -> v0.2.3 (710E686A) -> v0.2.4 (C2D631C7) -> v0.2.5 (948aa35, CI-attested) -> v0.3.0 (d06ed3e, CI-attested) -> v0.3.1 (e81ef94, CI-attested bug-fix patch) -> v0.3.2 (d16e70e, CI-attested release) -> v0.3.3 (5bf8724, CI-attested release) -> v0.3.4 (e371377, CI-attested release) -> v0.3.5 (8bd2afd, CI-attested release) -> v0.3.6 (eea5cff / 5f918bd, CI-attested release) -> v0.3.7 (4d17874 / 274af34, CI-attested release) -> v0.3.8 (56c55be / 8ed0a7d, CI-attested release) -> v0.3.9 (3c37494, CI-attested release).",
+  "build_lineage_note": "v0.1.0 RC1 (1EE2ED85) -> RC2 (0844328F) -> RC3 (191B0409) -> RC4 (9906E753) -> v0.1.0 (8F783026) -> v0.1.1 (8CC25386) -> v0.2.0 (A16BE733) -> v0.2.1 (CEB07D2B) -> v0.2.2 (FA18842A) -> v0.2.3 (710E686A) -> v0.2.4 (C2D631C7) -> v0.2.5 (948aa35, CI-attested) -> v0.3.0 (d06ed3e, CI-attested) -> v0.3.1 (e81ef94, CI-attested bug-fix patch) -> v0.3.2 (d16e70e, CI-attested release) -> v0.3.3 (5bf8724, CI-attested release) -> v0.3.4 (e371377, CI-attested release) -> v0.3.5 (8bd2afd, CI-attested release) -> v0.3.6 (eea5cff / 5f918bd, CI-attested release) -> v0.3.7 (4d17874 / 274af34, CI-attested release) -> v0.3.8 (56c55be / 8ed0a7d) -> v0.3.9 (3c37494).",
   "evidence_files": [
     {
       "file": "multiagent_v033.json",

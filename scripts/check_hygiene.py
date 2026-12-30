@@ -43,6 +43,13 @@ PUBLIC_DOCS = (
 # reference dev-workflow paths such as target/staging.
 PUBLIC_NOISE_DOCS = ("README.md", "RELEASE_NOTES.md")
 LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)(?:\s+[^)]*)?\)")
+HTML_LINK_RE = re.compile(r"""(?:href|src|srcset)=["']([^"']+)["']""", re.I)
+MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
+UNLINKED_GH_REF_RE = re.compile(r"\b(?:Issue|PR)\s+#\d+\b")
+SPACED_SPECIAL_TOK_RE = re.compile(r"<\s+\\?\|(?:eot|eom)\\?\|>")
+CI_ATTESTED_SPAM_RE = re.compile(r"ci-{1,2}attested", re.IGNORECASE)
+RELEASE_HISTORY_MAX_ROWS = 3
+RELEASE_HISTORY_MAX_ROW_CHARS = 320
 TABLE_DIVIDER_RE = re.compile(r"^\|?(?:\s*:?-{3,}:?\s*\|)+$")
 NEGATIVE_MULTIPLIER_RE = re.compile(r"-\d+(?:\.\d+)?\s*[x×]")
 FORBIDDEN_NOISE = ("target/staging", r"D:\LLM", r"C:\Users")
@@ -134,19 +141,54 @@ def stray_logs() -> list[str]:
     return sorted(found)
 
 
-def _is_external_or_anchor(target: str) -> bool:
+def _is_external(target: str) -> bool:
     lowered = target.lower()
     return (
         lowered.startswith("http://")
         or lowered.startswith("https://")
         or lowered.startswith("mailto:")
-        or target.startswith("#")
     )
 
 
+def _github_heading_slug(heading_text: str) -> str:
+    text = re.sub(r"`([^`]+)`", r"\1", heading_text)
+    text = re.sub(r"\[([^\]]+)\]\([^\)]+\)", r"\1", text)
+    text = re.sub(r"<[^>]+>", "", text)
+    slug = re.sub(r"[^\w\s-]", "", text.lower()).strip()
+    return re.sub(r"\s+", "-", slug)
+
+
+def _doc_heading_slugs(path: Path, cache: dict[Path, set[str]]) -> set[str]:
+    key = path.resolve()
+    if key in cache:
+        return cache[key]
+    slugs: set[str] = set()
+    counts: dict[str, int] = {}
+    if key.is_file():
+        in_fence = False
+        for line in key.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.strip().startswith("```"):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+            m = MD_HEADING_RE.match(line)
+            if not m:
+                continue
+            base = _github_heading_slug(m.group(2))
+            if not base:
+                continue
+            n = counts.get(base, 0)
+            counts[base] = n + 1
+            slugs.add(base if n == 0 else f"{base}-{n}")
+    cache[key] = slugs
+    return slugs
+
+
 def check_public_docs() -> bool:
-    """Check relative markdown links and public-doc hygiene. Returns failed."""
+    """Check relative markdown/HTML links, #anchors, and public-doc hygiene."""
     failed = False
+    slug_cache: dict[Path, set[str]] = {}
     for rel in PUBLIC_DOCS:
         path = ROOT / rel
         if not path.is_file():
@@ -156,21 +198,48 @@ def check_public_docs() -> bool:
         text = path.read_text(encoding="utf-8", errors="replace")
         lines = text.splitlines()
         doc_failed = False
-        for match in LINK_RE.finditer(text):
-            raw = match.group(1).strip()
-            if raw.startswith("<") and raw.endswith(">"):
-                raw = raw[1:-1]
-            if not raw or _is_external_or_anchor(raw):
+        in_fence = False
+        for lineno, line in enumerate(lines, start=1):
+            if line.strip().startswith("```"):
+                in_fence = not in_fence
                 continue
-            # Strip any fragment; a bare anchor was handled above.
-            target = unquote(raw.split("#", 1)[0])
-            if not target:
+            if in_fence:
                 continue
-            resolved = (path.parent / target).resolve()
-            if not resolved.exists():
+            raw_targets = [m.group(1).strip() for m in LINK_RE.finditer(line)]
+            raw_targets.extend(m.group(1).strip() for m in HTML_LINK_RE.finditer(line))
+            for raw in raw_targets:
+                if raw.startswith("<") and raw.endswith(">"):
+                    raw = raw[1:-1]
+                if not raw or _is_external(raw):
+                    continue
+                target_path, _, frag = raw.partition("#")
+                frag = unquote(frag).strip().lower()
+                if not target_path:
+                    if frag and frag not in _doc_heading_slugs(path, slug_cache):
+                        print(
+                            f"FAIL: {rel}:{lineno}: broken heading anchor #{frag}",
+                            file=sys.stderr,
+                        )
+                        doc_failed = True
+                    continue
+                resolved = (path.parent / unquote(target_path)).resolve()
+                if not resolved.exists():
+                    print(
+                        f"FAIL: {rel}:{lineno}: broken relative link: {raw} "
+                        f"(resolves to {resolved})",
+                        file=sys.stderr,
+                    )
+                    doc_failed = True
+                elif frag and resolved.suffix.lower() == ".md":
+                    if frag not in _doc_heading_slugs(resolved, slug_cache):
+                        print(
+                            f"FAIL: {rel}:{lineno}: broken heading anchor in {raw}",
+                            file=sys.stderr,
+                        )
+                        doc_failed = True
+            for m in SPACED_SPECIAL_TOK_RE.finditer(line):
                 print(
-                    f"FAIL: {rel}: broken relative link: {raw} "
-                    f"(resolves to {resolved})",
+                    f"FAIL: {rel}:{lineno}: spaced special token {m.group(0)!r}",
                     file=sys.stderr,
                 )
                 doc_failed = True
@@ -378,22 +447,54 @@ def check_anti_drift(allow_pending: bool) -> bool:
             )
             failed = True
         history_idx = next(
-            (i for i, ln in enumerate(readme_lines) if ln.strip() == "Release history:"),
+            (i for i, ln in enumerate(readme_lines) if ln.strip().startswith("Release history")),
             None,
         )
-        first_row = None
+        history_rows: list[tuple[int, str]] = []
         if history_idx is not None:
-            first_row = next(
-                (ln for ln in readme_lines[history_idx + 1:] if ln.lstrip().startswith("| v")),
-                None,
-            )
-        if first_row is None or not first_row.lstrip().startswith(f"| {tag} |"):
+            in_hist_table = False
+            for off, ln in enumerate(readme_lines[history_idx + 1:], start=history_idx + 2):
+                st = ln.lstrip()
+                if st.startswith("|"):
+                    in_hist_table = True
+                    if re.match(r"^\|\s*(?:\[)?v\d+\.\d+\.\d+", st):
+                        history_rows.append((off, ln))
+                elif in_hist_table:
+                    break
+        first_row = history_rows[0][1] if history_rows else None
+        if first_row is None or not (
+            first_row.lstrip().startswith(f"| {tag} |")
+            or first_row.lstrip().startswith(f"| [{tag}](")
+        ):
             print(
                 f"FAIL: README.md: release history first data row {first_row!r} "
-                f"does not start with '| {tag} |'",
+                f"does not start with '| {tag} |' or '| [{tag}]('",
                 file=sys.stderr,
             )
             failed = True
+        if len(history_rows) > RELEASE_HISTORY_MAX_ROWS:
+            print(
+                f"FAIL: README.md: release history has {len(history_rows)} rows "
+                f"(max {RELEASE_HISTORY_MAX_ROWS}; full history belongs in RELEASE_NOTES.md)",
+                file=sys.stderr,
+            )
+            failed = True
+        for row_lineno, row_text in history_rows:
+            if len(row_text) > RELEASE_HISTORY_MAX_ROW_CHARS:
+                print(
+                    f"FAIL: README.md:{row_lineno}: release history row is {len(row_text)} chars "
+                    f"(max {RELEASE_HISTORY_MAX_ROW_CHARS}; keep full details in RELEASE_NOTES.md)",
+                    file=sys.stderr,
+                )
+                failed = True
+        for lineno, line in enumerate(readme_lines, start=1):
+            if CI_ATTESTED_SPAM_RE.search(line):
+                print(
+                    f"FAIL: README.md:{lineno}: remove repetitive 'CI-attested' label "
+                    f"(document `gh attestation verify` once in Quickstart)",
+                    file=sys.stderr,
+                )
+                failed = True
         for lineno, line in enumerate(readme_lines, start=1):
             if EM_DASH in line:
                 print(
@@ -558,6 +659,13 @@ def check_anti_drift(allow_pending: bool) -> bool:
             stripped = re.sub(r"\[[^\]]*\]\([^\)]*\)", "", stripped)
             stripped = re.sub(r"<[^>]+>", "", stripped)
             stripped = re.sub(r"`[^`]*\s[^`]*`", "", stripped)
+            for m in UNLINKED_GH_REF_RE.finditer(stripped):
+                print(
+                    f"FAIL: README.md:{lineno}: unlinked GitHub reference {m.group(0)!r} "
+                    f"(GitHub does not autolink #N in README.md; link it explicitly)",
+                    file=sys.stderr,
+                )
+                failed = True
             for m in repo_path_re.finditer(stripped):
                 tok = m.group(0).rstrip(".,;:")
                 if "*" in tok:
