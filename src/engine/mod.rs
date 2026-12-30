@@ -232,9 +232,16 @@ impl GlimmerEngine {
         if backend.is_mixed() && lora.is_some() {
             bail!("--lora / --lora-scaled is supported for Profile 1 (Q4TC) only; incompatible with Profile 2 (MixedIq)");
         }
+        crate::cli::ui::startup_progress(
+            "kv pool",
+            73,
+            &format!("{} tok", crate::cli::ui::fmt_int(max_global_tokens)),
+        );
         let kv = PagedKvPool::new(backend.cfg(), max_global_tokens, max_swa_slots, swa_kv_type)?;
         let ptbl_cap = max_swa_slots.saturating_mul(kv.max_global_pages).max(131072);
+        crate::cli::ui::startup_progress("scratch", 76, "allocating arena");
         let scratch = ScratchArena::new(max_batch, 128, ptbl_cap, backend.is_mixed())?;
+        crate::cli::ui::startup_progress("scratch", 78, "ready");
         // Fail-loud headroom guard: never leave less than the resolved minimum
         // free dedicated VRAM after all allocations (0 disables the check).
         let (free_after, total_after) = vram_info()?;

@@ -350,6 +350,12 @@ impl MixedIqWeights {
                     &g.tensor_f32(&format!("{}.post_ffw_norm.weight", p))?,
                 )?,
             });
+            let pct = (2 + (il + 1) * 70 / cfg.n_layer.max(1)).min(72) as u8;
+            crate::cli::ui::startup_progress(
+                "loading",
+                pct,
+                &format!("{}/{} layers", il + 1, cfg.n_layer),
+            );
         }
 
         let (free, total) = vram_info()?;

@@ -120,6 +120,12 @@ fn stage_vision(g: &GgufFile) -> Result<StagedVision> {
             out_w, out_wt, out_b: f("attn_out.bias")?, ln2_w: f("ln2.weight")?, ln2_b: f("ln2.bias")?,
             up_w, up_wt, up_b: f("ffn_up.bias")?, dn_w, dn_wt, dn_b: f("ffn_down.bias")?,
         });
+        let pct = (89 + (il + 1) * 6 / VIT_N_LAYER).min(95) as u8;
+        crate::cli::ui::startup_progress(
+            "vision",
+            pct,
+            &format!("{}/{} layers", il + 1, VIT_N_LAYER),
+        );
     }
     let (mm0, _) = host_weight_bytes(g, "mm.0.weight")?;
     let (mm1, _) = host_weight_bytes(g, "mm.1.weight")?;

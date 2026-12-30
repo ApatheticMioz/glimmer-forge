@@ -229,6 +229,12 @@ impl TargetWeights {
                 post_ffn_norm: DevBuf::from_slice(&post_ffn_norm_v)?,
                 post_ffn_norm_f16: f32_to_f16_devbuf(&post_ffn_norm_v)?,
             });
+            let pct = (2 + (il + 1) * 70 / cfg.n_layer.max(1)).min(72) as u8;
+            crate::cli::ui::startup_progress(
+                "loading",
+                pct,
+                &format!("{}/{} layers", il + 1, cfg.n_layer),
+            );
         }
 
         let (free, total) = crate::cuda::vram_info()?;

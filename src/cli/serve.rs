@@ -350,6 +350,8 @@ pub fn run_serve(
                 }
             }
         }
+    } else {
+        ui::startup_progress("vision", 95, "off");
     }
 
     let default_reasoning_strength =
@@ -462,6 +464,7 @@ pub fn run_serve(
     };
     let card_auth_enabled = args.api_key.is_some();
     let card_listen_addr = format!("{}:{}", args.host, args.port);
+    ui::startup_progress("starting", 97, "scheduler");
     let sched = scheduler::spawn_scheduler(
         eng,
         drafter,
@@ -546,6 +549,7 @@ pub fn run_serve(
         ..server::ServerOptions::default()
     };
     let addr: std::net::SocketAddr = format!("{}:{}", args.host, args.port).parse()?;
+    ui::startup_progress("starting", 99, "binding http");
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

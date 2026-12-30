@@ -113,9 +113,6 @@ pub(crate) fn record_diag_request_summary(
     completion_tokens: usize,
     timings: Option<&RequestTimings>,
 ) {
-    let Some(diag) = diagnostics.as_ref() else {
-        return;
-    };
     let (queue_wait_ms, prep_ms, restore_ms, prefill_ms, decode_ms, total_ms) = match timings {
         Some(t) => (
             t.queue_wait_ms,
@@ -136,6 +133,28 @@ pub(crate) fn record_diag_request_summary(
         completion_tokens as f64 * 1000.0 / total_ms
     } else {
         0.0
+    };
+    // Emit live per-request summary unconditionally (even when `--diagnostics` is off).
+    let (status, cancelled, finish_reason) = match outcome {
+        "error" => (500u16, false, "error"),
+        "cancelled" => (200u16, true, "cancel"),
+        "length" => (200u16, false, "length"),
+        "tool_calls" => (200u16, false, "tool_calls"),
+        _ => (200u16, false, "stop"),
+    };
+    crate::cli::ui::log_request_summary(&crate::cli::ui::RequestLog {
+        status,
+        prompt_tokens,
+        cached_tokens,
+        completion_tokens,
+        ttft_ms: timings.and_then(|t| t.ttft_ms).unwrap_or(0.0),
+        decode_tps: (decode_ms > 0.0 && completion_tokens > 0).then_some(decode_tps),
+        wall_ms: total_ms,
+        finish_reason,
+        cancelled,
+    });
+    let Some(diag) = diagnostics.as_ref() else {
+        return;
     };
     let record = RequestSummaryRecord {
         schema_version: 0,

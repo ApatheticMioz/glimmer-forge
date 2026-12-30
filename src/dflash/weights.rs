@@ -204,6 +204,7 @@ fn load_conv_base(g: &GgufFile, name: &str) -> Result<DevBuf> {
 impl DFlash2Drafter {
     pub fn load(path: &Path, max_slots: usize) -> Result<Self> {
         let t0 = std::time::Instant::now();
+        crate::cli::ui::startup_progress("drafter", 79, "DFlash-2");
         let g = GgufFile::open(path, true)?;
         // Exhaustive whole-file gate (shape / finite headers / tensor types).
         // Packing below still decides each matrix group independently.
@@ -314,6 +315,12 @@ impl DFlash2Drafter {
                 ffn_gu,
                 ffn_down,
             });
+            let pct = (79 + (il + 1) * 9 / cfg.n_layer.max(1)).min(88) as u8;
+            crate::cli::ui::startup_progress(
+                "drafter",
+                pct,
+                &format!("{}/{} layers", il + 1, cfg.n_layer),
+            );
         }
         let kv_all5_parts: Vec<(&[u8], usize, bool)> =
             kv_all5_owned.iter().map(|(v, r, u)| (v.as_slice(), *r, *u)).collect();

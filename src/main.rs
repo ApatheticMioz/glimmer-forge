@@ -228,6 +228,7 @@ fn run_diagnostics(cmd: &DiagnosticsCmd) -> Result<()> {
 fn main() {
     let _term_caps = cli::ui::init_tracing();
     if let Err(e) = run() {
+        cli::ui::startup_clear();
         cli::ui::print_error(&e);
         std::process::exit(1);
     }
@@ -296,7 +297,11 @@ fn run() -> Result<()> {
             cfg.swa_window,
             cfg.final_logit_softcap
         );
-        let backend = ModelBackend::load(&gguf, &cfg)?;
+        let backend = {
+            cli::ui::startup_begin();
+            cli::ui::startup_progress("loading", 0, "target weights");
+            ModelBackend::load(&gguf, &cfg)?
+        };
         (cfg, tok, backend)
     };
     let mut lora_specs: Vec<LoraSpec> = cli
@@ -360,6 +365,9 @@ fn run() -> Result<()> {
     let serve_mmproj = cli.mmproj.clone();
     let serve_max_slots = cli.max_slots;
 
+    if !matches!(cli.cmd, Cmd::Serve(_)) {
+        cli::ui::startup_clear();
+    }
     match cli.cmd {
         Cmd::Selftest => {
             selftest::run_selftest(&mut eng)?;
