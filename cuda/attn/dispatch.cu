@@ -580,6 +580,180 @@ extern "C" void glimmer_paged_attn_gate_q8(
     }
 }
 
+// One gated group (256 dims) of the fused split-KV combine: split-KV
+// reduction of part_O/part_L for this token, SiLU gate from qkvg+4608.
+// Mirrors gqa16_combine_gate_to_qe_kernel (combine_ref.cu) exactly, in
+// operation order and __expf/fmaf use, so the gated values are
+// bit-identical; returns the per-lane max |v| over the 8 values this
+// lane owns.
+static __device__ __forceinline__ float combine_gate_qe_group(
+    const float* __restrict__ part_O,
+    const float* __restrict__ part_L,
+    const half* __restrict__ gt,
+    int t, int g, int kc, int c, int n_splits,
+    float v[8]
+) {
+    const int h = (g << 1) + (kc >> 2);
+    const int d0 = ((kc & 3) << 5) + (c << 2);
+    const int d1 = d0 + 16;
+
+    float max_lse = -1e30f;
+    for (int s = 0; s < n_splits; ++s) {
+        float lse = part_L[((size_t)t * n_splits + s) * GL_N_HEAD + h];
+        max_lse = fmaxf(max_lse, lse);
+    }
+
+    float sum_w = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
+    for (int s = 0; s < n_splits; ++s) {
+        const size_t pidx = ((size_t)t * n_splits + s) * GL_N_HEAD + h;
+        float lse = part_L[pidx];
+        if (lse > -1e20f) {
+            float w = __expf(lse - max_lse);
+            sum_w += w;
+            const float* po = part_O + pidx * GL_HEAD_DIM;
+            float4 p0 = *reinterpret_cast<const float4*>(po + d0);
+            float4 p1 = *reinterpret_cast<const float4*>(po + d1);
+            acc0 = fmaf(w, p0.x, acc0);
+            acc1 = fmaf(w, p0.y, acc1);
+            acc2 = fmaf(w, p0.z, acc2);
+            acc3 = fmaf(w, p0.w, acc3);
+            acc4 = fmaf(w, p1.x, acc4);
+            acc5 = fmaf(w, p1.y, acc5);
+            acc6 = fmaf(w, p1.z, acc6);
+            acc7 = fmaf(w, p1.w, acc7);
+        }
+    }
+    const float inv_w = (sum_w > 0.0f) ? (1.0f / sum_w) : 0.0f;
+
+    const int k0 = g * 256 + kc * 32 + c * 4;
+    const int k1 = k0 + 16;
+    float g0, g1, g2, g3, g4, g5, g6, g7;
+    load_half4(gt + k0, g0, g1, g2, g3);
+    load_half4(gt + k1, g4, g5, g6, g7);
+
+    v[0] = (acc0 * inv_w) / (1.0f + __expf(-g0));
+    v[1] = (acc1 * inv_w) / (1.0f + __expf(-g1));
+    v[2] = (acc2 * inv_w) / (1.0f + __expf(-g2));
+    v[3] = (acc3 * inv_w) / (1.0f + __expf(-g3));
+    v[4] = (acc4 * inv_w) / (1.0f + __expf(-g4));
+    v[5] = (acc5 * inv_w) / (1.0f + __expf(-g5));
+    v[6] = (acc6 * inv_w) / (1.0f + __expf(-g6));
+    v[7] = (acc7 * inv_w) / (1.0f + __expf(-g7));
+
+    float am = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) am = fmaxf(am, fabsf(v[i]));
+    return am;
+}
+
+// Split-half variant of gqa16_combine_gate_to_qe_kernel for m_pad <= 64:
+// grid = (m_pad, 2) -- half 0 stores groups 0..7, half 1 stores groups
+// 8..15, so M=40/m_pad=40 launches 80 CTAs instead of 40 on an 82-SM
+// RTX 3090. The QE quant scale sx[t] needs the max over ALL 16 groups,
+// so a cross-CTA reduction would need grid synchronisation (unsafe in
+// a single non-cooperative launch); instead each CTA recomputes the
+// other half's gated values for the max only and stores only its own
+// half. No shared memory beyond the original s_max[8]/s_inv, one
+// launch, and every stored value (xq/xs/sx, optional lora_x_out) is
+// computed with the identical expressions and reduction order as the
+// unsplit kernel, hence bit-identical. Split=2 is the sweet spot:
+// split=4 would still recompute all 16 groups per CTA for the max
+// while storing only 4 groups. Only launched for M > 1 (the M==1
+// xq layout differs); tail tokens are partitioned the same way.
+template <bool WRITE_LORA_X>
+__global__ void __launch_bounds__(256)
+gqa16_combine_gate_to_qe_split_kernel(
+    const float* __restrict__ part_O,
+    const float* __restrict__ part_L,
+    const half* __restrict__ qkvg,
+    uint2* __restrict__ xq,
+    float* __restrict__ xs,
+    float* __restrict__ sx,
+    int M, int m_pad, int n_splits,
+    half* __restrict__ lora_x_out
+) {
+    const int t = blockIdx.x;
+    const int half_idx = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int kc = lane >> 2;
+    const int c = lane & 3;
+    const int total_nt = m_pad >> 3;
+    const int g0 = half_idx * 8;
+    const int other0 = half_idx ? 0 : 8;
+
+    if (t >= M) {
+        // Partition of zero_tail_token_qe(t, 16, ...) for M >= 2: warp w
+        // zeroes group g0 + w only, so the two halves cover all 16
+        // groups exactly once; sx[t] is written once, by half 0.
+        if (half_idx == 0 && tid == 0) sx[t] = 0.0f;
+        const int nt = t >> 3, r = t & 7;
+        const int g = g0 + warp;
+        if (lane == 0) xs[(size_t)g * m_pad + t] = 0.0f;
+        if (lane < 16) {
+            const int k4 = lane >> 2, c2 = lane & 3;
+            const int ml = (r << 2) | c2;
+            reinterpret_cast<uint4*>(xq)[(((size_t)g * total_nt + nt) * 4 + k4) * 32 + ml] =
+                make_uint4(0, 0, 0, 0);
+        }
+        return;
+    }
+
+    const half* gt = qkvg + (size_t)t * GL_QKVG_DIM + 4608;
+    half* xo = nullptr;
+    if constexpr (WRITE_LORA_X) {
+        xo = lora_x_out + (size_t)t * GL_Q_DIM;
+    }
+    __shared__ float s_max[8];
+    __shared__ float s_inv;
+
+    float v[8][8];
+    float am_lane = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        am_lane = fmaxf(am_lane, combine_gate_qe_group(part_O, part_L, gt, t, g0 + j, kc, c, n_splits, v[j]));
+    }
+    const float am_own = warp_reduce_max(am_lane);
+
+    // Other half, max only: needed for the per-token scale sx[t], which
+    // is a max over all 16 groups. Values are discarded.
+    float tmp[8];
+    float am_other_lane = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        am_other_lane = fmaxf(am_other_lane, combine_gate_qe_group(part_O, part_L, gt, t, other0 + j, kc, c, n_splits, tmp));
+    }
+    const float am_other = warp_reduce_max(am_other_lane);
+    if (lane == 0) s_max[warp] = fmaxf(am_own, am_other);
+    __syncthreads();
+
+    if (tid < 32) {
+        float m = (tid < 8) ? s_max[tid] : 0.0f;
+        m = warp_reduce_max(m);
+        if (tid == 0) {
+            if (half_idx == 0) sx[t] = m * (1.0f / 127.0f);
+            s_inv = (m > 0.0f) ? (127.0f / m) : 0.0f;
+        }
+    }
+    __syncthreads();
+
+    const float inv = s_inv;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int g = g0 + j;
+        if constexpr (WRITE_LORA_X) {
+            const int k0 = g * 256 + kc * 32 + c * 4;
+            const int k1 = k0 + 16;
+            store_half4(xo + k0, v[j][0], v[j][1], v[j][2], v[j][3]);
+            store_half4(xo + k1, v[j][4], v[j][5], v[j][6], v[j][7]);
+        }
+        warp_quant_store_group_qe(v[j], inv, g, t, M, total_nt, m_pad, lane, xq, xs);
+    }
+}
+
 // lora_x_out != nullptr (wo LoRA, Profile 3 QE) selects the
 // WRITE_LORA_X=true epilogue on both the split-KV combine and the
 // single-split gate path; nullptr selects the Profile 1 <false> kernel.
@@ -610,19 +784,39 @@ extern "C" void glimmer_paged_attn_gate_qe(
         kq_scale, true, stream, swa_q4
     );
     if (n_splits > 1) {
-        const int gx = (M == 1) ? 1 : m_pad;
-        if (lora_x_out != nullptr) {
-            gqa16_combine_gate_to_qe_kernel<true><<<gx, 256, 0, stream>>>(
-                part_O, part_L, (const half*)qkvg,
-                (uint2*)xq, (float*)xs, sx,
-                M, m_pad, n_splits, (half*)lora_x_out
-            );
+        if (m_pad >= 32 && m_pad <= 64) {
+            // Split-half fill: grid (m_pad, 2) -- 80 CTAs at M=40/m_pad=40
+            // instead of 40 (49% of 82 SMs). Restricted to m_pad >= 32 so
+            // single-stream decode (M <= 24) avoids the 2x recompute.
+            dim3 grid(m_pad, 2);
+            if (lora_x_out != nullptr) {
+                gqa16_combine_gate_to_qe_split_kernel<true><<<grid, 256, 0, stream>>>(
+                    part_O, part_L, (const half*)qkvg,
+                    (uint2*)xq, (float*)xs, sx,
+                    M, m_pad, n_splits, (half*)lora_x_out
+                );
+            } else {
+                gqa16_combine_gate_to_qe_split_kernel<false><<<grid, 256, 0, stream>>>(
+                    part_O, part_L, (const half*)qkvg,
+                    (uint2*)xq, (float*)xs, sx,
+                    M, m_pad, n_splits, nullptr
+                );
+            }
         } else {
-            gqa16_combine_gate_to_qe_kernel<false><<<gx, 256, 0, stream>>>(
-                part_O, part_L, (const half*)qkvg,
-                (uint2*)xq, (float*)xs, sx,
-                M, m_pad, n_splits, nullptr
-            );
+            const int gx = (M == 1) ? 1 : m_pad;
+            if (lora_x_out != nullptr) {
+                gqa16_combine_gate_to_qe_kernel<true><<<gx, 256, 0, stream>>>(
+                    part_O, part_L, (const half*)qkvg,
+                    (uint2*)xq, (float*)xs, sx,
+                    M, m_pad, n_splits, (half*)lora_x_out
+                );
+            } else {
+                gqa16_combine_gate_to_qe_kernel<false><<<gx, 256, 0, stream>>>(
+                    part_O, part_L, (const half*)qkvg,
+                    (uint2*)xq, (float*)xs, sx,
+                    M, m_pad, n_splits, nullptr
+                );
+            }
         }
     } else {
         glimmer_attn_gate_to_qe(out, qkvg, xq, xs, sx, M, m_pad, lora_x_out, stream);

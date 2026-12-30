@@ -6,7 +6,9 @@ use super::types::{
     parse_anthropic_thinking_with_default, AnthropicReq,
 };
 use axum::http::StatusCode;
-use super::{joined_token_text, record_raw_turn, HttpState};
+use super::telemetry::{diag_outcome_from_finish_reason, record_diag_request_summary};
+use super::{joined_token_text, record_raw_turn, try_enqueue_request, HttpState};
+use tokio::sync::mpsc::error::TrySendError;
 use crate::chat::{
     atem_grammar_enabled, parse_assistant_tokens_ex, render_muse_chat_chunks_with_replay,
     ChatMessage,
@@ -25,6 +27,7 @@ pub(crate) async fn anthropic_messages_handler(
     State(st): State<Arc<HttpState>>,
     payload: Result<Json<AnthropicReq>, JsonRejection>,
 ) -> Response {
+    let t_http_recv = std::time::Instant::now();
     let Json(req) = match payload {
         Ok(j) => j,
         Err(rej) => return anthropic_invalid_request(&rej.body_text()),
@@ -114,21 +117,42 @@ pub(crate) async fn anthropic_messages_handler(
         }
     };
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let req_id = st.app.sched.submit(GenRequest {
-        id: 0,
-        prompt_parts,
-        max_tokens: req.max_tokens,
-        params,
-        stop_strings: req.stop_sequences.unwrap_or_default(),
-        json_mode: false,
-        grammar: compiled_grammar,
-        started_in_thinking: anth_thinking,
-        logprobs_top_n: None,
-        return_progress: false,
-        ignore_eos: false,
-        cache_prompt: true,
-        tx,
-    });
+    let req_id = match try_enqueue_request(
+        &st.app.sched,
+        GenRequest {
+            id: 0,
+            prompt_parts,
+            max_tokens: req.max_tokens,
+            params,
+            stop_strings: req.stop_sequences.unwrap_or_default(),
+            json_mode: false,
+            grammar: compiled_grammar,
+            started_in_thinking: anth_thinking,
+            logprobs_top_n: None,
+            return_progress: false,
+            ignore_eos: false,
+            cache_prompt: true,
+            t_http_recv,
+            endpoint: "anthropic_messages",
+            tx,
+        },
+    ) {
+        Ok(id) => id,
+        Err(TrySendError::Full(_)) => {
+            return anthropic_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "api_error",
+                "server overloaded",
+            );
+        }
+        Err(TrySendError::Closed(_)) => {
+            return anthropic_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "api_error",
+                "server overloaded",
+            );
+        }
+    };
     let msg_id = format!("msg_{}", req_id);
 
     if stream_mode {
@@ -148,8 +172,6 @@ pub(crate) async fn anthropic_messages_handler(
     let mut prompt_tokens = 0;
     let mut cached_tokens = 0;
     let mut completion_tokens = 0;
-    let mut ttft_ms = 0.0;
-    let mut gen_ms = 0.0;
     let mut stop_reason = "end_turn".to_string();
     let stop_sequence: Option<String> = None;
 
@@ -162,38 +184,63 @@ pub(crate) async fn anthropic_messages_handler(
                 prompt_tokens: pt,
                 cached_tokens: ct,
                 completion_tokens: gt,
-                ttft_ms: tm,
-                gen_ms: gm,
+                ttft_ms: _,
+                gen_ms: _,
                 finish_reason,
+                timings,
                 ..
             } => {
                 prompt_tokens = pt;
                 cached_tokens = ct;
                 completion_tokens = gt;
-                ttft_ms = tm;
-                gen_ms = gm;
                 if finish_reason == "length" {
                     stop_reason = "max_tokens".to_string();
                 }
+                st.telemetry.observe_request_phase_timings(&timings);
+                record_diag_request_summary(
+                    &st.diagnostics,
+                    req_id,
+                    "anthropic_messages",
+                    false,
+                    diag_outcome_from_finish_reason(&finish_reason),
+                    prompt_tokens,
+                    cached_tokens,
+                    completion_tokens,
+                    Some(&timings),
+                );
                 saw_done = true;
                 break;
             }
             StreamEvent::Error(e) => {
+                record_diag_request_summary(
+                    &st.diagnostics,
+                    req_id,
+                    "anthropic_messages",
+                    false,
+                    "error",
+                    prompt_tokens,
+                    cached_tokens,
+                    tokens.len(),
+                    None,
+                );
                 return anthropic_scheduler_error(&e);
             }
         }
     }
     if !saw_done {
+        record_diag_request_summary(
+            &st.diagnostics,
+            req_id,
+            "anthropic_messages",
+            false,
+            "error",
+            prompt_tokens,
+            cached_tokens,
+            tokens.len(),
+            None,
+        );
         return anthropic_scheduler_error("inference stream closed unexpectedly");
     }
-
-    st.telemetry.ttft_seconds.observe_seconds(ttft_ms / 1000.0);
-    st.telemetry
-        .request_prefill_time_seconds
-        .observe_seconds(ttft_ms / 1000.0);
-    st.telemetry
-        .request_decode_time_seconds
-        .observe_seconds(gen_ms / 1000.0);
 
     let raw = joined_token_text(&tokens);
     let parsed = parse_assistant_tokens_ex(

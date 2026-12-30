@@ -265,7 +265,7 @@ fn restore_checkpoint(rkv: &mut RadixKvManager, tokens: &[u32], tick: u64) -> Ch
     prompt.extend(9000..9016);
     let (found, longest, reason) = rkv.find_and_resolve_snap(&prompt, tick, 16, None);
     (
-        found.map(|found| (found.matched_len, found.snap_tier, found.resolved.swa_bytes)),
+        found.map(|found| (found.matched_len, found.snap_tier, found.resolved.swa_bytes.clone())),
         longest,
         reason,
     )
@@ -691,7 +691,7 @@ fn resilience_unwinnable_deficit_preserves_cache_and_retry_falls_back() {
     let (found, _longest, reason) = rkv.find_and_resolve_snap(&prompt, 3, 16, Some(256));
     assert_eq!(reason, "ok");
     let found = found.expect("earlier checkpoint survives, not 0");
-    assert_eq!((found.matched_len, found.resolved.swa_bytes), (256, vec![0x11u8; 16]));
+    assert_eq!((found.matched_len, found.resolved.swa_bytes.clone()), (256, vec![0x11u8; 16]));
 }
 
 #[test]
@@ -712,7 +712,7 @@ fn resilience_bounded_retry_missing_page_and_root() {
     // First match selects 512 (`hashes[3]`); its missing Disk page prunes
     // it and retries capped at `3 * 128 = 384`, landing on `hashes[1]`.
     let out = rkv.match_and_restore(&mut kv, None, &prompt, 0, 0, std::ptr::null_mut()).unwrap();
-    assert_eq!(out, (256, vec![0, 1], false, None), "retry must restore 256, not 0");
+    assert_eq!((out.matched_tokens, out.page_tbl, out.df_restored, out.hd_restored), (256, vec![0, 1], false, None), "retry must restore 256, not 0");
     assert!(!rkv.blocks.contains_key(&hashes[3]), "missing Disk page must be pruned");
     assert!(rkv.blocks.contains_key(&hashes[1]));
     // Missing root is terminal (`i == 0`): return 0 without spinning.
@@ -723,7 +723,7 @@ fn resilience_bounded_retry_missing_page_and_root() {
     let mut kv = dummy_kv();
     kv.n_swa_layers = 0;
     let out = rkv.match_and_restore(&mut kv, None, &(1..=256u32).chain(9000..9010).collect::<Vec<_>>(), 0, 0, std::ptr::null_mut()).unwrap();
-    assert_eq!(out, (0, Vec::new(), false, None));
+    assert_eq!((out.matched_tokens, out.page_tbl, out.df_restored, out.hd_restored), (0, Vec::new(), false, None));
     assert!(!rkv.blocks.contains_key(&hashes[0]));
     assert!(rkv.active_refs.iter().all(|&r| r == 0));
 }

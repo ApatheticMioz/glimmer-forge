@@ -1,0 +1,302 @@
+use super::*;
+use super::super::disk_tier::{DiskKvTier, FreeSpaceProvider};
+use super::super::ram_tier::{RamKvTier, RamSnapEntry};
+use super::super::snaps::SnapCache;
+use crate::engine::KV_GLOBAL_PAGE;
+use std::time::{Duration, Instant};
+struct GenerousSpace;
+impl FreeSpaceProvider for GenerousSpace { fn volume_space(&self, _path: &std::path::Path) -> Option<(u64, u64)> { Some((u64::MAX / 2, 1u64 << 40)) } }
+fn make_disk_tier(root: &std::path::Path) -> DiskKvTier { DiskKvTier::open_with_provider(root, 0x77, 1 << 30, Arc::new(GenerousSpace)).unwrap().0 }
+fn wait_disk_writes(tier: &DiskKvTier, n: u64) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while tier.writes.load(std::sync::atomic::Ordering::SeqCst) < n { assert!(Instant::now() < deadline); std::thread::sleep(Duration::from_millis(2)); }
+}
+
+fn blk(hash: u64, parent: u64, loc: BlockLoc, pin: u32, res: u32, idx: usize, len: usize) -> RadixBlock {
+    RadixBlock { hash, parent_hash: parent, block_idx: idx, block_len: len, loc, pin_children: pin, resident_children: res, last_tick: 1 }
+}
+fn snap_for(hash: u64) -> SwaTailSnap {
+    SwaTailSnap { hash, swa_bytes: Vec::new(), dflash_k: None, dflash_v: None, hidraft_q8: None, last_tick: 1, tier: SnapTier::Reply }
+}
+
+#[test]
+fn partial_snap_not_shadowed_by_full_page() {
+    let mut rkv = RadixKvManager::new(16);
+    let turn1: Vec<u32> = (1..=300u32).collect();
+    let h0 = hash_span(0, &turn1[0..128]);
+    rkv.blocks.insert(h0, blk(h0, 0, BlockLoc::Resident(0), 2, 2, 0, 128));
+    let h1_part = hash_span(h0, &turn1[128..240]);
+    rkv.blocks.insert(h1_part, blk(h1_part, h0, BlockLoc::Resident(1), 0, 0, 1, 112));
+    rkv.swa_snaps.insert(snap_for(h1_part));
+    let h1_full = hash_span(h0, &turn1[128..256]);
+    rkv.blocks.insert(h1_full, blk(h1_full, h0, BlockLoc::Resident(1), 0, 0, 1, 128));
+    let mut turn2 = turn1[..260].to_vec();
+    turn2.extend(1000..1040u32);
+    assert_eq!(rkv.find_best_match(&turn2, 3, None),
+        Some((240, h1_part, vec![(h0, BlockLoc::Resident(0))], Some((h1_part, BlockLoc::Resident(1))))));
+}
+
+#[test]
+fn swa_snap_hit_for_512_to_1023_token_turn_checkpoint() {
+    let mut rkv = RadixKvManager::new(16);
+    let prompt: Vec<u32> = (1..=600u32).collect();
+    let ckpt = 592usize;
+    let (mut cur, mut hashes) = (0u64, Vec::new());
+    for bidx in 0..4usize {
+        let h = hash_span(cur, &prompt[bidx * KV_GLOBAL_PAGE..(bidx + 1) * KV_GLOBAL_PAGE]);
+        rkv.blocks.insert(h, blk(h, cur, BlockLoc::Resident(bidx as i32), 1, 1, bidx, 128));
+        hashes.push(h);
+        cur = h;
+    }
+    let h_tail = hash_span(cur, &prompt[512..ckpt]);
+    rkv.blocks.insert(h_tail, blk(h_tail, cur, BlockLoc::Resident(4), 0, 0, 4, ckpt - 512));
+    let mut s = snap_for(h_tail);
+    s.tier = SnapTier::TurnCkpt;
+    rkv.swa_snaps.insert(s);
+    let mut next = prompt[..ckpt].to_vec();
+    next.extend(9000..9030u32);
+    let expected: Vec<(u64, BlockLoc)> = hashes.iter().enumerate().map(|(i, &h)| (h, BlockLoc::Resident(i as i32))).collect();
+    assert_eq!(rkv.find_best_match(&next, 2, None), Some((ckpt, h_tail, expected, Some((h_tail, BlockLoc::Resident(4))))));
+}
+
+#[test]
+fn has_any_snap_across_tiers() {
+    let mut rkv = RadixKvManager::new(4);
+    rkv.ram_tier = RamKvTier::new(1024);
+    rkv.swa_snaps.insert(snap_for(1));
+    rkv.ram_tier.insert_snap(2, RamSnapEntry { swa_bytes: vec![1u8; 8].into_boxed_slice(), dflash_k: None, dflash_v: None, checksum: 0 });
+    rkv.disk_snaps.insert(3);
+    assert!(rkv.has_any_snap(1) && rkv.has_any_snap(2) && rkv.has_any_snap(3) && !rkv.has_any_snap(99));
+}
+
+#[test]
+fn find_best_match_walks_ram_and_disk_blocks() {
+    let mut rkv = RadixKvManager::new(8);
+    let toks: Vec<u32> = (1..=200u32).collect();
+    let h0 = hash_span(0, &toks[0..128]);
+    rkv.blocks.insert(h0, blk(h0, 0, BlockLoc::Ram(h0), 1, 0, 0, 128));
+    let h_tail = hash_span(h0, &toks[128..160]);
+    rkv.blocks.insert(h_tail, blk(h_tail, h0, BlockLoc::Disk(h_tail), 0, 0, 1, 32));
+    rkv.disk_snaps.insert(h_tail);
+    let mut next = toks[..160].to_vec();
+    next.extend(9000..9010u32);
+    assert_eq!(rkv.find_best_match(&next, 2, None),
+        Some((160, h_tail, vec![(h0, BlockLoc::Ram(h0))], Some((h_tail, BlockLoc::Disk(h_tail))))));
+}
+
+fn dummy_kv() -> PagedKvPool {
+    use crate::cuda::DevBuf;
+    use crate::engine::SwaKvType;
+    let null = || DevBuf { ptr: std::ptr::null_mut(), bytes: 0 };
+    PagedKvPool {
+        n_global_layers: 1,
+        n_swa_layers: 1,
+        swa_kv_type: SwaKvType::Q8_0,
+        swa_layer_bytes: 34816,
+        max_global_pages: 4,
+        max_swa_slots: 1,
+        global_pool: null(),
+        swa_pool: null(),
+        hidraft_q_ring: null(),
+        hidraft_q_pos: null(),
+        hidraft_q_tmp: null(),
+        free_pages: Vec::new(),
+        layer_to_pool_idx: Vec::new(),
+    }
+}
+
+#[test]
+fn match_and_restore_rollback_releases_pre_pinned_resident_beyond_failure() {
+    let mut rkv = RadixKvManager::new(4);
+    let tokens: Vec<u32> = (0..385u32).collect();
+    let h0 = hash_span(0, &tokens[0..128]);
+    let h1 = hash_span(h0, &tokens[128..256]);
+    let h2 = hash_span(h1, &tokens[256..384]);
+    rkv.blocks.insert(h0, blk(h0, 0, BlockLoc::Resident(0), 1, 0, 0, 128));
+    // Middle page spilled to RAM but its tier entry is gone.
+    rkv.blocks.insert(h1, blk(h1, h0, BlockLoc::Ram(h1), 1, 1, 1, 128));
+    rkv.blocks.insert(h2, blk(h2, h1, BlockLoc::Resident(2), 0, 0, 2, 128));
+    rkv.swa_snaps.insert(snap_for(h2));
+    rkv.block_refs[..3].fill(1);
+    let mut kv = dummy_kv();
+    let out = rkv.match_and_restore(&mut kv, None, &tokens, 0, 0, std::ptr::null_mut()).unwrap();
+    assert_eq!((out.matched_tokens, out.page_tbl, out.df_restored, out.hd_restored), (0, Vec::new(), false, None));
+    // Both pre-pinned Resident pages (index 0 in page_tbl, index 2
+    // beyond the failed index 1) are released: zero active_refs leak.
+    assert_eq!(&rkv.active_refs[..3], &[0, 0, 0]);
+    assert!(kv.free_pages.is_empty());
+    // The dead Ram block self-healed; the Resident leaf is kept.
+    assert!(!rkv.blocks.contains_key(&h1));
+    assert!(rkv.blocks.contains_key(&h2));
+}
+
+#[test]
+fn ghost_disk_snap_falls_back_to_earlier_checkpoint() {
+    let mut rkv = RadixKvManager::new(8);
+    let prompt: Vec<u32> = (1..=288u32).collect();
+    let h0 = hash_span(0, &prompt[0..128]);
+    let h1_full = hash_span(h0, &prompt[128..256]);
+    let h_tail = hash_span(h1_full, &prompt[256..288]);
+    let h_earlier = hash_span(h0, &prompt[128..240]);
+    rkv.blocks.insert(h0, blk(h0, 0, BlockLoc::Resident(0), 1, 1, 0, 128));
+    rkv.blocks.insert(h1_full, blk(h1_full, h0, BlockLoc::Resident(1), 0, 0, 1, 128));
+    rkv.blocks.insert(h_tail, blk(h_tail, h1_full, BlockLoc::Resident(2), 0, 0, 2, 32));
+    rkv.blocks.insert(h_earlier, blk(h_earlier, h0, BlockLoc::Resident(1), 0, 0, 1, 112));
+    rkv.disk_snaps.insert(h_tail); // ghost: no disk tier / file behind it
+    rkv.swa_snaps.insert(snap_for(h_earlier));
+    let mut next = prompt; next.extend(9000..9010u32);
+    let (found, longest, reason) = rkv.find_and_resolve_snap(&next, 2, 33 * 34816, None);
+    assert_eq!(reason, "ok");
+    let found = found.expect("earlier checkpoint must survive");
+    assert_eq!((found.matched_len, found.snap_tier, longest), (240, "snap_cache", 288));
+    assert_eq!(h_earlier, hash_span(h0, &next[128..240]));
+    assert!(!rkv.disk_snaps.contains(&h_tail) && rkv.miss_no_snap >= 1);
+}
+
+#[test]
+fn restore_spilled_disk_page_missing_clears_disk_sets() {
+    let mut rkv = RadixKvManager::new(4);
+    rkv.blocks.insert(42, blk(42, 0, BlockLoc::Disk(42), 0, 0, 0, 128));
+    rkv.disk_persisted.insert(42); rkv.disk_snaps.insert(42);
+    let mut kv = dummy_kv();
+    let mut pending: Vec<Vec<u8>> = Vec::new();
+    assert_eq!(rkv.restore_spilled_page(&mut kv, 42, 8, std::ptr::null_mut(), &mut pending).unwrap(), None); assert!(pending.is_empty());
+    assert!(!rkv.blocks.contains_key(&42) && !rkv.disk_persisted.contains(&42) && !rkv.disk_snaps.contains(&42));
+}
+
+#[test]
+fn transient_disk_page_does_not_prune_live_block() {
+    // Replacing the record with a directory makes `File::open` fail
+    // with `PermissionDenied` (transient), never corruption.
+    let dir = tempfile::tempdir().unwrap();
+    let tier = make_disk_tier(dir.path());
+    tier.enqueue_page(42, 0, 0, 128, Arc::from([5u8; 8]));
+    wait_disk_writes(&tier, 1);
+    let path = tier.namespace_dir.join(format!("blk_{:016x}.fgkv", 42u64));
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let mut rkv = RadixKvManager::new(4);
+    rkv.blocks.insert(42, blk(42, 0, BlockLoc::Disk(42), 0, 0, 0, 128));
+    rkv.disk_persisted.insert(42); rkv.disk_snaps.insert(42); rkv.disk_tier = Some(tier);
+    let mut kv = dummy_kv();
+    let mut pending: Vec<Vec<u8>> = Vec::new();
+    assert_eq!(rkv.restore_spilled_page(&mut kv, 42, 8, std::ptr::null_mut(), &mut pending).unwrap(), None); assert!(pending.is_empty());
+    assert!(rkv.blocks.contains_key(&42) && rkv.disk_persisted.contains(&42) && rkv.disk_snaps.contains(&42) && path.is_dir());
+    assert_eq!(rkv.disk_errors(), 0, "transient read must not count as an error");
+}
+
+#[test]
+fn transient_disk_snap_does_not_drop_disk_snaps() {
+    let dir = tempfile::tempdir().unwrap();
+    let tier = make_disk_tier(dir.path());
+    tier.enqueue_snap(43, Arc::from([6u8; 16]));
+    wait_disk_writes(&tier, 1);
+    let path = tier.namespace_dir.join(format!("snp_{:016x}.fgsnp", 43u64));
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let mut rkv = RadixKvManager::new(4);
+    rkv.disk_tier = Some(tier); rkv.disk_snaps.insert(43); rkv.pending_disk_snaps.insert(43, 999);
+    assert!(matches!(rkv.resolve_snap(43, 1, 16), SnapResolution::Transient));
+    assert!(rkv.disk_snaps.contains(&43) && rkv.pending_disk_snaps.contains_key(&43));
+    assert_eq!(rkv.disk_errors(), 0);
+}
+
+#[test]
+fn rollback_restore_empty_pending_needs_no_sync() {
+    // All-Resident warm path: no staged H2D, so rollback must return
+    // Ok without touching `stream` (null here proves no sync call).
+    let mut rkv = RadixKvManager::new(4);
+    let mut kv = dummy_kv();
+    let mut pending: Vec<Vec<u8>> = Vec::new();
+    assert!(rkv.rollback_restore(&mut kv, &[], None, None, &[], &mut pending, std::ptr::null_mut()).is_ok());
+    assert!(pending.is_empty());
+}
+
+fn cache_snap(hash: u64, bytes: usize, tick: u64) -> SwaTailSnap {
+    SwaTailSnap { hash, swa_bytes: vec![7u8; bytes], dflash_k: None, dflash_v: None, hidraft_q8: None, last_tick: tick, tier: SnapTier::Reply }
+}
+
+#[test]
+fn snap_cache_get_arc_returns_shared_arc() {
+    let mut cache = SnapCache::new(10_000);
+    cache.insert(cache_snap(42, 16, 1));
+    let first = cache.get_arc(42).unwrap();
+    let second = cache.get_arc(42).unwrap();
+    assert!(Arc::ptr_eq(&first, &second), "get_arc must share, not clone, the payload");
+    assert_eq!(first.swa_bytes.len(), 16);
+    assert!(cache.get_arc(99).is_none());
+}
+
+#[test]
+fn find_best_match_scan_reports_structural_in_single_pass() {
+    let mut rkv = RadixKvManager::new(16);
+    let prompt: Vec<u32> = (1..=512u32).collect();
+    let (mut cur, mut hashes) = (0u64, Vec::new());
+    for bidx in 0..4usize {
+        let h = hash_span(cur, &prompt[bidx * KV_GLOBAL_PAGE..(bidx + 1) * KV_GLOBAL_PAGE]);
+        rkv.blocks.insert(h, blk(h, cur, BlockLoc::Resident(bidx as i32), 1, 1, bidx, 128));
+        hashes.push(h);
+        cur = h;
+    }
+    rkv.swa_snaps.insert(snap_for(hashes[1]));
+    let mut next = prompt;
+    next.extend(9000..9010u32);
+    let scan = rkv.find_best_match_scan(&next, 2, None);
+    assert_eq!(scan.structural_tokens, 512, "structural prefix is snap-independent");
+    assert_eq!(scan.best, Some((256, hashes[1], vec![(hashes[0], BlockLoc::Resident(0)), (hashes[1], BlockLoc::Resident(1))], None)));
+}
+
+#[test]
+fn missing_page_at_257_preserves_initial_structural_in_report() {
+    // 1,875 full pages = 240,000 tokens; page 257 (32,896 tokens in)
+    // is spilled to RAM with no tier entry, so the first attempt must
+    // retry capped at 257 * 128 and land on the 32,768-token checkpoint
+    // while the report keeps the uncapped initial structural value.
+    let tokens: Vec<u32> = (1..=240_001u32).collect();
+    let mut rkv = RadixKvManager::new(2048);
+    let mut cur = 0u64;
+    let mut hashes = Vec::with_capacity(1875);
+    for bidx in 0..1875usize {
+        let h = hash_span(cur, &tokens[bidx * KV_GLOBAL_PAGE..(bidx + 1) * KV_GLOBAL_PAGE]);
+        rkv.blocks.insert(h, blk(h, cur, BlockLoc::Resident(bidx as i32), 1, 1, bidx, 128));
+        hashes.push(h);
+        cur = h;
+    }
+    rkv.swa_snaps.insert(snap_for(hashes[1874]));
+    rkv.swa_snaps.insert(snap_for(hashes[255]));
+    rkv.blocks.get_mut(&hashes[257]).unwrap().loc = BlockLoc::Ram(hashes[257]);
+    let mut kv = dummy_kv();
+    kv.n_swa_layers = 0;
+    let out = rkv.match_and_restore(&mut kv, None, &tokens, 0, 0, std::ptr::null_mut()).unwrap();
+    assert_eq!(out.matched_tokens, 32_768);
+    assert_eq!(out.page_tbl, (0..256).collect::<Vec<i32>>());
+    assert!(!out.df_restored && out.hd_restored.is_none());
+    assert_eq!(out.report.tier, "vram");
+    assert_eq!(out.report.initial_structural_tokens, 240_000);
+    assert_eq!(out.report.effective_tokens, 32_768);
+    assert_eq!(out.report.retries, 1);
+    assert_eq!(out.report.missing_page_idx, Some(257));
+    assert_eq!(out.report.reason, "ok");
+    assert!(!rkv.blocks.contains_key(&hashes[257]), "dead spilled page must be pruned");
+}
+
+#[test]
+fn partial_failure_with_empty_full_pages_terminates_without_some_zero_retry() {
+    // Partial-only match on page 0: a `Some(0)` retry cap would be a
+    // wasted `find_best_match_scan` pass returning `None`.
+    let mut rkv = RadixKvManager::new(8);
+    let tokens: Vec<u32> = (0..170u32).collect();
+    let h_part = hash_span(0, &tokens[0..32]);
+    rkv.blocks.insert(h_part, blk(h_part, 0, BlockLoc::Ram(h_part), 0, 0, 0, 32));
+    rkv.swa_snaps.insert(snap_for(h_part));
+    let mut kv = dummy_kv();
+    kv.n_swa_layers = 0;
+    let out = rkv.match_and_restore(&mut kv, None, &tokens, 0, 0, std::ptr::null_mut()).unwrap();
+    assert_eq!(out.matched_tokens, 0);
+    assert!(out.page_tbl.is_empty());
+    assert_eq!(out.report.retries, 0, "no redundant Some(0) retry loop");
+    assert_eq!(out.report.missing_page_idx, Some(0));
+    assert_eq!(out.report.effective_tokens, 0);
+    assert_eq!(out.report.reason, "partial_missing");
+    assert!(!rkv.blocks.contains_key(&h_part), "dead partial page must be pruned");
+}

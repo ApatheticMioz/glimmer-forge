@@ -1,9 +1,11 @@
 //! Lock-free Prometheus histograms, KV pool gauges, and slot snapshots
 //! exposed by `/metrics` and `/slots`.
 
+use crate::diagnostics::{current_ts_unix_ms, DiagnosticsSink, RequestSummaryRecord};
+use crate::scheduler::RequestTimings;
 use serde::Serialize;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 /// Canonical vLLM TTFT histogram buckets (seconds).
 pub const VLLM_TTFT_BUCKETS: &[f64] = &[
@@ -76,6 +78,106 @@ impl PromHistogram {
     }
 }
 
+/// Map a scheduler `finish_reason` to the allowlisted diagnostics outcome.
+/// Unknown finish reasons are reported as `stop` so the record always
+/// passes `DiagnosticsSink` sanitization.
+pub(crate) fn diag_outcome_from_finish_reason(finish_reason: &str) -> &'static str {
+    match finish_reason {
+        "length" => "length",
+        "tool_calls" => "tool_calls",
+        _ => "stop",
+    }
+}
+
+fn ms_u64(ms: f64) -> u64 {
+    if ms.is_finite() && ms > 0.0 {
+        ms as u64
+    } else {
+        0
+    }
+}
+
+/// Emit one `request_summary` diagnostics record when a sink is wired.
+/// Zero cost when `diagnostics` is `None`: the early return happens before
+/// any aliasing, allocation, or serialization. `timings` is `None` for
+/// `Error` / cancelled paths where the scheduler sent no terminal timing
+/// breakdown; those records carry zeroed phases and `ttft_ms: None`.
+pub(crate) fn record_diag_request_summary(
+    diagnostics: &Option<Arc<DiagnosticsSink>>,
+    req_id: u64,
+    endpoint: &'static str,
+    stream: bool,
+    outcome: &str,
+    prompt_tokens: usize,
+    cached_tokens: usize,
+    completion_tokens: usize,
+    timings: Option<&RequestTimings>,
+) {
+    let Some(diag) = diagnostics.as_ref() else {
+        return;
+    };
+    let (queue_wait_ms, prep_ms, restore_ms, prefill_ms, decode_ms, total_ms) = match timings {
+        Some(t) => (
+            t.queue_wait_ms,
+            t.prep_ms,
+            t.restore_ms,
+            t.prefill_ms,
+            t.decode_ms,
+            t.total_ms,
+        ),
+        None => (0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+    };
+    let decode_tps = if decode_ms > 0.0 && completion_tokens > 0 {
+        completion_tokens as f64 * 1000.0 / decode_ms
+    } else {
+        0.0
+    };
+    let wall_output_tps = if total_ms > 0.0 && completion_tokens > 0 {
+        completion_tokens as f64 * 1000.0 / total_ms
+    } else {
+        0.0
+    };
+    let record = RequestSummaryRecord {
+        schema_version: 0,
+        event_type: "request_summary",
+        ts_unix_ms: current_ts_unix_ms(),
+        run_id: "glimmer-forge".to_owned(),
+        req_alias: diag.request_alias(&req_id.to_string()),
+        prefix_1k_alias: timings
+            .and_then(|t| t.prefix_hash_1k)
+            .map(|hash| diag.prefix_alias(&hash.to_string())),
+        endpoint: endpoint.to_owned(),
+        stream,
+        outcome: outcome.to_owned(),
+        prompt_tokens: prompt_tokens as u64,
+        cached_tokens: cached_tokens as u64,
+        uncached_tokens: prompt_tokens.saturating_sub(cached_tokens) as u64,
+        completion_tokens: completion_tokens as u64,
+        queue_wait_ms: ms_u64(queue_wait_ms),
+        prep_ms: ms_u64(prep_ms),
+        restore_ms: ms_u64(restore_ms),
+        prefill_ms: ms_u64(prefill_ms),
+        decode_ms: ms_u64(decode_ms),
+        total_ms: ms_u64(total_ms),
+        ttft_ms: timings.and_then(|t| t.ttft_ms),
+        decode_tps,
+        wall_output_tps,
+        spec_proposed: timings.map_or(0, |t| t.spec_proposed),
+        spec_accepted: timings.map_or(0, |t| t.spec_accepted),
+        spec_steps: timings.map_or(0, |t| t.spec_steps),
+        restore_tier: timings.map_or("none", |t| t.restore_tier).to_owned(),
+        restore_initial_structural_tokens: timings
+            .map_or(0, |t| t.restore_initial_structural_tokens) as u64,
+        restore_effective_tokens: timings.map_or(0, |t| t.restore_effective_tokens) as u64,
+        restore_retries: timings.map_or(0, |t| t.restore_retries) as u64,
+        restore_reason: timings.map_or("none", |t| t.restore_reason).to_owned(),
+        restore_missing_page_idx: timings.and_then(|t| t.restore_missing_page_idx),
+        disk_pending_jobs: timings.map_or(0, |t| t.disk_pending_jobs),
+        disk_pending_bytes: timings.map_or(0, |t| t.disk_pending_bytes),
+    };
+    let _ = diag.record_request_summary(record);
+}
+
 /// Snapshot of a single inference slot for `GET /slots` (llama.cpp shape).
 #[derive(Debug, Clone, Serialize)]
 pub struct SlotSnapshot {
@@ -126,6 +228,26 @@ impl PromTelemetry {
             request_decode_time_seconds: PromHistogram::new(VLLM_REQ_TIME_BUCKETS),
             slots: RwLock::new(Vec::new()),
         }
+    }
+
+    /// Observe phase histograms from scheduler-owned `RequestTimings`.
+    ///
+    /// `request_queue_time_seconds` uses `queue_wait_ms` (which excludes
+    /// restore/alloc), `request_prefill_time_seconds` uses `prefill_ms`
+    /// (never TTFT), and `request_decode_time_seconds` uses `decode_ms`
+    /// (which excludes post-decode D2H). TTFT is observed only when the
+    /// scheduler actually produced a first token (`ttft_ms` is `Some`), so
+    /// `max_tokens == 0` or an early cancel never fabricates a `0.0` TTFT.
+    pub fn observe_request_phase_timings(&self, timings: &RequestTimings) {
+        self.request_queue_time_seconds
+            .observe_seconds(timings.queue_wait_ms / 1000.0);
+        self.request_prefill_time_seconds
+            .observe_seconds(timings.prefill_ms / 1000.0);
+        if let Some(ttft_ms) = timings.ttft_ms {
+            self.ttft_seconds.observe_seconds(ttft_ms / 1000.0);
+        }
+        self.request_decode_time_seconds
+            .observe_seconds(timings.decode_ms / 1000.0);
     }
 
     pub fn kv_cache_usage_frac(&self) -> f64 {
@@ -189,5 +311,133 @@ impl PromTelemetry {
                 }
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diagnostics::{DiagnosticsConfig, DiagnosticsMode};
+    use crate::scheduler::{EngineSchedulerHandle, GenRequest, ServerMetrics};
+    use crate::spec::SampleParams;
+    use tokio::sync::mpsc;
+
+    fn empty_metrics() -> Arc<ServerMetrics> {
+        Arc::new(ServerMetrics {
+            requests_total: AtomicU64::new(0), active_seqs: AtomicU64::new(0), waiting_seqs: AtomicU64::new(0),
+            prompt_tokens_total: AtomicU64::new(0), cached_tokens_total: AtomicU64::new(0), gen_tokens_total: AtomicU64::new(0),
+            spec_steps_total: AtomicU64::new(0), spec_accepted_total: AtomicU64::new(0),
+            radix_evictions_total: AtomicU64::new(0), snap_evictions_total: AtomicU64::new(0),
+            hidraft_strips_total: AtomicU64::new(0), radix_miss_no_snap_total: AtomicU64::new(0),
+            queue_wait_ms_total: AtomicU64::new(0), queue_wait_ms_last: AtomicU64::new(0),
+            swa_snaps_count: AtomicU64::new(0), swa_dflash_bytes: AtomicU64::new(0),
+            hidraft_snap_bytes: AtomicU64::new(0), vis_cache_bytes: AtomicU64::new(0),
+            dflash_strips_total: AtomicU64::new(0), kv_ram_spills_total: AtomicU64::new(0),
+            kv_ram_restores_total: AtomicU64::new(0), kv_ram_evictions_total: AtomicU64::new(0),
+            kv_ram_bytes: AtomicU64::new(0), kv_disk_writes_total: AtomicU64::new(0),
+            kv_disk_restores_total: AtomicU64::new(0), kv_disk_errors_total: AtomicU64::new(0),
+            kv_disk_evictions_total: AtomicU64::new(0), kv_disk_dropped_total: AtomicU64::new(0),
+            kv_disk_free_bytes: AtomicU64::new(0), kv_disk_reserve_bytes: AtomicU64::new(0),
+            kv_disk_drops_by_reason: [const { AtomicU64::new(0) }; 14],
+            kv_disk_evictions_by_reason: [const { AtomicU64::new(0) }; 14],
+            kv_disk_pending_jobs: AtomicU64::new(0), kv_disk_pending_bytes: AtomicU64::new(0),
+            kv_disk_dropped_duplicate: AtomicU64::new(0), diag_dropped_events: AtomicU64::new(0),
+            kv_disk_bytes: AtomicU64::new(0), max_ctx: 1024, max_slots: 1, model_name: "m".to_string(),
+        })
+    }
+
+    #[test]
+    fn phase_timings_are_independent_and_skip_missing_ttft() {
+        let tel = PromTelemetry::new();
+        let t = RequestTimings {
+            queue_wait_ms: 150.0,
+            prep_ms: 20.0,
+            restore_ms: 80.0,
+            prefill_ms: 300.0,
+            decode_ms: 500.0,
+            total_ms: 1050.0,
+            ttft_ms: Some(550.0),
+            ..RequestTimings::default()
+        };
+        tel.observe_request_phase_timings(&t);
+        let (_, prefill_sum, prefill_cnt) = tel.request_prefill_time_seconds.snapshot();
+        let (_, ttft_sum, ttft_cnt) = tel.ttft_seconds.snapshot();
+        let (_, q_sum, q_cnt) = tel.request_queue_time_seconds.snapshot();
+        let (_, dec_sum, dec_cnt) = tel.request_decode_time_seconds.snapshot();
+        assert_eq!((prefill_cnt, ttft_cnt, q_cnt, dec_cnt), (1, 1, 1, 1));
+        assert!((prefill_sum - 0.300).abs() < 1e-4, "prefill_sum={prefill_sum}");
+        assert!((ttft_sum - 0.550).abs() < 1e-4, "ttft_sum={ttft_sum}");
+        assert!((q_sum - 0.150).abs() < 1e-4, "q_sum={q_sum}");
+        assert!((dec_sum - 0.500).abs() < 1e-4, "dec_sum={dec_sum}");
+        // Cancel / max_tokens == 0: ttft_ms is None -> must NOT observe TTFT.
+        let cancelled = RequestTimings {
+            queue_wait_ms: 50.0,
+            prefill_ms: 0.0,
+            decode_ms: 0.0,
+            ttft_ms: None,
+            ..RequestTimings::default()
+        };
+        tel.observe_request_phase_timings(&cancelled);
+        assert_eq!(tel.ttft_seconds.snapshot().2, 1, "missing ttft_ms must not increment count");
+        assert_eq!(tel.request_prefill_time_seconds.snapshot().2, 2);
+    }
+
+    #[test]
+    fn bounded_enqueue_rejects_when_full_without_counting_or_reusing_id() {
+        let (req_tx, _req_rx) = mpsc::channel(1);
+        let metrics = empty_metrics();
+        let sched = EngineSchedulerHandle {
+            req_tx,
+            metrics: metrics.clone(),
+            next_req_id: AtomicU64::new(1_000_000),
+        };
+        let mk_req = || {
+            let (tx, _) = mpsc::unbounded_channel();
+            GenRequest {
+                id: 0,
+                prompt_parts: Vec::new(),
+                max_tokens: 4,
+                params: SampleParams { temperature: 0.0, top_p: 1.0, top_k: 16, min_p: 0.0, seed: 1 },
+                stop_strings: Vec::new(),
+                json_mode: false,
+                grammar: None,
+                logprobs_top_n: None,
+                return_progress: false,
+                ignore_eos: false,
+                cache_prompt: true,
+                started_in_thinking: false,
+                tx,
+                t_http_recv: std::time::Instant::now(),
+                endpoint: "openai_chat",
+            }
+        };
+        assert_eq!(crate::server::try_enqueue_request(&sched, mk_req()).unwrap(), 1_000_001);
+        assert!(matches!(
+            crate::server::try_enqueue_request(&sched, mk_req()),
+            Err(mpsc::error::TrySendError::Full(_))
+        ));
+        assert_eq!(metrics.requests_total.load(Ordering::Relaxed), 1);
+        assert_eq!(sched.next_req_id.load(Ordering::Relaxed), 1_000_002);
+    }
+
+    #[test]
+    fn cancel_summary_records_cancelled_outcome_with_no_ttft() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("diag.jsonl");
+        let sink = DiagnosticsSink::new(DiagnosticsConfig {
+            mode: DiagnosticsMode::Summary,
+            file: Some(path.clone()),
+            sanitize: true,
+            ..DiagnosticsConfig::default()
+        })
+        .unwrap()
+        .unwrap();
+        let diag = Some(sink.clone());
+        record_diag_request_summary(&diag, 42, "openai_chat", true, "cancelled", 12, 4, 0, None);
+        sink.flush_and_shutdown();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let rec: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(rec["outcome"], "cancelled");
+        assert!(rec["ttft_ms"].is_null());
     }
 }

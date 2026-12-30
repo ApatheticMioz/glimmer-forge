@@ -2,7 +2,10 @@
 //! admission with Radix prefix matching, and sequence retirement/cleanup.
 
 use super::spec_mixed::flush_all_hidraft_pending;
-use super::state::{flush_hidraft_pending, ActiveSeq, GenRequest, PendingRequest, ServerMetrics, StreamEvent};
+use super::state::{
+    build_request_timings, flush_hidraft_pending, prefix_hash_1k, ActiveSeq, GenRequest,
+    PendingRequest, ServerMetrics, StreamEvent,
+};
 use crate::chat::{FastJsonGuard, PromptPart};
 use crate::dflash::{DFlash2Drafter, DF_RING_CAP, HD_TOK_Q8_BYTES};
 use crate::engine::{GlimmerEngine, KV_GLOBAL_PAGE};
@@ -445,6 +448,17 @@ pub(super) fn finish_seq(
     if reason == "error" {
         seq.errored = true;
     }
+    // Snapshot phase timings BEFORE any finish cleanup (HiDraft flush,
+    // final-stop tap forward, `insert_prefix` D2H): decode time must be
+    // measured to the last token, never to snapshot capture. `t_last_tok`
+    // is set here only when the token writers left it unset; decode
+    // workers that emit tokens should refresh it (see `ActiveSeq`).
+    let t_finish = Instant::now();
+    seq.t_finish = Some(t_finish);
+    if seq.t_last_tok.is_none() && seq.t_first_tok.is_some() {
+        seq.t_last_tok = Some(t_finish);
+    }
+    let timings = build_request_timings(&seq, t_finish, metrics);
     // Flush pending HiDraft BEFORE any `hidraft_staged_len` check below
     // (`needs_final_stop_tap_flush` and the insert gate). The flush itself
     // no-ops when `hidraft_pending_bytes == 0`.
@@ -514,10 +528,15 @@ pub(super) fn finish_seq(
         free_df.push(d);
     }
 
-    let now = Instant::now();
-    let ttft_ms = seq.t_first_tok.map(|t| (t - seq.t_submit).as_secs_f64() * 1000.0).unwrap_or(0.0);
-    let gen_ms = seq.t_first_tok.map(|t| (now - t).as_secs_f64() * 1000.0).unwrap_or(0.0);
+    let ttft_ms = timings.ttft_ms.unwrap_or(0.0);
+    let gen_ms = timings.decode_ms;
     let draft_n_accepted = seq.gen_tokens.len().saturating_sub(seq.decode_steps.max(1));
+    // A "stop" reported for a closed client channel is a disconnect.
+    let finish_reason = if reason == "stop" && seq.tx.is_closed() {
+        "cancelled"
+    } else {
+        reason
+    };
     // Flush held trailing multibyte bytes unconditionally (also on errored seqs, which previously
     // dropped dangling bytes silently); Done is still sent only if !errored.
     seq.emit_utf8_tail();
@@ -534,8 +553,9 @@ pub(super) fn finish_seq(
             ttft_ms,
             gen_ms,
             draft_n_accepted,
-            finish_reason: reason.to_string(),
+            finish_reason: finish_reason.to_string(),
             logprobs,
+            timings,
         });
     }
     metrics.active_seqs.store(active.len() as u64, Ordering::Relaxed);
@@ -560,7 +580,7 @@ pub(super) fn admit_waiting(
     free_swa: &mut Vec<usize>,
     free_df: &mut Vec<usize>,
     vis_cache: &mut VisCache,
-    req_rx: &mut mpsc::UnboundedReceiver<GenRequest>,
+    req_rx: &mut mpsc::Receiver<GenRequest>,
     tok: &Arc<Tokenizer>,
     vision: Option<&VisionEncoder>,
     parked_vision: &mut Option<ParkedVision>,
@@ -619,9 +639,8 @@ pub(super) fn admit_waiting(
         match req_rx.blocking_recv() {
             Some(req) => {
                 if !req.tx.is_closed() {
-                    let t_sub = Instant::now();
                     match prepare_request(&mut *eng, &req, tok, vision, parked_vision, mmproj_swap_path, draft_swap_ref, &mut dflash_swapped, drafter_reload_pending, drafter_reload_last_attempt, drafter, active, free_df, rkv, vis_cache, img_start_id, img_end_id) {
-                        Ok((ptoks, vimgs)) => waiting.push_back((req, ptoks, vimgs, t_sub)),
+                        Ok((ptoks, vimgs)) => { let t_prep_done = Instant::now(); waiting.push_back((req, ptoks, vimgs, Instant::now(), t_prep_done)); }
                         Err(e) => { let _ = req.tx.send(StreamEvent::Error(format!("{}", e))); }
                     }
                 }
@@ -633,9 +652,8 @@ pub(super) fn admit_waiting(
         if req.tx.is_closed() {
             continue;
         }
-        let t_sub = Instant::now();
         match prepare_request(&mut *eng, &req, tok, vision, parked_vision, mmproj_swap_path, draft_swap_ref, &mut dflash_swapped, drafter_reload_pending, drafter_reload_last_attempt, drafter, active, free_df, rkv, vis_cache, img_start_id, img_end_id) {
-            Ok((ptoks, vimgs)) => waiting.push_back((req, ptoks, vimgs, t_sub)),
+            Ok((ptoks, vimgs)) => { let t_prep_done = Instant::now(); waiting.push_back((req, ptoks, vimgs, Instant::now(), t_prep_done)); }
             Err(e) => { let _ = req.tx.send(StreamEvent::Error(format!("{}", e))); }
         }
     }
@@ -675,7 +693,7 @@ pub(super) fn admit_waiting(
 
     // 2. Admit waiting requests into free SWA slots (with 16-tok CoW Radix restore + in-flight dedup!)
     let mut deferred = VecDeque::new();
-    while let Some((req, ptoks, vimgs, t_sub)) = waiting.pop_front() {
+    while let Some((req, ptoks, vimgs, t_queue_enter, t_prep_done)) = waiting.pop_front() {
         // Reject prompts that cannot fit even 1 token inside max_ctx immediately (never hang!)
         if ptoks.len() >= metrics.max_ctx {
             let _ = req.tx.send(StreamEvent::Error(format!(
@@ -685,7 +703,7 @@ pub(super) fn admit_waiting(
             continue;
         }
         if free_swa.is_empty() || active.len() >= eng.kv.max_swa_slots {
-            deferred.push_back((req, ptoks, vimgs, t_sub));
+            deferred.push_back((req, ptoks, vimgs, t_queue_enter, t_prep_done));
             continue;
         }
         // Drop cancelled requests early
@@ -695,8 +713,15 @@ pub(super) fn admit_waiting(
         let swa_slot = free_swa.pop().unwrap();
         let df_slot = free_df.pop();
 
+        // Restore report defaults for the `cache_prompt == false` path;
+        // overwritten from `RestoreOutcome::report` on a hit attempt.
+        let (mut restore_tier, mut restore_initial, mut restore_effective, mut restore_retries, mut restore_reason, mut restore_missing) = ("none", 0usize, 0usize, 0u32, "none", None);
+        let (mut t_restore_start, mut t_restore_done): (Option<Instant>, Option<Instant>) = (None, None);
         // Try 16-token sub-page CoW Radix prefix match (skipped when cache_prompt is false).
+        // `RestoreOutcome` is a struct with `matched`, `page_tbl`,
+        // `df_restored`, `hd_restored`, and `report: RestoreReport`.
         let (matched, mut page_tbl, df_restored, hd_restored) = if req.cache_prompt {
+            let restore_start = Instant::now();
             match rkv.match_and_restore(
                 &mut eng.kv,
                 if df_slot.is_some() { drafter.as_ref() } else { None },
@@ -705,7 +730,17 @@ pub(super) fn admit_waiting(
                 df_slot.unwrap_or(0),
                 eng.stream.raw,
             ) {
-                Ok(res) => res,
+                Ok(outcome) => {
+                    t_restore_start = Some(restore_start);
+                    t_restore_done = Some(Instant::now());
+                    restore_tier = outcome.report.tier;
+                    restore_initial = outcome.report.initial_structural_tokens;
+                    restore_effective = outcome.report.effective_tokens;
+                    restore_retries = outcome.report.retries;
+                    restore_reason = outcome.report.reason;
+                    restore_missing = outcome.report.missing_page_idx;
+                    (outcome.matched_tokens, outcome.page_tbl, outcome.df_restored, outcome.hd_restored)
+                }
                 Err(e) => {
                     free_swa.push(swa_slot);
                     if let Some(d) = df_slot { free_df.push(d); }
@@ -722,7 +757,7 @@ pub(super) fn admit_waiting(
             rkv.release_pages(&mut eng.kv, &page_tbl);
             free_swa.push(swa_slot);
             if let Some(d) = df_slot { free_df.push(d); }
-            deferred.push_back((req, ptoks, vimgs, t_sub));
+            deferred.push_back((req, ptoks, vimgs, t_queue_enter, t_prep_done));
             continue;
         }
 
@@ -741,7 +776,7 @@ pub(super) fn admit_waiting(
             rkv.release_pages(&mut eng.kv, &page_tbl);
             free_swa.push(swa_slot);
             if let Some(d) = df_slot { free_df.push(d); }
-            deferred.push_back((req, ptoks, vimgs, t_sub));
+            deferred.push_back((req, ptoks, vimgs, t_queue_enter, t_prep_done));
             break;
         }
         match rkv.alloc_pages(&mut eng.kv, extra_needed) {
@@ -754,7 +789,7 @@ pub(super) fn admit_waiting(
                     let _ = req.tx.send(StreamEvent::Error(format!("KV OOM admitting request: {}", e)));
                     continue;
                 }
-                deferred.push_back((req, ptoks, vimgs, t_sub));
+                deferred.push_back((req, ptoks, vimgs, t_queue_enter, t_prep_done));
                 break;
             }
         }
@@ -826,7 +861,7 @@ pub(super) fn admit_waiting(
         let history = ptoks.clone();
 
         let prefill_start = Instant::now();
-        let queue_wait_ms = prefill_start.saturating_duration_since(t_sub).as_millis() as u64;
+        let queue_wait_ms = prefill_start.saturating_duration_since(t_queue_enter).as_millis() as u64;
         metrics.queue_wait_ms_total.fetch_add(queue_wait_ms, Ordering::Relaxed);
         metrics.queue_wait_ms_last.store(queue_wait_ms, Ordering::Relaxed);
         telemetry
@@ -840,6 +875,7 @@ pub(super) fn admit_waiting(
                 time_ms: 0,
             });
         }
+        let p1k = prefix_hash_1k(&ptoks);
         active.push(ActiveSeq {
             req_id: req.id,
             swa_slot,
@@ -889,12 +925,18 @@ pub(super) fn admit_waiting(
             planner: HybridDraftPlanner::new(req.params.seed),
             gov: SpecGovernor::new(eng.backend.is_mixed()),
             tx: req.tx,
-            t_submit: t_sub,
+            t_submit: t_queue_enter,
             prefill_start,
             return_progress: req.return_progress,
             ignore_eos: req.ignore_eos,
             cache_prompt: req.cache_prompt,
             t_first_tok: None,
+            t_http_recv: req.t_http_recv, t_prep_done: Some(t_prep_done), t_queue_enter, t_admit: prefill_start,
+            t_restore_start, t_restore_done, t_prefill_done: None, t_last_tok: None, t_finish: None,
+            prefix_hash_1k: p1k,
+            restore_tier, restore_initial_structural_tokens: restore_initial, restore_effective_tokens: restore_effective,
+            restore_retries, restore_reason, restore_missing_page_idx: restore_missing,
+            spec_proposed: 0, spec_accepted: 0, spec_steps: 0,
             seen_thinking_switch: false,
             started_in_thinking: req.started_in_thinking,
             stopped_by_emit: false,
@@ -942,7 +984,15 @@ pub(super) fn reap_finished(
         let closed = s.tx.is_closed();
         let hit_stop = s.stop_strings.iter().any(|st| !st.is_empty() && s.gen_text.ends_with(st));
         if s.stopped_by_emit || done_len || done_json || closed || hit_stop {
-            let reason = if s.errored { "error" } else if done_len { "length" } else { "stop" };
+            let reason = if s.errored {
+                "error"
+            } else if done_len {
+                "length"
+            } else if closed {
+                "cancelled"
+            } else {
+                "stop"
+            };
             finish_seq(eng, drafter, rkv, active, i, free_swa, free_df, reason, metrics);
         }
     }

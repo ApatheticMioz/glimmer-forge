@@ -2,6 +2,7 @@
 
 use crate::chat;
 use crate::cuda;
+use crate::diagnostics::{DiagnosticsConfig, DiagnosticsMode, DiagnosticsSink};
 use crate::dflash::DFlash2Drafter;
 use crate::engine::GlimmerEngine;
 use crate::radix::{DiscoveredBlock, DiskKvTier};
@@ -12,6 +13,25 @@ use crate::video::{self, VideoConfig};
 use crate::vision;
 use anyhow::{bail, Result};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum DiagnosticsModeArg {
+    #[default]
+    Off,
+    Summary,
+    Trace,
+}
+
+impl From<DiagnosticsModeArg> for DiagnosticsMode {
+    fn from(arg: DiagnosticsModeArg) -> Self {
+        match arg {
+            DiagnosticsModeArg::Off => DiagnosticsMode::Off,
+            DiagnosticsModeArg::Summary => DiagnosticsMode::Summary,
+            DiagnosticsModeArg::Trace => DiagnosticsMode::Trace,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum VisionMode {
@@ -31,6 +51,9 @@ pub struct ServeArgs {
     /// Model ID returned by `/v1/models` and accepted on requests.
     #[arg(long, default_value = "muse-glimmer-1.5-30b", help_heading = "Core")]
     pub alias: String,
+    /// Host-RAM budget (MiB) for SWA+DFlash prefix-cache snapshots (default 384).
+    #[arg(long, env = "GLIMMER_SNAPSHOT_CACHE_MIB", help_heading = "KV Cache & Memory")]
+    pub snapshot_cache_mib: Option<usize>,
     /// Host-RAM KV tier budget in MiB beyond VRAM (0 disables).
     #[arg(long, env = "GLIMMER_KV_RAM_MIB", default_value_t = 0, help_heading = "KV Cache & Memory")]
     pub kv_ram_mib: usize,
@@ -77,9 +100,53 @@ pub struct ServeArgs {
     /// Prefill token budget while other slots decode.
     #[arg(long, default_value_t = 512, help_heading = "Advanced")]
     pub mixed_batch: usize,
+    /// Structured JSONL diagnostics: `off` (default), `summary`, or `trace`.
+    #[arg(long, value_enum, default_value_t = DiagnosticsModeArg::Off, help_heading = "Diagnostics")]
+    pub diagnostics: DiagnosticsModeArg,
+    /// Diagnostics JSONL file (required unless `--diagnostics off`).
+    #[arg(long, help_heading = "Diagnostics")]
+    pub diagnostics_file: Option<PathBuf>,
+    /// Diagnostics rotation size cap in MiB.
+    #[arg(long, default_value_t = 64, help_heading = "Diagnostics")]
+    pub diagnostics_max_mib: u64,
+    /// Diagnostics files to keep after rotation.
+    #[arg(long, default_value_t = 5, help_heading = "Diagnostics")]
+    pub diagnostics_keep_files: usize,
+    /// Total-ms threshold for a slow (anomaly) diagnostics record.
+    #[arg(long, default_value_t = 1000, help_heading = "Diagnostics")]
+    pub diagnostics_slow_ms: u64,
+    /// Validate and alias diagnostics records (on by default).
+    #[arg(long, default_value_t = true, help_heading = "Diagnostics")]
+    pub diagnostics_sanitize: bool,
+    /// Console summary interval in seconds (0 disables).
+    #[arg(long, default_value_t = 0, help_heading = "Diagnostics")]
+    pub diagnostics_console_interval_s: u64,
+    /// Bounded request queue capacity; overflow is rejected with HTTP 503.
+    #[arg(long, default_value_t = 256, help_heading = "Advanced")]
+    pub max_waiting_requests: usize,
 }
 
 impl ServeArgs {
+    /// Map the `--diagnostics*` flags to `DiagnosticsConfig`
+    /// (mirroring `DiagnosticsConfig::default` when Off).
+    pub fn diagnostics_config(&self) -> DiagnosticsConfig {
+        DiagnosticsConfig {
+            mode: DiagnosticsMode::from(self.diagnostics),
+            file: self.diagnostics_file.clone(),
+            max_mib: self.diagnostics_max_mib,
+            keep_files: self.diagnostics_keep_files,
+            slow_ms: self.diagnostics_slow_ms,
+            sanitize: self.diagnostics_sanitize,
+            console_interval_s: self.diagnostics_console_interval_s,
+        }
+    }
+
+    /// `Ok(None)` when diagnostics are Off; otherwise a live sink.
+    /// `validate_serve_args` must run first so a missing file fails
+    /// fast, before the model loads.
+    pub fn build_diagnostics_sink(&self) -> Result<Option<Arc<DiagnosticsSink>>> {
+        DiagnosticsSink::new(self.diagnostics_config()).map_err(|e| anyhow::anyhow!(e))
+    }
     /// Effective disk-KV free-space reserve in bytes: the GiB flag wins,
     /// then the MiB env fallback, else `None` (tier default applies).
     pub fn kv_disk_min_free_bytes(&self) -> Option<u64> {
@@ -116,6 +183,17 @@ pub fn validate_serve_args(
         bail!(
             "--kv-cache-dir and --kv-cache-disk-gib (> 0) must be set together: both are required for the disk KV tier, and neither may be set alone"
         );
+    }
+    if matches!(args.diagnostics, DiagnosticsModeArg::Summary | DiagnosticsModeArg::Trace)
+        && args.diagnostics_file.is_none()
+    {
+        bail!("--diagnostics-file is required when --diagnostics is summary or trace");
+    }
+    if args.diagnostics_max_mib == 0 {
+        bail!("--diagnostics-max-mib must be at least 1");
+    }
+    if args.max_waiting_requests == 0 {
+        bail!("--max-waiting-requests must be at least 1");
     }
     if let Some(gib) = args.kv_cache_disk_min_free_gib {
         if !gib.is_finite() || gib < 0.0 {
@@ -155,6 +233,12 @@ pub fn validate_serve_args(
     }
     let _ = args.build_video_config()?;
     let _ = server::resolve_default_reasoning_effort().map_err(|e| anyhow::anyhow!(e))?;
+    if let Some(mib) = args.snapshot_cache_mib {
+        if mib == 0 {
+            bail!("--snapshot-cache-mib / GLIMMER_SNAPSHOT_CACHE_MIB must be a positive integer (MiB)");
+        }
+        crate::radix::set_snap_budget_override_bytes(mib.saturating_mul(1024 * 1024));
+    }
     let _ = crate::radix::resolve_snap_budget_bytes().map_err(|e| anyhow::anyhow!(e))?;
     Ok(())
 }
@@ -172,6 +256,9 @@ pub fn run_serve(
     kv_disk_fingerprint: Option<u128>,
 ) -> Result<()> {
     validate_serve_args(&args, draft_path.as_deref(), mmproj_path.as_deref())?;
+    // Off by default (`DiagnosticsSink::new` returns `Ok(None)`); build
+    // before the scheduler so disk-prune forwarding has a live sink.
+    let diagnostics_sink = args.build_diagnostics_sink()?;
     let video_cfg = args.build_video_config()?;
     tracing::info!(
         "Video frame extraction config: max_frames={} fps={:.2} max_pixels={} ffmpeg_dir={}",
@@ -312,12 +399,15 @@ pub fn run_serve(
         telemetry.clone(),
         args.kv_ram_mib.saturating_mul(1024 * 1024),
         disk_tier,
+        diagnostics_sink.clone(),
+        args.max_waiting_requests,
     );
     let state = std::sync::Arc::new(server::AppState {
         sched,
         aliases,
         raw_turn_cache: std::sync::RwLock::new(chat::RawTurnCache::default()),
         control_ids,
+        diagnostics: diagnostics_sink.clone(),
     });
     let opts = server::ServerOptions {
         api_key: args.api_key,
@@ -333,7 +423,14 @@ pub fn run_serve(
         .worker_threads(2)
         .enable_all()
         .build()?;
-    rt.block_on(server::run_http_server_with_options(addr, state, opts))?;
+    let http_result = rt.block_on(server::run_http_server_with_options(addr, state, opts));
+    // Drain the Trace ring and join the writer before exiting, on
+    // success and on error alike (`Drop` would do it too, too late
+    // to guarantee ordering against process exit).
+    if let Some(sink) = &diagnostics_sink {
+        sink.flush_and_shutdown();
+    }
+    http_result?;
     Ok(())
 }
 

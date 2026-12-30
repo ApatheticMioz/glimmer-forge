@@ -121,7 +121,8 @@ impl GlimmerEngine {
     /// instead of freeing it, so once free VRAM reaches `GRAPH_MIN_FREE_BYTES` the cache stops growing.
     fn graph_room(&mut self) -> Result<()> {
         let free = vram_info()?.0;
-        let n = self.graphs.len().max(16);
+        let floor = if free >= 1500 * 1024 * 1024 { 32 } else { 16 };
+        let n = self.graphs.len().max(floor);
         let drop_to = {
             let mut map = graph_lru_map().lock().unwrap();
             let st = map.entry(self.stream.raw as usize).or_insert_with(GraphLruState::new);

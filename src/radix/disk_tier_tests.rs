@@ -1,5 +1,6 @@
     use super::*;
     use xxhash_rust::xxh3::xxh3_128;
+    use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
     struct MockSpace { free: u64, total: u64 }
     impl FreeSpaceProvider for MockSpace { fn volume_space(&self, _path: &Path) -> Option<(u64, u64)> { Some((self.free, self.total)) } }
@@ -14,6 +15,34 @@
     fn reclaim(free: u64, total: u64) -> (Arc<ReclaimSpace>, Arc<dyn FreeSpaceProvider>) {
         let space = Arc::new(ReclaimSpace { free: AtomicU64::new(free), total });
         (space.clone(), space)
+    }
+    /// Blocks the writer's first armed `volume_space` call, so tests can
+    /// fill the bounded job queue deterministically while the writer is
+    /// parked in `recv`->`volume_space` rather than racing its drain.
+    struct BlockingSpace { armed: AtomicBool, blocked: AtomicBool, released: AtomicBool }
+    impl FreeSpaceProvider for BlockingSpace {
+        fn volume_space(&self, _path: &Path) -> Option<(u64, u64)> {
+            if self.armed.load(Ordering::SeqCst) && !self.blocked.swap(true, Ordering::SeqCst) {
+                while !self.released.load(Ordering::SeqCst) { std::thread::sleep(Duration::from_millis(1)); }
+            }
+            Some((u64::MAX / 2, 1u64 << 40))
+        }
+    }
+    fn blocking() -> (Arc<BlockingSpace>, Arc<dyn FreeSpaceProvider>) {
+        let space = Arc::new(BlockingSpace { armed: AtomicBool::new(false), blocked: AtomicBool::new(false), released: AtomicBool::new(false) });
+        (space.clone(), space)
+    }
+    fn wait_blocked(space: &BlockingSpace) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !space.blocked.load(Ordering::SeqCst) { assert!(Instant::now() < deadline, "writer did not block"); std::thread::sleep(Duration::from_millis(1)); }
+    }
+    /// Enqueue `QUEUE_CAPACITY` distinct filler pages into a blocked
+    /// writer's queue; every one must be accepted (the writer is parked,
+    /// so nothing drains and pending bytes stay far below the cap).
+    fn fill_queue(t: &DiskKvTier, first: u64) {
+        for i in 0..QUEUE_CAPACITY as u64 {
+            assert!(t.enqueue_page_tracked(first + i, 0, 0, 128, Arc::from([1u8; 4])).is_some(), "filler {i} must queue");
+        }
     }
     fn tier(root: &Path, fp: u128, max: u64, p: Arc<dyn FreeSpaceProvider>) -> DiskKvTier { DiskKvTier::open_with_provider(root, fp, max, p).unwrap().0 }
     fn tier_reserve(root: &Path, fp: u128, max: u64, p: Arc<dyn FreeSpaceProvider>, reserve: Option<u64>) -> DiskKvTier {
@@ -188,7 +217,11 @@
         t.enqueue_page(1, 0, 0, 128, Arc::from([1u8; 16])); wait_writes(&t, 1);
         t.enqueue_page(2, 0, 1, 128, Arc::from([2u8; 16])); wait_writes(&t, 2);
         assert!(t.evictions.load(Ordering::SeqCst) >= 1);
-        assert_eq!(t.dropped_count(), 1);
+        // CapFull victims are evictions, not incoming drops.
+        assert_eq!(t.dropped_count(), 0);
+        assert_eq!(t.drop_counts_by_reason().total(), 0);
+        assert_eq!(t.evictions_by_reason().get(DiskDropReason::CapFull, false), 1);
+        assert_eq!(t.evictions_by_reason().total(), 1);
         assert!(ack_contains(&t.take_acks(), 1, DiskAckOutcome::Evicted));
         assert!(t.take_acks().is_empty());
     }
@@ -355,9 +388,11 @@
         let cap = tier(dir.path(), 0x6eea, (HEADER_LEN + 16) as u64, generous());
         cap.enqueue_page(1, 0, 0, 128, Arc::from([1u8; 16])); wait_writes(&cap, 1);
         cap.enqueue_page(2, 0, 1, 128, Arc::from([2u8; 16])); wait_writes(&cap, 2);
-        let counts = cap.drop_counts_by_reason();
-        assert_eq!(counts.get(DiskDropReason::CapFull, false), 1);
-        assert_eq!(counts.total(), 1);
+        // CapFull victim: eviction counter only, no drop accounting.
+        assert_eq!(cap.dropped_count(), 0);
+        assert_eq!(cap.drop_counts_by_reason().total(), 0);
+        assert_eq!(cap.evictions_by_reason().get(DiskDropReason::CapFull, false), 1);
+        assert_eq!(cap.evictions_by_reason().total(), 1);
         let low = tier(dir.path(), 0x6eeb, 1 << 30, mock(1, 1u64 << 40));
         low.enqueue_snap(9, Arc::from([1u8; 4]));
         wait_dropped(&low, 1);
@@ -413,9 +448,13 @@
         let _ = t.take_acks();
         t.pending_bytes.fetch_add(MAX_PENDING_BYTES, Ordering::SeqCst);
         assert!(t.enqueue_page_tracked(1, 0, 0, 128, Arc::from([9u8; 4])).is_none());
+        // Already durable: a duplicate skip, not QueueFullBytes loss.
+        assert_eq!(t.dropped_duplicate(), 1);
+        assert_eq!(t.dropped_count(), 0);
+        assert_eq!(t.drop_counts_by_reason().get(DiskDropReason::QueueFullBytes, false), 0);
+        assert_eq!(t.pending_jobs(), 0);
         t.pending_bytes.fetch_sub(MAX_PENDING_BYTES, Ordering::SeqCst);
         assert!(t.take_acks().is_empty(), "existing file must not get a destructive drop ack");
-        assert_eq!(t.drop_counts_by_reason().get(DiskDropReason::QueueFull, false), 1);
         assert_eq!(&*t.read_page(1, 4).unwrap(), &[1u8; 4], "prior file preserved");
     }
     #[test]
@@ -488,4 +527,220 @@
         t.quarantine_corrupt(&path, false, 0x66, 4);
         assert_eq!(t.used_bytes.load(Ordering::SeqCst), HEADER_LEN as u64 + 4, "failed quarantine must not subtract");
         assert!(path.is_dir() && lock_index(&t.index).entries.contains_key(&(false, 0x66u64)), "failed quarantine must re-insert the index entry");
+    }
+    #[test]
+    fn queue_full_jobs_and_bytes_are_independent() {
+        // Jobs: fill the bounded channel with a parked writer.
+        let dir = tempfile::tempdir().unwrap();
+        let (space, provider) = blocking();
+        let t = tier(dir.path(), 0x7001, 1 << 30, provider);
+        space.armed.store(true, Ordering::SeqCst);
+        assert!(t.enqueue_page_tracked(0x100, 0, 0, 128, Arc::from([1u8; 4])).is_some());
+        wait_blocked(&space);
+        fill_queue(&t, 0x2000);
+        assert_eq!(t.pending_jobs(), 1 + QUEUE_CAPACITY as u64);
+        assert_eq!(t.pending_bytes(), 4 * (1 + QUEUE_CAPACITY as u64));
+        assert!(t.enqueue_page_tracked(0x9999, 0, 0, 128, Arc::from([1u8; 4])).is_none());
+        assert_eq!(t.drop_counts_by_reason().get(DiskDropReason::QueueFullJobs, false), 1);
+        assert_eq!(t.drop_counts_by_reason().get(DiskDropReason::QueueFullBytes, false), 0);
+        assert_eq!(t.pending_jobs(), 1 + QUEUE_CAPACITY as u64, "rejected job must roll back pending");
+        space.released.store(true, Ordering::SeqCst);
+        wait_writes(&t, 1 + QUEUE_CAPACITY as u64);
+        wait_for(&t, |t| t.pending_jobs() == 0 && t.pending_bytes() == 0);
+        // Bytes: saturate only the pending-byte budget, fresh hash.
+        let dir2 = tempfile::tempdir().unwrap();
+        let t2 = tier(dir2.path(), 0x7002, 1 << 30, generous());
+        t2.pending_bytes.fetch_add(MAX_PENDING_BYTES, Ordering::SeqCst);
+        assert!(t2.enqueue_page_tracked(0x1234, 0, 0, 128, Arc::from([1u8; 4])).is_none());
+        t2.pending_bytes.fetch_sub(MAX_PENDING_BYTES, Ordering::SeqCst);
+        assert_eq!(t2.drop_counts_by_reason().get(DiskDropReason::QueueFullBytes, false), 1);
+        assert_eq!(t2.drop_counts_by_reason().get(DiskDropReason::QueueFullJobs, false), 0);
+        assert_eq!(t2.pending_jobs(), 0);
+        assert_eq!(t2.dropped_duplicate(), 0, "fresh hash is a real drop, not a duplicate");
+    }
+    #[test]
+    fn dropped_duplicate_on_reenqueue_of_durable_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = tier(dir.path(), 0x7003, 1 << 30, generous());
+        t.enqueue_page(0xD001, 0, 0, 128, Arc::from([1u8; 4])); wait_writes(&t, 1);
+        let _ = t.take_acks();
+        t.pending_bytes.fetch_add(MAX_PENDING_BYTES, Ordering::SeqCst);
+        assert!(t.enqueue_page_tracked(0xD001, 0, 0, 128, Arc::from([9u8; 4])).is_none());
+        t.pending_bytes.fetch_sub(MAX_PENDING_BYTES, Ordering::SeqCst);
+        assert_eq!(t.dropped_duplicate(), 1);
+        assert_eq!(t.dropped_count(), 0);
+        assert_eq!(t.drop_counts_by_reason().total(), 0);
+        assert!(t.take_acks().is_empty());
+        assert_eq!(&*t.read_page(0xD001, 4).unwrap(), &[1u8; 4]);
+        assert_eq!(t.stats().dropped_duplicate, 1);
+    }
+    #[test]
+    fn rejected_duplicate_gen_keeps_gen1_in_flight_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let (space, provider) = blocking();
+        let t = tier(dir.path(), 0x7004, 1 << 30, provider);
+        space.armed.store(true, Ordering::SeqCst);
+        let gen1 = t.enqueue_page_tracked(0xCAFE, 0, 0, 128, Arc::from([1u8, 1])).expect("gen1 queues");
+        wait_blocked(&space);
+        fill_queue(&t, 0x3000);
+        assert!(t.enqueue_page_tracked(0xCAFE, 0, 0, 128, Arc::from([2u8, 2])).is_none(), "gen2 must be QueueFullJobs");
+        assert_eq!(t.drop_counts_by_reason().get(DiskDropReason::QueueFullJobs, false), 1);
+        // The rejected gen2 must not have clobbered gen1.
+        let entry = lock_map(&t.in_flight_pages).get(&0xCAFE).cloned().expect("gen1 still in flight");
+        assert_eq!((entry.0, &*entry.1), (gen1, &[1u8, 1][..]));
+        assert_eq!(&*t.read_page(0xCAFE, 2).unwrap(), &[1u8, 1], "concurrent read sees gen1");
+        space.released.store(true, Ordering::SeqCst);
+        wait_writes(&t, 1 + QUEUE_CAPACITY as u64);
+        assert_eq!(&*t.read_page(0xCAFE, 2).unwrap(), &[1u8, 1]);
+    }
+    #[test]
+    fn cap_full_evicts_deep_leaf_before_hot_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = tier(dir.path(), 0x7005, 2 * (HEADER_LEN + 16) as u64, generous());
+        t.enqueue_page(0xA0, 0, 0, 128, Arc::from([1u8; 16])); wait_writes(&t, 1);
+        t.enqueue_page(0xA2, 0, 2, 128, Arc::from([2u8; 16])); wait_writes(&t, 2);
+        wait_for(&t, |t| lock_map(&t.in_flight_pages).is_empty());
+        // Hot root: a disk hit touches its in-memory mtime.
+        assert_eq!(&*t.read_page(0xA0, 16).unwrap(), &[1u8; 16]);
+        t.enqueue_page(0xA1, 0, 1, 128, Arc::from([3u8; 16])); wait_writes(&t, 3);
+        assert!(page_path(&t.namespace_dir, 0xA0).exists(), "hot root survives");
+        assert!(!page_path(&t.namespace_dir, 0xA2).exists(), "deep leaf evicted first");
+        assert!(page_path(&t.namespace_dir, 0xA1).exists());
+        assert_eq!(t.evictions_by_reason().get(DiskDropReason::CapFull, false), 1);
+        assert_eq!(t.dropped_count(), 0);
+        assert_eq!(t.stats().evictions_by_reason.get(DiskDropReason::CapFull, false), 1);
+    }
+    #[test]
+    fn low_space_evicts_deep_leaf_before_hot_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let (space, provider) = reclaim(20_000, 1 << 20);
+        {
+            let t = tier_reserve(dir.path(), 0x7006, 1 << 30, provider.clone(), Some(1_000));
+            t.enqueue_page(0xB0, 0, 0, 128, Arc::from([1u8; 200])); wait_writes(&t, 1);
+            t.enqueue_page(0xB2, 0, 2, 128, Arc::from([2u8; 200])); wait_writes(&t, 2);
+            for h in [0xB0u64, 0xB2] {
+                std::fs::OpenOptions::new().write(true).open(page_path(&t.namespace_dir, h)).unwrap().set_modified(UNIX_EPOCH).unwrap();
+            }
+        }
+        let t = tier_reserve(dir.path(), 0x7006, 1 << 30, provider, Some(1_000));
+        assert_eq!(&*t.read_page(0xB0, 200).unwrap(), &[1u8; 200], "touch the root");
+        space.set_free(900); // one 251-byte leaf reclaims past reserve + new 67-byte record
+        t.enqueue_page(0xB3, 0, 3, 128, Arc::from([3u8; 16])); wait_writes(&t, 1);
+        assert!(page_path(&t.namespace_dir, 0xB0).exists(), "hot root survives LowSpace");
+        assert!(!page_path(&t.namespace_dir, 0xB2).exists(), "deep leaf evicted");
+        assert!(page_path(&t.namespace_dir, 0xB3).exists());
+        assert_eq!(t.evictions_by_reason().get(DiskDropReason::LowSpace, false), 1);
+        assert_eq!(t.dropped_count(), 0);
+        assert_eq!(t.drop_counts_by_reason().total(), 0);
+    }
+    #[test]
+    fn read_hit_touches_index_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = tier(dir.path(), 0x7007, 1 << 30, generous());
+        t.enqueue_page(0xE001, 0, 0, 128, Arc::from([1u8; 4])); wait_writes(&t, 1);
+        wait_for(&t, |t| !lock_map(&t.in_flight_pages).contains_key(&0xE001u64));
+        lock_index(&t.index).entries.get_mut(&(false, 0xE001u64)).unwrap().mtime = UNIX_EPOCH;
+        assert_eq!(&*t.read_page(0xE001, 4).unwrap(), &[1u8; 4]);
+        let mtime = lock_index(&t.index).entries[&(false, 0xE001u64)].mtime;
+        assert!(mtime > UNIX_EPOCH, "disk hit must refresh in-memory mtime");
+    }
+    #[test]
+    fn delete_under_queue_full_drains_retry_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let (space, provider) = blocking();
+        let t = tier(dir.path(), 0x7008, 1 << 30, provider);
+        t.enqueue_page(0xD001, 0, 0, 128, Arc::from([1u8; 4])); wait_writes(&t, 1);
+        t.enqueue_snap(0xD002, Arc::from([2u8; 4])); wait_writes(&t, 2);
+        space.armed.store(true, Ordering::SeqCst);
+        assert!(t.enqueue_page_tracked(0x100, 0, 0, 128, Arc::from([1u8; 4])).is_some());
+        wait_blocked(&space);
+        fill_queue(&t, 0x4000);
+        t.enqueue_delete_page(0xD001);
+        t.enqueue_delete_snap(0xD002);
+        assert_eq!(t.pending_deletes(), 2, "full queue must retry, not drop");
+        assert!(page_path(&t.namespace_dir, 0xD001).exists(), "not yet deleted while parked");
+        space.released.store(true, Ordering::SeqCst);
+        wait_for(&t, |t| !page_path(&t.namespace_dir, 0xD001).exists() && !snap_path(&t.namespace_dir, 0xD002).exists());
+        wait_writes(&t, 2 + 1 + QUEUE_CAPACITY as u64);
+        assert_eq!(t.pending_deletes(), 0);
+        wait_for(&t, |t| t.pending_jobs() == 0);
+    }
+    #[test]
+    fn refresh_free_space_updates_gauges_and_is_rate_limited() {
+        let dir = tempfile::tempdir().unwrap();
+        let (space, provider) = reclaim(1_000, 1 << 20);
+        let t = tier_reserve(dir.path(), 0x7009, 1 << 30, provider, Some(1_000));
+        assert_eq!((t.free_bytes(), t.reserve_bytes()), (1_000, 1_000));
+        space.set_free(5_000);
+        assert!(t.refresh_free_space(), "first refresh always queries");
+        assert_eq!(t.free_bytes(), 5_000);
+        space.set_free(6_000);
+        assert!(!t.refresh_free_space(), "within 1s the refresh is rate-limited");
+        assert_eq!(t.free_bytes(), 5_000, "rate-limited refresh leaves gauges untouched");
+        let stats = t.stats();
+        assert_eq!((stats.free_bytes, stats.reserve_bytes, stats.pending_jobs), (5_000, 1_000, 0));
+    }
+    #[test]
+    fn drop_reason_names_and_indices_are_stable() {
+        assert_eq!(DiskDropReason::COUNT, 7);
+        assert_eq!((DiskDropReason::QueueFullJobs.as_str(), DiskDropReason::QueueFullJobs.as_index()), ("queue_full_jobs", 4));
+        assert_eq!((DiskDropReason::QueueFullBytes.as_str(), DiskDropReason::QueueFullBytes.as_index()), ("queue_full_bytes", 5));
+        assert_eq!((DiskDropReason::Closed.as_str(), DiskDropReason::Closed.as_index()), ("closed", 6));
+    }
+    #[test]
+    fn deferred_delete_after_queued_write_leaves_no_resurrected_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (space, provider) = blocking();
+        let t = tier(dir.path(), 0x7010, 1 << 30, provider);
+        space.armed.store(true, Ordering::SeqCst);
+        // Block the writer on the first job so subsequent writes + retry delete stay queued.
+        assert!(t.enqueue_page_tracked(0x100, 0, 0, 128, Arc::from([1u8; 4])).is_some());
+        wait_blocked(&space);
+        // Fill queue with `0xBEEF_0001` LAST so the queued write runs AFTER the queue fills.
+        for i in 0..(QUEUE_CAPACITY as u64 - 1) {
+            assert!(t.enqueue_page_tracked(0x5000 + i, 0, 0, 128, Arc::from([1u8; 4])).is_some());
+        }
+        assert!(t.enqueue_page_tracked(0xBEEF_0001, 0, 0, 128, Arc::from([7u8; 4])).is_some());
+        t.enqueue_delete_page(0xBEEF_0001);
+        assert_eq!(t.pending_deletes(), 1, "delete must enter retry queue while channel is full");
+        space.released.store(true, Ordering::SeqCst);
+        wait_for(&t, |t| t.pending_jobs() == 0 && t.pending_deletes() == 0);
+        assert!(!page_path(&t.namespace_dir, 0xBEEF_0001).exists(), "delete must not run before queued write and resurrect file");
+        assert!(t.read_page(0xBEEF_0001, 4).is_none());
+    }
+    #[test]
+    fn evict_one_evicts_snap_before_root_page_on_block_idx_tie() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = (HEADER_LEN + 16) as u64;
+        {
+            let t = tier(dir.path(), 0x7011, 2 * rec, generous());
+            t.enqueue_page(0x10, 0, 0, 128, Arc::from([1u8; 16]));
+            t.enqueue_snap_tracked_at(0x20, 0, Arc::from([2u8; 16]));
+            wait_writes(&t, 2);
+            std::fs::OpenOptions::new().write(true).open(page_path(&t.namespace_dir, 0x10)).unwrap().set_modified(UNIX_EPOCH).unwrap();
+            std::fs::OpenOptions::new().write(true).open(snap_path(&t.namespace_dir, 0x20)).unwrap().set_modified(UNIX_EPOCH).unwrap();
+        }
+        let t = tier(dir.path(), 0x7011, 2 * rec, generous());
+        t.enqueue_page(0x30, 0, 0, 128, Arc::from([3u8; 16]));
+        wait_writes(&t, 1);
+        assert!(page_path(&t.namespace_dir, 0x10).exists(), "root page survives tie with snap");
+        assert!(!snap_path(&t.namespace_dir, 0x20).exists(), "snap evicted before root page on block_idx=0 tie");
+    }
+    #[test]
+    fn evict_one_uses_real_snap_block_idx() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = (HEADER_LEN + 16) as u64;
+        {
+            let t = tier(dir.path(), 0x7012, 2 * rec, generous());
+            t.enqueue_page(0x11, 0, 1, 128, Arc::from([1u8; 16]));
+            t.enqueue_snap_tracked_at(0x22, 5, Arc::from([2u8; 16]));
+            wait_writes(&t, 2);
+            std::fs::OpenOptions::new().write(true).open(page_path(&t.namespace_dir, 0x11)).unwrap().set_modified(UNIX_EPOCH).unwrap();
+            std::fs::OpenOptions::new().write(true).open(snap_path(&t.namespace_dir, 0x22)).unwrap().set_modified(UNIX_EPOCH).unwrap();
+        }
+        let t = tier(dir.path(), 0x7012, 2 * rec, generous());
+        t.enqueue_page(0x33, 0, 0, 128, Arc::from([3u8; 16]));
+        wait_writes(&t, 1);
+        assert!(page_path(&t.namespace_dir, 0x11).exists(), "shallower page survives");
+        assert!(!snap_path(&t.namespace_dir, 0x22).exists(), "deep snap at block_idx=5 evicted first");
     }

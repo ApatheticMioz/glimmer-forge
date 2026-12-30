@@ -7,7 +7,7 @@ use crate::chat::{
     assistant_turn_key, canonical_assistant_turn_key, declared_tool_names, GrammarEngine,
     MuseControlIds, RawTurnCache, RawTurnEntry, RawTurnKey, RAW_TURN_CACHE_MAX_ENTRY_BYTES,
 };
-use crate::scheduler::EngineSchedulerHandle;
+use crate::scheduler::{EngineSchedulerHandle, GenRequest};
 use crate::tokenizer::Tokenizer;
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -17,7 +17,9 @@ use axum::routing::{get, post};
 use axum::Router;
 use serde_json::Value;
 use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
+use tokio::sync::mpsc::error::TrySendError;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod anthropic;
@@ -59,6 +61,10 @@ pub struct AppState {
     pub raw_turn_cache: RwLock<RawTurnCache>,
     /// Muse control token IDs resolved once from the tokenizer vocab.
     pub control_ids: MuseControlIds,
+    /// Structured diagnostics sink; `None` (mode `Off`) costs nothing on
+    /// the request path. Wired from `cli::run_serve` via this field or
+    /// via `ServerOptions::diagnostics` (the latter wins if both set).
+    pub diagnostics: Option<Arc<crate::diagnostics::DiagnosticsSink>>,
 }
 
 /// Optional HTTP-layer configuration kept outside `AppState` so existing
@@ -71,6 +77,10 @@ pub struct ServerOptions {
     pub telemetry: Arc<PromTelemetry>,
     pub video_cfg: Option<crate::video::VideoConfig>,
     pub default_reasoning_strength: u32,
+    /// Alternative wiring for the diagnostics sink; `None` falls back to
+    /// `AppState::diagnostics`. Kept optional so existing
+    /// `ServerOptions { ..Default::default() }` callers keep compiling.
+    pub diagnostics: Option<Arc<crate::diagnostics::DiagnosticsSink>>,
 }
 
 impl Default for ServerOptions {
@@ -83,6 +93,7 @@ impl Default for ServerOptions {
             telemetry: Arc::new(PromTelemetry::default()),
             video_cfg: None,
             default_reasoning_strength: 512,
+            diagnostics: None,
         }
     }
 }
@@ -97,6 +108,23 @@ pub(crate) struct HttpState {
     pub telemetry: Arc<PromTelemetry>,
     pub video_cfg: Option<crate::video::VideoConfig>,
     pub default_reasoning_strength: u32,
+    pub diagnostics: Option<Arc<crate::diagnostics::DiagnosticsSink>>,
+}
+
+/// Enqueue `req` on the bounded scheduler channel, allocating its id
+/// first so a rejected request still burns (never reuses) an id.
+/// `requests_total` is counted only on success. Callers map
+/// `TrySendError::Full` / `TrySendError::Closed` to HTTP 503.
+#[allow(clippy::result_large_err)]
+pub(crate) fn try_enqueue_request(
+    sched: &EngineSchedulerHandle,
+    mut req: GenRequest,
+) -> Result<u64, TrySendError<GenRequest>> {
+    let id = sched.next_req_id.fetch_add(1, Ordering::Relaxed) + 1;
+    req.id = id;
+    sched.req_tx.try_send(req)?;
+    sched.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
+    Ok(id)
 }
 
 pub(crate) fn now_unix_secs() -> u64 {
@@ -243,6 +271,7 @@ pub fn build_router_with_options(state: Arc<AppState>, opts: ServerOptions) -> R
         }
     });
     let ctx = Arc::new(HttpState {
+        diagnostics: opts.diagnostics.or_else(|| state.diagnostics.clone()),
         app: state,
         api_key: opts.api_key.filter(|k| !k.is_empty()),
         tok: opts.tok,
@@ -292,6 +321,35 @@ pub async fn run_http_server_with_options(
         }
     });
     tracing::info!("Glimmer Forge HTTP/SSE server listening on http://{}", addr);
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
     Ok(())
+}
+
+/// Resolve when `Ctrl-C` is pressed, or when SIGTERM arrives on Unix.
+/// `axum::serve(...).with_graceful_shutdown(shutdown_signal())` stops
+/// accepting new connections and drains in-flight requests, after which
+/// the caller's `DiagnosticsSink` / `DiskKvTier` drop cleanly.
+pub async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(err) => {
+                tracing::warn!("failed to register SIGTERM handler: {err}");
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }

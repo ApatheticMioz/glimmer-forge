@@ -32,20 +32,12 @@ use tokio::sync::mpsc;
 
 fn make_metrics(model_name: &str) -> Arc<ServerMetrics> {
     Arc::new(ServerMetrics {
-        requests_total: AtomicU64::new(0),
-        active_seqs: AtomicU64::new(1),
-        waiting_seqs: AtomicU64::new(2),
-        prompt_tokens_total: AtomicU64::new(100),
-        cached_tokens_total: AtomicU64::new(40),
-        gen_tokens_total: AtomicU64::new(50),
-        spec_steps_total: AtomicU64::new(10),
-        spec_accepted_total: AtomicU64::new(25),
-        radix_evictions_total: AtomicU64::new(3),
-        snap_evictions_total: AtomicU64::new(4),
-        hidraft_strips_total: AtomicU64::new(5),
-        radix_miss_no_snap_total: AtomicU64::new(6),
-        queue_wait_ms_total: AtomicU64::new(20),
-        queue_wait_ms_last: AtomicU64::new(7),
+        requests_total: AtomicU64::new(0), active_seqs: AtomicU64::new(1), waiting_seqs: AtomicU64::new(2),
+        prompt_tokens_total: AtomicU64::new(100), cached_tokens_total: AtomicU64::new(40), gen_tokens_total: AtomicU64::new(50),
+        spec_steps_total: AtomicU64::new(10), spec_accepted_total: AtomicU64::new(25),
+        radix_evictions_total: AtomicU64::new(3), snap_evictions_total: AtomicU64::new(4),
+        hidraft_strips_total: AtomicU64::new(5), radix_miss_no_snap_total: AtomicU64::new(6),
+        queue_wait_ms_total: AtomicU64::new(20), queue_wait_ms_last: AtomicU64::new(7),
         swa_snaps_count: AtomicU64::new(8),
         swa_dflash_bytes: AtomicU64::new(1024),
         hidraft_snap_bytes: AtomicU64::new(2048),
@@ -60,9 +52,11 @@ fn make_metrics(model_name: &str) -> Arc<ServerMetrics> {
         kv_disk_errors_total: AtomicU64::new(17),
         kv_disk_evictions_total: AtomicU64::new(18),
         kv_disk_dropped_total: AtomicU64::new(19),
-        kv_disk_free_bytes: AtomicU64::new(0),
-        kv_disk_reserve_bytes: AtomicU64::new(0),
-        kv_disk_drops_by_reason: [const { AtomicU64::new(0) }; 12],
+        kv_disk_free_bytes: AtomicU64::new(0), kv_disk_reserve_bytes: AtomicU64::new(0),
+        kv_disk_drops_by_reason: [const { AtomicU64::new(0) }; 14],
+        kv_disk_evictions_by_reason: [const { AtomicU64::new(0) }; 14],
+        kv_disk_pending_jobs: AtomicU64::new(0), kv_disk_pending_bytes: AtomicU64::new(0),
+        kv_disk_dropped_duplicate: AtomicU64::new(0), diag_dropped_events: AtomicU64::new(0),
         kv_disk_bytes: AtomicU64::new(16384),
         max_ctx: 131072,
         max_slots: 4,
@@ -70,8 +64,8 @@ fn make_metrics(model_name: &str) -> Arc<ServerMetrics> {
     })
 }
 
-fn make_test_state() -> (Arc<AppState>, mpsc::UnboundedReceiver<GenRequest>) {
-    let (req_tx, req_rx) = mpsc::unbounded_channel();
+fn make_test_state() -> (Arc<AppState>, mpsc::Receiver<GenRequest>) {
+    let (req_tx, req_rx) = mpsc::channel(64);
     let state = Arc::new(AppState {
         sched: EngineSchedulerHandle {
             req_tx,
@@ -81,6 +75,7 @@ fn make_test_state() -> (Arc<AppState>, mpsc::UnboundedReceiver<GenRequest>) {
         aliases: vec!["muse-test".to_string()],
         raw_turn_cache: RwLock::new(RawTurnCache::default()),
         control_ids: MuseControlIds::fallback(),
+        diagnostics: None,
     });
     (state, req_rx)
 }
@@ -667,6 +662,7 @@ async fn openai_and_anthropic_schema_errors_and_responses() {
                 draft_n_accepted: 0,
                 finish_reason: "stop".to_string(),
                 logprobs: None,
+                timings: crate::scheduler::RequestTimings::default(),
             });
         }
     });

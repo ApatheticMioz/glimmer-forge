@@ -385,6 +385,9 @@ pub(super) fn finish_prefill_seq(
         }
     };
     seq.prefill_done = true;
+    // Prefill phase ends when the first token is sampled; the emit
+    // below is decode/TTFT work, not prefill.
+    seq.t_prefill_done = Some(std::time::Instant::now());
     seq.anchor = first;
     seq.first_emitted = true;
     let lr = lse_val.map(|lse| LogitRow { ids: ti_row, vals: tv_row, row_lse: lse, emitted_logit });
@@ -489,6 +492,13 @@ pub(super) fn step_prefill_chunk(
     eot: u32,
     eom: u32,
 ) -> Result<()> {
+    // Between chunks: a disconnected client cancels immediately
+    // instead of burning a 480K/900K prefill. Returning Ok leaves
+    // `prefill_done == false`; the caller's `reap_finished` then
+    // finishes the sequence with `finish_reason = "cancelled"`.
+    if seq.tx.is_closed() {
+        return Ok(());
+    }
     let pb = prefill_boundary_cap(seq, chunk_budget, eot);
     if pb.save_turn_ckpt_now {
         save_prefill_checkpoint(eng, drafter, rkv, seq, true, false, false);
@@ -690,6 +700,11 @@ mod tests {
             ignore_eos: false,
             cache_prompt: true,
             t_first_tok: None,
+            t_http_recv: Instant::now(), t_prep_done: None, t_queue_enter: Instant::now(), t_admit: Instant::now(),
+            t_restore_start: None, t_restore_done: None, t_prefill_done: None, t_last_tok: None, t_finish: None,
+            prefix_hash_1k: None, restore_tier: "none", restore_initial_structural_tokens: 0, restore_effective_tokens: 0,
+            restore_retries: 0, restore_reason: "none", restore_missing_page_idx: None,
+            spec_proposed: 0, spec_accepted: 0, spec_steps: 0,
             seen_thinking_switch: false,
             started_in_thinking: false,
             stopped_by_emit: false,

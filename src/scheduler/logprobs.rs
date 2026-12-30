@@ -190,9 +190,11 @@ impl ActiveSeq {
         eom: u32,
         logit_row: Option<LogitRow<'a>>,
     ) -> Result<bool> {
+        let now = Instant::now();
         if self.t_first_tok.is_none() {
-            self.t_first_tok = Some(Instant::now());
+            self.t_first_tok = Some(now);
         }
+        self.t_last_tok = Some(now);
         if (id == eos && !self.ignore_eos) || self.max_tokens == 0 {
             self.emit_utf8_tail();
             self.stopped_by_emit = true;

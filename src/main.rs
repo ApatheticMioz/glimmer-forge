@@ -4,6 +4,7 @@ mod chat;
 mod cli;
 mod config;
 mod cuda;
+mod diagnostics;
 mod dflash;
 mod engine;
 mod ffi;
@@ -153,9 +154,76 @@ enum Cmd {
         max_tokens: usize,
     },
     /// Run production zero-stall OpenAI + Anthropic HTTP/SSE inference server
-    Serve(cli::ServeArgs),
+    Serve(Box<cli::ServeArgs>),
+    /// Offline diagnostics JSONL export (no model load).
+    Diagnostics {
+        #[command(subcommand)]
+        cmd: DiagnosticsCmd,
+    },
 }
 
+#[derive(Subcommand)]
+enum DiagnosticsCmd {
+    /// Rewrite a diagnostics JSONL file, stripping non-allowlisted fields.
+    Export {
+        /// Input diagnostics JSONL file.
+        #[arg(long)]
+        input: PathBuf,
+        /// Output diagnostics JSONL file (must differ from `input`).
+        #[arg(long)]
+        output: PathBuf,
+        /// Validate enum/alias values and rewrite identifiers as aliases.
+        #[arg(long, default_value_t = false)]
+        sanitize: bool,
+        /// Only keep records from the last duration, e.g. `30m`, `2h`, `90s`.
+        #[arg(long)]
+        last: Option<String>,
+        /// Keep only anomaly records.
+        #[arg(long, default_value_t = false)]
+        anomalies_only: bool,
+    },
+}
+
+
+/// Parse a `--last` duration: a bare number is seconds; suffixes
+/// `s`, `m`, `h`, and `d` scale it (e.g. `90s`, `30m`, `2h`).
+fn parse_last_duration(value: &str) -> Result<u64> {
+    let value = value.trim();
+    if value.is_empty() {
+        bail!("--last must not be empty (e.g. 30m, 2h, 90s)");
+    }
+    let (num, mult) = match value.bytes().last() {
+        Some(b's') => (&value[..value.len() - 1], 1u64),
+        Some(b'm') => (&value[..value.len() - 1], 60),
+        Some(b'h') => (&value[..value.len() - 1], 3_600),
+        Some(b'd') => (&value[..value.len() - 1], 86_400),
+        _ => (value, 1),
+    };
+    if num.is_empty() {
+        bail!("--last '{}' is missing a number", value);
+    }
+    let secs: u64 = num
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid --last duration '{}' (expected e.g. 30m, 2h, 90s)", value))?;
+    secs.checked_mul(mult)
+        .ok_or_else(|| anyhow::anyhow!("--last duration '{}' overflows u64 seconds", value))
+}
+
+fn run_diagnostics(cmd: &DiagnosticsCmd) -> Result<()> {
+    let DiagnosticsCmd::Export { input, output, sanitize, last, anomalies_only } = cmd;
+    let report = diagnostics::export_jsonl(&diagnostics::ExportOptions {
+        input: input.clone(),
+        output: output.clone(),
+        sanitize: *sanitize,
+        last_secs: last.as_deref().map(parse_last_duration).transpose()?,
+        anomalies_only: *anomalies_only,
+    })?;
+    println!(
+        "diagnostics export: lines_read={} records_written={} lines_omitted={} fields_stripped={}",
+        report.lines_read, report.records_written, report.lines_omitted, report.fields_stripped
+    );
+    Ok(())
+}
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -168,6 +236,12 @@ fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    // Offline export needs no model, CUDA, or VRAM checks: handle it
+    // before any of those validations so `diagnostics export` works
+    // on a bare diagnostics file.
+    if let Cmd::Diagnostics { cmd } = &cli.cmd {
+        return run_diagnostics(cmd);
+    }
     // Resolve before loading the model so an invalid
     // GLIMMER_MIN_FREE_VRAM_MIB fails fast; the CLI flag strictly
     // overrides the environment variable.
@@ -198,7 +272,7 @@ fn main() -> Result<()> {
                 bail!("mmproj GGUF not found at {}", p.display());
             }
         }
-        Cmd::Selftest | Cmd::Bench | Cmd::Generate { .. } | Cmd::LongCtxBench { .. } => {}
+        Cmd::Selftest | Cmd::Bench | Cmd::Generate { .. } | Cmd::LongCtxBench { .. } | Cmd::Diagnostics { .. } => {}
     }
 
     spec::init_draft_min_joint_p(cli.draft_min_joint_p)?;
@@ -306,11 +380,36 @@ fn main() -> Result<()> {
                 serve_draft,
                 serve_mmproj,
                 serve_max_slots,
-                args,
+                *args,
                 kv_disk_fingerprint,
             )?;
         }
+        // Handled before the model load; unreachable by construction.
+        Cmd::Diagnostics { .. } => unreachable!("diagnostics handled before model load"),
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_last_duration;
+
+    #[test]
+    fn parse_last_duration_suffixes_and_bare_seconds() {
+        assert_eq!(parse_last_duration("90s").unwrap(), 90);
+        assert_eq!(parse_last_duration("30m").unwrap(), 1_800);
+        assert_eq!(parse_last_duration("2h").unwrap(), 7_200);
+        assert_eq!(parse_last_duration("1d").unwrap(), 86_400);
+        assert_eq!(parse_last_duration("45").unwrap(), 45);
+        assert_eq!(parse_last_duration(" 90s ").unwrap(), 90);
+    }
+
+    #[test]
+    fn parse_last_duration_rejects_bad_input() {
+        for bad in ["", "s", "10x", "-5s", "1.5h", "u64::MAX"] {
+            assert!(parse_last_duration(bad).is_err(), "{bad:?}");
+        }
+        assert!(parse_last_duration(&format!("{}m", u64::MAX)).is_err());
+    }
 }

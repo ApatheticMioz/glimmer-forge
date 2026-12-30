@@ -3,8 +3,8 @@
 
 use super::{DF_MAX_BLOCK, DF_TOP_K, HD_TOK_Q8_BYTES, DraftLattice, DraftWeightMat, DFlash2Drafter};
 use crate::cuda::{
-    cudaMemcpyAsync, cudaStreamSynchronize, cuda_check, DevBuf, Event, GraphExec,
-    CUDA_MEMCPY_DEVICE_TO_HOST,
+    cudaMemcpyAsync, cudaStreamSynchronize, cuda_check, DevBuf, Event, GraphExec, PinnedBuf,
+    CUDA_MEMCPY_DEVICE_TO_HOST, CUDA_MEMCPY_HOST_TO_DEVICE,
 };
 use crate::engine::GlimmerEngine;
 use crate::ffi::*;
@@ -29,6 +29,54 @@ type DraftGraphLru = LruCache<(usize, usize), ()>;
 fn draft_graph_lru_map() -> &'static Mutex<HashMap<usize, DraftGraphLru>> {
     static MAP: OnceLock<Mutex<HashMap<usize, DraftGraphLru>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Per-drafter pinned staging for `draft_block_batch_with_beg` inputs.
+/// Keyed by `tokens_dev.ptr`, like `draft_graph_lru_map`: a drafter has
+/// no staging field of its own (the struct lives in `mod.rs`), and the
+/// key stays unique for as long as that drafter's device buffers live.
+/// Each entry is sized `5 * max_m * 4` bytes, covering the worst case
+/// `2*m + 3*B` i32 elements (`m <= max_m`, `B <= max_m`).
+fn draft_stage_pin() -> &'static Mutex<HashMap<usize, PinnedBuf>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, PinnedBuf>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Async H2D copy of `elems` i32s from `pin` at element offset
+/// `elem_off` into `dev`. Mirrors `DevBuf::copy_from_pinned_async`
+/// (bounds-checked, same error shape) but with a source offset, which
+/// that helper does not take: the packed draft inputs live in one
+/// pinned slab and the five destinations are separate `*_dev` buffers.
+fn copy_pinned_range_async(
+    dev: &DevBuf,
+    pin: &PinnedBuf,
+    elem_off: usize,
+    elems: usize,
+    stream: *mut c_void,
+) -> Result<()> {
+    let byte_off = elem_off * 4;
+    let bytes = elems * 4;
+    if byte_off + bytes > pin.bytes || bytes > dev.bytes {
+        bail!(
+            "pinned H2D range overflow: off={} bytes={} pin={} dev={}",
+            byte_off,
+            bytes,
+            pin.bytes,
+            dev.bytes
+        );
+    }
+    cuda_check(
+        unsafe {
+            cudaMemcpyAsync(
+                dev.ptr,
+                pin.ptr.add(byte_off) as *const c_void,
+                bytes,
+                CUDA_MEMCPY_HOST_TO_DEVICE,
+                stream,
+            )
+        },
+        "cudaMemcpyAsync pinned H2D range",
+    )
 }
 
 impl DFlash2Drafter {
@@ -371,15 +419,38 @@ impl DFlash2Drafter {
         let prof_ops = prof_draft_ops_enabled();
         let t_d0 = std::time::Instant::now();
 
-        // Single staging arena for the five H2D copies below (one heap
-        // allocation instead of five `Vec`s per step; the five
-        // `cudaMemcpyAsync` calls are unchanged, in the same order, so
-        // graph capture still sees only the device buffers). Layout:
+        // One contiguous pinned staging slab for the five draft inputs,
+        // filled once per step and copied H2D from pinned memory instead
+        // of five pageable `Vec` copies: the driver no longer has to stage
+        // each pageable slice through its own pinned bounce buffer.
+        // Layout (i32 elements):
         // `[toks(m) | pos(m) | slot(B) | ctx_len(B) | ctx_beg(B)]`.
-        let mut stage = vec![0i32; 2 * m + 3 * batch_size];
+        // Every element of `[..total_elems]` is written below, so the
+        // reused slab needs no zero-fill. Alignment: the `cudaMallocHost`
+        // base is page-aligned and all offsets are i32 multiples, so
+        // every sub-slice is 4-byte aligned -- all the five i32 kernel
+        // arguments (`graph.rs` embd / noise_qk_rope / bidir_attn) need;
+        // none takes a vectorized 16-byte pointer for these arrays.
+        // Graph safety: the five destinations are the unchanged,
+        // `cudaMalloc`ed `*_dev` buffers, so the addresses captured by
+        // `enqueue_draft_block_batch` into `draft_graphs` are stable
+        // across replays, and these copies run before capture/launch,
+        // as before. A single device slab is not used: it would require
+        // changing `graph.rs` (untouched) to read sub-slices and a new
+        // struct field (in `mod.rs`/`weights.rs`, untouched).
+        let mut stage_map = draft_stage_pin().lock().unwrap();
+        let key = self.tokens_dev.ptr as usize;
+        let cap_bytes = 5 * self.max_m * 4;
+        if stage_map.get(&key).is_none_or(|p| p.bytes < cap_bytes) {
+            stage_map.insert(key, PinnedBuf::alloc(cap_bytes)?);
+        }
+        let pin = stage_map.get_mut(&key).expect("stage pin just inserted");
         let slot_off = 2 * m;
         let ctx_off = slot_off + batch_size;
         let beg_off = ctx_off + batch_size;
+        let total_elems = beg_off + batch_size;
+        let dst = pin.as_mut_slice();
+        let stage: &mut [i32] = bytemuck::cast_slice_mut(&mut dst[..total_elems * 4]);
         for b in 0..batch_size {
             stage[b * block_len] = anchors[b] as i32;
             for i in 1..block_len {
@@ -392,12 +463,12 @@ impl DFlash2Drafter {
             stage[ctx_off + b] = ctx_lens[b] as i32;
             stage[beg_off + b] = ctx_begs[b] as i32;
         }
-
-        self.tokens_dev.copy_from_host_async(bytemuck::cast_slice(&stage[..m]), stream)?;
-        self.pos_dev.copy_from_host_async(bytemuck::cast_slice(&stage[m..slot_off]), stream)?;
-        self.slot_dev.copy_from_host_async(bytemuck::cast_slice(&stage[slot_off..ctx_off]), stream)?;
-        self.ctx_len_dev.copy_from_host_async(bytemuck::cast_slice(&stage[ctx_off..beg_off]), stream)?;
-        self.ctx_beg_dev.copy_from_host_async(bytemuck::cast_slice(&stage[beg_off..]), stream)?;
+        copy_pinned_range_async(&self.tokens_dev, pin, 0, m, stream)?;
+        copy_pinned_range_async(&self.pos_dev, pin, m, m, stream)?;
+        copy_pinned_range_async(&self.slot_dev, pin, slot_off, batch_size, stream)?;
+        copy_pinned_range_async(&self.ctx_len_dev, pin, ctx_off, batch_size, stream)?;
+        copy_pinned_range_async(&self.ctx_beg_dev, pin, beg_off, batch_size, stream)?;
+        drop(stage_map);
         self.init_lm_screen_if_needed(eng)?;
         let t_prep = std::time::Instant::now();
 

@@ -21,4 +21,4 @@ mod tests;
 
 pub use blocks::{hash_span, InFlightPrefix, RadixKvManager};
 pub use disk_tier::{compute_layout_fingerprint, DiscoveredBlock, DiskKvTier, LayoutFingerprintInputs};
-pub use snaps::{resolve_snap_budget_bytes, SnapTier, SNAP_MIN_TOKENS, SNAP_SYSTEM_MIN_TOKENS};
+pub use snaps::{resolve_snap_budget_bytes, set_snap_budget_override_bytes, SnapTier, SNAP_MIN_TOKENS, SNAP_SYSTEM_MIN_TOKENS};

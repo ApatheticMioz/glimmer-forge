@@ -6,8 +6,18 @@ use crate::ffi::*;
 use crate::weights::{TargetWeights, WeightMat};
 use anyhow::{bail, Result};
 use std::ffi::c_void;
+use std::sync::OnceLock;
 
 use super::GlimmerEngine;
+
+/// Cached `GLIMMER_PROF_SKIP_ATTN` presence check. The env lookup runs
+/// once per process (first forward); the hot path only reads the cached
+/// bool. Semantics preserved exactly: any set value (even `"0"`) counts,
+/// matching the previous `var_os(...).is_some()` check.
+fn prof_skip_attn() -> bool {
+    static PROF_SKIP_ATTN: OnceLock<bool> = OnceLock::new();
+    *PROF_SKIP_ATTN.get_or_init(|| std::env::var_os("GLIMMER_PROF_SKIP_ATTN").is_some())
+}
 
 pub(crate) struct Q4tcLayerCtx<'a> {
     pub weights: &'a TargetWeights,
@@ -50,7 +60,7 @@ impl GlimmerEngine {
         let kq_scale = 1.0f32 / (cfg.head_dim as f32).sqrt();
         let max_splits_now = (self.scratch.max_batch.max(2048) / m.max(1)).clamp(1, self.scratch.max_splits);
         let tap_t0 = (m - m.min(self.scratch.taps_rows)) as i32;
-        let skip_attn = std::env::var_os("GLIMMER_PROF_SKIP_ATTN").is_some();
+        let skip_attn = prof_skip_attn();
         let use_w8a8 = m >= 768 && self.scratch.w8a8_w_i8.is_some();
         let use_qe = matches!(weights.layers[0].qkvg, WeightMat::Qe(_));
         if use_w8a8 && use_qe {

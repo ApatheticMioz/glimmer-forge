@@ -18,7 +18,8 @@ use crate::radix::RadixKvManager;
 use crate::spec::{build_ze_tree, verify_ze_tree, DraftTree};
 use crate::spec_grow::{
     batch_max_m_for, canonical_pad_m_cap, choose_grow_k_draft_for, dummy_token_meta,
-    fill_bucket_free_slots, grow_tail_lambda_for, grow_together, DraftGrowthCursor,
+    fill_bucket_free_slots, grow_tail_lambda_for, grow_together, suffix_cap_for,
+    DraftGrowthCursor,
 };
 use crate::tokenizer::Tokenizer;
 use anyhow::Result;
@@ -265,7 +266,11 @@ pub(super) fn step_batched_spec_wave(
         let rem_ctx = metrics.max_ctx.saturating_sub(seq.pos + 1);
         let rem_tok = seq.max_tokens.saturating_sub(seq.gen_tokens.len()).max(1);
         let max_nodes = if use_grow {
-            let suf_cap = if max_verify_m <= 32 { 10 } else if max_verify_m <= 48 { 14 } else { 24 };
+            // Fair for `n_spec >= 5` (see `suffix_cap_for`): a suffix hit may
+            // reserve at most `((max_verify_m / n_spec) + 3).min(8)` rows
+            // (8 at `M=40, N=8`), not the legacy 14, so it cannot starve
+            // the other streams. Legacy tiers are kept for `n_spec <= 4`.
+            let suf_cap = suffix_cap_for(n_spec, max_verify_m);
             let cap = if seq.suffix.is_some() {
                 suf_cap
             } else if seq.pos >= 32768 {
@@ -603,6 +608,9 @@ pub(super) fn step_batched_spec_wave(
         seq.pos += n_keep;
         seq.decode_steps += 1;
         wave_committed += n_keep;
+        seq.spec_proposed += n_nodes as u64;
+        seq.spec_accepted += n_keep as u64;
+        seq.spec_steps += 1;
         metrics.spec_steps_total.fetch_add(1, Ordering::Relaxed);
         metrics.spec_accepted_total.fetch_add(n_keep as u64, Ordering::Relaxed);
         metrics.gen_tokens_total.fetch_add(n_keep as u64, Ordering::Relaxed);

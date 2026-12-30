@@ -106,7 +106,8 @@ if test_radix {
     rkv.release_pages(&mut eng.kv, &page_tbl);
 
     let t_warm = std::time::Instant::now();
-    let (matched, mut warm_pages, _, _) = rkv.match_and_restore(&mut eng.kv, None, &prompt_ids, 1, 0, eng.stream.raw)?;
+    let out = rkv.match_and_restore(&mut eng.kv, None, &prompt_ids, 1, 0, eng.stream.raw)?;
+    let (matched, mut warm_pages) = (out.matched_tokens, out.page_tbl);
     let rem_toks = prompt_ids.len() - matched;
     let total_pages_needed = (prompt_ids.len() + 32).div_ceil(KV_GLOBAL_PAGE);
     if warm_pages.len() < total_pages_needed {

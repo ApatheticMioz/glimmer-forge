@@ -295,6 +295,18 @@ impl PinnedRing {
         self.next = (self.next + 1) % PINNED_RING_SLOTS;
         slot
     }
+
+    /// Next slot index and mutable reference in round-robin order (advances the cursor).
+    pub fn next_slot_indexed(&mut self) -> (usize, &mut PinnedBuf) {
+        let idx = self.next;
+        self.next = (self.next + 1) % PINNED_RING_SLOTS;
+        (idx, &mut self.slots[idx])
+    }
+
+    /// Borrow a specific slot by index.
+    pub fn slot(&self, idx: usize) -> &PinnedBuf {
+        &self.slots[idx]
+    }
 }
 
 impl Drop for PinnedBuf {

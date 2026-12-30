@@ -423,6 +423,65 @@ pub(crate) fn render_prometheus(st: &HttpState, vram_free: usize, vram_total: us
             );
         }
     }
+    // Bounded-label disk-tier gauges/counters (no req_id/prefix/page labels).
+    write_sample(
+        &mut out,
+        "forge_kv_disk_pending_jobs",
+        "gauge",
+        "KV records currently pending in the disk KV tier writer queue.",
+        None,
+        m.kv_disk_pending_jobs.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
+        "forge_kv_disk_pending_bytes",
+        "gauge",
+        "Bytes currently pending in the disk KV tier writer queue.",
+        None,
+        m.kv_disk_pending_bytes.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
+        "forge_kv_disk_dropped_duplicate_total",
+        "counter",
+        "KV records dropped as duplicates of an already-durable disk record.",
+        None,
+        m.kv_disk_dropped_duplicate.load(Ordering::Relaxed),
+    );
+    write_labeled_series_header(
+        &mut out,
+        "forge_kv_disk_evictions_by_reason_total",
+        "counter",
+        "KV records evicted from the disk KV tier, split by reason and kind.",
+    );
+    for (reason_idx, reason) in crate::scheduler::DISK_DROP_REASON_NAMES.iter().enumerate() {
+        for (kind_idx, kind) in crate::scheduler::DISK_DROP_KIND_NAMES.iter().enumerate() {
+            write_raw_labeled_sample(
+                &mut out,
+                "forge_kv_disk_evictions_by_reason_total",
+                &format!(
+                    "reason=\"{}\",kind=\"{}\"",
+                    escape_label_value(reason),
+                    escape_label_value(kind)
+                ),
+                m.kv_disk_evictions_by_reason[reason_idx * 2 + kind_idx].load(Ordering::Relaxed),
+            );
+        }
+    }
+    // Prefer the live sink when diagnostics are enabled; otherwise use
+    // the scheduler-mirrored counter (0 while diagnostics are off).
+    let diag_dropped = match st.diagnostics.as_ref() {
+        Some(sink) => sink.dropped_events(),
+        None => m.diag_dropped_events.load(Ordering::Relaxed),
+    };
+    write_sample(
+        &mut out,
+        "forge_diag_dropped_events_total",
+        "counter",
+        "Diagnostics events dropped by the bounded diagnostics writer.",
+        None,
+        diag_dropped,
+    );
     write_sample(
         &mut out,
         "forge_kv_disk_free_bytes",

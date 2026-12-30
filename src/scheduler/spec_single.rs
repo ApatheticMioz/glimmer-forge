@@ -455,6 +455,9 @@ pub(super) fn step_single_spec(
         }
         seq.pos += n_keep;
         seq.decode_steps += 1;
+        seq.spec_proposed += n_nodes as u64;
+        seq.spec_accepted += n_keep as u64;
+        seq.spec_steps += 1;
         metrics.spec_steps_total.fetch_add(1, Ordering::Relaxed);
         metrics.spec_accepted_total.fetch_add(n_keep as u64, Ordering::Relaxed);
         metrics.gen_tokens_total.fetch_add(n_keep as u64, Ordering::Relaxed);

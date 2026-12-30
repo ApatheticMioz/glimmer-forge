@@ -41,9 +41,19 @@ pub fn parse_snap_budget_mib(raw: &str) -> Result<usize, String> {
     }
 }
 
+static SNAP_BUDGET_OVERRIDE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+/// Set an explicit process-wide SWA/DFlash snapshot budget in bytes (from `--snapshot-cache-mib`).
+pub fn set_snap_budget_override_bytes(bytes: usize) {
+    let _ = SNAP_BUDGET_OVERRIDE.set(bytes);
+}
+
 /// Resolve the active SWA/DFlash snapshot host-RAM budget in bytes, honoring
-/// `GLIMMER_SNAPSHOT_CACHE_MIB` when set and failing loudly on invalid values.
+/// `--snapshot-cache-mib` override, then `GLIMMER_SNAPSHOT_CACHE_MIB`, failing loudly on invalid values.
 pub fn resolve_snap_budget_bytes() -> Result<usize, String> {
+    if let Some(&bytes) = SNAP_BUDGET_OVERRIDE.get() {
+        return Ok(bytes);
+    }
     match std::env::var("GLIMMER_SNAPSHOT_CACHE_MIB") {
         Ok(raw) => parse_snap_budget_mib(&raw),
         Err(std::env::VarError::NotPresent) => Ok(SNAP_BUDGET_BYTES),
@@ -83,6 +93,7 @@ pub enum SnapTier {
     System = 2,
 }
 
+#[derive(Clone, Debug)]
 pub struct SwaTailSnap {
     pub hash: u64,
     pub swa_bytes: Vec<u8>, // ~42.7 MiB Q8_0 / ~25.1 MiB Q4_1 host RAM (0 WDDM Shared GPU bloat)
@@ -130,9 +141,16 @@ impl SwaTailSnap {
     }
 }
 
-/// LRU-by-`last_tick`, byte-budgeted store of `SwaTailSnap`s.
+/// Unwrap a cache `Arc`, cloning only when a warm hit still shares it.
+fn unwrap_snap_arc(arc: Arc<SwaTailSnap>) -> SwaTailSnap {
+    Arc::try_unwrap(arc).unwrap_or_else(|arc| (*arc).clone())
+}
+
+/// LRU-by-`last_tick`, byte-budgeted store of `SwaTailSnap`s. Entries are
+/// held as `Arc`s so warm restore hits can share the cached payload with
+/// a single refcount bump instead of copying ~93 MiB of SWA/DFlash bytes.
 pub struct SnapCache {
-    entries: FxHashMap<u64, SwaTailSnap>,
+    entries: FxHashMap<u64, Arc<SwaTailSnap>>,
     budget_bytes: usize,
     hidraft_budget_bytes: usize,
     pub snap_evictions: u64,
@@ -187,7 +205,15 @@ impl SnapCache {
     }
 
     pub fn get_mut(&mut self, hash: &u64) -> Option<&mut SwaTailSnap> {
-        self.entries.get_mut(hash)
+        // `Arc::make_mut` clones only when a warm hit is still holding a
+        // shared `Arc`; the unshared cache-owns-it case mutates in place.
+        self.entries.get_mut(hash).map(Arc::make_mut)
+    }
+
+    /// Shared `Arc` for a cached snapshot, or `None` when absent. Cloning
+    /// the `Arc` is a refcount bump only: no payload bytes are copied.
+    pub fn get_arc(&mut self, hash: u64) -> Option<Arc<SwaTailSnap>> {
+        self.entries.get(&hash).cloned()
     }
 
     /// Length-checked SWA lookup: returns a clone of `swa_bytes` only
@@ -209,19 +235,19 @@ impl SnapCache {
     }
 
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut SwaTailSnap> {
-        self.entries.values_mut()
+        self.entries.values_mut().map(Arc::make_mut)
     }
 
     pub fn remove(&mut self, hash: &u64) -> Option<SwaTailSnap> {
-        self.entries.remove(hash)
+        self.entries.remove(hash).map(unwrap_snap_arc)
     }
 
     pub fn swa_dflash_total_bytes(&self) -> usize {
-        self.entries.values().map(SwaTailSnap::swa_dflash_bytes).sum()
+        self.entries.values().map(|snap| snap.swa_dflash_bytes()).sum()
     }
 
     pub fn hidraft_total_bytes(&self) -> usize {
-        self.entries.values().map(SwaTailSnap::hidraft_bytes).sum()
+        self.entries.values().map(|snap| snap.hidraft_bytes()).sum()
     }
 
     #[cfg(test)]
@@ -236,7 +262,8 @@ impl SnapCache {
     /// can spill their SWA payloads to the disk tier instead of dropping
     /// them silently.
     pub fn insert(&mut self, snap: SwaTailSnap) -> Vec<(u64, SwaTailSnap)> {
-        self.entries.insert(snap.hash, snap);
+        let hash = snap.hash;
+        self.entries.insert(hash, Arc::new(snap));
         self.evict_to_budget()
     }
 
@@ -278,13 +305,10 @@ impl SnapCache {
             };
             match victim {
                 Some(h) => {
-                    if let Some(snap) = self.entries.get_mut(&h) {
-                        snap.dflash_k = None;
-                        snap.dflash_v = None;
-                        self.dflash_strips += 1;
-                    } else {
-                        break;
-                    }
+                    let Some(snap) = self.entries.get_mut(&h).map(Arc::make_mut) else { break; };
+                    snap.dflash_k = None;
+                    snap.dflash_v = None;
+                    self.dflash_strips += 1;
                 }
                 None => break,
             }
@@ -295,6 +319,7 @@ impl SnapCache {
         while self.entries.len() > 1 && self.swa_dflash_total_bytes() > self.budget_bytes {
             let mut reply_count = 0usize;
             let mut turn_ckpt_count = 0usize;
+            let mut system_count = 0usize;
             let mut oldest_reply: Option<(u64, u64)> = None;
             let mut oldest_turn_ckpt: Option<(u64, u64)> = None;
             let mut oldest_system: Option<(u64, u64)> = None;
@@ -313,6 +338,7 @@ impl SnapCache {
                         }
                     }
                     SnapTier::System => {
+                        system_count += 1;
                         if oldest_system.is_none_or(|(t, h)| (s.last_tick, s.hash) < (t, h)) {
                             oldest_system = Some((s.last_tick, s.hash));
                         }
@@ -320,13 +346,21 @@ impl SnapCache {
                 }
             }
             // Freshness exceptions (symmetric): a sole fresher Reply
-            // evicts a stale TurnCkpt, and a sole fresher TurnCkpt
-            // evicts a stale System snap instead of being starved.
+            // evicts a stale TurnCkpt (unless multiple older System snaps
+            // are crowding the cache, in which case evict the oldest
+            // System snap so the active turn keeps its TurnCkpt), and a
+            // sole fresher TurnCkpt evicts a stale System snap instead of
+            // being starved.
             let victim = if reply_count > 1 {
                 oldest_reply.map(|(_, h)| h)
             } else if reply_count == 1 {
-                match (oldest_reply, oldest_turn_ckpt) {
-                    (Some((reply_tick, _)), Some((turn_tick, turn_hash)))
+                match (oldest_reply, oldest_turn_ckpt, oldest_system) {
+                    (Some((reply_tick, _)), Some((turn_tick, _)), Some((sys_tick, sys_hash)))
+                        if turn_ckpt_count == 1 && system_count >= 2 && reply_tick > turn_tick && turn_tick > sys_tick =>
+                    {
+                        Some(sys_hash)
+                    }
+                    (Some((reply_tick, _)), Some((turn_tick, turn_hash)), _)
                         if reply_tick > turn_tick =>
                     {
                         Some(turn_hash)
@@ -351,7 +385,7 @@ impl SnapCache {
                 Some(h) => {
                     if let Some(snap) = self.entries.remove(&h) {
                         self.snap_evictions += 1;
-                        evicted.push((h, snap));
+                        evicted.push((h, unwrap_snap_arc(snap)));
                     }
                 }
                 None => break,
@@ -364,7 +398,7 @@ impl SnapCache {
     /// preserving SWA/HiDraft bytes and the `tier` protection class,
     /// then enforce the SWA/DFlash byte budget if new DFlash bytes were added.
     pub fn upgrade_dflash(&mut self, hash: u64, k: Vec<u8>, v: Vec<u8>) -> (bool, Vec<(u64, SwaTailSnap)>) {
-        let changed = match self.entries.get_mut(&hash) {
+        let changed = match self.entries.get_mut(&hash).map(Arc::make_mut) {
             Some(snap) => snap.upgrade_dflash(k, v),
             None => false,
         };
@@ -388,7 +422,7 @@ impl SnapCache {
                 .map(|s| s.hash);
             match victim {
                 Some(h) => {
-                    if let Some(snap) = self.entries.get_mut(&h) {
+                    if let Some(snap) = self.entries.get_mut(&h).map(Arc::make_mut) {
                         if snap.hidraft_q8.take().is_some() {
                             self.hidraft_strips += 1;
                         }
@@ -714,5 +748,26 @@ mod tests {
         assert_eq!(evicted.len(), 1);
         assert_eq!(evicted[0].0, 1);
         assert!(!stale_turn.contains_key(&1) && stale_turn.contains_key(&2) && stale_turn.contains_key(&3));
+    }
+
+    #[test]
+    fn seven_stale_system_snaps_do_not_evict_turn_ckpt_on_reply() {
+        const MIB: usize = 1024 * 1024;
+        // Real 384 MiB Q8_0 failure mode after soak/multiproj: 7 stale
+        // 43 MiB System snaps (301 MiB) + new TurnCkpt (43 MiB) + new
+        // Reply (43 MiB) = 387 MiB > 384 MiB. Evict oldest System (1),
+        // keeping both the active turn's TurnCkpt (100) and Reply (101).
+        let mut cache = SnapCache::new(SNAP_BUDGET_BYTES);
+        for i in 1..=7u64 {
+            cache.insert(snap(i, 43 * MIB, i, SnapTier::System));
+        }
+        cache.insert(snap(100, 43 * MIB, 100, SnapTier::TurnCkpt));
+        let evicted = cache.insert(snap(101, 43 * MIB, 101, SnapTier::Reply));
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].0, 1, "oldest stale System snap must be evicted first");
+        assert!(!cache.contains_key(&1));
+        assert!(cache.contains_key(&100), "active TurnCkpt must survive Reply insert");
+        assert!(cache.contains_key(&101), "fresh Reply must survive");
+        assert!(cache.swa_dflash_total_bytes() <= SNAP_BUDGET_BYTES);
     }
 }

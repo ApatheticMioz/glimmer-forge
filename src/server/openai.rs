@@ -6,7 +6,9 @@ use super::types::{
     parse_stops, validate_unsupported_openai_params, ChatCompletionReq,
 };
 use axum::http::StatusCode;
-use super::{joined_token_text, now_unix_secs, record_raw_turn, HttpState};
+use super::telemetry::{diag_outcome_from_finish_reason, record_diag_request_summary};
+use super::{joined_token_text, now_unix_secs, record_raw_turn, try_enqueue_request, HttpState};
+use tokio::sync::mpsc::error::TrySendError;
 use crate::chat::{
     atem_grammar_enabled, build_atem_tool_grammar, parse_assistant_tokens_ex,
     render_muse_chat_chunks_with_replay,
@@ -85,6 +87,7 @@ pub(crate) async fn chat_completions_handler(
     State(st): State<Arc<HttpState>>,
     payload: Result<Json<ChatCompletionReq>, JsonRejection>,
 ) -> Response {
+    let t_http_recv = std::time::Instant::now();
     let Json(req) = match payload {
         Ok(j) => j,
         Err(rej) => {
@@ -300,21 +303,46 @@ pub(crate) async fn chat_completions_handler(
     let want_logprobs = logprobs_top_n.is_some();
 
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let req_id = st.app.sched.submit(GenRequest {
-        id: 0,
-        prompt_parts,
-        max_tokens,
-        params,
-        stop_strings,
-        json_mode,
-        grammar: compiled_grammar,
-        started_in_thinking: start_thinking,
-        logprobs_top_n,
-        return_progress,
-        ignore_eos,
-        cache_prompt,
-        tx,
-    });
+    let req_id = match try_enqueue_request(
+        &st.app.sched,
+        GenRequest {
+            id: 0,
+            prompt_parts,
+            max_tokens,
+            params,
+            stop_strings,
+            json_mode,
+            grammar: compiled_grammar,
+            started_in_thinking: start_thinking,
+            logprobs_top_n,
+            return_progress,
+            ignore_eos,
+            cache_prompt,
+            t_http_recv,
+            endpoint: "openai_chat",
+            tx,
+        },
+    ) {
+        Ok(id) => id,
+        Err(TrySendError::Full(_)) => {
+            return openai_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server overloaded",
+                "server_error",
+                None,
+                Some("server_overloaded"),
+            );
+        }
+        Err(TrySendError::Closed(_)) => {
+            return openai_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server overloaded",
+                "server_error",
+                None,
+                Some("server_overloaded"),
+            );
+        }
+    };
 
     let cid = format!("chatcmpl-{}", req_id);
     let created = now_unix_secs();
@@ -359,6 +387,7 @@ pub(crate) async fn chat_completions_handler(
                 draft_n_accepted: dna,
                 finish_reason: fr,
                 logprobs: lps,
+                timings,
             } => {
                 prompt_tokens = pt;
                 cached_tokens = ct;
@@ -368,26 +397,52 @@ pub(crate) async fn chat_completions_handler(
                 draft_n_accepted = dna;
                 finish_reason = fr;
                 logprobs_out = lps;
+                st.telemetry.observe_request_phase_timings(&timings);
+                record_diag_request_summary(
+                    &st.diagnostics,
+                    req_id,
+                    "openai_chat",
+                    false,
+                    diag_outcome_from_finish_reason(&finish_reason),
+                    prompt_tokens,
+                    cached_tokens,
+                    completion_tokens,
+                    Some(&timings),
+                );
                 saw_done = true;
                 break;
             }
             StreamEvent::Error(e) => {
+                record_diag_request_summary(
+                    &st.diagnostics,
+                    req_id,
+                    "openai_chat",
+                    false,
+                    "error",
+                    prompt_tokens,
+                    cached_tokens,
+                    tokens.len(),
+                    None,
+                );
                 tracing::error!("HTTP request error: {}", e);
                 return openai_scheduler_error(&e);
             }
         }
     }
     if !saw_done {
+        record_diag_request_summary(
+            &st.diagnostics,
+            req_id,
+            "openai_chat",
+            false,
+            "error",
+            prompt_tokens,
+            cached_tokens,
+            tokens.len(),
+            None,
+        );
         return openai_scheduler_error("inference stream closed unexpectedly");
     }
-
-    st.telemetry.ttft_seconds.observe_seconds(ttft_ms / 1000.0);
-    st.telemetry
-        .request_prefill_time_seconds
-        .observe_seconds(ttft_ms / 1000.0);
-    st.telemetry
-        .request_decode_time_seconds
-        .observe_seconds(gen_ms / 1000.0);
 
     let raw = joined_token_text(&tokens);
     let reasoning_tokens =

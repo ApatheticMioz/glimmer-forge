@@ -19,9 +19,10 @@ mod tests;
 pub(crate) use logprobs::TokenLogprob;
 #[allow(unused_imports)]
 pub use state::{
-    DISK_DROP_KIND_NAMES, DISK_DROP_REASON_NAMES, EngineSchedulerHandle, GenRequest, ServerMetrics,
-    StreamEvent, initial_req_id,
+    DISK_DROP_KIND_NAMES, DISK_DROP_REASON_NAMES, EngineSchedulerHandle, GenRequest, RequestTimings,
+    ServerMetrics, StreamEvent, initial_req_id,
 };
+use crate::diagnostics::{current_ts_unix_ms, DiskPruneRecord, DiagnosticsSink, SCHEMA_VERSION};
 
 use admission::{admit_waiting, finish_seq, isolate_batched_decode_error, reap_finished, spawn_deferred_suffixes};
 use draft_pool::{age_draft_fairness, rebalance_draft_slots};
@@ -100,30 +101,73 @@ fn asymmetric_interleave_plan(
 }
 
 
+/// Drain pending prune events into the diagnostics sink (Trace
+/// only; `record_disk_prune` no-ops otherwise) and publish the
+/// sink's dropped-event count on `diag_dropped_events`.
+fn forward_disk_prune_events(rkv: &mut RadixKvManager, sink: &DiagnosticsSink) {
+    for event in rkv.take_prune_events() {
+        let _ = sink.record_disk_prune(DiskPruneRecord {
+            schema_version: SCHEMA_VERSION,
+            event_type: "disk_prune",
+            ts_unix_ms: current_ts_unix_ms(),
+            page_idx: event.page_idx,
+            block_alias: sink.block_alias(&format!("{:016x}", event.block_hash)),
+            reason: event.reason.to_string(),
+            had_durable_copy: event.had_durable_copy,
+            descendants_removed: event.descendants_removed as u64,
+            hit_turn_ckpt: event.hit_turn_ckpt,
+            disk_pending_jobs: event.disk_pending_jobs,
+            disk_pending_bytes: event.disk_pending_bytes,
+        });
+    }
+}
+
 fn sync_telemetry(
     telemetry: &PromTelemetry,
     eng: &GlimmerEngine,
     active: &[ActiveSeq],
     metrics: &ServerMetrics,
     slots_had_active: &mut bool,
-    rkv: &RadixKvManager,
+    rkv: &mut RadixKvManager,
+    diagnostics: Option<&DiagnosticsSink>,
 ) {
+    rkv.refresh_disk_free_space();
+    let (drops, evictions, disk_vals) = match rkv.disk_stats() {
+        Some(s) => (
+            s.drop_counts.by_reason,
+            s.evictions_by_reason.by_reason,
+            (
+                s.writes, s.restores, s.errors, s.evictions, s.used_bytes, s.dropped,
+                s.free_bytes, s.reserve_bytes, s.pending_jobs, s.pending_bytes,
+                s.dropped_duplicate,
+            ),
+        ),
+        None => ([[0; 2]; 7], [[0; 2]; 7], (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)),
+    };
     metrics.sync_tier_stats(
         rkv.dflash_strips(),
         rkv.ram_spills(),
         rkv.ram_restores(),
         rkv.ram_evictions(),
         rkv.ram_used_bytes() as u64,
-        rkv.disk_writes(),
-        rkv.disk_restores(),
-        rkv.disk_errors(),
-        rkv.disk_evictions(),
-        rkv.disk_used_bytes(),
-        rkv.disk_dropped(),
-        rkv.disk_free_bytes(),
-        rkv.disk_reserve_bytes(),
-        &rkv.disk_drop_counts().by_reason,
+        disk_vals.0,
+        disk_vals.1,
+        disk_vals.2,
+        disk_vals.3,
+        disk_vals.4,
+        disk_vals.5,
+        disk_vals.6,
+        disk_vals.7,
+        &drops,
+        &evictions,
+        disk_vals.8,
+        disk_vals.9,
+        disk_vals.10,
     );
+    if let Some(sink) = diagnostics {
+        forward_disk_prune_events(rkv, sink);
+        metrics.diag_dropped_events.store(sink.dropped_events(), std::sync::atomic::Ordering::Relaxed);
+    }
     let pool = eng.kv.max_global_pages as u64;
     let used = eng.kv.max_global_pages.saturating_sub(eng.kv.free_pages.len()) as u64;
     telemetry.set_kv_pages(used, pool, KV_GLOBAL_PAGE as u64);
@@ -180,8 +224,10 @@ pub fn spawn_scheduler(
     telemetry: Arc<PromTelemetry>,
     kv_ram_bytes: usize,
     disk_tier: Option<(DiskKvTier, Vec<DiscoveredBlock>, Vec<u64>)>,
+    diagnostics: Option<Arc<DiagnosticsSink>>,
+    max_waiting_requests: usize,
 ) -> EngineSchedulerHandle {
-    let (req_tx, mut req_rx) = mpsc::unbounded_channel::<GenRequest>();
+    let (req_tx, mut req_rx) = mpsc::channel::<GenRequest>(max_waiting_requests.max(1));
     let metrics = Arc::new(ServerMetrics {
         requests_total: AtomicU64::new(0),
         active_seqs: AtomicU64::new(0),
@@ -213,7 +259,12 @@ pub fn spawn_scheduler(
         kv_disk_dropped_total: AtomicU64::new(0),
         kv_disk_free_bytes: AtomicU64::new(0),
         kv_disk_reserve_bytes: AtomicU64::new(0),
-        kv_disk_drops_by_reason: [const { AtomicU64::new(0) }; 12],
+        kv_disk_drops_by_reason: [const { AtomicU64::new(0) }; 14],
+        kv_disk_evictions_by_reason: [const { AtomicU64::new(0) }; 14],
+        kv_disk_pending_jobs: AtomicU64::new(0),
+        kv_disk_pending_bytes: AtomicU64::new(0),
+        kv_disk_dropped_duplicate: AtomicU64::new(0),
+        diag_dropped_events: AtomicU64::new(0),
         kv_disk_bytes: AtomicU64::new(0),
         max_ctx: eng.kv.max_global_pages * KV_GLOBAL_PAGE,
         max_slots: eng.kv.max_swa_slots,
@@ -301,7 +352,7 @@ pub fn spawn_scheduler(
                 ) {
                     break;
                 }
-                sync_telemetry(&telemetry, &eng, &active, &m_bg, &mut slots_had_active, &rkv);
+                sync_telemetry(&telemetry, &eng, &active, &m_bg, &mut slots_had_active, &mut rkv, diagnostics.as_deref());
                 // Deferred suffix spawns (active.len() > 32 at admission)
                 // fire only once prefill_done, before the decode step.
                 spawn_deferred_suffixes(&mut active, &tok);
@@ -574,7 +625,7 @@ pub fn spawn_scheduler(
                 //    draft slots (admission::admit_waiting rebalances too).
                 reap_finished(&mut eng, drafter.as_ref(), &mut rkv, &mut active, &mut free_swa, &mut free_df, &m_bg);
                 m_bg.sync_cache_stats(&rkv, vis_cache.total_bytes());
-                sync_telemetry(&telemetry, &eng, &active, &m_bg, &mut slots_had_active, &rkv);
+                sync_telemetry(&telemetry, &eng, &active, &m_bg, &mut slots_had_active, &mut rkv, diagnostics.as_deref());
                 age_draft_fairness(&mut active);
                 if active.iter().any(|s| s.hidraft_pending_bytes > 0) {
                     if let Err(e) =

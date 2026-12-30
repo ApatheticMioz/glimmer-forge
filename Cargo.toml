@@ -21,7 +21,7 @@ half = "2.4"
 rayon = "1.10"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
-tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "sync", "net", "process", "time", "io-util"] }
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "sync", "net", "process", "signal", "time", "io-util"] }
 axum = "0.8"
 tokio-stream = "0.1"
 clap = { version = "4.5", features = ["derive", "env"] }

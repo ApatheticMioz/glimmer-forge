@@ -13,8 +13,12 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use anyhow::Result;
 use tokio::sync::mpsc;
 
-/// Request queued for admission: (request, tokenized prompt ids, images, submit time).
-pub(super) type PendingRequest = (GenRequest, Vec<u32>, Vec<(usize, Arc<EncodedImage>)>, Instant);
+/// Request queued for admission: (request, tokenized prompt ids, images,
+/// queue-enter instant after prep, prep-done instant). `t_queue_enter` is
+/// captured after `prepare_request` returns; `t_prep_done` is captured
+/// immediately on that return, so prep and queue wait are independent.
+pub(super) type PendingRequest =
+    (GenRequest, Vec<u32>, Vec<(usize, Arc<EncodedImage>)>, Instant, Instant);
 
 pub struct GenRequest {
     pub id: u64,
@@ -30,6 +34,11 @@ pub struct GenRequest {
     pub ignore_eos: bool,
     pub cache_prompt: bool,
     pub tx: mpsc::UnboundedSender<StreamEvent>,
+    /// HTTP receipt instant (set by the server handler before submit).
+    pub t_http_recv: Instant,
+    /// Server handler name, e.g. `"openai_chat"` or `"anthropic_messages"`.
+    #[allow(dead_code)]
+    pub endpoint: &'static str,
 }
 
 #[derive(Debug, Clone)]
@@ -54,22 +63,55 @@ pub enum StreamEvent {
         draft_n_accepted: usize,
         finish_reason: String,
         logprobs: Option<Vec<TokenLogprob>>,
+        /// Independent phase timings, snapshotted before finish cleanup.
+        timings: RequestTimings,
     },
     Error(String),
 }
 
 /// Disk drop reasons in `DiskDropReason::as_index` order (see
 /// `src/radix/disk_tier.rs`); index `reason * 2 + kind` into
-/// `ServerMetrics::kv_disk_drops_by_reason`.
-pub const DISK_DROP_REASON_NAMES: [&str; 6] = [
+/// `ServerMetrics::kv_disk_drops_by_reason` / `kv_disk_evictions_by_reason`.
+/// Job-count and byte-budget queue pressure are distinct reasons.
+pub const DISK_DROP_REASON_NAMES: [&str; 7] = [
     "low_space",
     "cap_full",
     "oversize",
     "io_error",
-    "queue_full",
+    "queue_full_jobs",
+    "queue_full_bytes",
     "closed",
 ];
 pub const DISK_DROP_KIND_NAMES: [&str; 2] = ["page", "snap"];
+
+/// Independent phase timings for one request, snapshotted in
+/// `finish_seq` before the final-stop tap flush / `insert_prefix` so
+/// cleanup never pollutes decode time. `ttft_ms` is `None` when no
+/// token was ever emitted. Restore fields mirror `RestoreReport`;
+/// the `&'static str` defaults (`""`) are always overwritten by
+/// `build_request_timings` from the admitted sequence.
+#[derive(Debug, Clone, Default)]
+pub struct RequestTimings {
+    pub queue_wait_ms: f64,
+    pub prep_ms: f64,
+    pub restore_ms: f64,
+    pub prefill_ms: f64,
+    pub decode_ms: f64,
+    pub total_ms: f64,
+    pub ttft_ms: Option<f64>,
+    pub spec_proposed: u64,
+    pub spec_accepted: u64,
+    pub spec_steps: u64,
+    pub restore_tier: &'static str,
+    pub restore_initial_structural_tokens: usize,
+    pub restore_effective_tokens: usize,
+    pub restore_retries: u32,
+    pub restore_reason: &'static str,
+    pub restore_missing_page_idx: Option<usize>,
+    pub disk_pending_jobs: u64,
+    pub disk_pending_bytes: u64,
+    pub prefix_hash_1k: Option<u64>,
+}
 
 pub struct ServerMetrics {
     pub requests_total: AtomicU64,
@@ -104,7 +146,14 @@ pub struct ServerMetrics {
     pub kv_disk_reserve_bytes: AtomicU64,
     /// Indexed `[reason * 2 + kind]`, reasons in
     /// `DISK_DROP_REASON_NAMES` order, kinds `0 = page`, `1 = snap`.
-    pub kv_disk_drops_by_reason: [AtomicU64; 12],
+    pub kv_disk_drops_by_reason: [AtomicU64; 14],
+    /// Indexed `[reason * 2 + kind]` like `kv_disk_drops_by_reason`.
+    pub kv_disk_evictions_by_reason: [AtomicU64; 14],
+    pub kv_disk_pending_jobs: AtomicU64,
+    pub kv_disk_pending_bytes: AtomicU64,
+    pub kv_disk_dropped_duplicate: AtomicU64,
+    /// Last `DiagnosticsSink::dropped_events()` observed on a scheduler tick.
+    pub diag_dropped_events: AtomicU64,
     pub kv_disk_bytes: AtomicU64,
     pub max_ctx: usize,
     pub max_slots: usize,
@@ -138,7 +187,11 @@ impl ServerMetrics {
         disk_dropped: u64,
         disk_free_bytes: u64,
         disk_reserve_bytes: u64,
-        disk_drops_by_reason: &[[u64; 2]; 6],
+        disk_drops_by_reason: &[[u64; 2]; 7],
+        disk_evictions_by_reason: &[[u64; 2]; 7],
+        disk_pending_jobs: u64,
+        disk_pending_bytes: u64,
+        disk_dropped_duplicate: u64,
     ) {
         self.dflash_strips_total.store(dflash_strips, Ordering::Relaxed);
         self.kv_ram_spills_total.store(ram_spills, Ordering::Relaxed);
@@ -158,6 +211,75 @@ impl ServerMetrics {
                 self.kv_disk_drops_by_reason[reason * 2 + kind].store(*value, Ordering::Relaxed);
             }
         }
+        for (reason, kinds) in disk_evictions_by_reason.iter().enumerate() {
+            for (kind, value) in kinds.iter().enumerate() {
+                self.kv_disk_evictions_by_reason[reason * 2 + kind].store(*value, Ordering::Relaxed);
+            }
+        }
+        self.kv_disk_pending_jobs.store(disk_pending_jobs, Ordering::Relaxed);
+        self.kv_disk_pending_bytes.store(disk_pending_bytes, Ordering::Relaxed);
+        self.kv_disk_dropped_duplicate.store(disk_dropped_duplicate, Ordering::Relaxed);
+    }
+}
+
+/// Hash of the first `min(len, 1024)` prompt tokens (LE `u32` bytes,
+/// mirroring `radix::restore::prefix_1k_hash`): an opaque, run-local
+/// prefix identity that never exposes token text. `None` for an empty
+/// prompt.
+pub(super) fn prefix_hash_1k(tokens: &[u32]) -> Option<u64> {
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(tokens.len().min(1024) * 4);
+    for &t in &tokens[..tokens.len().min(1024)] {
+        bytes.extend_from_slice(&t.to_le_bytes());
+    }
+    Some(xxhash_rust::xxh3::xxh3_64(&bytes))
+}
+
+/// Build `RequestTimings` from the phase instants captured on `seq`.
+/// Callers must snapshot at `t_finish` *before* any finish cleanup.
+/// `spec_accepted` falls back to the pre-existing
+/// `gen_tokens - decode_steps` derivation only while no spec worker
+/// has recorded per-seq steps; `spec_proposed` is never synthesised.
+pub(super) fn build_request_timings(
+    seq: &ActiveSeq,
+    t_finish: Instant,
+    metrics: &ServerMetrics,
+) -> RequestTimings {
+    let span = |start: Instant, end: Option<Instant>, fallback: Instant| -> f64 {
+        end.unwrap_or(fallback).saturating_duration_since(start).as_secs_f64() * 1000.0
+    };
+    let first = seq.t_first_tok;
+    let last = seq.t_last_tok.unwrap_or(t_finish);
+    let draft_n_accepted = seq.gen_tokens.len().saturating_sub(seq.decode_steps.max(1)) as u64;
+    RequestTimings {
+        queue_wait_ms: span(seq.t_queue_enter, Some(seq.t_admit), seq.t_queue_enter),
+        prep_ms: span(seq.t_http_recv, seq.t_prep_done, seq.t_queue_enter),
+        restore_ms: match (seq.t_restore_start, seq.t_restore_done) {
+            (Some(start), Some(end)) => span(start, Some(end), start),
+            _ => 0.0,
+        },
+        prefill_ms: span(
+            seq.t_restore_done.unwrap_or(seq.t_admit),
+            seq.t_prefill_done,
+            first.unwrap_or(t_finish),
+        ),
+        decode_ms: first.map_or(0.0, |t| last.saturating_duration_since(t).as_secs_f64() * 1000.0),
+        total_ms: t_finish.saturating_duration_since(seq.t_http_recv).as_secs_f64() * 1000.0,
+        ttft_ms: first.map(|t| t.saturating_duration_since(seq.t_http_recv).as_secs_f64() * 1000.0),
+        spec_proposed: seq.spec_proposed,
+        spec_accepted: if seq.spec_steps > 0 { seq.spec_accepted } else { draft_n_accepted },
+        spec_steps: seq.spec_steps,
+        restore_tier: seq.restore_tier,
+        restore_initial_structural_tokens: seq.restore_initial_structural_tokens,
+        restore_effective_tokens: seq.restore_effective_tokens,
+        restore_retries: seq.restore_retries,
+        restore_reason: seq.restore_reason,
+        restore_missing_page_idx: seq.restore_missing_page_idx,
+        disk_pending_jobs: metrics.kv_disk_pending_jobs.load(Ordering::Relaxed),
+        disk_pending_bytes: metrics.kv_disk_pending_bytes.load(Ordering::Relaxed),
+        prefix_hash_1k: seq.prefix_hash_1k,
     }
 }
 
@@ -213,12 +335,43 @@ pub(super) struct ActiveSeq {
     pub(super) planner: HybridDraftPlanner,
     pub(super) gov: SpecGovernor,
     pub(super) tx: mpsc::UnboundedSender<StreamEvent>,
+    #[allow(dead_code)]
     pub(super) t_submit: Instant,
     pub(super) prefill_start: Instant,
     pub(super) return_progress: bool,
     pub(super) ignore_eos: bool,
     pub(super) cache_prompt: bool,
     pub(super) t_first_tok: Option<Instant>,
+    // Independent phase boundaries (see `build_request_timings`).
+    // `t_first_tok` above is set by `logprobs::emit_token`; every
+    // other boundary is set by the phase that owns it (admission for
+    // http/prep/queue/admit/restore, `finish_prefill_seq` for
+    // prefill, `finish_seq` for last/finish). Packed-prefill and
+    // `logprobs` writers do not set `t_prefill_done` / `t_last_tok`;
+    // `build_request_timings` falls back to `t_first_tok` / the
+    // finish snapshot rather than fabricating a boundary.
+    pub(super) t_http_recv: Instant,
+    pub(super) t_prep_done: Option<Instant>,
+    pub(super) t_queue_enter: Instant,
+    pub(super) t_admit: Instant,
+    pub(super) t_restore_start: Option<Instant>,
+    pub(super) t_restore_done: Option<Instant>,
+    pub(super) t_prefill_done: Option<Instant>,
+    pub(super) t_last_tok: Option<Instant>,
+    pub(super) t_finish: Option<Instant>,
+    pub(super) prefix_hash_1k: Option<u64>,
+    pub(super) restore_tier: &'static str,
+    pub(super) restore_initial_structural_tokens: usize,
+    pub(super) restore_effective_tokens: usize,
+    pub(super) restore_retries: u32,
+    pub(super) restore_reason: &'static str,
+    pub(super) restore_missing_page_idx: Option<usize>,
+    // Per-seq spec counters, bumped alongside `metrics.spec_*_total`
+    // by the spec decode workers; `build_request_timings` derives an
+    // accepted fallback while they remain zero.
+    pub(super) spec_proposed: u64,
+    pub(super) spec_accepted: u64,
+    pub(super) spec_steps: u64,
     pub(super) seen_thinking_switch: bool,
     pub(super) started_in_thinking: bool,
     pub(super) stopped_by_emit: bool,
@@ -259,7 +412,10 @@ pub(super) fn flush_hidraft_pending(
     Ok(())
 }
 pub struct EngineSchedulerHandle {
-    pub req_tx: mpsc::UnboundedSender<GenRequest>,
+    /// Bounded (`--max-waiting-requests`, default 256) so an overloaded
+    /// server can `try_send` and answer HTTP 503 instead of queuing
+    /// without bound. Callers must handle the returned `TrySendError`.
+    pub req_tx: mpsc::Sender<GenRequest>,
     pub metrics: Arc<ServerMetrics>,
     pub next_req_id: AtomicU64,
 }
@@ -283,11 +439,15 @@ pub fn initial_req_id() -> u64 {
 }
 
 impl EngineSchedulerHandle {
-    pub fn submit(&self, mut req: GenRequest) -> u64 {
+    /// Non-blocking submit. On `Full` / `Closed` the request is returned
+    /// in the error (and `requests_total` is not incremented) so the
+    /// HTTP layer can answer 503 instead of dropping it silently.
+    #[allow(dead_code, clippy::result_large_err)]
+    pub fn submit(&self, mut req: GenRequest) -> Result<u64, mpsc::error::TrySendError<GenRequest>> {
         let id = self.next_req_id.fetch_add(1, Ordering::Relaxed) + 1;
         req.id = id;
+        self.req_tx.try_send(req)?;
         self.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
-        let _ = self.req_tx.send(req);
-        id
+        Ok(id)
     }
 }

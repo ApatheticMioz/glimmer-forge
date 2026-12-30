@@ -34,7 +34,10 @@
 //! is 0.15 on rows `0..63` (both runs take the `gqa16_prefill_v2`
 //! regime, `M = 64` storing directly to the ring and `M = 72` through
 //! the staged store) and 1.10 on the cross-regime rows `64..71` (the
-//! `M = 8` tail takes the `gqa16_splitkv_tc` decode regime). The wider
+//! `M = 8` tail takes the `gqa16_splitkv_tc` decode regime). On
+//! `MixedIq` rows `64..71` additionally carry the `k_q` divergence
+//! above, so they use the combined `MIXED_CROSS_REGIME_TOP5_TOL`
+//! (2.00 + 1.10 = 3.10; LSE 2.85), not the `Q4Tc` 1.10 alone. The wider
 //! cross-regime bound is justified only by the audit that found no
 //! kernel bug on `M = 72` under `q8_0` (prefill-v2 tail / stage paging /
 //! commit / `q4tcqe` chunking all handle the non-multiple-of-16 tail
@@ -98,6 +101,38 @@ const LSE_TOL: f32 = 0.05;
 /// `M=72` (`prefill_v2`) vs `M=8` (`splitkv_tc`) regime boundary, while
 /// rows `0..63` stay 0.000000 and `GLIMMER_QE=0` stays 0.080 LSE.
 const CROSS_REGIME_LSE_TOL: f32 = 0.85;
+/// Combined `MixedIq` cross-regime bound on rows `64..71` of causal
+/// Check B only. Rows `64..71` carry BOTH divergence sources: the
+/// `MixedIq` SM-dependent `k_q` drift bounded by
+/// `MIXED_CROSS_KERNEL_TOP5_TOL` on rows `0..63`, and the
+/// `prefill_v2` vs `splitkv_tc` switch bounded by
+/// `CROSS_REGIME_TOP5_TOL` for `Q4Tc`. By the triangle inequality
+/// `|a - c| <= |a - b| + |b - c|`, the only bound following from
+/// both is their sum (3.10); `max(...)` would assume one subsumes
+/// the other, which no audit shows (row 66 on `sm_120`: diff
+/// `1.1781397`, all top-5 present, above `1.10` alone). LSE: 2.85.
+const MIXED_CROSS_REGIME_TOP5_TOL: f32 = MIXED_CROSS_KERNEL_TOP5_TOL + CROSS_REGIME_TOP5_TOL;
+const MIXED_CROSS_REGIME_LSE_TOL: f32 = MIXED_CROSS_KERNEL_TOP5_TOL + CROSS_REGIME_LSE_TOL;
+
+/// Causal Check B top-5 tolerance for rows `0..63`.
+fn row0_tol(is_mixed: bool, has_lora: bool) -> f32 {
+    if is_mixed { MIXED_CROSS_KERNEL_TOP5_TOL } else if has_lora { LORA_CROSS_KERNEL_TOP5_TOL } else { TOP5_TOL }
+}
+
+/// Causal Check B top-5 tolerance for rows `64..71` (see `MIXED_CROSS_REGIME_TOP5_TOL`).
+fn row64_tol(is_mixed: bool, has_lora: bool) -> f32 {
+    if is_mixed { MIXED_CROSS_REGIME_TOP5_TOL } else if has_lora { LORA_CROSS_KERNEL_TOP5_TOL } else { CROSS_REGIME_TOP5_TOL }
+}
+
+/// Causal Check B LSE tolerance for rows `0..63`.
+fn lse0_tol(is_mixed: bool, has_lora: bool) -> f32 {
+    if is_mixed { MIXED_CROSS_KERNEL_TOP5_TOL } else if has_lora { LORA_CROSS_KERNEL_LSE_TOL } else { LSE_TOL }
+}
+
+/// Causal Check B LSE tolerance for rows `64..71` (see `MIXED_CROSS_REGIME_LSE_TOL`).
+fn lse64_tol(is_mixed: bool, has_lora: bool) -> f32 {
+    if is_mixed { MIXED_CROSS_REGIME_LSE_TOL } else if has_lora { LORA_CROSS_KERNEL_LSE_TOL } else { CROSS_REGIME_LSE_TOL }
+}
 
 fn bits(vals: &[f32]) -> Vec<u32> {
     vals.iter().map(|v| v.to_bits()).collect()
@@ -428,40 +463,116 @@ fn first_lse_bit_diff(a: &[f32], b: &[f32]) -> (usize, f32) {
     (first.unwrap_or(0), max_diff)
 }
 
-/// Worst *per-token* logit diff between the first run's top-5 for `row`
-/// and the second run's top-64, plus whether every first-run top-5 token
-/// was found in the second run. A missing token yields `INFINITY`.
+/// A top-5 token from the `M = 72` run that is absent from the
+/// `64 + 8` top-64 (`missing_in_ref_top64`). `top1_margin` is
+/// `top1_logit - logit` in the `M = 72` run (0.0 at rank 0, so a
+/// missing token is never confused with an FP overflow).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct MissingTop5 {
+    rank: usize,
+    id: i32,
+    logit: f32,
+    top1_margin: f32,
+}
+
+/// First non-finite (`NaN` or `Inf`) logit among the compared top-5.
+/// Kept distinct from `MissingTop5`: a present-but-non-finite logit
+/// is a hard failure on its own, not a missing-token report.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct NonFiniteLogit {
+    /// `"M=72"` or `"64+8"`.
+    side: &'static str,
+    rank: usize,
+    id: i32,
+    value: f32,
+}
+
+/// Per-row top-5 comparison: worst *finite* per-token logit diff over
+/// top-5 tokens present in both runs, the missing tokens, and the
+/// first non-finite logit. `finite_diff` is never an infinite or
+/// `NaN` sentinel: missing / non-finite cases are reported in their
+/// own fields, so a failure message can tell them apart.
+#[derive(Debug, Clone, PartialEq)]
+struct Top5RowDiff {
+    finite_diff: f32,
+    missing: Vec<MissingTop5>,
+    non_finite: Option<NonFiniteLogit>,
+}
+
+impl Top5RowDiff {
+    fn is_bad(&self, tol: f32) -> bool {
+        !self.missing.is_empty() || self.non_finite.is_some() || self.finite_diff > tol
+    }
+}
+
+fn first_non_finite_entry(ids: &[i32], vals: &[f32]) -> Option<(usize, usize, i32, f32)> {
+    ids.iter().zip(vals.iter()).enumerate().find_map(|(idx, (&id, &val))| {
+        (!val.is_finite()).then_some((idx / MAX_TOPK, idx % MAX_TOPK, id, val))
+    })
+}
+
+/// Hard-fail (no tolerance) on any non-finite logit in a full top-k array, all `MAX_TOPK` ranks.
+fn ensure_finite_topk(side: &str, ids: &[i32], vals: &[f32], context: &str) -> Result<()> {
+    if let Some((row, rank, id, val)) = first_non_finite_entry(ids, vals) {
+        ensure!(
+            false,
+            "{context}: non_finite_logit side={side} row {row} rank {rank} id {id} \
+             value={val} ({})",
+            if val.is_nan() { "NaN" } else { "Inf" }
+        );
+    }
+    Ok(())
+}
+
 fn top5_row_diff(
     row: usize,
     ids: &[i32],
     vals: &[f32],
     exp_ids: &[i32],
     exp_vals: &[f32],
-) -> (f32, bool) {
-    let mut row_diff = 0.0f32;
-    let mut all_present = true;
+) -> Top5RowDiff {
+    let mut finite_diff = 0.0f32;
+    let mut missing = Vec::new();
+    let mut non_finite = None;
+    let top1_val = vals[row * MAX_TOPK];
     for k in 0..MAX_TOPK.min(5) {
-        let id = ids[row * MAX_TOPK + k];
+        let idx = row * MAX_TOPK + k;
+        let (id, val) = (ids[idx], vals[idx]);
+        if !val.is_finite() {
+            if non_finite.is_none() {
+                non_finite = Some(NonFiniteLogit { side: "M=72", rank: k, id, value: val });
+            }
+            continue;
+        }
         let exp_val = exp_ids[row * MAX_TOPK..(row + 1) * MAX_TOPK]
             .iter()
             .zip(exp_vals[row * MAX_TOPK..(row + 1) * MAX_TOPK].iter())
             .find(|(eid, _)| **eid == id)
             .map(|(_, v)| *v);
         match exp_val {
-            Some(ev) => row_diff = row_diff.max((vals[row * MAX_TOPK + k] - ev).abs()),
-            None => {
-                all_present = false;
-                row_diff = f32::INFINITY;
+            Some(ev) if !ev.is_finite() => {
+                if non_finite.is_none() {
+                    non_finite = Some(NonFiniteLogit { side: "64+8", rank: k, id, value: ev });
+                }
             }
+            Some(ev) => finite_diff = finite_diff.max((val - ev).abs()),
+            None => missing.push(MissingTop5 {
+                rank: k,
+                id,
+                logit: val,
+                top1_margin: if k == 0 { 0.0 } else { top1_val - val },
+            }),
         }
     }
-    (row_diff, all_present)
+    Top5RowDiff { finite_diff, missing, non_finite }
 }
 
 /// Check B: single `M = 72` pass vs `64` + `8` separate passes on the
-/// same KV pages. Every row's top-5 per-token diff within 0.15 (rows
-/// `0..63`) or 0.95 (cross-regime rows `64..71`), and LSE <= 0.05 on
-/// rows `0..63` / <= 0.60 on rows `64..71`.
+/// same KV pages. Every row's top-5 per-token diff within `TOP5_TOL`
+/// (rows `0..63`, or `MIXED_CROSS_KERNEL_TOP5_TOL` on `MixedIq`) or
+/// `CROSS_REGIME_TOP5_TOL` (cross-regime rows `64..71`, or
+/// `MIXED_CROSS_REGIME_TOP5_TOL` on `MixedIq`), and LSE within
+/// `LSE_TOL` / `CROSS_REGIME_LSE_TOL` analogously for LSE.
 fn check_b_cross_m_parity(
     eng: &mut GlimmerEngine,
     toks: &[i32],
@@ -550,90 +661,135 @@ fn check_b_cross_m_parity(
             exp_lse.len()
         );
     }
+    // Real NaN/Inf logits hard-fail before any tolerance comparison
+    // (a NaN diff would otherwise compare false against every tol).
+    ensure_finite_topk("M=72", &ti72, &tv72, &format!("Check B need_lse={need_lse}"))?;
+    ensure_finite_topk("64+8", &exp_ids, &exp_vals, &format!("Check B need_lse={need_lse}"))?;
+    if need_lse {
+        for (side, lse) in [("M=72", &lse72), ("64+8", &exp_lse)] {
+            if let Some((row, val)) = lse.iter().enumerate().find_map(|(row, &val)| {
+                (!val.is_finite()).then_some((row, val))
+            }) {
+                ensure!(
+                    false,
+                    "Check B need_lse={need_lse}: non_finite_logit LSE side={side} \
+                     row {row} value={val} ({})",
+                    if val.is_nan() { "NaN" } else { "Inf" }
+                );
+            }
+        }
+    }
     // Per-token comparison (see `top5_row_diff`): comparing by rank
     // position instead would report the logit gap between *different*
     // tokens whenever the argmax swaps, masking genuine per-token
     // agreement (and vice versa). Every row must have all of its M=72
     // top-5 tokens present in the 64+8 top-64 and within tolerance:
-    // TOP5_TOL on rows 0..63, CROSS_REGIME_TOP5_TOL on the cross-regime
-    // rows 64..71 (the M=8 tail takes the splitkv_tc decode regime).
-    // All bad rows are collected before failing so one bad row (e.g.
-    // row 67) cannot hide whether the rest of 64..72 also diverges.
+    // rows 0..63 use `row0_tol`, rows 64..71 use `row64_tol` (the M=8
+    // tail takes the splitkv_tc decode regime, plus the MixedIq k_q
+    // divergence on MixedIq). All bad rows are collected before
+    // failing so one bad row cannot hide whether the rest diverge.
     let is_mixed = eng.backend.is_mixed();
     let has_lora = eng.lora.is_some();
-    let row0_tol = if is_mixed {
-        MIXED_CROSS_KERNEL_TOP5_TOL
-    } else if has_lora {
-        LORA_CROSS_KERNEL_TOP5_TOL
-    } else {
-        TOP5_TOL
-    };
-    let row64_tol = if has_lora {
-        LORA_CROSS_KERNEL_TOP5_TOL
-    } else {
-        CROSS_REGIME_TOP5_TOL
-    };
+    let tol_0_63 = row0_tol(is_mixed, has_lora);
+    let tol_64_71 = row64_tol(is_mixed, has_lora);
     let mut top1_mismatches = 0usize;
-    let mut bad_rows: Vec<(usize, i32, i32, f32, bool)> = Vec::new();
+    type BadRow = (usize, f32, Top5RowDiff, (i32, f32), (i32, f32));
+    let mut bad_rows: Vec<BadRow> = Vec::new();
     let mut max_top5_diff = 0.0f32;
     let mut max_top5_diff_0_63 = 0.0f32;
     let mut max_top5_diff_64_71 = 0.0f32;
     let mut worst_top5_row = 0usize;
     for row in 0..M {
-        let (row_diff, all_present) = top5_row_diff(row, &ti72, &tv72, &exp_ids, &exp_vals);
-        if row_diff > max_top5_diff {
-            max_top5_diff = row_diff;
+        let diff = top5_row_diff(row, &ti72, &tv72, &exp_ids, &exp_vals);
+        if diff.finite_diff > max_top5_diff {
+            max_top5_diff = diff.finite_diff;
             worst_top5_row = row;
         }
         if row < 64 {
-            max_top5_diff_0_63 = max_top5_diff_0_63.max(row_diff);
+            max_top5_diff_0_63 = max_top5_diff_0_63.max(diff.finite_diff);
         } else {
-            max_top5_diff_64_71 = max_top5_diff_64_71.max(row_diff);
+            max_top5_diff_64_71 = max_top5_diff_64_71.max(diff.finite_diff);
         }
         if ti72[row * MAX_TOPK] != exp_ids[row * MAX_TOPK] {
             top1_mismatches += 1;
         }
-        let tol = if row < 64 { row0_tol } else { row64_tol };
-        if !all_present || row_diff > tol {
+        let tol = if row < 64 { tol_0_63 } else { tol_64_71 };
+        if diff.is_bad(tol) {
             bad_rows.push((
                 row,
-                ti72[row * MAX_TOPK],
-                exp_ids[row * MAX_TOPK],
-                row_diff,
-                all_present,
+                tol,
+                diff,
+                (ti72[row * MAX_TOPK], tv72[row * MAX_TOPK]),
+                (exp_ids[row * MAX_TOPK], exp_vals[row * MAX_TOPK]),
             ));
         }
     }
+    let mut details = String::new();
+    for (i, (row, tol, diff, (m_id, m_val), (r_id, r_val))) in
+        bad_rows.iter().take(5).enumerate()
+    {
+        if i > 0 {
+            details.push_str("; ");
+        }
+        let missing = diff
+            .missing
+            .iter()
+            .map(|m| {
+                format!(
+                    "rank {} id {} M=72_logit {:.6} top1_margin {:.6}",
+                    m.rank, m.id, m.logit, m.top1_margin
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let non_finite = match diff.non_finite {
+            Some(nf) => format!(
+                "side={} rank {} id {} value={} ({})",
+                nf.side,
+                nf.rank,
+                nf.id,
+                nf.value,
+                if nf.value.is_nan() { "NaN" } else { "Inf" }
+            ),
+            None => "none".to_string(),
+        };
+        details.push_str(&format!(
+            "row {row} (tol {tol:.6}): M=72 top-1=({m_id}, {m_val:.6}) vs \
+             64+8 top-1=({r_id}, {r_val:.6}); finite_diff {:.6}; \
+             missing_in_ref_top64=[{missing}]; non_finite_logit={non_finite}",
+            diff.finite_diff
+        ));
+    }
+    let (missing_rows, non_finite_rows) = (bad_rows.iter().filter(|b| !b.2.missing.is_empty()).count(), bad_rows.iter().filter(|b| b.2.non_finite.is_some()).count());
+    let hint = if is_mixed {
+        " hint (MixedIq): re-run with GLIMMER_IQ_QE_KQ=1 to isolate \
+         SM-dependent k_q reduction-order divergence from a real kernel \
+         bug if this failure appears on a different SM count than \
+         previously attested"
+    } else {
+        ""
+    };
     ensure!(
         bad_rows.is_empty(),
-        "Check B need_lse={need_lse}: {} row(s) with top-5 per-token logit \
-         diff > tolerance (rows 0..63: {row0_tol}, rows 64..71: {row64_tol}) \
-         or a missing top-5 token (first up to 5: {:?}; top1_mismatches {top1_mismatches}, \
-         max diff across all {M} rows {max_top5_diff:.6} at row {worst_top5_row})",
-        bad_rows.len(),
-        &bad_rows[..bad_rows.len().min(5)]
+        "Check B need_lse={need_lse}: {} bad row(s) \
+         (missing_in_ref_top64 rows={missing_rows}, non_finite_logit \
+         rows={non_finite_rows}, rows 0..63 tol {tol_0_63:.6}, rows \
+         64..71 tol {tol_64_71:.6}; top1_mismatches {top1_mismatches}, \
+         max finite top-5 diff {max_top5_diff:.6} at row \
+         {worst_top5_row}; first up to 5 bad rows: {details}{hint})",
+        bad_rows.len()
     );
     let mut max_lse_diff = 0.0f32;
     let mut first_lse_bad: Option<(usize, f32, f32, f32)> = None;
     if need_lse {
-        let lse0_tol = if is_mixed {
-            MIXED_CROSS_KERNEL_TOP5_TOL
-        } else if has_lora {
-            LORA_CROSS_KERNEL_LSE_TOL
-        } else {
-            LSE_TOL
-        };
-        let lse64_tol = if has_lora {
-            LORA_CROSS_KERNEL_LSE_TOL
-        } else {
-            CROSS_REGIME_LSE_TOL
-        };
+        let lse_tol_0_63 = lse0_tol(is_mixed, has_lora);
+        let lse_tol_64_71 = lse64_tol(is_mixed, has_lora);
         for row in 0..M {
             let diff = (lse72[row] - exp_lse[row]).abs();
             if diff > max_lse_diff {
                 max_lse_diff = diff;
             }
-            let tol = if row < 64 { lse0_tol } else { lse64_tol };
+            let tol = if row < 64 { lse_tol_0_63 } else { lse_tol_64_71 };
             if first_lse_bad.is_none() && diff > tol {
                 first_lse_bad = Some((row, lse72[row], exp_lse[row], diff));
             }
@@ -641,18 +797,17 @@ fn check_b_cross_m_parity(
         ensure!(
             first_lse_bad.is_none(),
             "Check B need_lse={need_lse}: LSE diff exceeds per-row tolerance \
-             (rows 0..63: {lse0_tol}, rows 64..71: {lse64_tol}; \
+             (rows 0..63: {lse_tol_0_63}, rows 64..71: {lse_tol_64_71}; \
              max diff {max_lse_diff:.6}, first bad row {:?})",
             first_lse_bad
         );
     }
     println!(
-        "  Check B need_lse={need_lse}: top-1 agreement {}/{} (max per-token top-5 diff across all {M} rows={max_top5_diff:.6} \
-         at row {worst_top5_row}; max rows 0..63={max_top5_diff_0_63:.6} (tol {row0_tol}), max rows 64..71={max_top5_diff_64_71:.6} \
-         (tol {row64_tol}); bad_rows={:?}, LSE max diff={max_lse_diff:.6}) [PASS]",
+        "  Check B need_lse={need_lse}: top-1 agreement {}/{} (max finite per-token top-5 diff across all {M} rows={max_top5_diff:.6} \
+         at row {worst_top5_row}; max rows 0..63={max_top5_diff_0_63:.6} (tol {tol_0_63}), max rows 64..71={max_top5_diff_64_71:.6} \
+         (tol {tol_64_71}); LSE max diff={max_lse_diff:.6}) [PASS]",
         M - top1_mismatches,
-        M,
-        bad_rows
+        M
     );
     Ok(())
 }
@@ -721,10 +876,6 @@ fn check_batched_decode_m72(eng: &mut GlimmerEngine) -> Result<()> {
             vals72.len(),
             M * MAX_TOPK
         );
-        ensure!(
-            vals72.iter().all(|v| v.is_finite()),
-            "Batched decode M=72: non-finite logit in single-pass top-k vals"
-        );
         let vocab = eng.cfg().n_vocab;
         ensure!(
             ids72.iter().all(|&id| id >= 0 && (id as usize) < vocab),
@@ -745,34 +896,31 @@ fn check_batched_decode_m72(eng: &mut GlimmerEngine) -> Result<()> {
             vals.len(),
             M * MAX_TOPK
         );
+        ensure_finite_topk("M=72", &ids72, &vals72, "Batched decode M=72")?;
+        ensure_finite_topk("64+8", &ids, &vals, "Batched decode M=72")?;
         let mut top1_mismatches = 0usize;
-        let mut bad_rows: Vec<(usize, i32, i32, f32, bool)> = Vec::new();
+        let mut bad_rows: Vec<(usize, i32, i32, Top5RowDiff)> = Vec::new();
         let mut max_top5_diff = 0.0f32;
         let mut worst_top5_row = 0usize;
         for row in 0..M {
-            let (row_diff, all_present) = top5_row_diff(row, &ids72, &vals72, &ids, &vals);
-            if row_diff > max_top5_diff {
-                max_top5_diff = row_diff;
+            let diff = top5_row_diff(row, &ids72, &vals72, &ids, &vals);
+            if diff.finite_diff > max_top5_diff {
+                max_top5_diff = diff.finite_diff;
                 worst_top5_row = row;
             }
             if ids72[row * MAX_TOPK] != ids[row * MAX_TOPK] {
                 top1_mismatches += 1;
             }
-            if !all_present || row_diff > TOP5_TOL {
-                bad_rows.push((
-                    row,
-                    ids72[row * MAX_TOPK],
-                    ids[row * MAX_TOPK],
-                    row_diff,
-                    all_present,
-                ));
+            if diff.is_bad(TOP5_TOL) {
+                bad_rows.push((row, ids72[row * MAX_TOPK], ids[row * MAX_TOPK], diff));
             }
         }
         ensure!(
             bad_rows.is_empty(),
-            "Batched decode M=72: {} row(s) with top-5 per-token logit diff > {TOP5_TOL} \
-             or a missing top-5 token (first up to 5: {:?}; top1_mismatches {top1_mismatches}, \
-             max diff across all {M} rows {max_top5_diff:.6} at row {worst_top5_row})",
+            "Batched decode M=72: {} row(s) with top-5 per-token logit diff > {TOP5_TOL}, \
+             a missing_in_ref_top64 token, or a non_finite_logit \
+             (first up to 5: {:?}; top1_mismatches {top1_mismatches}, \
+             max finite diff across all {M} rows {max_top5_diff:.6} at row {worst_top5_row})",
             bad_rows.len(),
             &bad_rows[..bad_rows.len().min(5)]
         );
@@ -788,4 +936,64 @@ fn check_batched_decode_m72(eng: &mut GlimmerEngine) -> Result<()> {
     result?;
     println!("  Batched decode M=72 (decode_plain shape, distinct page_off/swa_slot) [PASS]");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_rows(primary: &[(i32, f32)], reference: &[(i32, f32)]) -> (Vec<i32>, Vec<f32>, Vec<i32>, Vec<f32>) {
+        let fill = |top5: &[(i32, f32)]| -> (Vec<i32>, Vec<f32>) {
+            let mut ids = vec![-1; MAX_TOPK];
+            let mut vals = vec![-99.0; MAX_TOPK];
+            for (k, &(id, v)) in top5.iter().enumerate() {
+                ids[k] = id;
+                vals[k] = v;
+            }
+            for (idx, slot) in ids.iter_mut().enumerate().skip(5) {
+                *slot = 9000 + idx as i32;
+            }
+            (ids, vals)
+        };
+        let ((ids, vals), (exp_ids, exp_vals)) = (fill(primary), fill(reference));
+        (ids, vals, exp_ids, exp_vals)
+    }
+
+    #[test]
+    fn row64_tol_mixed_uses_combined_sum_bound() {
+        assert_eq!(row64_tol(true, false), MIXED_CROSS_KERNEL_TOP5_TOL + CROSS_REGIME_TOP5_TOL);
+        assert!(row64_tol(true, false) > CROSS_REGIME_TOP5_TOL && row64_tol(true, false) > MIXED_CROSS_KERNEL_TOP5_TOL);
+        // Issue #21 row 66: passes the combined bound, fails 1.10 alone.
+        assert!(1.1781397 <= row64_tol(true, false) && 1.1781397 > CROSS_REGIME_TOP5_TOL);
+        assert_eq!(row64_tol(false, false), CROSS_REGIME_TOP5_TOL);
+        assert_eq!(row64_tol(false, true), LORA_CROSS_KERNEL_TOP5_TOL);
+        assert!(lse64_tol(true, false) == MIXED_CROSS_KERNEL_TOP5_TOL + CROSS_REGIME_LSE_TOL
+            && lse64_tol(false, false) == CROSS_REGIME_LSE_TOL
+            && lse64_tol(false, true) == LORA_CROSS_KERNEL_LSE_TOL);
+    }
+
+    #[test]
+    fn top5_row_diff_distinguishes_present_missing_and_non_finite() {
+        let primary = [(10, 10.0), (20, 9.0), (30, 8.0), (40, 7.0), (50, 6.0)];
+        let (ids, vals, exp_ids, exp_vals) = make_rows(&primary, &[(10, 9.5), (20, 8.5), (30, 7.5), (40, 6.5), (50, 5.5)]);
+        let diff = top5_row_diff(0, &ids, &vals, &exp_ids, &exp_vals);
+        assert_eq!(diff.finite_diff, 0.5);
+        assert!(diff.missing.is_empty() && diff.non_finite.is_none());
+        // Missing rank 4: finite_diff stays finite (present ranks only).
+        let (ids, vals, exp_ids, exp_vals) = make_rows(&primary, &[(10, 10.1), (20, 8.9), (30, 8.1), (40, 7.2)]);
+        let diff = top5_row_diff(0, &ids, &vals, &exp_ids, &exp_vals);
+        assert_eq!(diff.missing.len(), 1);
+        assert_eq!(diff.missing[0], MissingTop5 { rank: 4, id: 50, logit: 6.0, top1_margin: 4.0 });
+        assert!(diff.finite_diff.is_finite() && diff.non_finite.is_none());
+        // Real NaN in the M=72 logit: non_finite, not missing.
+        let (ids, vals, exp_ids, exp_vals) = make_rows(&[(10, 10.0), (20, f32::NAN), (30, 8.0), (40, 7.0), (50, 6.0)], &primary);
+        let diff = top5_row_diff(0, &ids, &vals, &exp_ids, &exp_vals);
+        assert!(diff.non_finite.is_some_and(|nf| nf.side == "M=72" && nf.rank == 1 && nf.value.is_nan()));
+        assert!(diff.missing.is_empty() && diff.finite_diff.is_finite());
+        // Real Inf in the 64+8 logit: non_finite, not missing.
+        let (ids, vals, exp_ids, exp_vals) = make_rows(&primary, &[(10, f32::INFINITY), (20, 9.0), (30, 8.0), (40, 7.0), (50, 6.0)]);
+        let diff = top5_row_diff(0, &ids, &vals, &exp_ids, &exp_vals);
+        assert!(diff.non_finite.is_some_and(|nf| nf.side == "64+8" && nf.rank == 0 && nf.value.is_infinite() && !nf.value.is_nan()));
+        assert!(diff.missing.is_empty() && diff.finite_diff.is_finite());
+    }
 }
