@@ -8,6 +8,7 @@
 //! scan. Free-space reserve breaches evict leaf-first from an in-memory
 //! index, bounded by the computed deficit and by a shared-volume guard
 //! that never wipes existing cache for a deficit it cannot cover.
+use super::disk_index::{open_namespace_index, page_path, snap_path, DiskIndex, IndexEntry};
 use anyhow::{Context, Result};
 use rustc_hash::FxHashMap;
 use std::collections::{HashSet, VecDeque};
@@ -25,12 +26,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 use xxhash_rust::xxh3::Xxh3;
 pub const KV_DISK_FORMAT_VERSION: u32 = 2;
 pub const HEADER_LEN: usize = 51;
 const HEADER_PREFIX_LEN: usize = 35; // magic..payload_len; checksum follows
-const FGKV_MAGIC: [u8; 4] = *b"FGKV";
+pub(super) const FGKV_MAGIC: [u8; 4] = *b"FGKV";
 const SAMPLE_LEN: usize = 1024 * 1024;
 const QUEUE_CAPACITY: usize = 2048;
 const DELETE_RETRY_CAPACITY: usize = 8192;
@@ -120,7 +121,7 @@ pub enum DiskRead {
 }
 /// Windows sharing/lock violations surface as raw OS errors 32/33; other
 /// OSes use the `PermissionDenied` / `WouldBlock` kinds.
-fn is_transient_io(e: &io::Error) -> bool {
+pub(super) fn is_transient_io(e: &io::Error) -> bool {
     matches!(e.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::WouldBlock)
         || matches!(e.raw_os_error(), Some(32) | Some(33))
 }
@@ -133,7 +134,7 @@ pub struct LayoutFingerprintInputs<'a> {
     pub loras: &'a [(String, f32)],
 }
 pub fn fingerprint_hex(fingerprint: u128) -> String { format!("{fingerprint:032x}") }
-fn read_at_exact(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+pub(super) fn read_at_exact(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
     let mut done = 0usize;
     while done < buf.len() {
         #[cfg(windows)]
@@ -222,7 +223,7 @@ impl FreeSpaceProvider for OsFreeSpaceProvider {
 // Header v2 layout (51 bytes): magic[4] version u32 kind u8 hash u64
 // parent_hash u64 block_idx u32 block_len u16 payload_len u32 checksum u128.
 // The checksum covers header[0..35] || payload.
-struct RecordHeader { version: u32, kind: DiskRecordKind, hash: u64, parent_hash: u64, block_idx: u32, block_len: u16, payload_len: u32, checksum: u128 }
+pub(super) struct RecordHeader { pub version: u32, pub kind: DiskRecordKind, pub hash: u64, pub parent_hash: u64, pub block_idx: u32, pub block_len: u16, pub payload_len: u32, pub checksum: u128 }
 fn header_checksum(prefix: &[u8; HEADER_PREFIX_LEN], payload: &[u8]) -> u128 {
     let mut h = Xxh3::new(); h.update(prefix); h.update(payload); h.digest128()
 }
@@ -240,7 +241,7 @@ fn encode_header(kind: DiskRecordKind, hash: u64, parent_hash: u64, block_idx: u
     h[35..51].copy_from_slice(&header_checksum(&prefix, payload).to_le_bytes());
     h
 }
-fn parse_header(bytes: &[u8; HEADER_LEN]) -> Option<RecordHeader> {
+pub(super) fn parse_header(bytes: &[u8; HEADER_LEN]) -> Option<RecordHeader> {
     if bytes[0..4] != FGKV_MAGIC { return None; }
     Some(RecordHeader {
         version: u32::from_le_bytes(bytes[4..8].try_into().ok()?),
@@ -253,8 +254,6 @@ fn parse_header(bytes: &[u8; HEADER_LEN]) -> Option<RecordHeader> {
         checksum: u128::from_le_bytes(bytes[35..51].try_into().ok()?),
     })
 }
-fn page_path(ns_dir: &Path, hash: u64) -> PathBuf { ns_dir.join(format!("blk_{hash:016x}.fgkv")) }
-fn snap_path(ns_dir: &Path, hash: u64) -> PathBuf { ns_dir.join(format!("snp_{hash:016x}.fgsnp")) }
 #[derive(Clone, Debug)]
 enum WriteJob {
     Page { gen: u64, hash: u64, parent_hash: u64, block_idx: u32, block_len: u16, payload: Arc<[u8]> },
@@ -268,6 +267,8 @@ impl WriteJob {
     fn is_delete(&self) -> bool { matches!(self, Self::Delete { .. }) }
     fn payload(&self) -> &[u8] { match self { Self::Page { payload, .. } | Self::Snap { payload, .. } => payload, Self::Delete { .. } => &[] } }
     fn block_idx(&self) -> u32 { match self { Self::Page { block_idx, .. } | Self::Snap { block_idx, .. } => *block_idx, Self::Delete { .. } => 0 } }
+    fn parent_hash(&self) -> u64 { match self { Self::Page { parent_hash, .. } => *parent_hash, _ => 0 } }
+    fn block_len(&self) -> u16 { match self { Self::Page { block_len, .. } => *block_len, _ => 0 } }
     fn record_len(&self) -> usize { HEADER_LEN + self.payload().len() }
     fn final_path(&self, ns_dir: &Path) -> PathBuf { if self.is_snap() { snap_path(ns_dir, self.hash()) } else { page_path(ns_dir, self.hash()) } }
     fn header(&self) -> [u8; HEADER_LEN] {
@@ -324,85 +325,6 @@ fn read_record(path: &Path, expected_hash: u64, expected_len: usize, kind: DiskR
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DiscoveredBlock { pub hash: u64, pub parent_hash: u64, pub block_idx: u32, pub block_len: u16 }
-#[derive(Clone, Debug)]
-struct IndexEntry { path: PathBuf, is_snap: bool, hash: u64, block_idx: u32, len: u64, mtime: SystemTime, insert_seq: u64 }
-struct DiskIndex { entries: FxHashMap<(bool, u64), IndexEntry>, next_seq: u64 }
-impl DiskIndex {
-    fn insert(&mut self, entry: IndexEntry) { self.entries.insert((entry.is_snap, entry.hash), entry); }
-    fn take_seq(&mut self) -> u64 { let s = self.next_seq; self.next_seq += 1; s }
-    /// LRU touch on a disk hit: refresh the in-memory `mtime` only (the
-    /// on-disk file is untouched) so a hot record does not age out as
-    /// the oldest candidate in `evict_one`.
-    fn touch(&mut self, is_snap: bool, hash: u64) {
-        if let Some(entry) = self.entries.get_mut(&(is_snap, hash)) { entry.mtime = SystemTime::now(); }
-    }
-}
-/// Header-only rescan: invalid/truncated entries are skipped, stale `.tmp-*`
-/// files are removed, and files from any other format version are unlinked
-/// (logged once, aggregated) and excluded. Returns blocks, snap hashes,
-/// used bytes, and the seeded writer index.
-fn scan_namespace(ns_dir: &Path) -> (Vec<DiscoveredBlock>, Vec<u64>, u64, DiskIndex) {
-    let mut blocks = Vec::new();
-    let mut snaps = Vec::new();
-    let mut used = 0u64;
-    let mut index = DiskIndex { entries: FxHashMap::default(), next_seq: 1 };
-    let mut purged: u64 = 0;
-    let (mut checked, mut accepted) = (0u64, 0u64);
-    let (started, mut last_progress) = (std::time::Instant::now(), std::time::Instant::now());
-    let Ok(entries) = fs::read_dir(ns_dir) else { return (blocks, snaps, used, index) };
-    tracing::info!(dir = %ns_dir.display(), "scanning disk KV namespace");
-    for entry in entries.flatten() {
-        checked += 1;
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with(".tmp-") { let _ = fs::remove_file(&path); continue; }
-        let (hex, kind) = if let Some(h) = name.strip_prefix("blk_").and_then(|s| s.strip_suffix(".fgkv")) {
-            (h, DiskRecordKind::Page)
-        } else if let Some(h) = name.strip_prefix("snp_").and_then(|s| s.strip_suffix(".fgsnp")) {
-            (h, DiskRecordKind::SwaSnap)
-        } else { continue };
-        let Some(hash) = (hex.len() == 16).then(|| u64::from_str_radix(hex, 16).ok()).flatten() else { continue };
-        let file = match File::open(&path) {
-            Ok(f) => f,
-            Err(e) if is_transient_io(&e) => continue, // NTFS lock: retry next open, never purge
-            Err(_) => continue,
-        };
-        let Ok(md) = entry.metadata() else { continue };
-        // One header read covers both the version prefix and the v2 header;
-        // fall back to an 8-byte prefix read only for short/legacy files.
-        let mut hdr = [0u8; HEADER_LEN];
-        if read_at_exact(&file, &mut hdr, 0).is_err() {
-            let mut prefix = [0u8; 8];
-            if read_at_exact(&file, &mut prefix, 0).is_err() || prefix[0..4] != FGKV_MAGIC { continue; }
-            if u32::from_le_bytes(prefix[4..8].try_into().unwrap()) != KV_DISK_FORMAT_VERSION {
-                let _ = fs::remove_file(&path); purged += 1;
-            }
-            continue;
-        }
-        if hdr[0..4] != FGKV_MAGIC { continue; }
-        if u32::from_le_bytes(hdr[4..8].try_into().unwrap()) != KV_DISK_FORMAT_VERSION {
-            let _ = fs::remove_file(&path); purged += 1; continue;
-        }
-        let Some(header) = parse_header(&hdr) else { continue };
-        if header.kind != kind || header.hash != hash || md.len() != HEADER_LEN as u64 + header.payload_len as u64 { continue; }
-        used += md.len(); accepted += 1;
-        let insert_seq = index.take_seq();
-        index.insert(IndexEntry { path, is_snap: kind == DiskRecordKind::SwaSnap, hash, block_idx: header.block_idx, len: md.len(), mtime: md.modified().unwrap_or(UNIX_EPOCH), insert_seq });
-        match kind {
-            DiskRecordKind::Page => blocks.push(DiscoveredBlock { hash, parent_hash: header.parent_hash, block_idx: header.block_idx, block_len: header.block_len }),
-            DiskRecordKind::SwaSnap => snaps.push(hash),
-        }
-        if checked.is_multiple_of(4096) && last_progress.elapsed().as_secs() >= 2 {
-            tracing::info!(dir = %ns_dir.display(), checked, accepted, purged, elapsed_ms = started.elapsed().as_millis() as u64, "disk KV namespace scan progress");
-            last_progress = std::time::Instant::now();
-        }
-    }
-    blocks.sort_by_key(|b| (b.block_idx, b.hash));
-    snaps.sort_unstable();
-    if purged > 0 { tracing::info!(dir = %ns_dir.display(), purged, "purged disk KV files with unsupported format version"); }
-    tracing::info!(dir = %ns_dir.display(), checked, accepted, purged, used_bytes = used, blocks = blocks.len(), snaps = snaps.len(), elapsed_ms = started.elapsed().as_millis() as u64, "disk KV namespace scan complete");
-    (blocks, snaps, used, index)
-}
 fn lock_map<'a, K, V>(map: &'a Mutex<FxHashMap<K, V>>) -> MutexGuard<'a, FxHashMap<K, V>> where K: Eq + std::hash::Hash {
     map.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -495,7 +417,7 @@ impl WriterCtx {
         let mtime = fs::metadata(&path).and_then(|m| m.modified()).unwrap_or_else(|_| SystemTime::now());
         let mut idx = lock_index(&self.index);
         let seq = idx.take_seq();
-        idx.insert(IndexEntry { path, is_snap: job.is_snap(), hash: job.hash(), block_idx: job.block_idx(), len, mtime, insert_seq: seq });
+        idx.upsert_persisted(IndexEntry { path, is_snap: job.is_snap(), hash: job.hash(), parent_hash: job.parent_hash(), block_idx: job.block_idx(), block_len: job.block_len(), len, mtime, insert_seq: seq });
     }
 }
 /// Evict the leaf-first victim from the in-memory index: deepest
@@ -514,9 +436,9 @@ fn evict_one(ctx: &WriterCtx, exclude: &Path, reason: DiskDropReason) -> Option<
                 .then_with(|| a.mtime.cmp(&b.mtime)).then_with(|| a.insert_seq.cmp(&b.insert_seq)).then_with(|| b.hash.cmp(&a.hash))
         }).cloned()?
     };
-    ctx.remove_index_entry(victim.is_snap, victim.hash)?;
     match fs::remove_file(&victim.path) {
         Ok(()) => {
+            lock_index(&ctx.index).remove_persisted(victim.is_snap, victim.hash);
             atomic_sub_saturating(&ctx.used_bytes, victim.len);
             ctx.provider.on_reclaimed(victim.len);
             ctx.evict_record(&victim, reason);
@@ -524,11 +446,12 @@ fn evict_one(ctx: &WriterCtx, exclude: &Path, reason: DiskDropReason) -> Option<
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             // Already gone externally: reclaim the accounting, no drop signal.
+            lock_index(&ctx.index).remove_persisted(victim.is_snap, victim.hash);
             atomic_sub_saturating(&ctx.used_bytes, victim.len);
             ctx.provider.on_reclaimed(victim.len);
             Some(victim.len)
         }
-        Err(_) => { lock_index(&ctx.index).insert(victim); None }
+        Err(_) => None,
     }
 }
 fn handle_delete(ctx: &WriterCtx, job: &WriteJob) {
@@ -544,6 +467,7 @@ fn handle_delete(ctx: &WriterCtx, job: &WriteJob) {
                 atomic_sub_saturating(&ctx.used_bytes, entry.len);
                 ctx.provider.on_reclaimed(entry.len);
             }
+            lock_index(&ctx.index).note_removed(is_snap, hash);
             ctx.evictions.fetch_add(1, Ordering::SeqCst);
             ctx.push_ack(0, is_snap, hash, DiskAckOutcome::Evicted);
         }
@@ -552,6 +476,7 @@ fn handle_delete(ctx: &WriterCtx, job: &WriteJob) {
                 atomic_sub_saturating(&ctx.used_bytes, entry.len);
                 ctx.provider.on_reclaimed(entry.len);
             }
+            lock_index(&ctx.index).note_removed(is_snap, hash);
             ctx.push_ack(0, is_snap, hash, DiskAckOutcome::Evicted);
         }
         Err(_) => {
@@ -715,7 +640,7 @@ impl DiskKvTier {
         -> Result<(Self, Vec<DiscoveredBlock>, Vec<u64>)> {
         let ns_dir = root_dir.join(fingerprint_hex(fingerprint));
         fs::create_dir_all(&ns_dir).with_context(|| format!("creating disk KV namespace {}", ns_dir.display()))?;
-        let (blocks, snaps, used, index) = scan_namespace(&ns_dir);
+        let (blocks, snaps, used, index) = open_namespace_index(&ns_dir, fingerprint);
         let (tx, mut rx) = mpsc::sync_channel::<WriteJob>(QUEUE_CAPACITY);
         let pages: InFlightMap = Arc::new(Mutex::new(FxHashMap::default()));
         let snaps_map: InFlightMap = Arc::new(Mutex::new(FxHashMap::default()));
@@ -944,9 +869,11 @@ impl DiskKvTier {
         let entry = self.remove_index_entry(is_snap, hash);
         match fs::remove_file(path) {
             Ok(()) => {
+                lock_index(&self.index).note_removed(is_snap, hash);
                 if let Some(entry) = entry { atomic_sub_saturating(&self.used_bytes, entry.len); }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                lock_index(&self.index).note_removed(is_snap, hash);
                 if let Some(entry) = entry { atomic_sub_saturating(&self.used_bytes, entry.len); }
             }
             Err(_) => {

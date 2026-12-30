@@ -161,7 +161,14 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   `PendingDisk` promotion to `Disk` only on writer commit ack, dropped
   hashes reconciled out of `disk_persisted`/`disk_snaps` via
   `reconcile_disk_drops`, with `disk_dropped()` counting drops, plus
-  `disk_tier_tests`), and
+  `disk_tier_tests`),
+  `disk_index` (persistent disk-KV namespace index: versioned, checksummed,
+  fingerprint-scoped snapshot written atomically plus an append-only journal
+  for add/remove/touch mutations; warm starts load the snapshot + journal and
+  reconcile directory metadata without opening indexed records; corruption,
+  truncation, or version/fingerprint mismatch falls back to the single-read
+  header scan; missing files are dropped from the index; legacy/short files
+  are still purged; plus `disk_index_tests`), and
   `restore` (`find_best_match`, CoW restore, `insert_prefix*`, DFlash
   upgrade, true snap-independent `structural_prefix_len`, restore-time
   `RamKvTier` pinning via `pin_page` / `unpin_page` with pins released on

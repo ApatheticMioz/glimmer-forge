@@ -122,6 +122,28 @@ fn forward_disk_prune_events(rkv: &mut RadixKvManager, sink: &DiagnosticsSink) {
     }
 }
 
+/// Publish the disk tier's already-loaded gauges/counters onto `ServerMetrics`
+/// synchronously, before the HTTP listener can accept `/health` or `/metrics`.
+pub(crate) fn publish_initial_disk_metrics(metrics: &ServerMetrics, tier: Option<&DiskKvTier>) {
+    let Some(tier) = tier else { return };
+    let s = tier.stats();
+    metrics.sync_tier_stats(
+        0, 0, 0, 0, 0,
+        s.writes, s.restores, s.errors, s.evictions, s.used_bytes, s.dropped,
+        s.free_bytes, s.reserve_bytes,
+        &s.drop_counts.by_reason, &s.evictions_by_reason.by_reason,
+        s.pending_jobs, s.pending_bytes, s.dropped_duplicate,
+    );
+    tracing::info!(
+        namespace = %tier.namespace_dir.display(),
+        used_bytes = s.used_bytes,
+        free_bytes = s.free_bytes,
+        reserve_bytes = s.reserve_bytes,
+        ready = true,
+        "disk KV metrics published before HTTP ready"
+    );
+}
+
 fn sync_telemetry(
     telemetry: &PromTelemetry,
     eng: &GlimmerEngine,
@@ -270,6 +292,7 @@ pub fn spawn_scheduler(
         max_slots: eng.kv.max_swa_slots,
         model_name,
     });
+    publish_initial_disk_metrics(&metrics, disk_tier.as_ref().map(|(tier, _, _)| tier));
     let m_bg = metrics.clone();
 
     std::thread::Builder::new()
@@ -287,6 +310,13 @@ pub fn spawn_scheduler(
                 )
                 .unwrap_or_else(|e| panic!("failed to initialize tiered RadixKvManager: {e:#}"))
             };
+            tracing::info!(
+                disk_used_bytes = rkv.disk_used_bytes(),
+                disk_free_bytes = rkv.disk_free_bytes(),
+                disk_reserve_bytes = rkv.disk_reserve_bytes(),
+                ready = true,
+                "KV scheduler initialized"
+            );
             let mut waiting: VecDeque<PendingRequest> = VecDeque::new();
             let mut active: Vec<ActiveSeq> = Vec::new();
             let mut free_swa: Vec<usize> = (0..eng.kv.max_swa_slots).rev().collect();

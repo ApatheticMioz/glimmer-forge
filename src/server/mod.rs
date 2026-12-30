@@ -340,12 +340,14 @@ pub async fn run_http_server_with_options(
             cb(bound_addr);
         } else {
             tracing::info!(
+                ready = true,
                 "Glimmer Forge HTTP/SSE server listening on http://{}",
                 bound_addr
             );
         }
     } else {
         tracing::info!(
+            ready = true,
             "Glimmer Forge HTTP/SSE server listening on http://{}",
             bound_addr
         );

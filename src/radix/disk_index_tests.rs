@@ -1,0 +1,397 @@
+use super::*;
+use crate::radix::disk_tier::{
+    fingerprint_hex, DiskKvTier, FreeSpaceProvider, HEADER_LEN,
+};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+struct GenerousSpace;
+impl FreeSpaceProvider for GenerousSpace {
+    fn volume_space(&self, _path: &Path) -> Option<(u64, u64)> {
+        Some((u64::MAX / 2, 1u64 << 40))
+    }
+}
+
+fn open_tier(
+    root: &Path,
+    fp: u128,
+    max_bytes: u64,
+) -> (DiskKvTier, Vec<DiscoveredBlock>, Vec<u64>) {
+    DiskKvTier::open_with_provider(root, fp, max_bytes, Arc::new(GenerousSpace)).unwrap()
+}
+
+fn ns_dir(root: &Path, fp: u128) -> PathBuf {
+    root.join(fingerprint_hex(fp))
+}
+fn snapshot_file(root: &Path, fp: u128) -> PathBuf {
+    ns_dir(root, fp).join(INDEX_SNAPSHOT_NAME)
+}
+fn journal_file(root: &Path, fp: u128) -> PathBuf {
+    ns_dir(root, fp).join(INDEX_JOURNAL_NAME)
+}
+fn record_len(payload: usize) -> u64 {
+    HEADER_LEN as u64 + payload as u64
+}
+fn wait_writes(tier: &DiskKvTier, n: u64) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while tier.writes.load(Ordering::SeqCst) < n {
+        assert!(Instant::now() < deadline, "timed out waiting for disk writes");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+fn wait_used(tier: &DiskKvTier, expected: u64) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while tier.used_bytes.load(Ordering::SeqCst) != expected {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for used_bytes {} (want {})",
+            tier.used_bytes.load(Ordering::SeqCst),
+            expected
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+fn reset_opens() {
+    TEST_SCAN_RECORD_OPENS.with(|count| count.set(0));
+}
+fn record_opens() -> u64 {
+    TEST_SCAN_RECORD_OPENS.with(|count| count.get())
+}
+
+#[test]
+fn cold_scan_builds_index_and_warm_reopen_matches_without_record_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let fp = 0x1122_3344_5566_7788u128;
+    {
+        let (tier, blocks, snaps) = open_tier(dir.path(), fp, 1 << 30);
+        assert!(blocks.is_empty() && snaps.is_empty());
+        tier.enqueue_page(0xA1, 0, 0, 128, Arc::from([1u8; 16]));
+        tier.enqueue_page(0xA2, 0xA1, 1, 128, Arc::from([2u8; 16]));
+        tier.enqueue_snap(0xB1, Arc::from([3u8; 8]));
+        wait_writes(&tier, 3);
+    } // Drop leaves snapshot (from open) plus journal (the three upserts).
+    assert!(snapshot_file(dir.path(), fp).is_file());
+    assert!(journal_file(dir.path(), fp).is_file());
+
+    reset_opens();
+    let (warm, blocks, snaps) = open_tier(dir.path(), fp, 1 << 30);
+    assert_eq!(record_opens(), 0, "warm index load must not open record files");
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(snaps, vec![0xB1]);
+    let warm_used = warm.used_bytes.load(Ordering::SeqCst);
+    assert_eq!(warm_used, 2 * record_len(16) + record_len(8));
+    drop(warm);
+
+    // Cold scan of the same files must produce identical blocks/snaps/used.
+    fs::remove_file(snapshot_file(dir.path(), fp)).unwrap();
+    fs::remove_file(journal_file(dir.path(), fp)).unwrap();
+    reset_opens();
+    let (cold, cold_blocks, cold_snaps) = open_tier(dir.path(), fp, 1 << 30);
+    assert!(record_opens() >= 3, "cold scan must read record headers");
+    assert_eq!(cold_blocks, blocks);
+    assert_eq!(cold_snaps, snaps);
+    assert_eq!(cold.used_bytes.load(Ordering::SeqCst), warm_used);
+}
+
+#[test]
+fn journal_replays_writes_deletes_and_touches() {
+    let dir = tempfile::tempdir().unwrap();
+    let fp = 0x2222_3333_4444_5555u128;
+    {
+        let (tier, _, _) = open_tier(dir.path(), fp, 1 << 30);
+        tier.enqueue_page(0x10, 0, 0, 128, Arc::from([1u8; 16]));
+        tier.enqueue_snap(0x20, Arc::from([2u8; 8]));
+        wait_writes(&tier, 2);
+    }
+    // Snapshot is empty from the first open; the journal supplies both upserts.
+    let (tier, blocks, snaps) = open_tier(dir.path(), fp, 1 << 30);
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].hash, 0x10);
+    assert_eq!(snaps, vec![0x20]);
+    assert_eq!(
+        tier.used_bytes.load(Ordering::SeqCst),
+        record_len(16) + record_len(8)
+    );
+
+    // Journal a new upsert, a delete, and a read-hit touch.
+    tier.enqueue_page(0x30, 0x10, 1, 128, Arc::from([3u8; 16]));
+    wait_writes(&tier, 1);
+    tier.enqueue_delete_page(0x10);
+    wait_used(&tier, record_len(16) + record_len(8));
+    assert_eq!(&*tier.read_page(0x30, 16).unwrap(), &[3u8; 16]);
+    drop(tier);
+
+    let (reopened, blocks, snaps) = open_tier(dir.path(), fp, 1 << 30);
+    assert_eq!(
+        blocks,
+        vec![DiscoveredBlock {
+            hash: 0x30,
+            parent_hash: 0x10,
+            block_idx: 1,
+            block_len: 128,
+        }]
+    );
+    assert_eq!(snaps, vec![0x20]);
+    assert_eq!(
+        reopened.used_bytes.load(Ordering::SeqCst),
+        record_len(16) + record_len(8)
+    );
+    assert!(reopened.read_page(0x10, 16).is_none());
+    assert_eq!(&*reopened.read_page(0x30, 16).unwrap(), &[3u8; 16]);
+    assert_eq!(&*reopened.read_snap(0x20, 8).unwrap(), &[2u8; 8]);
+}
+
+#[test]
+fn touch_journal_is_replayed_into_index_mtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let fp = 0x3333_4444_5555_6666u128;
+    let ns = ns_dir(dir.path(), fp);
+    fs::create_dir_all(&ns).unwrap();
+    let path = page_path(&ns, 0xABC);
+    fs::write(&path, vec![0u8; record_len(4) as usize]).unwrap();
+    let mut index = DiskIndex::new(fp);
+    let seq = index.take_seq();
+    index.insert(IndexEntry {
+        path,
+        is_snap: false,
+        hash: 0xABC,
+        parent_hash: 0,
+        block_idx: 0,
+        block_len: 128,
+        len: record_len(4),
+        mtime: UNIX_EPOCH,
+        insert_seq: seq,
+    });
+    persist_snapshot(&ns, &index, 1).unwrap();
+    persist_journal_header(&ns, fp).unwrap();
+    index.journal = Some(open_journal_append(&ns).unwrap());
+    index.touch(false, 0xABC);
+    drop(index);
+
+    let (_blocks, _snaps, _used, loaded) = open_namespace_index(&ns, fp);
+    let entry = loaded.entries.get(&(false, 0xABC)).unwrap();
+    assert!(entry.mtime > UNIX_EPOCH, "touch mtime must survive replay");
+}
+
+#[test]
+fn corrupt_or_truncated_index_falls_back_to_full_scan() {
+    for mode in ["checksum", "truncate", "version", "journal_checksum"] {
+        let dir = tempfile::tempdir().unwrap();
+        let fp = 0x4444_5555_6666_7777u128;
+        {
+            let (tier, _, _) = open_tier(dir.path(), fp, 1 << 30);
+            tier.enqueue_page(0xDEAD, 0xBEEF, 2, 128, Arc::from([7u8; 8]));
+            tier.enqueue_snap(0x1234, Arc::from([9u8; 4]));
+            wait_writes(&tier, 2);
+        }
+        match mode {
+            "checksum" => {
+                let path = snapshot_file(dir.path(), fp);
+                let mut bytes = fs::read(&path).unwrap();
+                let last = bytes.len() - 1;
+                bytes[last] ^= 0xFF;
+                fs::write(&path, bytes).unwrap();
+            }
+            "truncate" => {
+                let path = snapshot_file(dir.path(), fp);
+                let bytes = fs::read(&path).unwrap();
+                fs::write(&path, &bytes[..12]).unwrap();
+            }
+            "version" => {
+                let path = snapshot_file(dir.path(), fp);
+                let mut bytes = fs::read(&path).unwrap();
+                bytes[4..8].copy_from_slice(&99u32.to_le_bytes());
+                fs::write(&path, bytes).unwrap();
+            }
+            "journal_checksum" => {
+                let path = journal_file(dir.path(), fp);
+                let mut bytes = fs::read(&path).unwrap();
+                bytes.extend_from_slice(&[0u8; JOURNAL_RECORD_LEN]);
+                fs::write(&path, bytes).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        reset_opens();
+        let (tier, blocks, snaps) = open_tier(dir.path(), fp, 1 << 30);
+        assert!(record_opens() >= 2, "mode {mode} must fall back to scanning records");
+        assert_eq!(
+            blocks,
+            vec![DiscoveredBlock {
+                hash: 0xDEAD,
+                parent_hash: 0xBEEF,
+                block_idx: 2,
+                block_len: 128,
+            }],
+            "mode {mode}"
+        );
+        assert_eq!(snaps, vec![0x1234], "mode {mode}");
+        assert_eq!(
+            tier.used_bytes.load(Ordering::SeqCst),
+            record_len(8) + record_len(4),
+            "mode {mode}"
+        );
+        assert_eq!(&*tier.read_page(0xDEAD, 8).unwrap(), &[7u8; 8]);
+        // The fallback rewrote a valid snapshot/index for the next warm start.
+        drop(tier);
+        reset_opens();
+        let (warm, wblocks, _) = open_tier(dir.path(), fp, 1 << 30);
+        assert_eq!(record_opens(), 0, "mode {mode}: warm reload after fallback");
+        assert_eq!(wblocks.len(), 1);
+        assert_eq!(warm.used_bytes.load(Ordering::SeqCst), record_len(8) + record_len(4));
+    }
+}
+
+#[test]
+fn partial_journal_tail_is_tolerated_without_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let fp = 0x5555_6666_7777_8888u128;
+    {
+        let (tier, _, _) = open_tier(dir.path(), fp, 1 << 30);
+        tier.enqueue_page(0x77, 0, 0, 128, Arc::from([4u8; 16]));
+        wait_writes(&tier, 1);
+    }
+    let path = journal_file(dir.path(), fp);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes.extend_from_slice(&[0xAB; 17]); // torn tail, shorter than a record
+    fs::write(&path, bytes).unwrap();
+
+    reset_opens();
+    let (tier, blocks, _) = open_tier(dir.path(), fp, 1 << 30);
+    assert_eq!(record_opens(), 0, "partial journal tail must not force a full scan");
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].hash, 0x77);
+    assert_eq!(tier.used_bytes.load(Ordering::SeqCst), record_len(16));
+    assert_eq!(&*tier.read_page(0x77, 16).unwrap(), &[4u8; 16]);
+}
+
+#[test]
+fn missing_indexed_files_are_dropped_not_resurrected() {
+    let dir = tempfile::tempdir().unwrap();
+    let fp = 0x6666_7777_8888_9999u128;
+    {
+        let (tier, _, _) = open_tier(dir.path(), fp, 1 << 30);
+        tier.enqueue_page(0x10, 0, 0, 128, Arc::from([1u8; 16]));
+        tier.enqueue_page(0x11, 0x10, 1, 128, Arc::from([2u8; 16]));
+        wait_writes(&tier, 2);
+    }
+    let ns = ns_dir(dir.path(), fp);
+    // Remove one file before a journal-replay warm open.
+    fs::remove_file(page_path(&ns, 0x10)).unwrap();
+    let (tier, blocks, _) = open_tier(dir.path(), fp, 1 << 30);
+    assert_eq!(
+        blocks,
+        vec![DiscoveredBlock {
+            hash: 0x11,
+            parent_hash: 0x10,
+            block_idx: 1,
+            block_len: 128,
+        }]
+    );
+    assert_eq!(tier.used_bytes.load(Ordering::SeqCst), record_len(16));
+    assert!(tier.read_page(0x10, 16).is_none());
+    assert!(!page_path(&ns, 0x10).exists());
+    drop(tier);
+
+    // Now remove the remaining file from the persisted snapshot.
+    fs::remove_file(page_path(&ns, 0x11)).unwrap();
+    let (tier, blocks, snaps) = open_tier(dir.path(), fp, 1 << 30);
+    assert!(blocks.is_empty(), "missing snapshot entry must not be restored");
+    assert!(snaps.is_empty());
+    assert_eq!(tier.used_bytes.load(Ordering::SeqCst), 0);
+    assert!(tier.read_page(0x11, 16).is_none());
+}
+
+#[test]
+fn snapshot_is_isolated_by_namespace_fingerprint() {
+    let dir = tempfile::tempdir().unwrap();
+    let fp_a = 0xAAAA_0000_0000_0001u128;
+    let fp_b = 0xBBBB_0000_0000_0002u128;
+    {
+        let (tier, _, _) = open_tier(dir.path(), fp_a, 1 << 30);
+        tier.enqueue_page(0x10, 0, 0, 128, Arc::from([1u8; 8]));
+        wait_writes(&tier, 1);
+    }
+    let (_, blocks_b, snaps_b) = open_tier(dir.path(), fp_b, 1 << 30);
+    assert!(blocks_b.is_empty() && snaps_b.is_empty());
+
+    // A stale snapshot/journal copied from namespace A into namespace B must
+    // be rejected by the fingerprint check and fall back to scanning B.
+    let ns_b = ns_dir(dir.path(), fp_b);
+    fs::create_dir_all(&ns_b).unwrap();
+    fs::copy(snapshot_file(dir.path(), fp_a), ns_b.join(INDEX_SNAPSHOT_NAME)).unwrap();
+    fs::copy(journal_file(dir.path(), fp_a), ns_b.join(INDEX_JOURNAL_NAME)).unwrap();
+    let (tier_b, blocks_b2, snaps_b2) = open_tier(dir.path(), fp_b, 1 << 30);
+    assert!(blocks_b2.is_empty() && snaps_b2.is_empty());
+    assert_eq!(tier_b.used_bytes.load(Ordering::SeqCst), 0);
+    assert!(tier_b.read_page(0x10, 8).is_none());
+    drop(tier_b);
+
+    let (_, blocks_a, _) = open_tier(dir.path(), fp_a, 1 << 30);
+    assert_eq!(blocks_a.len(), 1);
+    assert_eq!(blocks_a[0].hash, 0x10);
+}
+
+#[test]
+fn eviction_and_delete_journal_keep_used_bytes_accurate_across_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let fp = 0x7777_8888_9999_AAAAu128;
+    let cap = 2 * record_len(16);
+    {
+        let (tier, _, _) = open_tier(dir.path(), fp, cap);
+        for i in 1..=3u64 {
+            tier.enqueue_page(i, 0, (i - 1) as u32, 128, Arc::from([i as u8; 16]));
+            wait_writes(&tier, i);
+        }
+        assert_eq!(tier.used_bytes.load(Ordering::SeqCst), cap);
+    }
+    let (tier, blocks, _) = open_tier(dir.path(), fp, cap);
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(tier.used_bytes.load(Ordering::SeqCst), cap);
+    let victim = blocks[0].hash;
+    let survivor = blocks[1].hash;
+    tier.enqueue_delete_page(victim);
+    wait_used(&tier, record_len(16));
+    drop(tier);
+
+    let (tier, blocks, _) = open_tier(dir.path(), fp, cap);
+    assert_eq!(tier.used_bytes.load(Ordering::SeqCst), record_len(16));
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].hash, survivor);
+    assert!(tier.read_page(victim, 16).is_none());
+}
+
+#[test]
+fn warm_index_still_purges_legacy_and_short_v1_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let fp = 0x8888_9999_AAAA_BBBBu128;
+    {
+        let (tier, _, _) = open_tier(dir.path(), fp, 1 << 30);
+        tier.enqueue_page(0xDEAD, 0xBEEF, 0, 128, Arc::from([3u8; 8]));
+        wait_writes(&tier, 1);
+    }
+    let ns = ns_dir(dir.path(), fp);
+    // Full 44-byte v1 record matching the old 44-byte header shape.
+    let mut h = [0u8; 44];
+    h[0..4].copy_from_slice(b"FGKV");
+    h[4..8].copy_from_slice(&1u32.to_le_bytes());
+    h[9..11].copy_from_slice(&128u16.to_le_bytes());
+    h[12..16].copy_from_slice(&4u32.to_le_bytes());
+    let mut v1 = h.to_vec();
+    v1.extend_from_slice(&[1u8, 2, 3, 4]);
+    let v1_path = ns.join("blk_0000000000000101.fgkv");
+    fs::write(&v1_path, v1).unwrap();
+    // Short file with only the 8-byte v1 version prefix.
+    let short_v1_path = ns.join("blk_0000000000000102.fgkv");
+    let mut short = [0u8; 8];
+    short[0..4].copy_from_slice(b"FGKV");
+    short[4..8].copy_from_slice(&1u32.to_le_bytes());
+    fs::write(&short_v1_path, short).unwrap();
+
+    let (tier, blocks, _) = open_tier(dir.path(), fp, 1 << 30);
+    assert!(!v1_path.exists(), "full legacy v1 record must be purged on warm open");
+    assert!(!short_v1_path.exists(), "short legacy v1 prefix must be purged on warm open");
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].hash, 0xDEAD);
+    assert_eq!(tier.used_bytes.load(Ordering::SeqCst), record_len(8));
+}

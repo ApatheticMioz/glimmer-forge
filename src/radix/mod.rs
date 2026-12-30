@@ -12,6 +12,7 @@
 //!     system prompt (see `blocks::InFlightPrefix`).
 
 mod blocks;
+mod disk_index;
 mod disk_tier;
 mod ram_tier;
 mod restore;

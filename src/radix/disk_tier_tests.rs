@@ -1,7 +1,7 @@
     use super::*;
     use xxhash_rust::xxh3::xxh3_128;
     use std::sync::atomic::AtomicBool;
-    use std::time::{Duration, Instant};
+    use std::time::{Duration, Instant, UNIX_EPOCH};
     struct MockSpace { free: u64, total: u64 }
     impl FreeSpaceProvider for MockSpace { fn volume_space(&self, _path: &Path) -> Option<(u64, u64)> { Some((self.free, self.total)) } }
     struct ReclaimSpace { free: AtomicU64, total: u64 }
