@@ -6,7 +6,7 @@
 
 // ============================================================================
 // Hoisted-header Q4_K warpsplit (k4-loop loads uint4 q_u4 and headers once!)
-// Accelerates StdQ4K DFlash-2 (M=8: 467->768 GB/s, M=16: 334->548 GB/s).
+// Accelerates Q4_K DFlash-2 (M=8: 467->768 GB/s, M=16: 334->548 GB/s).
 // ============================================================================
 template <int TN>
 __global__ void __launch_bounds__(256, 2)

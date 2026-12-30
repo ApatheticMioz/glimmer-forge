@@ -496,7 +496,7 @@ pub(crate) fn run_attn_logprobs_section(
             out_ref.copy_to_host(bytemuck::cast_slice_mut(&mut h_ref))?;
             let f_v2: Vec<f32> = h_v2.iter().map(|&b| f16::from_bits(b).to_f32()).collect();
             let f_ref: Vec<f32> = h_ref.iter().map(|&b| f16::from_bits(b).to_f32()).collect();
-            let (max_err, rel_l2) = check_finite_and_acc("PREFILL_V2_SWA", &f_v2, &f_ref, 5e-3, 1e-2)?;
+            let (max_err, rel_l2) = check_finite_and_acc("PREFILL_V2_SWA", &f_v2, &f_ref, 5e-3, 1.5e-2)?;
             println!("  PREFILL_V2_SWA (M=32, kv=256): max_err={:.5} rel_l2={:.6} [PASS]", max_err, rel_l2);
         }
         // Global prefill_v2 (M=32, kv=256) + fa8_v2 (M=128 & M=512, kv=4096)

@@ -72,22 +72,6 @@ void launch_k_iq_warpsplit(const uint8_t* W, int rows, int cols,
     __half* Y, int y_stride, int M, int m_pad, int kind, int tn,
     cudaStream_t stream);
 
-// iq_mma_batch.cu
-void launch_iq_1wt_ldg_mma(const uint8_t* W, int rows, int cols,
-    const uint2* xq_u2, const float* sx32, const short4* xsum16,
-    __half* Y, int y_stride, int M, int m_pad, int kind, int tn,
-    bool set_carveout, cudaStream_t stream);
-void launch_iq_4ws_full_mma(const uint8_t* W, int rows, int cols,
-    const uint2* xq_u2, const float* sx32, const short4* xsum16,
-    __half* Y, int y_stride, int M, int m_pad, int kind, int tn,
-    bool split_m, bool set_carveout, cudaStream_t stream);
-
-// iq_mma_chunk.cu
-void launch_iq_chunk_full_mma(const uint8_t* W, int rows, int cols,
-    const uint2* xq_u2, const float* sx32, const short4* xsum16,
-    __half* Y, int y_stride, int M, int m_pad, int kind, int cta_nt,
-    int n_ctas, bool set_carveout, cudaStream_t stream);
-void launch_k_iq_chunk(const uint8_t* W, int rows, int cols,
-    const uint2* xq_u2, const float* sx32, const short4* xsum16,
-    __half* Y, int y_stride, int M, int m_pad, int kind, int cta_nt,
-    int n_ctas, cudaStream_t stream);
+// (The M >= 5 IQ MMA launchers formerly declared here are removed:
+// M >= 5 runs on IQ-QE, and M = 1..4 uses only the GEMV launchers
+// above.)

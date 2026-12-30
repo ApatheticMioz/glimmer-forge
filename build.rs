@@ -136,9 +136,13 @@ fn object_name(cu: &Path, is_windows: bool) -> String {
 fn is_gemm_or_attn(cu: &Path) -> bool {
     // Match on the full path (not just the file name) so units under
     // `cuda/attn/` (e.g. `cuda/attn/decode_gqa16.cu`) also get
-    // `--register-usage-level=6`.
+    // `--register-usage-level=6`. `iq_qe_*` units (e.g.
+    // `cuda/iq/iq_qe_iq3.cu`) instantiate templated __global__ kernels
+    // explicitly and need the same --register-usage-level=6 /
+    // -static-global-template-stub=false treatment (the IQ3_S 128x128
+    // kernel otherwise spills to STACK).
     let path = cu.to_string_lossy().to_ascii_lowercase();
-    path.contains("gemm") || path.contains("attn")
+    path.contains("gemm") || path.contains("attn") || path.contains("iq_qe_")
 }
 
 fn fnv1a_update(hash: &mut u64, bytes: &[u8]) {

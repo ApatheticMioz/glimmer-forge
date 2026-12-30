@@ -158,30 +158,55 @@ impl GlimmerEngine {
                         }
                     }
                     ModelBackend::MixedIq(mixed) => {
-                        let sx32 = self
-                            .scratch
-                            .iq_sx32
-                            .as_ref()
-                            .expect("iq_sx32 allocated for MixedIq")
-                            .as_mut_ptr();
-                        let xsum16 = self
-                            .scratch
-                            .iq_xsum16
-                            .as_ref()
-                            .expect("iq_xsum16 allocated for MixedIq")
-                            .ptr;
-                        glimmer_iq_rmsnorm_only(
-                            res_ptr,
-                            mixed.output_norm.as_ptr(),
-                            self.scratch.act_xq.ptr,
-                            sx32,
-                            xsum16,
-                            count as i32,
-                            cfg.n_embd as i32,
-                            cnt_pad as i32,
-                            cfg.rms_eps,
-                            self.stream.raw,
-                        );
+                        if count >= 5 {
+                            // No QE rmsnorm-only FFI: norm to f16 in
+                            // proj_out, then quantise once into
+                            // (act_xq, iq_xsum16 as xs8, act_scales as sx).
+                            glimmer_rmsnorm_f16(
+                                res_ptr,
+                                mixed.output_norm.as_ptr(),
+                                self.scratch.proj_out.ptr,
+                                count as i32,
+                                cfg.n_embd as i32,
+                                cfg.rms_eps,
+                                self.stream.raw,
+                            );
+                            glimmer_iq_qe_quant_half(
+                                self.scratch.proj_out.ptr,
+                                self.iq_qe_xq_ptr(),
+                                self.iq_qe_xs8_ptr(),
+                                self.scratch.act_scales.as_mut_ptr(),
+                                count as i32,
+                                cfg.n_embd as i32,
+                                cnt_pad as i32,
+                                self.stream.raw,
+                            );
+                        } else {
+                            let sx32 = self
+                                .scratch
+                                .iq_sx32
+                                .as_ref()
+                                .expect("iq_sx32 allocated for MixedIq")
+                                .as_mut_ptr();
+                            let xsum16 = self
+                                .scratch
+                                .iq_xsum16
+                                .as_ref()
+                                .expect("iq_xsum16 allocated for MixedIq")
+                                .ptr;
+                            glimmer_iq_rmsnorm_only(
+                                res_ptr,
+                                mixed.output_norm.as_ptr(),
+                                self.scratch.act_xq.ptr,
+                                sx32,
+                                xsum16,
+                                count as i32,
+                                cfg.n_embd as i32,
+                                cnt_pad as i32,
+                                cfg.rms_eps,
+                                self.stream.raw,
+                            );
+                        }
                     }
                 }
             }
@@ -190,7 +215,14 @@ impl GlimmerEngine {
                     self.launch_mat(&weights.output, self.scratch.logits_raw.ptr, count, cnt_pad);
                 }
                 ModelBackend::MixedIq(mixed) => {
-                    self.launch_iq(&mixed.output, self.scratch.logits_raw.ptr, mixed.output.rows, count, cnt_pad);
+                    if count >= 5 {
+                        // y_stride = mixed.output.rows, cols = 6656
+                        // (cfg.n_embd) via launch_iq_qe; cnt_pad is
+                        // (count + 7) & !7, as in the legacy path.
+                        self.launch_iq_qe(&mixed.output, self.scratch.logits_raw.ptr, mixed.output.rows, count, cnt_pad);
+                    } else {
+                        self.launch_iq(&mixed.output, self.scratch.logits_raw.ptr, mixed.output.rows, count, cnt_pad);
+                    }
                 }
             }
             let (lse_tmp_max, lse_tmp_sum, lse_out) = if need_lse {

@@ -1,0 +1,393 @@
+#pragma once
+#include "../gemm/common.cuh"
+#include "iq_decode.cuh"
+
+extern "C" void glimmer_iq_qe_init(cudaStream_t stream);
+
+// IQ-QE kernels for six single-MMA kinds: IQ4_XS, IQ2_XXS, IQ1_S, Q2_K
+// (IQ_KIND_Q2K), IQ1_M, Q2_0. Warpsplit M=2..32 (TN=total_nt 1..4, 128
+// threads, 1 tile/CTA); persistent M>=33 (128x64, 256x64, 128x128, xq-only
+// cp.async.cg+mbarrier ring, ticket/K-split). One mma.m16n8k32 per k32:
+// zero-min kinds fold integer scales into sq (Q2_0 per k64=2xk32); prescaled
+// kinds fold integer scales into A. sx[tok] applied once at store. No
+// pack.rs / s_w / extra-VRAM changes. Slabs: 2176/1056/800/1344/896/1152 B.
+// xs8 (iq_qe_quant.cu:62-70) is per-c (first 4 k + same 4 k+16), so it
+// cannot separate k16 halves: IQ1_S uses its total (one delta/k32/row
+// half, int32 sdelta folded once per g); Q2_K/IQ1_M derive k16/per-8 sums
+// from the B fragment via shuffles (exact int32, folded per k32; sq folds
+// once per g). Only IQ1_S reads xs8, so dispatch requires non-null xs8
+// only for IQ1_S; Q2_K/IQ1_M compute their sums from bv in registers.
+// IQ2_XXS grid: SMEM 2 KiB warpsplit (GRID_ENTRIES=256; 1 for other kinds),
+// replicated LUT 32768 B persistent (R=16). IQ1_S/IQ1_M grid via __ldg.
+// IQ4_XS PRMT, Q2_0 arithmetic (0 B).
+// Persistent dynamic SMEM = NS*TOK*64 + 2*NS*8 + LUT_BYTES: 128x64 NS=5
+// 53328 B, 256x64 NS=4 49216 B, 128x128 NS=4 65600 B (IQ2_XXS LUT incl.);
+// all <= 101376 B (static_asserted).
+
+static __device__ __forceinline__ void iq_other_mma_zero(
+    int32_t& d0, int32_t& d1, int32_t& d2, int32_t& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+    asm(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13};\n"
+        : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+          "r"(0), "r"(0), "r"(0), "r"(0));
+}
+
+static __device__ __forceinline__ uint32_t iq_other_lds32(uint32_t s) { uint32_t v; asm("ld.shared.u32 %0, [%1];" : "=r"(v) : "r"(s)); return v; }
+
+// Exact per-byte prescale helpers (cuda/iq/common.cuh:38-51).
+static __device__ __forceinline__ uint32_t iq_other_mul_u8x4_s(uint32_t u, uint32_t s) {
+    return u * s;  // bytes are 0..3, s <= 15: no cross-byte carry
+}
+static __device__ __forceinline__ uint32_t iq_other_mul_s8x4_s(uint32_t u, int s) {
+    const int8_t b0 = static_cast<int8_t>(static_cast<int8_t>(u & 0xFFu) * s);
+    const int8_t b1 = static_cast<int8_t>(static_cast<int8_t>((u >> 8) & 0xFFu) * s);
+    const int8_t b2 = static_cast<int8_t>(static_cast<int8_t>((u >> 16) & 0xFFu) * s);
+    const int8_t b3 = static_cast<int8_t>(static_cast<int8_t>((u >> 24) & 0xFFu) * s);
+    return (uint32_t)(uint8_t)b0 | ((uint32_t)(uint8_t)b1 << 8) | ((uint32_t)(uint8_t)b2 << 16) | ((uint32_t)(uint8_t)b3 << 24);
+}
+
+static __device__ __forceinline__ int32_t iq_other_sum_s8_word(uint32_t w) {
+    return static_cast<int32_t>(static_cast<int8_t>(w & 0xFFu)) +
+           static_cast<int32_t>(static_cast<int8_t>((w >> 8) & 0xFFu)) +
+           static_cast<int32_t>(static_cast<int8_t>((w >> 16) & 0xFFu)) +
+           static_cast<int32_t>(static_cast<int8_t>((w >> 24) & 0xFFu));
+}
+
+struct IqOtherCoeff {
+    float d_lo, d_hi, dmin_lo, dmin_hi;  // d (Q2_K: d; correction uses dmin_*)
+    int32_t usc_lo, usc_hi;       // IQ4_XS: ls-32; IQ2_XXS: 2*ls+1
+    int32_t sc_lo0, sc_lo1, sc_hi0, sc_hi1;  // prescale ints: lo/hi row, first/second 16
+    int32_t mn_lo0, mn_lo1, mn_hi0, mn_hi1;  // Q2_K mins (nibbles)
+    int32_t sign_lo, sign_hi;     // IQ1_S delta sign: -1 for -0.125, +1 for +0.125
+    int32_t dlt_lo[4], dlt_hi[4]; // IQ1_M delta signs: [first pair0, first pair1,
+                                  //                  second pair0, second pair1]
+};
+
+// B-derived partial sums for the MMA token pair 2c / 2c+1 from one lane's
+// bv (sub selects the k16 pair: 0 -> bv.x/bv.y, 1 -> bv.z/bv.w). out[parity]
+// holds, for Q2_K, [first16, second16]; for IQ1_M,
+// [first pair0, first pair1, second pair0, second pair1] (pair = c 0,1 / 2,3).
+template <int KIND>
+static __device__ __forceinline__ void iq_other_b_sums(uint4 bv, int sub, int c, int32_t out[2][4]) {
+    const uint32_t wf = sub ? bv.z : bv.x, ws = sub ? bv.w : bv.y;
+    if constexpr (KIND == IQ_KIND_Q2K) {
+        int32_t sf = iq_other_sum_s8_word(wf), ss = iq_other_sum_s8_word(ws);
+        sf += __shfl_xor_sync(0xffffffffu, sf, 1); sf += __shfl_xor_sync(0xffffffffu, sf, 2);
+        ss += __shfl_xor_sync(0xffffffffu, ss, 1); ss += __shfl_xor_sync(0xffffffffu, ss, 2);
+        out[0][0] = __shfl_sync(0xffffffffu, sf, (2 * c << 2));
+        out[0][1] = __shfl_sync(0xffffffffu, ss, (2 * c << 2));
+        out[1][0] = __shfl_sync(0xffffffffu, sf, ((2 * c + 1) << 2));
+        out[1][1] = __shfl_sync(0xffffffffu, ss, ((2 * c + 1) << 2));
+    } else {
+        int32_t f0 = iq_other_sum_s8_word(wf), s0 = iq_other_sum_s8_word(ws);
+        f0 += __shfl_xor_sync(0xffffffffu, f0, 1); s0 += __shfl_xor_sync(0xffffffffu, s0, 1);
+        out[0][0] = __shfl_sync(0xffffffffu, f0, (2 * c << 2));
+        out[0][1] = __shfl_sync(0xffffffffu, f0, (2 * c << 2) | 2);
+        out[0][2] = __shfl_sync(0xffffffffu, s0, (2 * c << 2));
+        out[0][3] = __shfl_sync(0xffffffffu, s0, (2 * c << 2) | 2);
+        out[1][0] = __shfl_sync(0xffffffffu, f0, ((2 * c + 1) << 2));
+        out[1][1] = __shfl_sync(0xffffffffu, f0, ((2 * c + 1) << 2) | 2);
+        out[1][2] = __shfl_sync(0xffffffffu, s0, ((2 * c + 1) << 2));
+        out[1][3] = __shfl_sync(0xffffffffu, s0, ((2 * c + 1) << 2) | 2);
+    }
+}
+
+static __device__ __forceinline__ void iq_other_apply_q2k_corr(const IqOtherCoeff& cf, const int32_t part[2][4], float acc[4]) {
+    acc[0] += -cf.dmin_lo * (float)(cf.mn_lo0 * part[0][0] + cf.mn_lo1 * part[0][1]); acc[1] += -cf.dmin_lo * (float)(cf.mn_lo0 * part[1][0] + cf.mn_lo1 * part[1][1]);
+    acc[2] += -cf.dmin_hi * (float)(cf.mn_hi0 * part[0][0] + cf.mn_hi1 * part[0][1]); acc[3] += -cf.dmin_hi * (float)(cf.mn_hi0 * part[1][0] + cf.mn_hi1 * part[1][1]);
+}
+static __device__ __forceinline__ void iq_other_apply_iq1m_corr(const IqOtherCoeff& cf, const int32_t part[2][4], float acc[4]) {
+    acc[0] += cf.d_lo * 0.125f * (float)(cf.sc_lo0 * (cf.dlt_lo[0] * part[0][0] + cf.dlt_lo[1] * part[0][1]) +
+                                          cf.sc_lo1 * (cf.dlt_lo[2] * part[0][2] + cf.dlt_lo[3] * part[0][3]));
+    acc[1] += cf.d_lo * 0.125f * (float)(cf.sc_lo0 * (cf.dlt_lo[0] * part[1][0] + cf.dlt_lo[1] * part[1][1]) +
+                                          cf.sc_lo1 * (cf.dlt_lo[2] * part[1][2] + cf.dlt_lo[3] * part[1][3]));
+    acc[2] += cf.d_hi * 0.125f * (float)(cf.sc_hi0 * (cf.dlt_hi[0] * part[0][0] + cf.dlt_hi[1] * part[0][1]) +
+                                          cf.sc_hi1 * (cf.dlt_hi[2] * part[0][2] + cf.dlt_hi[3] * part[0][3]));
+    acc[3] += cf.d_hi * 0.125f * (float)(cf.sc_hi0 * (cf.dlt_hi[0] * part[1][0] + cf.dlt_hi[1] * part[1][1]) +
+                                          cf.sc_hi1 * (cf.dlt_hi[2] * part[1][2] + cf.dlt_hi[3] * part[1][3]));
+}
+
+static __device__ __forceinline__ uint32_t iq_other_iq1s_half(uint32_t idx, uint32_t half) {
+    return iq_grid_ld_half32<false>(nullptr, c_iq1s_grid, idx, half);
+}
+
+// GRID_MODE: 0 = __ldg (unused for IQ2_XXS), 1 = warpsplit SMEM (grid_addr
+// is the SMEM base of a uint64 s_grid[256]), 2 = persistent replicated
+// LUT (grid_addr is the lane-replicated base: lut_base + replica*8).
+template <int GRID_MODE>
+static __device__ __forceinline__ uint32_t iq_other_iq2xxs_half(
+    uint32_t idx, uint32_t half, uint32_t grid_addr) {
+    if constexpr (GRID_MODE == 1) {
+        return iq_other_lds32(grid_addr + ((idx << 1) | half) * 4u);
+    } else if constexpr (GRID_MODE == 2) {
+        return iq_other_lds32(grid_addr + (idx * 16u) * 8u + half * 4u);
+    } else {
+        return iq_grid_ld_half32<false>(nullptr, c_iq2xxs_grid, idx, half);
+    }
+}
+
+// Decode one k32 for MMA lane (r, c). a_out[0..3] are the A fragments
+// (a0/a1 first 16, a2/a3 second 16; a0/a2 lo row, a1/a3 hi row, matching
+// iq_decode.cuh decode_k32_codes). GRID_MODE is only consulted for
+// IQ2_XXS; grid_addr is the warpsplit SMEM base or persistent
+// lane-replicated LUT base described above.
+template <int KIND, int GRID_MODE>
+static __device__ __forceinline__ IqOtherCoeff iq_other_decode_k32(
+    const uint8_t* __restrict__ slab, int k32, int r, int c,
+    uint32_t grid_addr, uint32_t a_out[4]) {
+    IqOtherCoeff cf{};
+    cf.d_lo = cf.d_hi = cf.dmin_lo = cf.dmin_hi = 0.0f;
+    cf.usc_lo = cf.usc_hi = 0;
+    cf.sc_lo0 = cf.sc_lo1 = cf.sc_hi0 = cf.sc_hi1 = 0;
+    cf.mn_lo0 = cf.mn_lo1 = cf.mn_hi0 = cf.mn_hi1 = 0;
+    cf.sign_lo = cf.sign_hi = 1;
+    for (int i = 0; i < 4; ++i) cf.dlt_lo[i] = cf.dlt_hi[i] = 1;
+    if constexpr (KIND == IQ_KIND_IQ4_XS) {
+        const uint4 q_u4 = __ldg(reinterpret_cast<const uint4*>(slab) + (k32 >> 1) * 32 + ((r << 2) | c));
+        const uint4 hdr = __ldg(reinterpret_cast<const uint4*>(slab + 2048) + r);
+        const uint32_t sh_r = hdr.x >> 16, sh_hi = hdr.z >> 16;
+        half2_to_floats((hdr.x & 0xFFFFu) | ((hdr.z & 0xFFFFu) << 16), cf.d_lo, cf.d_hi);
+        cf.usc_lo = static_cast<int32_t>(((hdr.y >> (4 * k32)) & 0xFu) |
+                                          (((sh_r >> (2 * k32)) & 3u) << 4)) - 32;
+        cf.usc_hi = static_cast<int32_t>(((hdr.w >> (4 * k32)) & 0xFu) |
+                                          (((sh_hi >> (2 * k32)) & 3u) << 4)) - 32;
+        const uint32_t w01 = (k32 & 1) ? q_u4.z : q_u4.x;
+        const uint32_t w23 = (k32 & 1) ? q_u4.w : q_u4.y;
+        a_out[0] = iq4nl_map4(w01);
+        a_out[1] = iq4nl_map4(w01 >> 4);
+        a_out[2] = iq4nl_map4(w23);
+        a_out[3] = iq4nl_map4(w23 >> 4);
+    } else if constexpr (KIND == IQ_KIND_IQ2_XXS) {
+        const int l0 = c >> 1, l1 = 2 + (c >> 1);
+        float dr, dhi;
+        half2_to_floats(__ldg(reinterpret_cast<const uint32_t*>(slab) + r), dr, dhi);
+        cf.d_lo = dr; cf.d_hi = dhi;
+        const uint4 aux = __ldg(reinterpret_cast<const uint4*>(slab + 32) + (k32 * 8 + r));
+        a_out[0] = apply_ksigns7(iq_other_iq2xxs_half<GRID_MODE>((aux.x >> (8 * l0)) & 0xFFu, c & 1, grid_addr), (aux.y >> (7 * l0)) & 127u, c & 1);
+        a_out[2] = apply_ksigns7(iq_other_iq2xxs_half<GRID_MODE>((aux.x >> (8 * l1)) & 0xFFu, c & 1, grid_addr), (aux.y >> (7 * l1)) & 127u, c & 1);
+        a_out[1] = apply_ksigns7(iq_other_iq2xxs_half<GRID_MODE>((aux.z >> (8 * l0)) & 0xFFu, c & 1, grid_addr), (aux.w >> (7 * l0)) & 127u, c & 1);
+        a_out[3] = apply_ksigns7(iq_other_iq2xxs_half<GRID_MODE>((aux.z >> (8 * l1)) & 0xFFu, c & 1, grid_addr), (aux.w >> (7 * l1)) & 127u, c & 1);
+        cf.usc_lo = static_cast<int32_t>(2 * (aux.y >> 28) + 1); cf.usc_hi = static_cast<int32_t>(2 * (aux.w >> 28) + 1);
+    } else if constexpr (KIND == IQ_KIND_Q2_0) {
+        const int sh = c * 8;
+        const uint4 qs = __ldg(reinterpret_cast<const uint4*>(slab) + (k32 * 8 + r));
+        a_out[0] = q2_expand_byte((qs.x >> sh) & 0xFFu);
+        a_out[2] = q2_expand_byte((qs.y >> sh) & 0xFFu);
+        a_out[1] = q2_expand_byte((qs.z >> sh) & 0xFFu);
+        a_out[3] = q2_expand_byte((qs.w >> sh) & 0xFFu);
+        half2_to_floats(__ldg(reinterpret_cast<const uint32_t*>(slab + 1024) + ((k32 >> 1) * 8 + r)), cf.d_lo, cf.d_hi);
+    } else if constexpr (KIND == IQ_KIND_Q2K) {
+        const int sh = c * 8;
+        const uint2 dm = __ldg(reinterpret_cast<const uint2*>(slab) + r);
+        half2_to_floats(dm.x, cf.d_lo, cf.dmin_lo);
+        half2_to_floats(dm.y, cf.d_hi, cf.dmin_hi);
+        const uint32_t sc_pack = __ldg(reinterpret_cast<const uint32_t*>(slab + 64) + (k32 * 8 + r));
+        const uint4 qs = __ldg(reinterpret_cast<const uint4*>(slab + 320) + (k32 * 8 + r));
+        a_out[0] = iq_other_mul_u8x4_s(u2_expand_byte((qs.x >> sh) & 0xFFu), sc_pack & 0xFu);
+        a_out[2] = iq_other_mul_u8x4_s(u2_expand_byte((qs.y >> sh) & 0xFFu), (sc_pack >> 8) & 0xFu);
+        a_out[1] = iq_other_mul_u8x4_s(u2_expand_byte((qs.z >> sh) & 0xFFu), (sc_pack >> 16) & 0xFu);
+        a_out[3] = iq_other_mul_u8x4_s(u2_expand_byte((qs.w >> sh) & 0xFFu), (sc_pack >> 24) & 0xFu);
+        cf.sc_lo0 = sc_pack & 0xFu; cf.sc_lo1 = (sc_pack >> 8) & 0xFu;
+        cf.sc_hi0 = (sc_pack >> 16) & 0xFu; cf.sc_hi1 = (sc_pack >> 24) & 0xFu;
+        cf.mn_lo0 = (sc_pack >> 4) & 0xFu; cf.mn_lo1 = (sc_pack >> 12) & 0xFu;
+        cf.mn_hi0 = (sc_pack >> 20) & 0xFu; cf.mn_hi1 = (sc_pack >> 28) & 0xFu;
+    } else if constexpr (KIND == IQ_KIND_IQ1_S) {
+        const int l0 = c >> 1, l1 = 2 + (c >> 1);
+        float dr, dhi;
+        half2_to_floats(__ldg(reinterpret_cast<const uint32_t*>(slab) + r), dr, dhi);
+        cf.d_lo = dr; cf.d_hi = dhi;
+        const uint2 qs = __ldg(reinterpret_cast<const uint2*>(slab + 32) + (k32 * 8 + r));
+        const uint32_t qhp = __ldg(reinterpret_cast<const uint32_t*>(slab + 544) + (k32 * 8 + r));
+        const uint32_t qhr = qhp & 0xFFFFu, qhhi = qhp >> 16;
+        const uint32_t i0r = ((qs.x >> (8 * l0)) & 0xFFu) | (((qhr >> (3 * l0)) & 7u) << 8);
+        const uint32_t i1r = ((qs.x >> (8 * l1)) & 0xFFu) | (((qhr >> (3 * l1)) & 7u) << 8);
+        const uint32_t i0hi = ((qs.y >> (8 * l0)) & 0xFFu) | (((qhhi >> (3 * l0)) & 7u) << 8);
+        const uint32_t i1hi = ((qs.y >> (8 * l1)) & 0xFFu) | (((qhhi >> (3 * l1)) & 7u) << 8);
+        a_out[0] = iq_other_mul_s8x4_s(iq_other_iq1s_half(i0r, c & 1), 2 * ((qhr >> 12) & 7u) + 1);
+        a_out[2] = iq_other_mul_s8x4_s(iq_other_iq1s_half(i1r, c & 1), 2 * ((qhr >> 12) & 7u) + 1);
+        a_out[1] = iq_other_mul_s8x4_s(iq_other_iq1s_half(i0hi, c & 1), 2 * ((qhhi >> 12) & 7u) + 1);
+        a_out[3] = iq_other_mul_s8x4_s(iq_other_iq1s_half(i1hi, c & 1), 2 * ((qhhi >> 12) & 7u) + 1);
+        cf.sc_lo0 = 2 * ((qhr >> 12) & 7u) + 1;
+        cf.sc_hi0 = 2 * ((qhhi >> 12) & 7u) + 1;
+        cf.sign_lo = (qhr & 0x8000u) ? -1 : 1;
+        cf.sign_hi = (qhhi & 0x8000u) ? -1 : 1;
+    } else if constexpr (KIND == IQ_KIND_IQ1_M) {
+        const uint4 sc_u4 = __ldg(reinterpret_cast<const uint4*>(slab) + r);
+        auto unpack_sc = [&](uint32_t lo32, uint32_t hi32, float& d_out,
+                             int32_t& s_first, int32_t& s_second) {
+            const uint32_t sc0 = lo32 & 0xFFFFu, sc1 = lo32 >> 16;
+            const uint32_t sc2 = hi32 & 0xFFFFu, sc3 = hi32 >> 16;
+            const uint16_t d_bits = static_cast<uint16_t>((sc0 >> 12) | ((sc1 >> 8) & 0x00F0u) | ((sc2 >> 4) & 0x0F00u) | (sc3 & 0xF000u));
+            d_out = __half2float(*reinterpret_cast<const __half*>(&d_bits));
+            const int wi = k32 >> 1;
+            const uint32_t scw = (wi == 0) ? sc0 : (wi == 1) ? sc1 : (wi == 2) ? sc2 : sc3;
+            const int bsh = (k32 & 1) * 6;
+            s_first = static_cast<int32_t>(2 * ((scw >> bsh) & 7u) + 1);
+            s_second = static_cast<int32_t>(2 * ((scw >> (bsh + 3)) & 7u) + 1);
+        };
+        unpack_sc(sc_u4.x, sc_u4.y, cf.d_lo, cf.sc_lo0, cf.sc_lo1);
+        unpack_sc(sc_u4.z, sc_u4.w, cf.d_hi, cf.sc_hi0, cf.sc_hi1);
+        const uint2 qs = __ldg(reinterpret_cast<const uint2*>(slab + 128) + (k32 * 8 + r));
+        const uint32_t qhp = __ldg(reinterpret_cast<const uint32_t*>(slab + 640) + (k32 * 8 + r));
+        const uint32_t qh0r = qhp & 0xFFu, qh1r = (qhp >> 8) & 0xFFu;
+        const uint32_t qh0hi = (qhp >> 16) & 0xFFu, qh1hi = qhp >> 24;
+        const int c_hi = c >> 1;
+        const uint32_t i0r = ((qs.x >> (8 * c_hi)) & 0xFFu) | (((qh0r << (8 - 4 * c_hi)) & 0x700u));
+        const uint32_t i1r = ((qs.x >> (16 + 8 * c_hi)) & 0xFFu) | (((qh1r << (8 - 4 * c_hi)) & 0x700u));
+        const uint32_t i0hi = ((qs.y >> (8 * c_hi)) & 0xFFu) | (((qh0hi << (8 - 4 * c_hi)) & 0x700u));
+        const uint32_t i1hi = ((qs.y >> (16 + 8 * c_hi)) & 0xFFu) | (((qh1hi << (8 - 4 * c_hi)) & 0x700u));
+        a_out[0] = iq_other_mul_s8x4_s(iq_other_iq1s_half(i0r, c & 1), cf.sc_lo0);
+        a_out[1] = iq_other_mul_s8x4_s(iq_other_iq1s_half(i0hi, c & 1), cf.sc_hi0);
+        a_out[2] = iq_other_mul_s8x4_s(iq_other_iq1s_half(i1r, c & 1), cf.sc_lo1);
+        a_out[3] = iq_other_mul_s8x4_s(iq_other_iq1s_half(i1hi, c & 1), cf.sc_hi1);
+        cf.dlt_lo[0] = (qh0r & 0x08u) ? -1 : 1; cf.dlt_lo[1] = (qh0r & 0x80u) ? -1 : 1; cf.dlt_lo[2] = (qh1r & 0x08u) ? -1 : 1; cf.dlt_lo[3] = (qh1r & 0x80u) ? -1 : 1;
+        cf.dlt_hi[0] = (qh0hi & 0x08u) ? -1 : 1; cf.dlt_hi[1] = (qh0hi & 0x80u) ? -1 : 1; cf.dlt_hi[2] = (qh1hi & 0x08u) ? -1 : 1; cf.dlt_hi[3] = (qh1hi & 0x80u) ? -1 : 1;
+    } else {
+        static_assert(KIND == 0, "unsupported IQ-QE other kind");
+    }
+    return cf;
+}
+
+// ---------------------------------------------------------------------------
+// Warpsplit: M >= 2, TN = min(total_nt, 4), mb mapped to blockIdx.y, 128 threads.
+// ---------------------------------------------------------------------------
+template <int KIND, int TN>
+__global__ void __launch_bounds__(128, 4)
+gemm_iq_qe_other_warpsplit_kernel(
+    const uint8_t* __restrict__ W, const uint4* __restrict__ xq4,
+    const short4* __restrict__ xs8, const float* __restrict__ sx,
+    half* __restrict__ Y, int M, int rows, int n_groups, int m_pad, int y_stride) {
+    static_assert((KIND == IQ_KIND_IQ4_XS || KIND == IQ_KIND_IQ2_XXS || KIND == IQ_KIND_IQ1_S || KIND == IQ_KIND_Q2K || KIND == IQ_KIND_IQ1_M || KIND == IQ_KIND_Q2_0) && TN >= 1 && TN <= 4, "warpsplit other kinds / TN");
+    constexpr int SLAB_BYTES = (KIND == IQ_KIND_IQ4_XS) ? 2176 : (KIND == IQ_KIND_IQ2_XXS) ? 1056 : (KIND == IQ_KIND_IQ1_S) ? 800 : (KIND == IQ_KIND_Q2K) ? 1344 : (KIND == IQ_KIND_IQ1_M) ? 896 : 1152;
+    constexpr int GRID_MODE = (KIND == IQ_KIND_IQ2_XXS) ? 1 : 0;
+    constexpr int GRID_ENTRIES = (KIND == IQ_KIND_IQ2_XXS) ? 256 : 1;
+    __shared__ __align__(16) uint64_t s_grid[GRID_ENTRIES];  // IQ2_XXS: 2 KiB; others: 8 B
+    __shared__ float s_red[4][16][TN * 8];        // <= 8 KiB (TN=4)
+
+    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    const int r = lane >> 2, c = lane & 3;
+    const int tile = blockIdx.x, mb = blockIdx.y, nt_base = mb * TN;
+    if (tile >= (rows >> 4)) return;
+    const int total_nt = m_pad >> 3;
+    if constexpr (KIND == IQ_KIND_IQ2_XXS) {
+        for (int i = tid; i < 128; i += 128)
+            reinterpret_cast<uint4*>(s_grid)[i] = __ldg(reinterpret_cast<const uint4*>(c_iq2xxs_grid) + i);
+    }
+    __syncthreads();
+    const uint32_t grid_addr = (KIND == IQ_KIND_IQ2_XXS) ? chunk_smem_addr(s_grid) : 0u;
+
+    int32_t sq[TN][4];
+    float acc[TN][4];
+    int32_t sdelta_lo[TN][2], sdelta_hi[TN][2];
+    #pragma unroll
+    for (int tn = 0; tn < TN; ++tn) { sq[tn][0] = sq[tn][1] = sq[tn][2] = sq[tn][3] = 0;
+        acc[tn][0] = acc[tn][1] = acc[tn][2] = acc[tn][3] = 0.0f;
+        sdelta_lo[tn][0] = sdelta_lo[tn][1] = 0; sdelta_hi[tn][0] = sdelta_hi[tn][1] = 0; }
+    const uint8_t* tile_base = W + (size_t)tile * n_groups * SLAB_BYTES;
+    float d_g_lo = 0.0f, d_g_hi = 0.0f;
+    for (int g = wid; g < n_groups; g += 4) {
+        const uint8_t* slab = tile_base + (size_t)g * SLAB_BYTES;
+        #pragma unroll 8
+        for (int k32 = 0; k32 < 8; ++k32) {
+            uint32_t a_out[4];
+            IqOtherCoeff cf = iq_other_decode_k32<KIND, GRID_MODE>(slab, k32, r, c, grid_addr, a_out);
+            if (k32 == 0) { d_g_lo = cf.d_lo; d_g_hi = cf.d_hi; }
+            #pragma unroll
+            for (int tn = 0; tn < TN; ++tn) {
+                const int g_nt = nt_base + tn;
+                if (g_nt >= total_nt) break;
+                const uint4 bv = __ldg(xq4 + (((size_t)g * total_nt + g_nt) * 4 + (k32 >> 1)) * 32 + lane);
+                const uint32_t bv0 = (k32 & 1) ? bv.z : bv.x, bv1 = (k32 & 1) ? bv.w : bv.y;
+                int32_t d0, d1, d2, d3;
+                if constexpr (KIND == IQ_KIND_Q2K || KIND == IQ_KIND_IQ1_M) {
+                    int32_t part[2][4]; iq_other_b_sums<KIND>(bv, k32 & 1, c, part);
+                    iq_other_mma_zero(d0, d1, d2, d3, a_out[0], a_out[1], a_out[2], a_out[3], bv0, bv1);
+                    sq[tn][0] += d0; sq[tn][1] += d1; sq[tn][2] += d2; sq[tn][3] += d3;
+                    if constexpr (KIND == IQ_KIND_Q2K) iq_other_apply_q2k_corr(cf, part, acc[tn]); else iq_other_apply_iq1m_corr(cf, part, acc[tn]);
+                } else {
+                    iq_other_mma_zero(d0, d1, d2, d3, a_out[0], a_out[1], a_out[2], a_out[3], bv0, bv1);
+                    if constexpr (KIND == IQ_KIND_IQ4_XS || KIND == IQ_KIND_IQ2_XXS) {
+                        sq[tn][0] += cf.usc_lo * d0; sq[tn][1] += cf.usc_lo * d1;
+                        sq[tn][2] += cf.usc_hi * d2; sq[tn][3] += cf.usc_hi * d3;
+                    } else { sq[tn][0] += d0; sq[tn][1] += d1; sq[tn][2] += d2; sq[tn][3] += d3; }
+                    if constexpr (KIND == IQ_KIND_IQ1_S) {
+                        const int t0 = g_nt * 8 + 2 * c;
+                        const short4 x0 = __ldg(xs8 + ((size_t)g * m_pad + t0) * 8 + k32);
+                        const short4 x1 = __ldg(xs8 + ((size_t)g * m_pad + t0 + 1) * 8 + k32);
+                        sdelta_lo[tn][0] += cf.sc_lo0 * cf.sign_lo * ((int32_t)x0.x + x0.y + x0.z + x0.w);
+                        sdelta_lo[tn][1] += cf.sc_lo0 * cf.sign_lo * ((int32_t)x1.x + x1.y + x1.z + x1.w);
+                        sdelta_hi[tn][0] += cf.sc_hi0 * cf.sign_hi * ((int32_t)x0.x + x0.y + x0.z + x0.w);
+                        sdelta_hi[tn][1] += cf.sc_hi0 * cf.sign_hi * ((int32_t)x1.x + x1.y + x1.z + x1.w);
+                    }
+                }
+                if constexpr (KIND == IQ_KIND_Q2_0) {
+                    if (k32 & 1) {
+                        acc[tn][0] += cf.d_lo * (float)sq[tn][0]; acc[tn][1] += cf.d_lo * (float)sq[tn][1];
+                        acc[tn][2] += cf.d_hi * (float)sq[tn][2]; acc[tn][3] += cf.d_hi * (float)sq[tn][3];
+                        sq[tn][0] = sq[tn][1] = sq[tn][2] = sq[tn][3] = 0;
+                    }
+                }
+            }
+        }
+        if constexpr (KIND != IQ_KIND_Q2_0) {
+            #pragma unroll
+            for (int tn = 0; tn < TN; ++tn) {
+                if constexpr (KIND == IQ_KIND_IQ4_XS || KIND == IQ_KIND_Q2K || KIND == IQ_KIND_IQ1_M) {
+                    acc[tn][0] += d_g_lo * (float)sq[tn][0]; acc[tn][1] += d_g_lo * (float)sq[tn][1];
+                    acc[tn][2] += d_g_hi * (float)sq[tn][2]; acc[tn][3] += d_g_hi * (float)sq[tn][3];
+                } else if constexpr (KIND == IQ_KIND_IQ2_XXS) {
+                    acc[tn][0] += (d_g_lo * 0.125f) * (float)sq[tn][0]; acc[tn][1] += (d_g_lo * 0.125f) * (float)sq[tn][1];
+                    acc[tn][2] += (d_g_hi * 0.125f) * (float)sq[tn][2]; acc[tn][3] += (d_g_hi * 0.125f) * (float)sq[tn][3];
+                } else {
+                    acc[tn][0] += d_g_lo * ((float)sq[tn][0] + 0.125f * (float)sdelta_lo[tn][0]);
+                    acc[tn][1] += d_g_lo * ((float)sq[tn][1] + 0.125f * (float)sdelta_lo[tn][1]);
+                    acc[tn][2] += d_g_hi * ((float)sq[tn][2] + 0.125f * (float)sdelta_hi[tn][0]);
+                    acc[tn][3] += d_g_hi * ((float)sq[tn][3] + 0.125f * (float)sdelta_hi[tn][1]);
+                }
+                sq[tn][0] = sq[tn][1] = sq[tn][2] = sq[tn][3] = 0;
+                sdelta_lo[tn][0] = sdelta_lo[tn][1] = 0;
+                sdelta_hi[tn][0] = sdelta_hi[tn][1] = 0;
+            }
+        }
+    }
+    #pragma unroll
+    for (int tn = 0; tn < TN; ++tn) {
+        const int t0 = tn * 8 + 2 * c;
+        s_red[wid][r][t0] = acc[tn][0];
+        s_red[wid][r][t0 + 1] = acc[tn][1];
+        s_red[wid][r + 8][t0] = acc[tn][2];
+        s_red[wid][r + 8][t0 + 1] = acc[tn][3];
+    }
+    __syncthreads();
+    if (wid == 0) {
+        #pragma unroll
+        for (int tn = 0; tn < TN; ++tn) {
+            const int s_t = tn * 8 + 2 * c;
+            const int t0 = nt_base * 8 + s_t;
+            float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f, f3 = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) { f0 += s_red[w][r][s_t]; f1 += s_red[w][r][s_t + 1]; f2 += s_red[w][r + 8][s_t]; f3 += s_red[w][r + 8][s_t + 1]; }
+            const int row0 = tile * 16 + r, row1 = row0 + 8;
+            if (t0 < M) { const float s_t0 = sx[t0]; if (row0 < rows) Y[(size_t)t0 * y_stride + row0] = __float2half(f0 * s_t0); if (row1 < rows) Y[(size_t)t0 * y_stride + row1] = __float2half(f2 * s_t0); }
+            if (t0 + 1 < M) { const float s_t1 = sx[t0 + 1]; if (row0 < rows) Y[(size_t)(t0 + 1) * y_stride + row0] = __float2half(f1 * s_t1); if (row1 < rows) Y[(size_t)(t0 + 1) * y_stride + row1] = __float2half(f3 * s_t1); }
+        }
+    }
+}
+
+template <int KIND>
+inline void launch_iq_qe_other_warpsplit(
+    const void* W, const void* xq, const void* xs8, const float* sx, void* Y,
+    int M, int rows, int cols, int m_pad, int y_stride, cudaStream_t stream) {
+    const int total_nt = m_pad >> 3, n_groups = cols / GL_GROUP;
+    const int TN = total_nt <= 4 ? total_nt : 4;
+    const dim3 grid(rows >> 4, (total_nt + TN - 1) / TN);
+    #define IQ_QE_OTHER_WS_LAUNCH(TNV) gemm_iq_qe_other_warpsplit_kernel<KIND, TNV><<<grid, 128, 0, stream>>>((const uint8_t*)W, (const uint4*)xq, (const short4*)xs8, sx, (half*)Y, M, rows, n_groups, m_pad, y_stride)
+    if (TN == 1) IQ_QE_OTHER_WS_LAUNCH(1);
+    else if (TN == 2) IQ_QE_OTHER_WS_LAUNCH(2);
+    else if (TN == 3) IQ_QE_OTHER_WS_LAUNCH(3);
+    else IQ_QE_OTHER_WS_LAUNCH(4);
+    #undef IQ_QE_OTHER_WS_LAUNCH
+}

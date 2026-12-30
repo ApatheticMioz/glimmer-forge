@@ -221,7 +221,7 @@ impl GlimmerEngine {
 
             // 6. Per-quant-kind timing aggregate over the whole model (MixedIq only).
             if let ModelBackend::MixedIq(w) = &self.backend {
-                println!("\n--- PROF PER-QUANT-KIND (MixedIq launch_iq, full-model aggregate M=1 & M=1024) ---");
+                println!("\n--- PROF PER-QUANT-KIND (MixedIq launch_iq M=1 / launch_iq_qe M=1024, full-model aggregate) ---");
                 type QuantKey = (i32, usize, usize, usize);
                 type QuantEntry = (usize, *const MixedMatrix, usize, &'static str);
                 let mut entries: std::collections::HashMap<QuantKey, QuantEntry> = std::collections::HashMap::new();
@@ -259,15 +259,47 @@ impl GlimmerEngine {
                         (self.scratch.qkvg.ptr, 0usize)
                     };
                     let mut meas = [0.0f64; 2];
+                    // Legacy GEMV for M = 1, IQ-QE for M = 1024: the
+                    // legacy `glimmer_iq_matmul` dispatch aborts on M >= 5.
+                    let launch = |mm: usize, m_pad: usize| {
+                        if mm >= 5 {
+                            self.launch_iq_qe(mat, dst, ystride, mm, m_pad);
+                        } else {
+                            self.launch_iq(mat, dst, ystride, mm, m_pad);
+                        }
+                    };
                     for (mi, &m_full) in [1usize, 1024usize].iter().enumerate() {
                         let mm = if m_eff == 1 { 1 } else { m_full };
-                        let m_pad = mm.div_ceil(8) * 8;
-                        self.launch_iq(mat, dst, ystride, mm, m_pad);
+                        if mm > self.scratch.max_batch { continue; }
+                        let m_pad = (mm + 7) & !7;
+                        if mm >= 5 {
+                            // Quantise once, outside the timed loop, so
+                            // `launch_iq_qe` never runs on uninitialised
+                            // `act_scales` / `iq_xsum16` (`xs8`). Source
+                            // is contiguous in `cols` (`X + t * K`):
+                            // `ffn_gu` for K=19968, `attn_out` for
+                            // K=4096, `residual` otherwise (K=6656).
+                            let x_src = match cols {
+                                19968 => self.scratch.ffn_gu.ptr,
+                                4096 => self.scratch.attn_out.ptr,
+                                _ => self.scratch.residual.ptr,
+                            };
+                            unsafe {
+                                glimmer_iq_qe_quant_half(
+                                    x_src,
+                                    self.scratch.act_xq.ptr,
+                                    self.scratch.iq_xsum16.as_ref().expect("iq_xsum16 allocated for MixedIq").ptr,
+                                    self.scratch.act_scales.as_mut_ptr(),
+                                    mm as i32, cols as i32, m_pad as i32, self.stream.raw,
+                                );
+                            }
+                        }
+                        launch(mm, m_pad);
                         self.stream.sync()?;
                         let reps = if mm == 1 { 10 } else { 3 };
                         ev_a.record(self.stream.raw)?;
                         for _ in 0..reps {
-                            self.launch_iq(mat, dst, ystride, mm, m_pad);
+                            launch(mm, m_pad);
                         }
                         ev_b.record(self.stream.raw)?;
                         self.stream.sync()?;

@@ -7,13 +7,26 @@
 //! across `0..cfg.n_layer` with CUDA events.
 
 use crate::ffi::*;
-use crate::iq::BlockKind;
+use crate::iq::{BlockKind, MixedMatrix};
 use crate::weights::WeightMat;
 use std::ffi::c_void;
 
 use super::{GlimmerEngine, ModelBackend, MAX_TOPK};
 
 impl GlimmerEngine {
+    /// Bench GEMM bucket: legacy GEMV for M = 1..=4, IQ-QE for M >= 5
+    /// (non-W8A8 only; callers keep the W8A8 branch separate). The
+    /// legacy `glimmer_iq_matmul` dispatch aborts on M >= 5, so no
+    /// bench bucket may call it there. Timing-only: quant producers
+    /// are timed in their own buckets.
+    fn bench_launch_iq(&self, mat: &MixedMatrix, y_ptr: *mut c_void, y_stride: usize, m: usize, m_pad: usize) {
+        if m >= 5 {
+            self.launch_iq_qe(mat, y_ptr, y_stride, m, m_pad);
+        } else {
+            self.launch_iq(mat, y_ptr, y_stride, m, m_pad);
+        }
+    }
+
     // ---- per-layer bucket launches (real active paths only) ----
 
     pub(crate) fn bench_qkvg(&self, il: usize, m: usize, m_pad: usize, w8a8: bool) {
@@ -47,7 +60,7 @@ impl GlimmerEngine {
                             self.scratch.w8a8_c_budget as i32, self.stream.raw,
                         );
                     } else if layer.attn_k.kind == BlockKind::Q8_0 && layer.attn_v.kind == BlockKind::Q8_0 {
-                        self.launch_iq(&layer.attn_q, self.scratch.qkvg.ptr, stride, m, m_pad);
+                        self.bench_launch_iq(&layer.attn_q, self.scratch.qkvg.ptr, stride, m, m_pad);
                         let k_ptr = (self.scratch.qkvg.ptr as *mut u8).add(q_dim * 2) as *mut c_void;
                         let v_ptr = (self.scratch.qkvg.ptr as *mut u8).add((q_dim + kv_dim) * 2) as *mut c_void;
                         let g_ptr = (self.scratch.qkvg.ptr as *mut u8).add((q_dim + 2 * kv_dim) * 2) as *mut c_void;
@@ -58,20 +71,23 @@ impl GlimmerEngine {
                                 self.scratch.iq_sx32.as_ref().unwrap().as_ptr(),
                                 k_ptr, v_ptr, m_pad as i32, self.stream.raw,
                             );
-                        } else {
+                        } else if m <= 4 {
+                            // Legacy Q8 pair MMA: M = 2..=4 only.
                             glimmer_iq_q8_kv_pair_mma(
                                 layer.attn_k.data.ptr, layer.attn_v.data.ptr, kv_dim as i32, cfg.n_embd as i32,
                                 self.scratch.act_xq.ptr,
                                 self.scratch.iq_sx32.as_ref().unwrap().as_ptr(),
                                 k_ptr, v_ptr, stride as i32, m as i32, m_pad as i32, self.stream.raw,
                             );
+                        } else {
+                            self.launch_iq_qe_q8_kv_pair(&layer.attn_k, &layer.attn_v, k_ptr, v_ptr, stride, m, m_pad);
                         }
-                        self.launch_iq(&layer.attn_gate, g_ptr, stride, m, m_pad);
+                        self.bench_launch_iq(&layer.attn_gate, g_ptr, stride, m, m_pad);
                     } else {
-                        self.launch_iq(&layer.attn_q, self.scratch.qkvg.ptr, stride, m, m_pad);
-                        self.launch_iq(&layer.attn_k, (self.scratch.qkvg.ptr as *mut u8).add(q_dim * 2) as *mut c_void, stride, m, m_pad);
-                        self.launch_iq(&layer.attn_v, (self.scratch.qkvg.ptr as *mut u8).add((q_dim + kv_dim) * 2) as *mut c_void, stride, m, m_pad);
-                        self.launch_iq(&layer.attn_gate, (self.scratch.qkvg.ptr as *mut u8).add((q_dim + 2 * kv_dim) * 2) as *mut c_void, stride, m, m_pad);
+                        self.bench_launch_iq(&layer.attn_q, self.scratch.qkvg.ptr, stride, m, m_pad);
+                        self.bench_launch_iq(&layer.attn_k, (self.scratch.qkvg.ptr as *mut u8).add(q_dim * 2) as *mut c_void, stride, m, m_pad);
+                        self.bench_launch_iq(&layer.attn_v, (self.scratch.qkvg.ptr as *mut u8).add((q_dim + kv_dim) * 2) as *mut c_void, stride, m, m_pad);
+                        self.bench_launch_iq(&layer.attn_gate, (self.scratch.qkvg.ptr as *mut u8).add((q_dim + 2 * kv_dim) * 2) as *mut c_void, stride, m, m_pad);
                     }
                 }
             }
@@ -109,7 +125,7 @@ impl GlimmerEngine {
                     }
                     self.launch_w8a8_iq(&layer.wo, self.scratch.proj_out.ptr, w.cfg.n_embd, 0, m);
                 } else {
-                    self.launch_iq(&layer.wo, self.scratch.proj_out.ptr, w.cfg.n_embd, m, m_pad);
+                    self.bench_launch_iq(&layer.wo, self.scratch.proj_out.ptr, w.cfg.n_embd, m, m_pad);
                 }
             }
             ModelBackend::Q4Tc(w) => {
@@ -147,9 +163,9 @@ impl GlimmerEngine {
                     self.launch_w8a8_iq(&layer.ffn_gate, self.scratch.ffn_gu.ptr, gu_stride, 0, m);
                     self.launch_w8a8_iq(&layer.ffn_up, self.scratch.ffn_gu.ptr, gu_stride, w.cfg.n_ff, m);
                 } else {
-                    self.launch_iq(&layer.ffn_gate, self.scratch.ffn_gu.ptr, gu_stride, m, m_pad);
+                    self.bench_launch_iq(&layer.ffn_gate, self.scratch.ffn_gu.ptr, gu_stride, m, m_pad);
                     unsafe {
-                        self.launch_iq(
+                        self.bench_launch_iq(
                             &layer.ffn_up,
                             (self.scratch.ffn_gu.ptr as *mut u8).add(w.cfg.n_ff * 2) as *mut c_void,
                             gu_stride, m, m_pad,
@@ -200,7 +216,7 @@ impl GlimmerEngine {
                     }
                     self.launch_w8a8_iq(&layer.ffn_down, self.scratch.proj_out.ptr, w.cfg.n_embd, 0, m);
                 } else {
-                    self.launch_iq(&layer.ffn_down, self.scratch.proj_out.ptr, w.cfg.n_embd, m, m_pad);
+                    self.bench_launch_iq(&layer.ffn_down, self.scratch.proj_out.ptr, w.cfg.n_embd, m, m_pad);
                 }
             }
             ModelBackend::Q4Tc(w) => {
@@ -274,13 +290,32 @@ impl GlimmerEngine {
     pub(crate) fn bench_initial_norm(&self, m: usize, m_pad: usize) {
         match &self.backend {
             ModelBackend::MixedIq(w) => unsafe {
-                glimmer_iq_rmsnorm_only(
-                    self.scratch.residual.ptr, w.layers[0].attn_norm.as_ptr(),
-                    self.scratch.act_xq.ptr,
-                    self.scratch.iq_sx32.as_ref().unwrap().as_mut_ptr(),
-                    self.scratch.iq_xsum16.as_ref().unwrap().ptr,
-                    m as i32, w.cfg.n_embd as i32, m_pad as i32, w.cfg.rms_eps, self.stream.raw,
-                );
+                if m >= 5 {
+                    // IQ-QE (caller keeps `w8a8` out of this bucket):
+                    // norm to f16 in `proj_out`, then quantise into
+                    // `(act_xq, iq_xsum16 as xs8, act_scales as sx)` so
+                    // `launch_iq_qe` reads valid activations.
+                    glimmer_rmsnorm_f16(
+                        self.scratch.residual.ptr, w.layers[0].attn_norm.as_ptr(),
+                        self.scratch.proj_out.ptr,
+                        m as i32, w.cfg.n_embd as i32, w.cfg.rms_eps, self.stream.raw,
+                    );
+                    glimmer_iq_qe_quant_half(
+                        self.scratch.proj_out.ptr,
+                        self.scratch.act_xq.ptr,
+                        self.scratch.iq_xsum16.as_ref().unwrap().ptr,
+                        self.scratch.act_scales.as_mut_ptr(),
+                        m as i32, w.cfg.n_embd as i32, m_pad as i32, self.stream.raw,
+                    );
+                } else {
+                    glimmer_iq_rmsnorm_only(
+                        self.scratch.residual.ptr, w.layers[0].attn_norm.as_ptr(),
+                        self.scratch.act_xq.ptr,
+                        self.scratch.iq_sx32.as_ref().unwrap().as_mut_ptr(),
+                        self.scratch.iq_xsum16.as_ref().unwrap().ptr,
+                        m as i32, w.cfg.n_embd as i32, m_pad as i32, w.cfg.rms_eps, self.stream.raw,
+                    );
+                }
             },
             ModelBackend::Q4Tc(w) => {
                 let l0 = &w.layers[0];
@@ -320,6 +355,13 @@ impl GlimmerEngine {
                 unsafe {
                     let sx32 = self.scratch.iq_sx32.as_ref().unwrap().as_mut_ptr();
                     let xsum16 = self.scratch.iq_xsum16.as_ref().unwrap().ptr;
+                    // IQ-QE for the real M=5..383 path (non-W8A8): the
+                    // QE producers write `(act_xq, iq_xsum16 as xs8,
+                    // act_scales as sx)` that `launch_iq_qe` reads.
+                    // `m <= 4` and `w8a8` keep the legacy `glimmer_iq_*`
+                    // producers below.
+                    let use_qe = !w8a8 && m >= 5;
+                    let qe_sx = self.scratch.act_scales.as_mut_ptr();
                     glimmer_qk_norm_rope_kv_store(
                         self.scratch.qkvg.ptr, layer.q_norm.as_ptr(), layer.k_norm.as_ptr(),
                         self.scratch.meta_dev.ptr, self.scratch.page_tbl_dev.as_ptr(), self.scratch.q_buf.ptr,
@@ -328,32 +370,58 @@ impl GlimmerEngine {
                         self.kv.swa_q4(),
                         self.stream.raw,
                     );
-                    glimmer_iq_post_norm_add(
-                        self.scratch.proj_out.ptr, layer.post_attn_norm.as_ptr(),
-                        if w8a8 { std::ptr::null() } else { layer.ffn_norm.as_ptr() },
-                        self.scratch.residual.ptr, std::ptr::null_mut(), self.scratch.act_xq.ptr,
-                        sx32, xsum16, m as i32, m_pad as i32, cfg.post_norm_eps, cfg.rms_eps, 0, self.stream.raw,
-                    );
-                    if !w8a8 {
-                        glimmer_iq_attn_gate(
-                            self.scratch.attn_out.ptr, self.scratch.qkvg.ptr, self.scratch.act_xq.ptr,
-                            sx32, xsum16, m as i32, m_pad as i32, self.stream.raw,
+                    if use_qe {
+                        glimmer_iq_qe_post_norm_add(
+                            self.scratch.proj_out.ptr, layer.post_attn_norm.as_ptr(),
+                            self.scratch.residual.ptr, std::ptr::null_mut(),
+                            layer.ffn_norm.as_ptr(), self.scratch.act_xq.ptr, xsum16, qe_sx,
+                            m as i32, m_pad as i32, cfg.post_norm_eps, cfg.rms_eps, 0, self.stream.raw,
                         );
-                        glimmer_iq_swiglu(
-                            self.scratch.ffn_gu.ptr, self.scratch.act_xq.ptr, sx32, xsum16,
+                        glimmer_iq_qe_attn_gate(
+                            self.scratch.attn_out.ptr, self.scratch.qkvg.ptr, self.scratch.act_xq.ptr,
+                            xsum16, qe_sx, m as i32, m_pad as i32, self.stream.raw,
+                        );
+                        glimmer_iq_qe_swiglu(
+                            self.scratch.ffn_gu.ptr, self.scratch.act_xq.ptr, xsum16, qe_sx,
                             m as i32, m_pad as i32, self.stream.raw,
                         );
+                    } else {
+                        glimmer_iq_post_norm_add(
+                            self.scratch.proj_out.ptr, layer.post_attn_norm.as_ptr(),
+                            if w8a8 { std::ptr::null() } else { layer.ffn_norm.as_ptr() },
+                            self.scratch.residual.ptr, std::ptr::null_mut(), self.scratch.act_xq.ptr,
+                            sx32, xsum16, m as i32, m_pad as i32, cfg.post_norm_eps, cfg.rms_eps, 0, self.stream.raw,
+                        );
+                        if !w8a8 {
+                            glimmer_iq_attn_gate(
+                                self.scratch.attn_out.ptr, self.scratch.qkvg.ptr, self.scratch.act_xq.ptr,
+                                sx32, xsum16, m as i32, m_pad as i32, self.stream.raw,
+                            );
+                            glimmer_iq_swiglu(
+                                self.scratch.ffn_gu.ptr, self.scratch.act_xq.ptr, sx32, xsum16,
+                                m as i32, m_pad as i32, self.stream.raw,
+                            );
+                        }
                     }
                     let next_norm = if il + 1 < w.layers.len() {
                         if w8a8 { std::ptr::null() } else { w.layers[il + 1].attn_norm.as_ptr() }
                     } else {
                         w.output_norm.as_ptr()
                     };
-                    glimmer_iq_post_norm_add(
-                        self.scratch.proj_out.ptr, layer.post_ffn_norm.as_ptr(), next_norm,
-                        self.scratch.residual.ptr, std::ptr::null_mut(), self.scratch.act_xq.ptr,
-                        sx32, xsum16, m as i32, m_pad as i32, cfg.post_norm_eps, cfg.rms_eps, 0, self.stream.raw,
-                    );
+                    if use_qe {
+                        glimmer_iq_qe_post_norm_add(
+                            self.scratch.proj_out.ptr, layer.post_ffn_norm.as_ptr(),
+                            self.scratch.residual.ptr, std::ptr::null_mut(), next_norm,
+                            self.scratch.act_xq.ptr, xsum16, qe_sx,
+                            m as i32, m_pad as i32, cfg.post_norm_eps, cfg.rms_eps, 0, self.stream.raw,
+                        );
+                    } else {
+                        glimmer_iq_post_norm_add(
+                            self.scratch.proj_out.ptr, layer.post_ffn_norm.as_ptr(), next_norm,
+                            self.scratch.residual.ptr, std::ptr::null_mut(), self.scratch.act_xq.ptr,
+                            sx32, xsum16, m as i32, m_pad as i32, cfg.post_norm_eps, cfg.rms_eps, 0, self.stream.raw,
+                        );
+                    }
                 }
             }
             ModelBackend::Q4Tc(w) => {
@@ -560,7 +628,7 @@ impl GlimmerEngine {
         let logit_m_pad = logit_rows.div_ceil(8) * 8;
         match &self.backend {
             ModelBackend::MixedIq(w) => {
-                self.launch_iq(&w.output, self.scratch.logits_raw.ptr, w.output.rows, logit_rows, logit_m_pad);
+                self.bench_launch_iq(&w.output, self.scratch.logits_raw.ptr, w.output.rows, logit_rows, logit_m_pad);
             }
             ModelBackend::Q4Tc(w) => {
                 if w8a8 {

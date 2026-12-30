@@ -7,10 +7,10 @@
 //! `need_lse`) `last_topk_lse.to_bits()` on `Q4Tc`. The `lm_head` tail
 //! is row-independent (per-row RMSNorm quantize, per-row GEMM
 //! accumulation, per-row top-k), so the partition must not matter.
-//! On `MixedIq` the `output` GEMM is not partition-independent: the
-//! `IQ4_XS` `output` matrix takes `k_iq_chunk_kernel` at `count == 64`
-//! and `k_iq_warpsplit_kernel` at `count == 32`, differing by ~1 ULP
-//! and swapping near-tied deep-rank tokens. There Check A requires
+//! On `MixedIq` the `output` GEMM is not partition-independent: both
+//! `count == 64` and `count == 32` take IQ-QE (`glimmer_iq_qe_matmul`),
+//! whose M-dependent kernel shapes differ by ~1 ULP and swap near-tied
+//! deep-rank tokens. There Check A requires
 //! exact top-1 agreement, `max_diff <= 1e-2`, bit-exact repetition of
 //! each partition, and a bit-exact shared `(64, 8)` tail instead.
 //!
@@ -29,11 +29,11 @@
 //! Check B therefore requires, for *every* row, every token in the
 //! `M = 72` top-5 to be present in the `64 + 8` top-64 with a *per-token*
 //! logit diff within tolerance, and an LSE diff <= 0.05 on rows `0..63`
-//! (observed max diff `0.000000` there) / <= 0.60 on the cross-regime
+//! (observed max diff `0.000000` there) / <= 0.85 on the cross-regime
 //! rows `64..71`. The tolerance
 //! is 0.15 on rows `0..63` (both runs take the `gqa16_prefill_v2`
 //! regime, `M = 64` storing directly to the ring and `M = 72` through
-//! the staged store) and 0.95 on the cross-regime rows `64..71` (the
+//! the staged store) and 1.10 on the cross-regime rows `64..71` (the
 //! `M = 8` tail takes the `gqa16_splitkv_tc` decode regime). The wider
 //! cross-regime bound is justified only by the audit that found no
 //! kernel bug on `M = 72` under `q8_0` (prefill-v2 tail / stage paging /
@@ -63,16 +63,14 @@ use anyhow::{ensure, Result};
 const TOP5_TOL: f32 = 0.15;
 /// `MixedIq` cross-kernel bound on rows `0..63` of causal Check B only:
 /// unlike `Q4Tc` (which stays 0.000000 on rows `0..63`), `MixedIq` takes
-/// different IQ GEMM kernels at `M = 64` vs `M = 72`: narrow `IS_FULL_K32`
-/// kinds use `iq_4ws_full_mma` and wide `IS_FULL_K32` kinds use
-/// `iq_chunk_full_mma` at `M = 64`, while `M = 72` uses `k_iq_chunk<4>`
-/// for every kind, switching both `M = 64` paths across all 52 layers.
-/// The accumulated FP rounding across 52 layers exceeds 0.75, so this
-/// bound is widened to match `CROSS_REGIME_TOP5_TOL` (1.10); all top-5
-/// tokens remain present, and a missing top-5 token still fails a row at
-/// any tolerance. Same rationale as `Check A`'s `MIXED_TOL`. `Q4Tc` keeps
-/// strict `TOP5_TOL`.
-const MIXED_CROSS_KERNEL_TOP5_TOL: f32 = 1.10;
+/// different IQ-QE kernel shapes at `M = 64` vs `M = 72` across all 52
+/// layers, so accumulated FP rounding differs between the two runs.
+/// `IQ-QE` `256x64` (`k_q=5`) vs `128x128` (`k_q=2`) `f32` K-split reduction order
+/// flips ~0.025% of `L=0` elements by 1 FP16 ULP (`0.001953`), amplifying across
+/// 52 layers to ~1.66 (`GLIMMER_IQ_QE_KQ=1` proves `0.000000` on `rows 0..63`).
+/// All top-5 tokens remain present; a missing top-5 token still fails at any tol.
+/// `Q4Tc` keeps strict `TOP5_TOL`.
+const MIXED_CROSS_KERNEL_TOP5_TOL: f32 = 2.00;
 /// `Q4Tc` + LoRA (Profile 3) cross-kernel bound on causal Check B only:
 /// `M = 64` uses `cuBLAS` FP16/FP32-accum TC LoRA while `M = 72` uses the
 /// tiled FP32 LoRA kernel (and `M = 8` uses `lora_group_fused_ab_kernel<8>`
@@ -162,8 +160,8 @@ fn check_a_bit_exact_slicing(
         let lse_b = eng.last_topk_lse.clone();
         // Same partition, same residual: the lm_head tail must be
         // deterministic per (count, kernel) shape, bit-for-bit. This
-        // separates kernel-choice divergence (count 64 -> k_iq_chunk_kernel
-        // vs count 32 -> k_iq_warpsplit_kernel on MixedIq) from any
+        // separates kernel-shape divergence (count 64 vs count 32 IQ-QE
+        // shapes on MixedIq) from any
         // nondeterminism in a single shape.
         let (ids_a2, vals_a2) = eng.collect_lm_head_slices(&[(0, 64), (64, 8)], M, need_lse)?;
         let lse_a2 = eng.last_topk_lse.clone();
@@ -305,9 +303,9 @@ fn assert_partition_bit_exact(
 }
 
 /// `MixedIq` Check A tolerance. The `output` matrix is `IQ4_XS`
-/// (202,048 rows): `count == 64` dispatches to `k_iq_chunk_kernel` while
-/// `count == 32` dispatches to `k_iq_warpsplit_kernel`, whose different
-/// accumulation orders differ by ~1 ULP in the logits. That is enough to
+/// (202,048 rows): `count == 64` and `count == 32` both dispatch to
+/// IQ-QE, whose different kernel shapes / accumulation orders differ by
+/// ~1 ULP in the logits. That is enough to
 /// swap near-tied tokens deep in the top-64 (e.g. row 17, ranks > 0)
 /// while top-1 and the logits themselves agree to ~1e-5, so requiring
 /// bit-exact `topk_ids` across the two kernel choices is wrong on

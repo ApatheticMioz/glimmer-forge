@@ -43,9 +43,9 @@ pub const KV_SWA_Q4_1_LAYER_BYTES: usize = 20480;
 pub const MAX_TOPK: usize = 64;
 /// MixedIq W8A8 crossover, single home: `forward_iq.rs` (`use_iq_w8a8`)
 /// and `bench_roofline.rs` (`w8a8_active`) both read this constant.
-/// Raised from 128 to 192: at M = 128 the on-the-fly `W_i8` dequant
-/// (~140 ms fixed overhead) dwarfs the GEMM (180.44 ms, 709 tok/s).
-pub const IQ_W8A8_MIN_M: usize = 192;
+/// IQ-QE serves `M = 5..=255` when W8A8 scratch is present; at
+/// `M >= 256` pure single-quant W8A8 avoids dual-quantization overhead.
+pub const IQ_W8A8_MIN_M: usize = 256;
 
 /// Platform default minimum free VRAM (MiB) required after weights, KV, and
 /// scratch allocation. Windows keeps a larger reserve for WDDM shared
@@ -462,6 +462,9 @@ impl GlimmerEngine {
         }
     }
 
+    /// Legacy IQ GEMV (`glimmer_iq_matmul`): M = 1..=4 only. Callers
+    /// with M >= 5 must use `launch_iq_qe` (or W8A8); the CUDA
+    /// dispatch aborts on M >= 5.
     #[inline]
     fn launch_iq(&self, mat: &MixedMatrix, y_ptr: *mut c_void, y_stride: usize, m: usize, m_pad: usize) {
         let sx32 = self.scratch.iq_sx32.as_ref().expect("iq_sx32 allocated for MixedIq").as_ptr();
@@ -479,6 +482,90 @@ impl GlimmerEngine {
                 y_stride as i32,
                 m as i32,
                 m_pad as i32,
+                self.stream.raw,
+            );
+        }
+    }
+
+    /// QE activation `xq` buffer: `act_xq` (`[78][max_nt][256]` uint2 =
+    /// `max_m_pad * 19968` B, one int8 per element), so it holds
+    /// `m_pad * K` for every `K <= 19968` whenever `m_pad <= max_m_pad`.
+    /// Unconditional: IQ-QE works even when `GLIMMER_IQ_W8A8=0` (no
+    /// `w8a8_x_i8` scratch).
+    #[inline]
+    fn iq_qe_xq_ptr(&self) -> *mut c_void {
+        self.scratch.act_xq.ptr
+    }
+
+    /// QE per-group minimum-offset (`xs8`, `short4`) buffer: `iq_xsum16`
+    /// (`[624][max_m_pad]` short4 = `624 * max_m_pad * 8` B), the exact
+    /// `xs8` buffer for every `K <= 19968` (`19968 / 256 = 78` groups
+    /// per token, padded to the same 624-group layout).
+    #[inline]
+    pub(crate) fn iq_qe_xs8_ptr(&self) -> *mut c_void {
+        self.scratch
+            .iq_xsum16
+            .as_ref()
+            .expect("iq_xsum16 allocated for MixedIq")
+            .ptr
+    }
+
+    /// QE per-token `sx` buffer: the first `m_pad` entries of
+    /// `act_scales` (`[3][max_m_pad] f32`; QE `sx` is one scale per token,
+    /// so only slab 0 / `m_pad <= max_m_pad` entries are ever written).
+    #[inline]
+    fn iq_qe_sx_ptr(&self) -> *mut f32 {
+        self.scratch.act_scales.as_mut_ptr()
+    }
+
+    /// Single-pass IQ-QE GEMM for any of the 13 `BlockKind`s. `xq` is
+    /// the int8 activation in `act_xq`, `xs8` the per-group minimum
+    /// offset in `iq_xsum16`, and `sx` the per-token scale in the
+    /// first `m_pad` entries of `act_scales`.
+    #[inline]
+    fn launch_iq_qe(&self, mat: &MixedMatrix, y_ptr: *mut c_void, y_stride: usize, m: usize, m_pad: usize) {
+        unsafe {
+            glimmer_iq_qe_matmul(
+                mat.data.ptr,
+                mat.kind as i32,
+                self.iq_qe_xq_ptr(),
+                self.iq_qe_xs8_ptr(),
+                self.scratch.act_scales.as_ptr(),
+                y_ptr,
+                mat.rows as i32,
+                mat.cols as i32,
+                m as i32,
+                m_pad as i32,
+                y_stride as i32,
+                self.stream.raw,
+            );
+        }
+    }
+
+    /// Fused Q8_0 K+V pair for the IQ-QE activation. `kv_rows` / `cols`
+    /// come from `wk` (the K matrix); `wv` must share the same shape.
+    #[inline]
+    fn launch_iq_qe_q8_kv_pair(&self, wk: &MixedMatrix, wv: &MixedMatrix, yk: *mut c_void, yv: *mut c_void, y_stride: usize, m: usize, m_pad: usize) {
+        assert!(
+            wk.kind == BlockKind::Q8_0 && wv.kind == BlockKind::Q8_0,
+            "launch_iq_qe_q8_kv_pair requires Q8_0 K and V (got {} and {})",
+            wk.kind.name(),
+            wv.kind.name()
+        );
+        assert!(wk.rows == wv.rows && wk.cols == wv.cols, "launch_iq_qe_q8_kv_pair requires matching K/V shapes");
+        unsafe {
+            glimmer_iq_qe_q8_kv_pair_mma(
+                wk.data.ptr,
+                wv.data.ptr,
+                self.iq_qe_xq_ptr(),
+                self.scratch.act_scales.as_ptr(),
+                yk,
+                yv,
+                wk.rows as i32,
+                wk.cols as i32,
+                m as i32,
+                m_pad as i32,
+                y_stride as i32,
                 self.stream.raw,
             );
         }

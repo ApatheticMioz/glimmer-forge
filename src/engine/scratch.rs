@@ -189,6 +189,23 @@ impl ScratchArena {
             arena.w8a8_c_i32 = Some(DevBuf::alloc(c_budget)?);
             arena.w8a8_c_budget = c_budget;
         }
+        // Initialise QE kernel attributes / workspace state before the
+        // reporting `vram_info()` below and before any CUDA graph capture:
+        // `glimmer_q4tcqe_init` / `glimmer_iq_qe_init` set
+        // `MaxDynamicSharedMemorySize` on their specialisations, and the IQ
+        // QE init also allocates the shared `g_qe_ticket` / `g_qe_flags` /
+        // `g_qe_ws` state used by `glimmer_iq_qe_matmul`.
+        unsafe {
+            if !is_mixed {
+                glimmer_q4tcqe_init(std::ptr::null_mut());
+            } else {
+                // IQ3_XXS-QE / IQ3_S-QE: initialise `g_qe_ticket` / flags /
+                // workspace and the QE kernels' dynamic-smem attributes
+                // before any CUDA graph capture.
+                glimmer_iq_qe_init(std::ptr::null_mut());
+            }
+            glimmer_attn_init(std::ptr::null_mut());
+        }
         let (free, total) = vram_info()?;
         tracing::info!(
             "Allocated ScratchArena (max_batch={}, w8a8_prefill={}): VRAM used {:.2}/{:.2} GiB (free {:.2} GiB)",
@@ -198,16 +215,6 @@ impl ScratchArena {
             total as f64 / (1024.0 * 1024.0 * 1024.0),
             free as f64 / (1024.0 * 1024.0 * 1024.0),
         );
-        unsafe {
-            if !is_mixed {
-                glimmer_q4tcqe_init(std::ptr::null_mut());
-            } else {
-                // Allocate the fixed 2 MiB Q8_0 split-K buffer once at engine
-                // startup, before any CUDA graph capture.
-                glimmer_q8_splitk_init(std::ptr::null_mut());
-            }
-            glimmer_attn_init(std::ptr::null_mut());
-        }
         Ok(arena)
     }
 

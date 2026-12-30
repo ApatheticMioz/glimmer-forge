@@ -36,22 +36,49 @@ impl GlimmerEngine {
         let gu_stride = cfg.n_ff * 2;
         let tap_t0 = (m - m.min(self.scratch.taps_rows)) as i32;
         let use_iq_w8a8 = m >= IQ_W8A8_MIN_M && self.scratch.w8a8_w_i8.is_some();
+        // Single-pass IQ-QE for every `BlockKind`, M = 5..=255 when
+        // W8A8 scratch is present. No `w8a8_x_i8` guard: QE
+        // activations live in `act_xq` (`max_m_pad * 19968` B),
+        // `iq_xsum16` as `xs8`, and the first `m_pad` entries of
+        // `act_scales` as `sx`, so IQ-QE runs at any M when
+        // `GLIMMER_IQ_W8A8=0` (then `use_iq_w8a8` is false). M = 1..=4
+        // keep the legacy `glimmer_iq_*` GEMV path below.
+        let use_iq_qe = !use_iq_w8a8 && m >= 5;
 
         unsafe {
-            glimmer_iq_embd_rmsnorm(
-                mixed.tok_embd_bf16.dev_ptr,
-                self.scratch.cur_tokens_ptr(),
-                vis_embds_ptr,
-                mixed.layers[0].attn_norm.as_ptr(),
-                self.scratch.residual.ptr,
-                self.scratch.act_xq.ptr,
-                sx32,
-                xsum16,
-                m as i32,
-                m_pad as i32,
-                cfg.rms_eps,
-                self.stream.raw,
-            );
+            if use_iq_qe {
+                // Quantize once, directly into (act_xq, iq_xsum16 as
+                // xs8, act_scales as sx); vis_embds_f16 is forwarded.
+                glimmer_iq_qe_embd_rmsnorm(
+                    mixed.tok_embd_bf16.dev_ptr,
+                    self.scratch.cur_tokens_ptr(),
+                    vis_embds_ptr,
+                    mixed.layers[0].attn_norm.as_ptr(),
+                    self.scratch.residual.ptr,
+                    self.iq_qe_xq_ptr(),
+                    self.iq_qe_xs8_ptr(),
+                    self.iq_qe_sx_ptr(),
+                    m as i32,
+                    m_pad as i32,
+                    cfg.rms_eps,
+                    self.stream.raw,
+                );
+            } else {
+                glimmer_iq_embd_rmsnorm(
+                    mixed.tok_embd_bf16.dev_ptr,
+                    self.scratch.cur_tokens_ptr(),
+                    vis_embds_ptr,
+                    mixed.layers[0].attn_norm.as_ptr(),
+                    self.scratch.residual.ptr,
+                    self.scratch.act_xq.ptr,
+                    sx32,
+                    xsum16,
+                    m as i32,
+                    m_pad as i32,
+                    cfg.rms_eps,
+                    self.stream.raw,
+                );
+            }
 
             for il in 0..cfg.n_layer {
                 let layer = &mixed.layers[il];
@@ -60,8 +87,20 @@ impl GlimmerEngine {
                 let k_ptr = (self.scratch.qkvg.ptr as *mut u8).add(q_dim * 2) as *mut c_void;
                 let v_ptr = (self.scratch.qkvg.ptr as *mut u8).add((q_dim + kv_dim) * 2) as *mut c_void;
                 let g_ptr = (self.scratch.qkvg.ptr as *mut u8).add((q_dim + 2 * kv_dim) * 2) as *mut c_void;
-
-                if use_iq_w8a8 {
+                if use_iq_qe {
+                    self.launch_iq_qe(&layer.attn_q, q_ptr, qkvg_stride, m, m_pad);
+                    if layer.attn_k.kind == BlockKind::Q8_0
+                        && layer.attn_v.kind == BlockKind::Q8_0
+                    {
+                        self.launch_iq_qe_q8_kv_pair(
+                            &layer.attn_k, &layer.attn_v, k_ptr, v_ptr, qkvg_stride, m, m_pad,
+                        );
+                    } else {
+                        self.launch_iq_qe(&layer.attn_k, k_ptr, qkvg_stride, m, m_pad);
+                        self.launch_iq_qe(&layer.attn_v, v_ptr, qkvg_stride, m, m_pad);
+                    }
+                    self.launch_iq_qe(&layer.attn_gate, g_ptr, qkvg_stride, m, m_pad);
+                } else if use_iq_w8a8 {
                     glimmer_w8a8_quant_act(
                         self.scratch.residual.ptr, std::ptr::null(), layer.attn_norm.as_ptr(),
                         self.scratch.w8a8_x_i8.as_ref().unwrap().ptr,
@@ -198,7 +237,19 @@ impl GlimmerEngine {
                     );
                 }
 
-                if use_iq_w8a8 {
+                if use_iq_qe {
+                    glimmer_iq_qe_attn_gate(
+                        self.scratch.attn_out.ptr,
+                        self.scratch.qkvg.ptr,
+                        self.iq_qe_xq_ptr(),
+                        self.iq_qe_xs8_ptr(),
+                        self.iq_qe_sx_ptr(),
+                        m as i32,
+                        m_pad as i32,
+                        self.stream.raw,
+                    );
+                    self.launch_iq_qe(&layer.wo, self.scratch.proj_out.ptr, cfg.n_embd, m, m_pad);
+                } else if use_iq_w8a8 {
                     glimmer_w8a8_quant_act(
                         self.scratch.attn_out.ptr, self.scratch.qkvg.ptr, std::ptr::null(),
                         self.scratch.w8a8_x_i8.as_ref().unwrap().ptr,
@@ -220,26 +271,48 @@ impl GlimmerEngine {
                     self.launch_iq(&layer.wo, self.scratch.proj_out.ptr, cfg.n_embd, m, m_pad);
                 }
 
-                glimmer_iq_post_norm_add(
-                    self.scratch.proj_out.ptr,
-                    layer.post_attn_norm.as_ptr(),
-                    if use_iq_w8a8 { std::ptr::null() } else { layer.ffn_norm.as_ptr() },
-                    self.scratch.residual.ptr,
-                    std::ptr::null_mut(),
-                    self.scratch.act_xq.ptr,
-                    sx32,
-                    xsum16,
-                    m as i32,
-                    m_pad as i32,
-                    cfg.post_norm_eps,
-                    cfg.rms_eps,
-                    tap_t0,
-                    self.stream.raw,
-                );
+                if use_iq_qe {
+                    glimmer_iq_qe_post_norm_add(
+                        self.scratch.proj_out.ptr,
+                        layer.post_attn_norm.as_ptr(),
+                        self.scratch.residual.ptr,
+                        std::ptr::null_mut(),
+                        layer.ffn_norm.as_ptr(),
+                        self.iq_qe_xq_ptr(),
+                        self.iq_qe_xs8_ptr(),
+                        self.iq_qe_sx_ptr(),
+                        m as i32,
+                        m_pad as i32,
+                        cfg.post_norm_eps,
+                        cfg.rms_eps,
+                        tap_t0,
+                        self.stream.raw,
+                    );
+                } else {
+                    glimmer_iq_post_norm_add(
+                        self.scratch.proj_out.ptr,
+                        layer.post_attn_norm.as_ptr(),
+                        if use_iq_w8a8 { std::ptr::null() } else { layer.ffn_norm.as_ptr() },
+                        self.scratch.residual.ptr,
+                        std::ptr::null_mut(),
+                        self.scratch.act_xq.ptr,
+                        sx32,
+                        xsum16,
+                        m as i32,
+                        m_pad as i32,
+                        cfg.post_norm_eps,
+                        cfg.rms_eps,
+                        tap_t0,
+                        self.stream.raw,
+                    );
+                }
 
                 let gu_g_ptr = self.scratch.ffn_gu.ptr;
                 let gu_u_ptr = (self.scratch.ffn_gu.ptr as *mut u8).add(cfg.n_ff * 2) as *mut c_void;
-                if use_iq_w8a8 {
+                if use_iq_qe {
+                    self.launch_iq_qe(&layer.ffn_gate, gu_g_ptr, gu_stride, m, m_pad);
+                    self.launch_iq_qe(&layer.ffn_up, gu_u_ptr, gu_stride, m, m_pad);
+                } else if use_iq_w8a8 {
                     glimmer_w8a8_quant_act(
                         self.scratch.residual.ptr, std::ptr::null(), layer.ffn_norm.as_ptr(),
                         self.scratch.w8a8_x_i8.as_ref().unwrap().ptr,
@@ -248,6 +321,22 @@ impl GlimmerEngine {
                     );
                     self.launch_w8a8_iq(&layer.ffn_gate, self.scratch.ffn_gu.ptr, gu_stride, 0, m);
                     self.launch_w8a8_iq(&layer.ffn_up, self.scratch.ffn_gu.ptr, gu_stride, cfg.n_ff, m);
+                } else {
+                    self.launch_iq(&layer.ffn_gate, gu_g_ptr, gu_stride, m, m_pad);
+                    self.launch_iq(&layer.ffn_up, gu_u_ptr, gu_stride, m, m_pad);
+                }
+                if use_iq_qe {
+                    glimmer_iq_qe_swiglu(
+                        self.scratch.ffn_gu.ptr,
+                        self.iq_qe_xq_ptr(),
+                        self.iq_qe_xs8_ptr(),
+                        self.iq_qe_sx_ptr(),
+                        m as i32,
+                        m_pad as i32,
+                        self.stream.raw,
+                    );
+                    self.launch_iq_qe(&layer.ffn_down, self.scratch.proj_out.ptr, cfg.n_embd, m, m_pad);
+                } else if use_iq_w8a8 {
                     glimmer_w8a8_quant_act(
                         self.scratch.ffn_gu.ptr, std::ptr::null(), std::ptr::null(),
                         self.scratch.w8a8_x_i8.as_ref().unwrap().ptr,
@@ -256,8 +345,6 @@ impl GlimmerEngine {
                     );
                     self.launch_w8a8_iq(&layer.ffn_down, self.scratch.proj_out.ptr, cfg.n_embd, 0, m);
                 } else {
-                    self.launch_iq(&layer.ffn_gate, gu_g_ptr, gu_stride, m, m_pad);
-                    self.launch_iq(&layer.ffn_up, gu_u_ptr, gu_stride, m, m_pad);
                     glimmer_iq_swiglu(
                         self.scratch.ffn_gu.ptr,
                         self.scratch.act_xq.ptr,
@@ -283,7 +370,69 @@ impl GlimmerEngine {
                     std::ptr::null_mut()
                 };
 
-                if il + 1 < cfg.n_layer {
+                if use_iq_qe {
+                    if il + 1 < cfg.n_layer {
+                        glimmer_iq_qe_post_norm_add(
+                            self.scratch.proj_out.ptr,
+                            layer.post_ffn_norm.as_ptr(),
+                            self.scratch.residual.ptr,
+                            tap_dst,
+                            mixed.layers[il + 1].attn_norm.as_ptr(),
+                            self.iq_qe_xq_ptr(),
+                            self.iq_qe_xs8_ptr(),
+                            self.iq_qe_sx_ptr(),
+                            m as i32,
+                            m_pad as i32,
+                            cfg.post_norm_eps,
+                            cfg.rms_eps,
+                            tap_t0,
+                            self.stream.raw,
+                        );
+                    } else if logit_rows == m {
+                        glimmer_iq_qe_post_norm_add(
+                            self.scratch.proj_out.ptr,
+                            layer.post_ffn_norm.as_ptr(),
+                            self.scratch.residual.ptr,
+                            std::ptr::null_mut(),
+                            mixed.output_norm.as_ptr(),
+                            self.iq_qe_xq_ptr(),
+                            self.iq_qe_xs8_ptr(),
+                            self.iq_qe_sx_ptr(),
+                            m as i32,
+                            m_pad as i32,
+                            cfg.post_norm_eps,
+                            cfg.rms_eps,
+                            tap_t0,
+                            self.stream.raw,
+                        );
+                    } else if !tap_dst.is_null() {
+                        glimmer_iq_qe_post_norm_add(
+                            self.scratch.proj_out.ptr,
+                            layer.post_ffn_norm.as_ptr(),
+                            self.scratch.residual.ptr,
+                            tap_dst,
+                            std::ptr::null(),
+                            self.iq_qe_xq_ptr(),
+                            self.iq_qe_xs8_ptr(),
+                            self.iq_qe_sx_ptr(),
+                            m as i32,
+                            m_pad as i32,
+                            cfg.post_norm_eps,
+                            cfg.rms_eps,
+                            tap_t0,
+                            self.stream.raw,
+                        );
+                    } else {
+                        glimmer_post_norm_add(
+                            self.scratch.proj_out.ptr,
+                            layer.post_ffn_norm.as_ptr(),
+                            self.scratch.residual.ptr,
+                            m as i32,
+                            cfg.post_norm_eps,
+                            self.stream.raw,
+                        );
+                    }
+                } else if il + 1 < cfg.n_layer {
                     glimmer_iq_post_norm_add(
                         self.scratch.proj_out.ptr,
                         layer.post_ffn_norm.as_ptr(),

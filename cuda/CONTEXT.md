@@ -17,14 +17,16 @@ Present-state contract for `cuda/` only. See `AGENTS.md` for global rules and
   included by `cuda/iq/*.cu` and each other, plus the IQ translation units
   (each including `iq/common.cuh`, which carries the shared
   `static __device__ __forceinline__` helpers and non-templated `launch_*`
-  declarations): `iq_gemv_m1.cu` (full-`k32`/`DP4A` `M=1` GEMV),
-  `iq_gemv_warpsplit.cu` (Q4_K / warpsplit / hybrid-MMA GEMV),
-  `iq_mma_batch.cu` (`iq_1wt_ldg_mma`, `iq_4ws_full_mma`),
-  `iq_mma_chunk.cu` (`iq_chunk_full_mma`, `k_iq_chunk`),
-  `iq_q8_kv.cu` (fused Q8_0 K+V pair), `iq_norm_quant.cu` (norm/quant
+  declarations): `iq_gemv_m1.cu` (full-`k32`/`DP4A` `M=1..4` GEMV),
+  `iq_gemv_warpsplit.cu` (Q4_K / warpsplit `M=2..4` GEMV),
+  `iq_q8_kv.cu` (fused Q8_0 K+V pair, `M=1` / `M=2..4` only),
+  `iq_norm_quant.cu` (norm/quant
   `extern "C"` entry points over the `iq_quant.cuh` kernels, its sole
   includer), `iq_wht256.cu` (WHT-256 dequant-to-i8), and `iq_dispatch.cu`
-  (`dispatch_iq_kind`, `glimmer_iq_matmul`).
+  (`dispatch_iq_kind`, `glimmer_iq_matmul` — `M=1..4` GEMV only;
+  `M >= 5` fails loudly and runs on IQ-QE via `glimmer_iq_qe_matmul`).
+  The legacy `M >= 5` IQ MMA units and the Q8_0 narrow-matrix split-K
+  launcher are removed; `iq_qe_*.cu` hold the native `M >= 5` IQ-QE GEMMs.
 - `cuda/attn/` holds the paged-attention units, each including
   `attn/common.cuh` (device helpers as `static __device__ __forceinline__`,
   FA8 constants, `extern` state, kernel declarations; state defined once in

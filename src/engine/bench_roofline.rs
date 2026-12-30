@@ -3,7 +3,7 @@
 //! Replaces the old `Layer 0 * 52` extrapolation: every bucket below loops
 //! over `0..cfg.n_layer` (52 layers) and sums real CUDA event timings, and
 //! `lm_head` / `topk` are timed once per rep. The active execution paths are
-//! exercised, not fallbacks: MixedIq at `M >= IQ_W8A8_MIN_M` (192) with W8A8 scratch uses
+//! exercised, not fallbacks: MixedIq at `M >= IQ_W8A8_MIN_M` (384) with W8A8 scratch uses
 //! `w8a8_quant_act` + `w8a8_iq_qkvg_matmul` / `w8a8_iq_matmul` (never
 //! `launch_iq`), and Q4Tc + LoRA uses the LoRA activation prep plus
 //! `apply_lora_group` under `lora`.
@@ -23,6 +23,7 @@ use crate::ffi::*;
 use crate::iq::{BlockKind, MixedMatrix};
 use crate::weights::WeightMat;
 use anyhow::{bail, Result};
+use half::f16;
 use std::collections::HashMap;
 
 type KindInventoryEntry = (BlockKind, usize, usize, Vec<(usize, usize)>);
@@ -429,6 +430,70 @@ impl GlimmerEngine {
         Ok(())
     }
 
+    /// Bench-only IQ-QE activation quant: `x_f16` -> `act_xq` (xq),
+    /// `iq_xsum16` (xs8, exact `[624][max_m_pad]` short4 layout) and
+    /// `act_scales` slab 0 (sx). Deliberately direct FFI, not the
+    /// `mod.rs` `launch_iq_qe` helper, so this table keeps working
+    /// if that helper changes or is removed.
+    fn bench_quantize_iq_qe(&self, x_ptr: *const std::ffi::c_void, k: usize, m: usize, m_pad: usize) {
+        unsafe {
+            glimmer_iq_qe_quant_half(
+                x_ptr,
+                self.scratch.act_xq.ptr,
+                self.scratch.iq_xsum16.as_ref().expect("iq_xsum16 allocated for MixedIq").ptr,
+                self.scratch.act_scales.as_mut_ptr(),
+                m as i32,
+                k as i32,
+                m_pad as i32,
+                self.stream.raw,
+            );
+        }
+    }
+
+    /// Bench-only IQ-QE GEMM: direct `glimmer_iq_qe_matmul` on the
+    /// `bench_quantize_iq_qe` activation (`act_xq`, `iq_xsum16` as
+    /// xs8, `act_scales` as sx), for every `BlockKind` -- never the
+    /// legacy `glimmer_iq_matmul` or the `w8a8_x_i8` buffer.
+    fn bench_launch_iq_qe_direct(
+        &self,
+        mat: &MixedMatrix,
+        y_ptr: *mut std::ffi::c_void,
+        y_stride: usize,
+        m: usize,
+        m_pad: usize,
+    ) {
+        unsafe {
+            glimmer_iq_qe_matmul(
+                mat.data.ptr,
+                mat.kind as i32,
+                self.scratch.act_xq.ptr,
+                self.scratch.iq_xsum16.as_ref().expect("iq_xsum16 allocated for MixedIq").ptr,
+                self.scratch.act_scales.as_ptr(),
+                y_ptr,
+                mat.rows as i32,
+                mat.cols as i32,
+                m as i32,
+                m_pad as i32,
+                y_stride as i32,
+                self.stream.raw,
+            );
+        }
+    }
+
+    /// Whether `k` / `m_pad` fit the QE scratch: `act_xq` holds one
+    /// byte per element and `iq_xsum16` holds 8 short4 per
+    /// (256-group, token), i.e. `K <= 78 * 256` and
+    /// `(K / 256) * m_pad * 64` bytes of xs8.
+    fn iq_qe_fits(&self, k: usize, m_pad: usize) -> bool {
+        k <= 78 * 256
+            && m_pad * k <= self.scratch.act_xq.bytes
+            && self
+                .scratch
+                .iq_xsum16
+                .as_ref()
+                .is_some_and(|b| (k / 256) * m_pad * 64 <= b.bytes)
+    }
+
     fn run_quant_kind_table(&self, ev0: &Event, ev1: &Event) -> Result<()> {
         let ModelBackend::MixedIq(w) = &self.backend else { return Ok(()) };
         let cfg = &w.cfg;
@@ -448,6 +513,26 @@ impl GlimmerEngine {
             push(&mut kinds, &layer.ffn_down, cfg.n_embd);
         }
         push(&mut kinds, &w.output, w.output.rows);
+        // One deterministic f16 activation for every QE quant below
+        // (hoisted: shared by the per-kind loop and the all-kinds QE
+        // table, capped at 1024 rows -- every QE M timed is <= 256).
+        // Quantising at a kind's max K is valid for smaller-K entries:
+        // sx is a per-token global scale and xq / xs8 are group-major,
+        // so a smaller-K entry reads a prefix of the same activation.
+        let qe_max_k: usize = kinds
+            .values()
+            .flat_map(|entries| entries.iter())
+            .map(|(p, _)| unsafe { (*(*p)).cols })
+            .max()
+            .unwrap_or(0);
+        let qe_x_dev: Option<crate::cuda::DevBuf> = if self.scratch.iq_xsum16.is_some() && qe_max_k > 0 {
+            let x_host: Vec<u16> = (0..1024.min(self.scratch.max_batch) * qe_max_k)
+                .map(|i| f16::from_f32(((i % 2000) as f32 / 1000.0) - 1.0).to_bits())
+                .collect();
+            Some(crate::cuda::DevBuf::from_slice(&x_host)?)
+        } else {
+            None
+        };
         let mut rows: Vec<(BlockKind, usize, usize, [f64; 5])> = Vec::new();
         for (kind, entries) in &kinds {
             // Exact loaded bytes: sum of the uploaded `DevBuf.bytes` for
@@ -463,6 +548,19 @@ impl GlimmerEngine {
                     continue; // dst scratch (ffn_gu/proj_out/qkvg) holds max_batch rows only
                 }
                 let m_pad = m.div_ceil(8) * 8;
+                // M = 1..4 stays on legacy `glimmer_iq_matmul`
+                // (`launch_iq`); M >= 5 and below the W8A8 crossover
+                // uses IQ-QE for every kind. Quantise once per
+                // (kind, M) outside the timed bucket.
+                let max_k = entries.iter().map(|(p, _)| unsafe { (*(*p)).cols }).max().unwrap_or(0);
+                let use_qe = (5..IQ_W8A8_MIN_M).contains(&m)
+                    && max_k > 0
+                    && self.iq_qe_fits(max_k, m_pad)
+                    && qe_x_dev.is_some();
+                if !use_qe && m >= 5 { continue; }
+                if use_qe {
+                    self.bench_quantize_iq_qe(qe_x_dev.as_ref().unwrap().ptr, max_k, m, m_pad);
+                }
                 let reps = if m == 1 { 5 } else { 3 };
                 ms[idx] = self.time_bucket(ev0, ev1, reps, || {
                     for &(ptr, stride) in entries {
@@ -476,7 +574,11 @@ impl GlimmerEngine {
                         } else {
                             self.scratch.qkvg.ptr
                         };
-                        self.launch_iq(mat, dst, stride, m, m_pad);
+                        if use_qe {
+                            self.bench_launch_iq_qe_direct(mat, dst, stride, m, m_pad);
+                        } else {
+                            self.launch_iq(mat, dst, stride, m, m_pad);
+                        }
                     }
                 })? as f64;
             }
@@ -504,7 +606,7 @@ impl GlimmerEngine {
         }
         rows.sort_by(|a, b| b.3[0].partial_cmp(&a.3[0]).unwrap_or(std::cmp::Ordering::Equal));
         println!(
-            "\n--- PER-QUANT-KIND (MixedIq, all {} layers + lm_head; GB = exact loaded DevBuf.bytes per kind; M=1/16/32/64 launch_iq, M=1024 W8A8 dequant layer matrices only) ---",
+            "\n--- PER-QUANT-KIND (MixedIq, all {} layers + lm_head; GB = exact loaded DevBuf.bytes per kind; M=1 launch_iq (legacy), M=16/32/64 glimmer_iq_qe_matmul via act_xq/iq_xsum16/act_scales, M=1024 W8A8 dequant layer matrices only) ---",
             w.layers.len()
         );
         for (kind, cnt, bytes, ms) in &rows {
@@ -525,6 +627,90 @@ impl GlimmerEngine {
             "  KIND TOTAL: M1={:.2}ms M16={:.2}ms M32={:.2}ms M64={:.2}ms M1024-W8A8={:.2}ms (layer matrices only)",
             totals[0], totals[1], totals[2], totals[3], totals[4]
         );
+        // Dedicated IQ-QE table: ALL 13 BlockKinds, M in
+        // [8, 16, 32, 64, 128, 256] -- every one >= 5 and below
+        // IQ_W8A8_MIN_M (384), so none of these uses W8A8 or the
+        // legacy IQ8 path. Activation comes from the hoisted
+        // `qe_x_dev` via `bench_quantize_iq_qe` into
+        // `act_xq` / `iq_xsum16` / `act_scales` (not `w8a8_x_i8`),
+        // and the GEMM is the direct `bench_launch_iq_qe_direct`.
+        // This section is gated on `iq_xsum16`, which is allocated
+        // for every MixedIq engine regardless of GLIMMER_IQ_W8A8.
+        if self.scratch.iq_xsum16.is_none() {
+            println!("  IQ-QE: n/a (no iq_xsum16 scratch; not a MixedIq engine)");
+        } else if let Some(qe_x_dev) = qe_x_dev.as_ref() {
+            println!(
+                "\n--- PER-QUANT-KIND QE (ALL 13 BlockKinds present, glimmer_iq_qe_quant_half once per kind/M before timing, direct glimmer_iq_qe_matmul via act_xq/iq_xsum16/act_scales; M = 8..256 < IQ_W8A8_MIN_M; GB = exact loaded DevBuf.bytes per kind) ---"
+            );
+            for &qe_kind in &BlockKind::ALL {
+                let Some(entries_qe) = kinds.get(&qe_kind) else {
+                    println!("  KIND {}-QE: n/a (no matrices of this kind)", qe_kind.name());
+                    continue;
+                };
+                // Exclude w.output: the timing loop below skips it
+                // (mat_qe.rows == w.output.rows), so counting its
+                // bytes would inflate the GB/s denominator. Mirror
+                // that skip in both bytes and count.
+                let timed_qe: Vec<&(*const MixedMatrix, usize)> = entries_qe
+                    .iter()
+                    .filter(|(p, _)| unsafe { (*(*p)).rows != w.output.rows })
+                    .collect();
+                let bytes_qe: usize = timed_qe
+                    .iter()
+                    .map(|(p, _)| unsafe { (*(*p)).data.bytes })
+                    .sum();
+                let max_k_qe_kind = timed_qe
+                    .iter()
+                    .map(|(p, _)| unsafe { (*(*p)).cols })
+                    .max()
+                    .unwrap_or(0);
+                if bytes_qe == 0 || max_k_qe_kind == 0 {
+                    println!("  KIND {}-QE x{:3} {:6.2} GB | n/a (no timed layer matrices)", qe_kind.name(), timed_qe.len(), bytes_qe as f64 / 1e9);
+                    continue;
+                }
+                let mut ms_qe = [0.0f64; 6];
+                for (idx_qe, &m_qe) in [8usize, 16, 32, 64, 128, 256].iter().enumerate() {
+                    if m_qe > self.scratch.max_batch || !self.iq_qe_fits(max_k_qe_kind, m_qe.div_ceil(8) * 8) {
+                        continue;
+                    }
+                    let m_pad_qe = m_qe.div_ceil(8) * 8;
+                    self.bench_quantize_iq_qe(qe_x_dev.ptr, max_k_qe_kind, m_qe, m_pad_qe);
+                    ms_qe[idx_qe] = self.time_bucket(ev0, ev1, 3, || {
+                        for &(ptr_qe, stride_qe) in entries_qe {
+                            let mat_qe = unsafe { &*ptr_qe };
+                            if mat_qe.rows == w.output.rows {
+                                continue;
+                            }
+                            let dst_qe = if mat_qe.rows == cfg.n_ff {
+                                self.scratch.ffn_gu.ptr
+                            } else if mat_qe.rows == cfg.n_embd {
+                                self.scratch.proj_out.ptr
+                            } else {
+                                self.scratch.qkvg.ptr
+                            };
+                            self.bench_launch_iq_qe_direct(mat_qe, dst_qe, stride_qe, m_qe, m_pad_qe);
+                        }
+                    })? as f64;
+                }
+                let gb_qe = |ms: f64| {
+                    if ms > 0.0 { bytes_qe as f64 / (ms * 1e-3) / 1e9 } else { 0.0 }
+                };
+                println!(
+                    "  KIND {}-QE x{:3} {:6.2} GB | M8 {:6.2}ms ({:5.1} GB/s) | M16 {:6.2}ms ({:5.1} GB/s) | M32 {:6.2}ms ({:5.1} GB/s) | M64 {:6.2}ms ({:5.1} GB/s) | M128 {:6.2}ms ({:5.1} GB/s) | M256 {:6.2}ms ({:5.1} GB/s)",
+                    qe_kind.name(),
+                    timed_qe.len(),
+                    bytes_qe as f64 / 1e9,
+                    ms_qe[0], gb_qe(ms_qe[0]),
+                    ms_qe[1], gb_qe(ms_qe[1]),
+                    ms_qe[2], gb_qe(ms_qe[2]),
+                    ms_qe[3], gb_qe(ms_qe[3]),
+                    ms_qe[4], gb_qe(ms_qe[4]),
+                    ms_qe[5], gb_qe(ms_qe[5]),
+                );
+            }
+        } else {
+            println!("  IQ-QE: n/a (no QE activation buffer; not a MixedIq engine)");
+        }
         Ok(())
     }
 }

@@ -28,7 +28,7 @@ pub(super) fn lmhead_screen_enabled() -> bool {
 
 /// Ids below this bound are scored exactly (dense-8K) on both the Q4TC
 /// (`WeightMat::Qe` / `glimmer_q4tcqe_matmul`) and MixedIq `IQ4_XS`
-/// (`glimmer_iq_matmul`) paths. The tokenizer assigns the lowest ids to the
+/// (`glimmer_iq_qe_matmul` for M >= 5, `glimmer_iq_matmul` for M <= 4) paths. The tokenizer assigns the lowest ids to the
 /// most frequent tokens, and the 1-bit screen would lose many of them:
 /// neighbouring ids share a tile and only `c_per_warp` tokens per warp
 /// survive. 4% of the vocabulary, about 0.05 ms per draft.
@@ -395,32 +395,59 @@ impl DFlash2Drafter {
                             // SCREEN_DENSE_VOCAB ids exactly with the native
                             // IQ4_XS GEMM and reduce them to DF_TOP_K before
                             // the screen runs, so Stage 1 can skip them.
-                            let sx32 = eng.scratch.iq_sx32.as_ref().expect("iq_sx32").as_mut_ptr();
-                            let xsum16 = eng.scratch.iq_xsum16.as_ref().expect("iq_xsum16").ptr;
-                            glimmer_iq_quant_half(
-                                self.norm_buf.ptr,
-                                eng.scratch.act_xq.ptr,
-                                sx32,
-                                xsum16,
-                                out_rows as i32,
-                                w.output.cols as i32,
-                                out_pad as i32,
-                                stream,
-                            );
-                            glimmer_iq_matmul(
-                                w.output.data.ptr,
-                                SCREEN_DENSE_VOCAB as i32,
-                                w.output.cols as i32,
-                                w.output.kind as i32,
-                                eng.scratch.act_xq.ptr,
-                                sx32,
-                                xsum16,
-                                eng.scratch.logits_raw.ptr,
-                                SCREEN_DENSE_VOCAB as i32,
-                                out_rows as i32,
-                                out_pad as i32,
-                                stream,
-                            );
+                            if out_rows >= 5 {
+                                glimmer_iq_qe_quant_half(
+                                    self.norm_buf.ptr,
+                                    eng.scratch.act_xq.ptr,
+                                    eng.scratch.iq_xsum16.as_ref().expect("iq_xsum16").ptr,
+                                    eng.scratch.act_scales.as_mut_ptr(),
+                                    out_rows as i32,
+                                    w.output.cols as i32,
+                                    out_pad as i32,
+                                    stream,
+                                );
+                                glimmer_iq_qe_matmul(
+                                    w.output.data.ptr,
+                                    w.output.kind as i32,
+                                    eng.scratch.act_xq.ptr,
+                                    eng.scratch.iq_xsum16.as_ref().expect("iq_xsum16").ptr,
+                                    eng.scratch.act_scales.as_ptr(),
+                                    eng.scratch.logits_raw.ptr,
+                                    SCREEN_DENSE_VOCAB as i32,
+                                    w.output.cols as i32,
+                                    out_rows as i32,
+                                    out_pad as i32,
+                                    SCREEN_DENSE_VOCAB as i32,
+                                    stream,
+                                );
+                            } else {
+                                let sx32 = eng.scratch.iq_sx32.as_ref().expect("iq_sx32").as_mut_ptr();
+                                let xsum16 = eng.scratch.iq_xsum16.as_ref().expect("iq_xsum16").ptr;
+                                glimmer_iq_quant_half(
+                                    self.norm_buf.ptr,
+                                    eng.scratch.act_xq.ptr,
+                                    sx32,
+                                    xsum16,
+                                    out_rows as i32,
+                                    w.output.cols as i32,
+                                    out_pad as i32,
+                                    stream,
+                                );
+                                glimmer_iq_matmul(
+                                    w.output.data.ptr,
+                                    SCREEN_DENSE_VOCAB as i32,
+                                    w.output.cols as i32,
+                                    w.output.kind as i32,
+                                    eng.scratch.act_xq.ptr,
+                                    sx32,
+                                    xsum16,
+                                    eng.scratch.logits_raw.ptr,
+                                    SCREEN_DENSE_VOCAB as i32,
+                                    out_rows as i32,
+                                    out_pad as i32,
+                                    stream,
+                                );
+                            }
                             glimmer_logit_softcap_topk(
                                 eng.scratch.logits_raw.ptr,
                                 eng.scratch.topk_tmp_ids.as_mut_ptr(), eng.scratch.topk_tmp_vals.as_mut_ptr(),
@@ -474,32 +501,60 @@ impl DFlash2Drafter {
                         }
                     }
                     ModelBackend::MixedIq(w) => {
-                        let sx32 = eng.scratch.iq_sx32.as_ref().expect("iq_sx32").as_mut_ptr();
-                        let xsum16 = eng.scratch.iq_xsum16.as_ref().expect("iq_xsum16").ptr;
-                        glimmer_iq_quant_half(
-                            self.norm_buf.ptr,
-                            eng.scratch.act_xq.ptr,
-                            sx32,
-                            xsum16,
-                            out_rows as i32,
-                            6656,
-                            out_pad as i32,
-                            stream,
-                        );
-                        glimmer_iq_matmul(
-                            w.output.data.ptr,
-                            w.output.rows as i32,
-                            w.output.cols as i32,
-                            w.output.kind as i32,
-                            eng.scratch.act_xq.ptr,
-                            sx32,
-                            xsum16,
-                            eng.scratch.logits_raw.ptr,
-                            w.output.rows as i32,
-                            out_rows as i32,
-                            out_pad as i32,
-                            stream,
-                        );
+                        debug_assert!(eng.scratch.max_batch >= out_pad);
+                        if out_rows >= 5 {
+                            glimmer_iq_qe_quant_half(
+                                self.norm_buf.ptr,
+                                eng.scratch.act_xq.ptr,
+                                eng.scratch.iq_xsum16.as_ref().expect("iq_xsum16").ptr,
+                                eng.scratch.act_scales.as_mut_ptr(),
+                                out_rows as i32,
+                                6656,
+                                out_pad as i32,
+                                stream,
+                            );
+                            glimmer_iq_qe_matmul(
+                                w.output.data.ptr,
+                                w.output.kind as i32,
+                                eng.scratch.act_xq.ptr,
+                                eng.scratch.iq_xsum16.as_ref().expect("iq_xsum16").ptr,
+                                eng.scratch.act_scales.as_ptr(),
+                                eng.scratch.logits_raw.ptr,
+                                w.output.rows as i32,
+                                w.output.cols as i32,
+                                out_rows as i32,
+                                out_pad as i32,
+                                w.output.rows as i32,
+                                stream,
+                            );
+                        } else {
+                            let sx32 = eng.scratch.iq_sx32.as_ref().expect("iq_sx32").as_mut_ptr();
+                            let xsum16 = eng.scratch.iq_xsum16.as_ref().expect("iq_xsum16").ptr;
+                            glimmer_iq_quant_half(
+                                self.norm_buf.ptr,
+                                eng.scratch.act_xq.ptr,
+                                sx32,
+                                xsum16,
+                                out_rows as i32,
+                                6656,
+                                out_pad as i32,
+                                stream,
+                            );
+                            glimmer_iq_matmul(
+                                w.output.data.ptr,
+                                w.output.rows as i32,
+                                w.output.cols as i32,
+                                w.output.kind as i32,
+                                eng.scratch.act_xq.ptr,
+                                sx32,
+                                xsum16,
+                                eng.scratch.logits_raw.ptr,
+                                w.output.rows as i32,
+                                out_rows as i32,
+                                out_pad as i32,
+                                stream,
+                            );
+                        }
                     }
                 }
 

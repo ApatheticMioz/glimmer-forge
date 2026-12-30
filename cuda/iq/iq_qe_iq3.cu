@@ -1,0 +1,155 @@
+#include "iq_qe_persistent.cuh"
+#include "iq_qe_warpsplit.cuh"
+
+// Cross-TU IQ-QE dispatchers (definitions in their own .cu units).
+// The *_dispatch functions return true only after launching a kernel
+// for their kinds and false for any other kind, so the matmul below
+// can fall through in order and fail loudly on an unknown kind.
+void iq_qe_split_register_all(cudaStream_t stream);
+bool iq_qe_split_dispatch(const void* W, int kind, const void* xq,
+                          const float* sx, void* Y_f16, int rows, int cols, int M,
+                          int m_pad, int y_stride, cudaStream_t stream);
+void iq_qe_other_register_all();
+bool iq_qe_other_dispatch(const void* W, int kind, const void* xq, const void* xs8,
+                          const float* sx, void* Y_f16, int rows, int cols, int M,
+                          int m_pad, int y_stride, cudaStream_t stream);
+void iq_qe_q8_q4_init(cudaStream_t stream);
+bool iq_qe_q8_q4_dispatch(const void* W, int kind, const void* xq, const void* xs8,
+                          const float* sx, void* Y_f16, int rows, int cols, int M,
+                          int m_pad, int y_stride, cudaStream_t stream);
+
+// IQ3_XXS-QE / IQ3_S-QE dispatch. M = 2..32 goes to the high-occupancy
+// warpsplit kernel (cuda/iq/iq_qe_warpsplit.cuh, TN = total_nt in 1..4,
+// one CTA per 16 rows, 128 threads). Persistent cp.async.cg + mbarrier
+// shapes (M >= 33 only, RW=4, TW=2, 256 threads, MIN_BLK=1), template
+// params <KIND, RW, TW, MR, NT, NS, MIN_BLK>:
+//   128x64  NS=5 <4,2,2,4,5,1>  total_nt <= 8, not the 256x64 case
+//   256x64  NS=4 <4,2,4,4,4,1>  total_nt <= 8, rows % 256 == 0 (unconditional)
+//   128x128 NS=4 <4,2,2,8,4,1>  total_nt > 8 (MR*NT == 16, K-split on)
+// SMEM = NS*(WB + TOK*64) + 2*NS*8 + LUT_BYTES, with LUT_BYTES = 32768
+// for both kinds (XXS: 256*32, IQ3_S: 512*16; no sign-table SMEM):
+// XXS:   68,688 / 73,792 / 77,888 B
+// IQ3_S: 69,968 / 75,840 / 78,912 B
+// All <= 101,376 B. Workspace is shared with Q4TC/Q4K-QE:
+// glimmer_q4tcqe_init allocates g_qe_ticket/g_qe_flags/g_qe_ws; this
+// init only registers IQ-QE SMEM attrs. The warpsplit kernel needs no
+// workspace, ticket, or SMEM attribute (static SMEM <= 10 KiB).
+
+template <int KIND, int RW, int TW, int MR, int NT, int NS, int MIN_BLK>
+static void iq_qe_register_persistent(const char* name) {
+    constexpr int ROWS = RW * MR * 16;
+    constexpr int TOK = TW * NT * 8;
+    constexpr int WB = ROWS * (KIND == IQ_KIND_IQ3_XXS ? 24 : 26);
+    constexpr int ST = WB + TOK * 64;
+    constexpr int LUT_BYTES = (KIND == IQ_KIND_IQ3_XXS ? 256 : 512) *
+                              (KIND == IQ_KIND_IQ3_XXS ? 32 : 16) * 4;
+    constexpr int SMEM_BYTES = NS * ST + 2 * NS * 8 + LUT_BYTES;
+    static_assert(SMEM_BYTES <= 101376, "IQ-QE SMEM over sm_86/89/120 opt-in limit");
+    q4tc_check_cuda(cudaFuncSetAttribute(gemm_iq_qe_persistent_kernel<KIND, RW, TW, MR, NT, NS, MIN_BLK>,
+                                         cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES), name);
+    q4tc_check_cuda(cudaFuncSetAttribute(gemm_iq_qe_persistent_kernel<KIND, RW, TW, MR, NT, NS, MIN_BLK>,
+                                         cudaFuncAttributePreferredSharedMemoryCarveout, 100), name);
+}
+
+extern "C" void glimmer_iq_qe_init(cudaStream_t stream) {
+    static bool attr = false;
+    if (attr) return;
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    cudaError_t ce = cudaStreamIsCapturing(stream, &cap);
+    if (ce == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
+        q4tc_check_cuda(cudaErrorStreamCaptureInvalidated,
+                        "glimmer_iq_qe_init must be called before CUDA graph capture");
+    }
+    if (!g_qe_ticket || !g_qe_flags || !g_qe_ws) glimmer_q4tcqe_init(stream);
+    // Inside the capture guard: the check above aborts while capturing.
+    iq_qe_split_register_all(stream);
+    iq_qe_other_register_all();
+    iq_qe_q8_q4_init(stream);
+    iq_qe_register_persistent<IQ_KIND_IQ3_XXS, 4, 2, 2, 4, 5, 1>("iq3xxs_128x64");
+    iq_qe_register_persistent<IQ_KIND_IQ3_XXS, 4, 2, 4, 4, 4, 1>("iq3xxs_256x64");
+    iq_qe_register_persistent<IQ_KIND_IQ3_XXS, 4, 2, 2, 8, 4, 1>("iq3xxs_128x128");
+    iq_qe_register_persistent<IQ_KIND_IQ3_S, 4, 2, 2, 4, 5, 1>("iq3s_128x64");
+    iq_qe_register_persistent<IQ_KIND_IQ3_S, 4, 2, 4, 4, 4, 1>("iq3s_256x64");
+    iq_qe_register_persistent<IQ_KIND_IQ3_S, 4, 2, 2, 8, 4, 1>("iq3s_128x128");
+    attr = true;
+}
+
+extern "C" void glimmer_iq_qe_matmul(const void* W, int kind, const void* xq,
+                                     const void* xs8, const float* sx, void* Y_f16,
+                                     int rows, int cols, int M, int m_pad,
+                                     int y_stride, cudaStream_t stream) {
+    if (M < 2)
+        q4tc_check_cuda(cudaErrorInvalidValue, "glimmer_iq_qe_matmul: M < 2");
+    if (!W || !xq || !sx || !Y_f16)
+        q4tc_check_cuda(cudaErrorInvalidValue, "glimmer_iq_qe_matmul: null pointer");
+    if (rows <= 0 || (rows % 16) != 0 || cols <= 0 || (cols % 256) != 0 ||
+        m_pad < 8 || (m_pad % 8) != 0 || m_pad < ((M + 7) / 8) * 8 || y_stride < rows)
+        q4tc_check_cuda(cudaErrorInvalidValue, "glimmer_iq_qe_matmul: invalid shape");
+    if (kind != IQ_KIND_IQ3_XXS && kind != IQ_KIND_IQ3_S) {
+        // IQ3 has no min/sum correction term; the other dispatchers
+        // read xs8 themselves. Delegate in order, first hit wins.
+        if (iq_qe_split_dispatch(W, kind, xq, sx, Y_f16, rows, cols, M, m_pad, y_stride, stream) ||
+            iq_qe_other_dispatch(W, kind, xq, xs8, sx, Y_f16, rows, cols, M, m_pad, y_stride, stream) ||
+            iq_qe_q8_q4_dispatch(W, kind, xq, xs8, sx, Y_f16, rows, cols, M, m_pad, y_stride, stream)) {
+            q4tc_check_cuda(cudaGetLastError(), "glimmer_iq_qe_matmul dispatch launch");
+            return;
+        }
+        q4tc_check_cuda(cudaErrorInvalidValue, "glimmer_iq_qe_matmul: unsupported kind");
+    }
+    const int total_nt = m_pad >> 3;
+    if (total_nt <= 4) {
+        // M = 2..32: high-occupancy warpsplit, TN = total_nt in 1..4.
+        if (kind == IQ_KIND_IQ3_XXS)
+            launch_iq_qe_warpsplit<IQ_KIND_IQ3_XXS>(W, xq, sx, Y_f16, M, rows, cols, m_pad, y_stride, stream);
+        else
+            launch_iq_qe_warpsplit<IQ_KIND_IQ3_S>(W, xq, sx, Y_f16, M, rows, cols, m_pad, y_stride, stream);
+    } else if (total_nt <= 8) {
+        // M = 33..64: persistent 128x64, or 256x64 whenever rows is a
+        // multiple of 256 (unconditional; benchmarked -5.1 ms at M=64).
+        const bool use_256x64 = ((rows % 256) == 0);
+        if (kind == IQ_KIND_IQ3_XXS) {
+            if (use_256x64) launch_iq_qe_persistent_cfg<IQ_KIND_IQ3_XXS, 4, 2, 4, 4, 4, 1>(W, xq, sx, Y_f16, M, rows, cols, m_pad, y_stride, stream);
+            else            launch_iq_qe_persistent_cfg<IQ_KIND_IQ3_XXS, 4, 2, 2, 4, 5, 1>(W, xq, sx, Y_f16, M, rows, cols, m_pad, y_stride, stream);
+        } else {
+            if (use_256x64) launch_iq_qe_persistent_cfg<IQ_KIND_IQ3_S, 4, 2, 4, 4, 4, 1>(W, xq, sx, Y_f16, M, rows, cols, m_pad, y_stride, stream);
+            else            launch_iq_qe_persistent_cfg<IQ_KIND_IQ3_S, 4, 2, 2, 4, 5, 1>(W, xq, sx, Y_f16, M, rows, cols, m_pad, y_stride, stream);
+        }
+    } else {
+        // M >= 65 (total_nt > 8): persistent 128x128 (MR=2, NT=8).
+        if (kind == IQ_KIND_IQ3_XXS)
+            launch_iq_qe_persistent_cfg<IQ_KIND_IQ3_XXS, 4, 2, 2, 8, 4, 1>(W, xq, sx, Y_f16, M, rows, cols, m_pad, y_stride, stream);
+        else
+            launch_iq_qe_persistent_cfg<IQ_KIND_IQ3_S, 4, 2, 2, 8, 4, 1>(W, xq, sx, Y_f16, M, rows, cols, m_pad, y_stride, stream);
+    }
+    q4tc_check_cuda(cudaGetLastError(), "glimmer_iq_qe_matmul launch");
+}
+
+#define IQ_QE_INST(KIND, RW, TW, MR, NT, NS, MIN_BLK) \
+    template __global__ void gemm_iq_qe_persistent_kernel<KIND, RW, TW, MR, NT, NS, MIN_BLK>( \
+        const uint4* __restrict__ W, const uint4* __restrict__ xq4, \
+        const float* __restrict__ sx, half* __restrict__ Y, \
+        int M, int rows, int n_groups, int m_pad, int n_tiles, \
+        unsigned* __restrict__ ticket, unsigned* __restrict__ flags, int32_t* __restrict__ ws, \
+        int n_units, int full_units, int k_q, int total_work, int nrb, int ntb, int rgrp, int y_stride)
+IQ_QE_INST(IQ_KIND_IQ3_XXS, 4, 2, 2, 4, 5, 1);
+IQ_QE_INST(IQ_KIND_IQ3_XXS, 4, 2, 4, 4, 4, 1);
+IQ_QE_INST(IQ_KIND_IQ3_XXS, 4, 2, 2, 8, 4, 1);
+IQ_QE_INST(IQ_KIND_IQ3_S, 4, 2, 2, 4, 5, 1);
+IQ_QE_INST(IQ_KIND_IQ3_S, 4, 2, 4, 4, 4, 1);
+IQ_QE_INST(IQ_KIND_IQ3_S, 4, 2, 2, 8, 4, 1);
+#undef IQ_QE_INST
+
+#define IQ_QE_WS_INST(KIND, TN) \
+    template __global__ void gemm_iq_qe_warpsplit_kernel<KIND, TN>( \
+        const uint8_t* __restrict__ W, const uint4* __restrict__ xq4, \
+        const float* __restrict__ sx, half* __restrict__ Y, \
+        int M, int rows, int n_groups, int m_pad, int y_stride)
+IQ_QE_WS_INST(IQ_KIND_IQ3_XXS, 1);
+IQ_QE_WS_INST(IQ_KIND_IQ3_XXS, 2);
+IQ_QE_WS_INST(IQ_KIND_IQ3_XXS, 3);
+IQ_QE_WS_INST(IQ_KIND_IQ3_XXS, 4);
+IQ_QE_WS_INST(IQ_KIND_IQ3_S, 1);
+IQ_QE_WS_INST(IQ_KIND_IQ3_S, 2);
+IQ_QE_WS_INST(IQ_KIND_IQ3_S, 3);
+IQ_QE_WS_INST(IQ_KIND_IQ3_S, 4);
+#undef IQ_QE_WS_INST

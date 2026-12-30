@@ -1,7 +1,7 @@
 //! MixedIq GEMM parity (1E-1F): IQ quant/matmul, embd rmsnorm, fused activation kernels.
 use super::check_finite_and_acc;
 use crate::cuda::DevBuf;
-use crate::engine::GlimmerEngine;
+use crate::engine::{GlimmerEngine, ModelBackend};
 use crate::ffi::*;
 use crate::iq::{dequantize_row_ref, BlockKind, MappedPinnedBuf, MixedMatrix};
 use anyhow::{ensure, Result};
@@ -92,7 +92,7 @@ pub(crate) fn run_iq_section(eng: &mut GlimmerEngine, next_u32: &mut dyn FnMut()
         for &kind in &BlockKind::ALL {
             let (raw, ref_w) = make_iq_synth(kind, rows, cols, next_u32)?;
             let mat = MixedMatrix::from_raw(&raw, rows, cols, kind)?;
-            for &m in &[1usize, 2, 6, 12, 24, 32, 128, 158, 192] {
+            for &m in &[1usize, 2, 3, 4] {
                 let m_pad = m.div_ceil(8) * 8;
                 let x_host: Vec<u16> = (0..m * cols)
                     .map(|_| f16::from_f32(((next_u32() % 2000) as f32 / 1000.0) - 1.0).to_bits())
@@ -153,11 +153,9 @@ pub(crate) fn run_iq_section(eng: &mut GlimmerEngine, next_u32: &mut dyn FnMut()
         }
 
         // Slice 2.4a: GPU parity for every IS_FULL_K32 kind at
-        // M = 2, 3, 4, 8, 16, 32, 64. Narrow (rows = 64, n_tiles = 4)
-        // exercises gemv_iq_full_k32 TOK_MAX = 1..4, iq_4ws_full_mma
-        // TN = 1, 2, 4 (split-M at M = 64); wide (rows = 10560,
-        // n_tiles = 660 >= 656) additionally exercises iq_1wt_ldg_mma
-        // TN = 1, 2 and iq_chunk_full_mma at M = 32, 64.
+        // M = 2, 3, 4 (legacy GEMV only; M >= 5 runs on IQ-QE and is
+        // covered by the IQ_QE section below). Rows = 64 (n_tiles = 4)
+        // exercises gemv_iq_full_k32 TOK_MAX = 1..4.
         let mut check_full_k32 = |kind: BlockKind, rows: usize, m: usize| -> Result<()> {
             let m_pad = m.div_ceil(8) * 8;
             let (raw, ref_w) = make_iq_synth(kind, rows, cols, next_u32)?;
@@ -225,13 +223,335 @@ pub(crate) fn run_iq_section(eng: &mut GlimmerEngine, next_u32: &mut dyn FnMut()
             BlockKind::Iq1S, BlockKind::Iq1M,
         ];
         for &kind in &FULL_K32_KINDS {
-            for &m in &[2usize, 3, 4, 8, 16, 32, 64] {
+            for &m in &[2usize, 3, 4] {
                 check_full_k32(kind, rows, m)?;
             }
         }
-        for &kind in &FULL_K32_KINDS {
-            for &m in &[8usize, 16, 32, 64] {
-                check_full_k32(kind, 10560, m)?;
+
+        // IQ_QE: glimmer_iq_qe_quant_half + glimmer_iq_qe_matmul for
+        // EVERY BlockKind present in the loaded MixedIq model. The first
+        // loaded matrix of each kind supplies the real `cols` (rows are
+        // reduced to 64, or 32 for cols > 8192, so the fp16-dequant CPU
+        // reference stays under the <3 s budget); kinds absent from a
+        // Q4Tc / non-ISTA backend fall back to the same synthetic shape
+        // used before (cols = 6656). All 13 kinds are therefore always
+        // exercised: IQ3_XXS, IQ3_S, IQ2_S, Q3_K, IQ2_XS, IQ4_XS,
+        // Q2_K, IQ2_XXS, IQ1_S, IQ1_M, Q2_0, Q8_0, Q4_K.
+        // M in [8, 16, 32, 64, 128] covers warpsplit TN = 1, 2, 4
+        // (M = 8, 16, 32) and the persistent 128x64 / 128x128 paths
+        // (M = 64, 128); the 256x64 probes below cover the remaining
+        // persistent shape. Q8_0 / Q4_K are warpsplit-only in the CUDA
+        // dispatch (TN capped at 4 with an mb loop), so their M = 64 /
+        // 128 cases exercise that loop rather than a persistent kernel.
+        // Quantisation mirrors the production scratch layout:
+        // `qe_xq_dev` is the `act_xq` layout (one int8 per element,
+        // m_pad * K bytes), `qe_xs8_dev` is the `iq_xsum16` layout
+        // ((K / 256) groups x m_pad x 8 short4 = 64 B per (group, token)),
+        // and `qe_sx_dev` is slab 0 of `act_scales` (one f32 per token).
+        // Unlike the old IQ3-only test, xs8 is always written: IQ3
+        // kernels ignore it, Q2_K / IQ1_S / IQ1_M / Q4_K require it.
+        let mut exemplars: Vec<(BlockKind, usize, usize, &'static str)> = Vec::new();
+        let push_ex = |exemplars: &mut Vec<(BlockKind, usize, usize, &'static str)>, mat: &MixedMatrix, role: &'static str| {
+            if !exemplars.iter().any(|e| e.0 == mat.kind) {
+                exemplars.push((mat.kind, mat.rows, mat.cols, role));
+            }
+        };
+        if let ModelBackend::MixedIq(w) = &eng.backend {
+            for layer in &w.layers {
+                push_ex(&mut exemplars, &layer.attn_q, "attn_q");
+                push_ex(&mut exemplars, &layer.attn_k, "attn_k");
+                push_ex(&mut exemplars, &layer.attn_v, "attn_v");
+                push_ex(&mut exemplars, &layer.attn_gate, "attn_gate");
+                push_ex(&mut exemplars, &layer.wo, "wo");
+                push_ex(&mut exemplars, &layer.ffn_gate, "ffn_gate");
+                push_ex(&mut exemplars, &layer.ffn_up, "ffn_up");
+                push_ex(&mut exemplars, &layer.ffn_down, "ffn_down");
+            }
+            push_ex(&mut exemplars, &w.output, "output");
+        }
+        for &kind in &BlockKind::ALL {
+            if !exemplars.iter().any(|e| e.0 == kind) {
+                exemplars.push((kind, 256, 6656, "synthetic fallback"));
+            }
+        }
+        println!(
+            "  IQ_QE exemplars: {}",
+            exemplars
+                .iter()
+                .map(|(k, r, c, role)| format!("{} {}x{} ({})", k.name(), r, c, role))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let max_test_cols = exemplars.iter().map(|e| e.2).max().unwrap_or(6656);
+        let qe_xq_dev = DevBuf::alloc(max_m_pad * max_test_cols)?;
+        let qe_xs8_dev = DevBuf::alloc((max_test_cols / 256) * max_m_pad * 64)?;
+        let qe_sx_dev = DevBuf::alloc(max_m_pad * 4)?;
+        // One synthetic matrix is generated per kind and reused across
+        // all five M values (only the activation is regenerated).
+        let check_qe = |mat: &MixedMatrix, ref_w: &[f32], m: usize, y_stride: usize,
+                        rng: &mut dyn FnMut() -> u32| -> Result<()> {
+            let rows_qe = mat.rows;
+            let cols_qe = mat.cols;
+            let m_pad_qe = m.div_ceil(8) * 8;
+            let x_host_qe: Vec<u16> = (0..m * cols_qe)
+                .map(|_| f16::from_f32(((rng() % 2000) as f32 / 1000.0) - 1.0).to_bits())
+                .collect();
+            // Pre-convert once: the inner dot loop then reuses f32
+            // values instead of converting f16 per (row, k) pair.
+            let x_f32_qe: Vec<f32> = x_host_qe.iter().map(|&b| f16::from_bits(b).to_f32()).collect();
+            let x_dev_qe = DevBuf::from_slice(&x_host_qe)?;
+            let y_dev_qe = DevBuf::alloc(m * y_stride * 2)?;
+            if y_stride > rows_qe {
+                y_dev_qe.copy_from_host(&vec![0xA5u8; m * y_stride * 2])?;
+            }
+            unsafe {
+                glimmer_iq_qe_quant_half(
+                    x_dev_qe.ptr,
+                    qe_xq_dev.ptr,
+                    qe_xs8_dev.ptr,
+                    qe_sx_dev.as_mut_ptr(),
+                    m as i32,
+                    cols_qe as i32,
+                    m_pad_qe as i32,
+                    stream.raw,
+                );
+                glimmer_iq_qe_matmul(
+                    mat.data.ptr,
+                    mat.kind as i32,
+                    qe_xq_dev.ptr,
+                    qe_xs8_dev.ptr,
+                    qe_sx_dev.as_ptr(),
+                    y_dev_qe.ptr,
+                    rows_qe as i32,
+                    cols_qe as i32,
+                    m as i32,
+                    m_pad_qe as i32,
+                    y_stride as i32,
+                    stream.raw,
+                );
+            }
+            stream.sync()?;
+            let mut y_gpu_qe = vec![0u16; m * y_stride];
+            y_dev_qe.copy_to_host(bytemuck::cast_slice_mut(&mut y_gpu_qe))?;
+            if y_stride > rows_qe {
+                let y_bytes_qe = bytemuck::cast_slice::<u16, u8>(&y_gpu_qe);
+                for t in 0..m {
+                    let pad_start = t * y_stride * 2 + rows_qe * 2;
+                    let pad_end = (t + 1) * y_stride * 2;
+                    ensure!(
+                        y_bytes_qe[pad_start..pad_end].iter().all(|&b| b == 0xA5),
+                        "IQ_QE M={} y_stride={}: padding byte in columns {}..{} row {} overwritten (not 0xA5)",
+                        m, y_stride, rows_qe, y_stride, t
+                    );
+                }
+            }
+            let got_qe: Vec<f32> = (0..m * rows_qe)
+                .map(|idx| f16::from_bits(y_gpu_qe[(idx / rows_qe) * y_stride + (idx % rows_qe)]).to_f32())
+                .collect();
+            let ref_qe: Vec<f32> = (0..m * rows_qe)
+                .into_par_iter()
+                .map(|idx| {
+                    let t = idx / rows_qe;
+                    let r = idx % rows_qe;
+                    let mut acc = 0.0f32;
+                    for k in 0..cols_qe {
+                        acc += ref_w[r * cols_qe + k] * x_f32_qe[t * cols_qe + k];
+                    }
+                    acc
+                })
+                .collect();
+            let label_qe = format!("IQ_QE_MATMUL_{} M={} rows={} cols={} y_stride={}", mat.kind.name(), m, rows_qe, cols_qe, y_stride);
+            let peak_qe = ref_qe.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            let tol_qe = (peak_qe * 0.025).max(1.5);
+            let (max_err_qe, rel_qe) = check_finite_and_acc(&label_qe, &got_qe, &ref_qe, 0.02, tol_qe)?;
+            let (dot, ng, nr) = got_qe
+                .iter()
+                .zip(&ref_qe)
+                .fold((0.0f64, 0.0f64, 0.0f64), |(d, g, r), (&a, &b)| {
+                    (d + a as f64 * b as f64, g + a as f64 * a as f64, r + b as f64 * b as f64)
+                });
+            let cos_qe = dot / (ng.sqrt() * nr.sqrt()).max(1e-12);
+            ensure!(cos_qe >= 0.999, "{} failed cosine check: {:.6} < 0.999 (max_err={:.4})", label_qe, cos_qe, max_err_qe);
+            println!(
+                "  {}: max_err={:.4} (tol={:.4}) rel_l2={:.5} cos={:.6} [PASS]",
+                label_qe, max_err_qe, tol_qe, rel_qe, cos_qe
+            );
+            Ok(())
+        };
+        for (kind, _real_rows, real_cols, _role) in &exemplars {
+            let rows_qe = if *real_cols > 8192 { 32 } else { 64 };
+            let (raw_qe, ref_w_qe) = make_iq_synth(*kind, rows_qe, *real_cols, next_u32)?;
+            let mat_qe = MixedMatrix::from_raw(&raw_qe, rows_qe, *real_cols, *kind)?;
+            for &m in &[8usize, 16, 32, 64, 128] {
+                // Sentinel y_stride on one warpsplit (M = 16) and one
+                // persistent (M = 64) shape for every kind.
+                let y_stride = if m == 16 || m == 64 { rows_qe + 64 } else { rows_qe };
+                check_qe(&mat_qe, &ref_w_qe, m, y_stride, next_u32)?;
+            }
+        }
+        // Persistent 256x64 probes: IQ3 dispatch selects it when
+        // rows % 256 == 0; the other / split dispatches require
+        // rows % 256 == 0 and rows > 8704 (8960 is the smallest such).
+        for &kind in &[BlockKind::Iq3Xxs, BlockKind::Iq3S] {
+            let (raw, ref_w) = make_iq_synth(kind, 256, 256, next_u32)?;
+            let mat = MixedMatrix::from_raw(&raw, 256, 256, kind)?;
+            check_qe(&mat, &ref_w, 64, 256, next_u32)?;
+        }
+        for &kind in &[BlockKind::Iq4Xs, BlockKind::Iq2S] {
+            let (raw, ref_w) = make_iq_synth(kind, 8960, 256, next_u32)?;
+            let mat = MixedMatrix::from_raw(&raw, 8960, 256, kind)?;
+            check_qe(&mat, &ref_w, 64, 8960, next_u32)?;
+        }
+        // k_q > 1 persistent tail-split probes on real production shapes:
+        // (4096x6656, M=64 -> 256x64) and (6656x19968, M=72 -> 128x128).
+        // Samples rows 0 & 127 per 128-row unit across all M tokens using the
+        // same check_finite_and_acc tolerance as check_qe.
+        for &kind in &[BlockKind::Iq3Xxs, BlockKind::Iq3S, BlockKind::Iq2S, BlockKind::Q3K, BlockKind::Iq2Xs] {
+            for &(ks_rows, ks_cols, ks_m) in &[(4096usize, 6656usize, 64usize), (6656usize, 19968usize, 72usize)] {
+                let (bs, bb) = kind.block_size_and_bytes();
+                let row_bytes = (ks_cols / bs) * bb;
+                let mut raw_seed = vec![0u8; 128 * row_bytes];
+                for r in 0..128usize {
+                    let (one_raw, _) = make_iq_synth(kind, 1, ks_cols, next_u32)?;
+                    raw_seed[r * row_bytes..(r + 1) * row_bytes].copy_from_slice(&one_raw);
+                }
+                let mut raw_full = vec![0u8; ks_rows * row_bytes];
+                for (r, dst) in raw_full.chunks_mut(row_bytes).enumerate() {
+                    let src_r = r % 128;
+                    dst.copy_from_slice(&raw_seed[src_r * row_bytes..(src_r + 1) * row_bytes]);
+                }
+                let mat = MixedMatrix::from_raw(&raw_full, ks_rows, ks_cols, kind)?;
+                let m_pad = ks_m.div_ceil(8) * 8;
+                let x_host: Vec<u16> = (0..ks_m * ks_cols)
+                    .map(|_| f16::from_f32(((next_u32() % 2000) as f32 / 1000.0) - 1.0).to_bits())
+                    .collect();
+                let x_f32: Vec<f32> = x_host.iter().map(|&b| f16::from_bits(b).to_f32()).collect();
+                let x_dev = DevBuf::from_slice(&x_host)?;
+                let y_dev = DevBuf::alloc(ks_m * ks_rows * 2)?;
+                unsafe {
+                    glimmer_iq_qe_quant_half(x_dev.ptr, qe_xq_dev.ptr, qe_xs8_dev.ptr, qe_sx_dev.as_mut_ptr(),
+                        ks_m as i32, ks_cols as i32, m_pad as i32, stream.raw);
+                    glimmer_iq_qe_matmul(mat.data.ptr, kind as i32, qe_xq_dev.ptr, qe_xs8_dev.ptr, qe_sx_dev.as_ptr(),
+                        y_dev.ptr, ks_rows as i32, ks_cols as i32, ks_m as i32, m_pad as i32, ks_rows as i32, stream.raw);
+                }
+                stream.sync()?;
+                let mut y_gpu = vec![0u16; ks_m * ks_rows];
+                y_dev.copy_to_host(bytemuck::cast_slice_mut(&mut y_gpu))?;
+                let mut ref_row0 = vec![0.0f32; ks_cols];
+                let mut ref_row127 = vec![0.0f32; ks_cols];
+                dequantize_row_ref(kind, &raw_seed[0..row_bytes], &mut ref_row0)?;
+                dequantize_row_ref(kind, &raw_seed[127 * row_bytes..128 * row_bytes], &mut ref_row127)?;
+                let n_units_r = ks_rows / 128;
+                let mut got_s = Vec::with_capacity(ks_m * n_units_r * 2);
+                let mut ref_s = Vec::with_capacity(ks_m * n_units_r * 2);
+                for t in 0..ks_m {
+                    let xt = &x_f32[t * ks_cols..(t + 1) * ks_cols];
+                    let r0_ref: f32 = ref_row0.iter().zip(xt).map(|(&w, &x)| w * x).sum();
+                    let r127_ref: f32 = ref_row127.iter().zip(xt).map(|(&w, &x)| w * x).sum();
+                    for u in 0..n_units_r {
+                        got_s.push(f16::from_bits(y_gpu[t * ks_rows + u * 128]).to_f32());
+                        ref_s.push(r0_ref);
+                        got_s.push(f16::from_bits(y_gpu[t * ks_rows + u * 128 + 127]).to_f32());
+                        ref_s.push(r127_ref);
+                    }
+                }
+                let peak = ref_s.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                let tol = (peak * 0.025).max(1.5);
+                let label = format!("IQ_QE_KSPLIT_{} ({}x{}, M={})", kind.name(), ks_rows, ks_cols, ks_m);
+                let (max_err, rel) = check_finite_and_acc(&label, &got_s, &ref_s, 0.02, tol)?;
+                println!("  {}: max_err={:.4} (tol={:.4}) rel_l2={:.5} [PASS]", label, max_err, tol, rel);
+            }
+        }
+        // Dedicated Q8_0 KV-pair parity: a real attn_k / attn_v pair
+        // (Q8_0, cols = n_embd; rows reduced to 64 for the CPU
+        // reference). M = 8 and 64 take the direct kernel; M = 16
+        // and 32 take the split-K path (M in 9..=48).
+        let mut kv_cols = 6656usize;
+        if let ModelBackend::MixedIq(w) = &eng.backend {
+            if let Some(layer) = w.layers.first() {
+                if layer.attn_k.kind == BlockKind::Q8_0 && layer.attn_v.kind == BlockKind::Q8_0 {
+                    kv_cols = layer.attn_k.cols;
+                }
+            }
+        }
+        let kv_rows = 64usize;
+        let (raw_k, ref_w_k) = make_iq_synth(BlockKind::Q8_0, kv_rows, kv_cols, next_u32)?;
+        let (raw_v, ref_w_v) = make_iq_synth(BlockKind::Q8_0, kv_rows, kv_cols, next_u32)?;
+        let mat_k = MixedMatrix::from_raw(&raw_k, kv_rows, kv_cols, BlockKind::Q8_0)?;
+        let mat_v = MixedMatrix::from_raw(&raw_v, kv_rows, kv_cols, BlockKind::Q8_0)?;
+        for &m in &[8usize, 16, 32, 64] {
+            let m_pad = m.div_ceil(8) * 8;
+            let x_host: Vec<u16> = (0..m * kv_cols)
+                .map(|_| f16::from_f32(((next_u32() % 2000) as f32 / 1000.0) - 1.0).to_bits())
+                .collect();
+            let x_f32: Vec<f32> = x_host.iter().map(|&b| f16::from_bits(b).to_f32()).collect();
+            let x_dev = DevBuf::from_slice(&x_host)?;
+            let yk_dev = DevBuf::alloc(m * kv_rows * 2)?;
+            let yv_dev = DevBuf::alloc(m * kv_rows * 2)?;
+            unsafe {
+                glimmer_iq_qe_quant_half(
+                    x_dev.ptr,
+                    qe_xq_dev.ptr,
+                    qe_xs8_dev.ptr,
+                    qe_sx_dev.as_mut_ptr(),
+                    m as i32,
+                    kv_cols as i32,
+                    m_pad as i32,
+                    stream.raw,
+                );
+                glimmer_iq_qe_q8_kv_pair_mma(
+                    mat_k.data.ptr,
+                    mat_v.data.ptr,
+                    qe_xq_dev.ptr,
+                    qe_sx_dev.as_ptr(),
+                    yk_dev.ptr,
+                    yv_dev.ptr,
+                    kv_rows as i32,
+                    kv_cols as i32,
+                    m as i32,
+                    m_pad as i32,
+                    kv_rows as i32,
+                    stream.raw,
+                );
+            }
+            stream.sync()?;
+            let mut yk_gpu = vec![0u16; m * kv_rows];
+            let mut yv_gpu = vec![0u16; m * kv_rows];
+            yk_dev.copy_to_host(bytemuck::cast_slice_mut(&mut yk_gpu))?;
+            yv_dev.copy_to_host(bytemuck::cast_slice_mut(&mut yv_gpu))?;
+            for (name, y_gpu, ref_w) in [
+                ("K", &yk_gpu, &ref_w_k),
+                ("V", &yv_gpu, &ref_w_v),
+            ] {
+                let got: Vec<f32> = y_gpu.iter().map(|&b| f16::from_bits(b).to_f32()).collect();
+                let ref_v: Vec<f32> = (0..m * kv_rows)
+                    .into_par_iter()
+                    .map(|idx| {
+                        let t = idx / kv_rows;
+                        let r = idx % kv_rows;
+                        let mut acc = 0.0f32;
+                        for k in 0..kv_cols {
+                            acc += ref_w[r * kv_cols + k] * x_f32[t * kv_cols + k];
+                        }
+                        acc
+                    })
+                    .collect();
+                let label = format!("IQ_QE_Q8_KV_PAIR_{} M={} kv_rows={} cols={}", name, m, kv_rows, kv_cols);
+                let peak = ref_v.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                let tol = (peak * 0.025).max(1.5);
+                let (max_err, rel) = check_finite_and_acc(&label, &got, &ref_v, 0.02, tol)?;
+                let (dot, ng, nr) = got
+                    .iter()
+                    .zip(&ref_v)
+                    .fold((0.0f64, 0.0f64, 0.0f64), |(d, g, r), (&a, &b)| {
+                        (d + a as f64 * b as f64, g + a as f64 * a as f64, r + b as f64 * b as f64)
+                    });
+                let cos = dot / (ng.sqrt() * nr.sqrt()).max(1e-12);
+                ensure!(cos >= 0.999, "{} failed cosine check: {:.6} < 0.999 (max_err={:.4})", label, cos, max_err);
+                println!(
+                    "  {}: max_err={:.4} (tol={:.4}) rel_l2={:.5} cos={:.6} [PASS]",
+                    label, max_err, tol, rel, cos
+                );
             }
         }
 
@@ -364,7 +684,9 @@ pub(crate) fn run_iq_section(eng: &mut GlimmerEngine, next_u32: &mut dyn FnMut()
             Ok((raw, ref_w))
         };
         let rows = 32usize;
-        let cases_m = [1usize, 6usize];
+        // Legacy GEMV only (M = 1..4); M >= 5 fused-activation parity
+        // runs through the IQ-QE producers, not glimmer_iq_matmul.
+        let cases_m = [1usize, 2, 3, 4];
 
         // (a) swiglu_to_iq8 -> matmul, K=19968
         {
