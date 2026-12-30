@@ -1,10 +1,11 @@
 //! `Serve` subcommand: CLI args, validation, drafter/vision setup, scheduler spawn, and HTTP server.
 
 use crate::chat;
+use crate::cli::ui;
 use crate::cuda;
-use crate::diagnostics::{DiagnosticsConfig, DiagnosticsMode, DiagnosticsSink};
 use crate::dflash::DFlash2Drafter;
-use crate::engine::GlimmerEngine;
+use crate::diagnostics::{DiagnosticsConfig, DiagnosticsMode, DiagnosticsSink};
+use crate::engine::{GlimmerEngine, SwaKvType, KV_GLOBAL_PAGE};
 use crate::radix::{DiscoveredBlock, DiskKvTier};
 use crate::scheduler;
 use crate::server;
@@ -254,13 +255,19 @@ pub fn run_serve(
     max_slots: usize,
     args: ServeArgs,
     kv_disk_fingerprint: Option<u128>,
+    startup_t0: std::time::Instant,
+    vram_before: Option<(usize, usize)>,
+    model_path: &Path,
 ) -> Result<()> {
+    // Engine is already built; sample before drafter/vision loads so the
+    // StartupCard weights delta isolates weights + KV + scratch + LoRA.
+    let vram_at_engine: Option<(usize, usize)> = cuda::vram_info().ok();
     validate_serve_args(&args, draft_path.as_deref(), mmproj_path.as_deref())?;
     // Off by default (`DiagnosticsSink::new` returns `Ok(None)`); build
     // before the scheduler so disk-prune forwarding has a live sink.
     let diagnostics_sink = args.build_diagnostics_sink()?;
     let video_cfg = args.build_video_config()?;
-    tracing::info!(
+    tracing::debug!(
         "Video frame extraction config: max_frames={} fps={:.2} max_pixels={} ffmpeg_dir={}",
         video_cfg.max_frames,
         video_cfg.fps,
@@ -293,7 +300,7 @@ pub fn run_serve(
     let load_parked = |mm_path: &Path| -> Option<vision::ParkedVision> {
         match vision::ParkedVision::load_host_first(mm_path) {
             Ok(pv) => {
-                tracing::info!(
+                tracing::debug!(
                     "vision weights parked in host RAM ({} MiB, pageable), copied to GPU per image",
                     pv.weight_bytes() >> 20
                 );
@@ -321,7 +328,7 @@ pub fn run_serve(
                 if free_mib >= VISION_AUTO_RESIDENT_MIN_FREE_MIB {
                     vision = Some(vision::VisionEncoder::load(mm_path)?);
                 } else {
-                    tracing::info!(
+                    tracing::debug!(
                         "Auto-selecting host-first parked vision ({free_mib} MiB free < {VISION_AUTO_RESIDENT_MIN_FREE_MIB} MiB resident threshold; 0 startup VRAM spike)"
                     );
                     parked_vision = load_parked(mm_path);
@@ -350,7 +357,7 @@ pub fn run_serve(
 
     let mmproj_swap_path = if vision.is_none() && parked_vision.is_none() && !args.no_vision {
         let mm_path = mmproj_path.expect("validated by validate_serve_args");
-        tracing::info!(
+        tracing::debug!(
             "1M/Tight-VRAM Vision Swap ENABLED (on-demand load/drop from {})",
             mm_path.display()
         );
@@ -386,6 +393,75 @@ pub fn run_serve(
         } else {
             None
         };
+    // StartupCard metadata: capture before `spawn_scheduler` moves `eng`,
+    // `drafter`, `vision`, `parked_vision`, and `args.alias`.
+    let gib = |bytes: usize| bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    let used_bytes = |(free, total): (usize, usize)| total.saturating_sub(free);
+    let kv_pool_bytes = eng
+        .kv
+        .global_pool
+        .bytes
+        .saturating_add(eng.kv.swa_pool.bytes)
+        .saturating_add(eng.kv.hidraft_q_ring.bytes)
+        .saturating_add(eng.kv.hidraft_q_pos.bytes)
+        .saturating_add(eng.kv.hidraft_q_tmp.bytes);
+    let kv_gib = gib(kv_pool_bytes);
+    // Weights delta isolates the engine build: `vram_at_engine` is taken
+    // before drafter/vision loads, so subtract the KV pool from the
+    // pre-model -> engine delta (clamped >= 0 by saturating subtraction).
+    let vram_weights_bytes = match (vram_before, vram_at_engine) {
+        (Some(before), Some(after)) => used_bytes(after)
+            .saturating_sub(used_bytes(before))
+            .saturating_sub(kv_pool_bytes),
+        _ => 0,
+    };
+    let card_profile_tag = if eng.backend.is_mixed() { "P2" } else { "P1" };
+    let card_n_layers = eng.cfg().n_layer;
+    let card_lora_label = eng
+        .lora
+        .as_ref()
+        .map(|lora| lora.summary.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_default();
+    let card_kv_ctx = eng.kv.max_global_pages * KV_GLOBAL_PAGE;
+    let card_swa_kv_type = match eng.kv.swa_kv_type {
+        SwaKvType::Q8_0 => "q8_0",
+        SwaKvType::Q4_1 => "q4_1",
+    };
+    let card_drafter_label = match &drafter {
+        Some(d) => {
+            let name = draft_swap_cfg
+                .as_ref()
+                .and_then(|(path, _)| path.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "DFlash-2".to_string());
+            format!("{} ({} slots)", name, d.max_slots)
+        }
+        None => "off".to_string(),
+    };
+    let card_vision_label = if args.no_vision {
+        "off".to_string()
+    } else if let Some(pv) = &parked_vision {
+        format!("parked ({} MiB RAM)", pv.weight_bytes() >> 20)
+    } else if vision.is_some() {
+        "resident".to_string()
+    } else if mmproj_swap_path.is_some() {
+        "swap".to_string()
+    } else {
+        "off".to_string()
+    };
+    let card_snap_mib = crate::radix::resolve_snap_budget_bytes()
+        .map(|bytes| bytes / (1024 * 1024))
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let card_alias = args.alias.clone();
+    let card_ram_kv_mib = args.kv_ram_mib;
+    let card_disk_kv_gib = if args.kv_cache_dir.is_some() && args.kv_cache_disk_gib > 0 {
+        Some(args.kv_cache_disk_gib)
+    } else {
+        None
+    };
+    let card_auth_enabled = args.api_key.is_some();
+    let card_listen_addr = format!("{}:{}", args.host, args.port);
     let sched = scheduler::spawn_scheduler(
         eng,
         drafter,
@@ -409,6 +485,56 @@ pub fn run_serve(
         control_ids,
         diagnostics: diagnostics_sink.clone(),
     });
+    // Final VRAM sample: `other` is the residual after weights + KV,
+    // clamped >= 0 by saturating subtraction.
+    let (vram_used_gib, vram_total_gib, vram_other_gib) = match cuda::vram_info().ok() {
+        Some((free, total)) => (
+            gib(total.saturating_sub(free)),
+            gib(total),
+            gib(total
+                .saturating_sub(free)
+                .saturating_sub(vram_weights_bytes)
+                .saturating_sub(kv_pool_bytes)),
+        ),
+        None => (
+            0.0,
+            vram_before.map(|(_, total)| gib(total)).unwrap_or(0.0),
+            0.0,
+        ),
+    };
+    let mut card = ui::StartupCard {
+        version: env!("CARGO_PKG_VERSION"),
+        ready_secs: startup_t0.elapsed().as_secs_f64(),
+        model_label: model_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| model_path.display().to_string()),
+        profile_tag: card_profile_tag.to_string(),
+        n_layers: card_n_layers,
+        lora_label: card_lora_label,
+        kv_ctx: card_kv_ctx,
+        max_slots,
+        swa_kv_type: card_swa_kv_type.to_string(),
+        drafter_label: card_drafter_label,
+        vision_label: card_vision_label,
+        snap_mib: card_snap_mib,
+        ram_kv_mib: card_ram_kv_mib,
+        disk_kv_gib: card_disk_kv_gib,
+        vram_weights_gib: gib(vram_weights_bytes),
+        vram_kv_gib: kv_gib,
+        vram_other_gib,
+        vram_used_gib,
+        vram_total_gib,
+        listen_addr: card_listen_addr,
+        alias: card_alias,
+        auth_enabled: card_auth_enabled,
+    };
+    let on_ready: Option<Box<dyn FnOnce(std::net::SocketAddr) + Send>> =
+        Some(Box::new(move |bound_addr: std::net::SocketAddr| {
+            card.listen_addr = bound_addr.to_string();
+            card.ready_secs = startup_t0.elapsed().as_secs_f64();
+            ui::print_ready_card(&card);
+        }));
     let opts = server::ServerOptions {
         api_key: args.api_key,
         tok: Some(tok_arc),
@@ -416,6 +542,7 @@ pub fn run_serve(
         telemetry,
         video_cfg: Some(video_cfg),
         default_reasoning_strength,
+        on_ready,
         ..server::ServerOptions::default()
     };
     let addr: std::net::SocketAddr = format!("{}:{}", args.host, args.port).parse()?;

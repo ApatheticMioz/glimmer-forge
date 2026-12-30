@@ -131,7 +131,7 @@ impl DFlash2Drafter {
             ScreenSrc::Qe(_) => "Q4TC_QE",
             ScreenSrc::Iq4Xs(_) => "IQ4_XS",
         };
-        tracing::info!(
+        tracing::debug!(
             "Packed DFlash 1-bit bmma screen head [{}] ({:.1} MiB, V_cand={}) in {:.2} ms",
             kind_label,
             (w_sign_bytes + n_vocab * 4 + 6656 * 4) as f64 / (1024.0 * 1024.0),

@@ -232,7 +232,7 @@ impl TargetWeights {
         }
 
         let (free, total) = crate::cuda::vram_info()?;
-        tracing::info!(
+        tracing::debug!(
             "Loaded TargetWeights ({} layers) in {:.2}s | VRAM used {:.2}/{:.2} GiB (free {:.2} GiB)",
             cfg.n_layer,
             t0.elapsed().as_secs_f64(),

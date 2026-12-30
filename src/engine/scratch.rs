@@ -311,7 +311,7 @@ impl ScratchArena {
             glimmer_attn_init(std::ptr::null_mut());
         }
         let (free, total) = vram_info()?;
-        tracing::info!(
+        tracing::debug!(
             "Allocated ScratchArena (max_batch={}, w8a8_prefill={}): VRAM used {:.2}/{:.2} GiB (free {:.2} GiB)",
             max_batch,
             arena.w8a8_w_i8.is_some(),

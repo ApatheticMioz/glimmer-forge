@@ -115,7 +115,8 @@ fn make_synth_q4k(rows: usize, cols: usize, rng: &mut dyn FnMut() -> u32) -> (Ve
 
 
 pub fn run_selftest(eng: &mut GlimmerEngine) -> Result<()> {
-    println!("\n=== FULL KERNEL EXACTNESS SELF-TEST (GPU vs FP32 CPU REF) ===");
+    let t0 = std::time::Instant::now();
+    crate::cli::ui::print_section_header("Glimmer Forge Selftest");
     ensure!(
         HD_MAX_SCORE_PAGES >= 32768,
         "2M HiDraft plumbing check failed: HD_MAX_SCORE_PAGES={} < 32768",
@@ -218,5 +219,6 @@ pub fn run_selftest(eng: &mut GlimmerEngine) -> Result<()> {
 
     cuda_check(unsafe { cudaDeviceSynchronize() }, "selftest sync")?;
     let _ = (KV_GLOBAL_PAGE, MAX_TOPK, Event::new(false));
+    crate::cli::ui::print_selftest_summary(t0.elapsed().as_secs_f64(), true);
     Ok(())
 }

@@ -320,7 +320,7 @@ impl DFlash2Drafter {
         let kv_ctx_all5 = pack_draft_q4k_group(&kv_all5_parts, cfg.n_embd, use_qe, &mut n_q4tc, &mut n_q4kqe)?;
         any_qe |= kv_ctx_all5.is_qe();
         drop(kv_all5_owned);
-        tracing::info!(
+        tracing::debug!(
             "DFlash-2 drafter packed: {} Q4Tc mats, {} Q4kQe mats",
             n_q4tc, n_q4kqe
         );
@@ -426,7 +426,7 @@ impl DFlash2Drafter {
                 total as f64 / (1024.0 * 1024.0 * 1024.0),
             );
         }
-        tracing::info!(
+        tracing::debug!(
             "Loaded DFlash2Drafter (5L, {} ring slots, {}, fused 5L ctx KV, {}) in {:.2}s | VRAM used {:.2}/{:.2} GiB (free {:.2} GiB, >= 0.75 GiB WDDM guard OK)",
             max_slots,
             if n_q4kqe == 0 {

@@ -5,6 +5,7 @@ pub mod generate;
 pub mod long_ctx;
 pub mod serve;
 pub mod spec_bench;
+pub mod ui;
 pub mod vision;
 
 #[cfg(test)]

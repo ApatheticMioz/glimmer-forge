@@ -280,7 +280,7 @@ impl ParkedVision {
         let staged = stage_vision(&g)?;
         drop(g);
         let pv = Self::from_staged(staged, Stream::new()?);
-        tracing::info!("vision weights parked in host RAM ({} MiB, pageable, 0 GPU DevBufs)", pv.host.len() >> 20);
+        tracing::debug!("vision weights parked in host RAM ({} MiB, pageable, 0 GPU DevBufs)", pv.host.len() >> 20);
         Ok(pv)
     }
 
@@ -337,7 +337,7 @@ impl ParkedVision {
             self.release();
             return Err(e);
         }
-        tracing::info!("vision weights: {} MiB copied from host RAM in {:.0} ms, free VRAM {} MiB",
+        tracing::debug!("vision weights: {} MiB copied from host RAM in {:.0} ms, free VRAM {} MiB",
             self.host.len() >> 20, t0.elapsed().as_secs_f64() * 1e3, vram_info()?.0 >> 20);
         Ok(&self.enc)
     }
@@ -414,7 +414,7 @@ impl VisionEncoder {
             bail!("insufficient VRAM headroom after VisionEncoder load: only {:.2}/{:.2} GiB free (< 0.50 GiB dedicated VRAM guard to prevent WDDM shared-VRAM spillover); free VRAM before loading the vision encoder",
                 free as f64 / 1024.0f64.powi(3), total as f64 / 1024.0f64.powi(3));
         }
-        tracing::info!("Loaded VisionEncoder (50L ViT-G/14 Q4_1/Q8_0/FP16) in {:.2}s | VRAM used {:.2}/{:.2} GiB (free {:.2} GiB, >= 0.50 GiB WDDM guard OK)",
+        tracing::debug!("Loaded VisionEncoder (50L ViT-G/14 Q4_1/Q8_0/FP16) in {:.2}s | VRAM used {:.2}/{:.2} GiB (free {:.2} GiB, >= 0.50 GiB WDDM guard OK)",
             t0.elapsed().as_secs_f64(), (total - free) as f64 / 1024.0f64.powi(3), total as f64 / 1024.0f64.powi(3), free as f64 / 1024.0f64.powi(3));
         Ok(enc)
     }
@@ -671,7 +671,7 @@ impl VisionEncoder {
         let mut embds_f16 = vec![0u16; n_out * 6656];
         mm2_out.copy_to_host(bytemuck::cast_slice_mut(&mut embds_f16))?;
 
-        tracing::info!(
+        tracing::debug!(
             "Vision encoded {}x{} -> {}x{} ({} patches -> {} tok) in {:.1} ms",
             orig_w, orig_h, rw, rh, n_patches, n_out, t0.elapsed().as_secs_f64() * 1000.0
         );

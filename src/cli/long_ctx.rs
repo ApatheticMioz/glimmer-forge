@@ -44,7 +44,7 @@ while body_len < target_body {
 let prefix_len = prompt_ids.len();
 prompt_ids.extend_from_slice(&q_ids);
 
-println!("\n=== LONG-CONTEXT BENCHMARK (target={} tok, actual={} tok, chunk={}) ===", ctx_len, prompt_ids.len(), eng.scratch.max_batch);
+crate::cli::ui::print_section_header(&format!("LONG-CONTEXT BENCHMARK (target={} tok, actual={} tok, chunk={})", ctx_len, prompt_ids.len(), eng.scratch.max_batch));
 let n_pages = (prompt_ids.len() + 64).div_ceil(KV_GLOBAL_PAGE);
 let page_tbl = rkv.alloc_pages(&mut eng.kv, n_pages)?;
 

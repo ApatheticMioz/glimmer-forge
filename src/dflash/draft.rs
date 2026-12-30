@@ -520,7 +520,7 @@ impl DFlash2Drafter {
                     for k in kept {
                         lru.put(*k, ());
                     }
-                    tracing::info!("draft graph cache: dropped {} of {} graphs", n.saturating_sub(keep), n);
+                    tracing::debug!("draft graph cache: dropped {} of {} graphs", n.saturating_sub(keep), n);
                 }
                 match GraphExec::capture(stream, || {
                     self.enqueue_draft_block_batch(eng, batch_size, block_len, stream)

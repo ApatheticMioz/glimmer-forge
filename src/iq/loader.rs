@@ -353,7 +353,7 @@ impl MixedIqWeights {
         }
 
         let (free, total) = vram_info()?;
-        tracing::info!(
+        tracing::debug!(
             "Loaded MixedIqWeights ({} layers, {:.4} GiB GPU weights, {:.4} GiB pinned host BF16 embd) in {:.2}s | VRAM used {:.2}/{:.2} GiB (free {:.2} GiB)",
             cfg.n_layer,
             total_gpu_weight_bytes as f64 / (1024.0 * 1024.0 * 1024.0),

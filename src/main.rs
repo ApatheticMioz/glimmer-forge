@@ -225,16 +225,15 @@ fn run_diagnostics(cmd: &DiagnosticsCmd) -> Result<()> {
     Ok(())
 }
 
-fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_ansi(false)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+fn main() {
+    let _term_caps = cli::ui::init_tracing();
+    if let Err(e) = run() {
+        cli::ui::print_error(&e);
+        std::process::exit(1);
+    }
+}
 
+fn run() -> Result<()> {
     let cli = Cli::parse();
     // Offline export needs no model, CUDA, or VRAM checks: handle it
     // before any of those validations so `diagnostics export` works
@@ -278,15 +277,24 @@ fn main() -> Result<()> {
     spec::init_draft_min_joint_p(cli.draft_min_joint_p)?;
     spec::init_ze_beta()?;
     cuda::init_blocking_sync();
-    tracing::info!("Opening GGUF: {}", model_path.display());
+    let startup_t0 = std::time::Instant::now();
+    let vram_before: Option<(usize, usize)> = cuda::vram_info().ok();
+    tracing::debug!("Opening GGUF: {}", model_path.display());
     let (cfg, tok, backend) = {
         let gguf = GgufFile::open(&model_path, true)?;
         let cfg = ModelConfig::from_gguf(&gguf)?;
         let tok = Tokenizer::from_gguf(&gguf)?;
-        tracing::info!(
+        tracing::debug!(
             "Config: {}L d={} ff={} H={}/{} D={} vocab={} SWA={} softcap={}",
-            cfg.n_layer, cfg.n_embd, cfg.n_ff, cfg.n_head, cfg.n_head_kv, cfg.head_dim,
-            cfg.n_vocab, cfg.swa_window, cfg.final_logit_softcap
+            cfg.n_layer,
+            cfg.n_embd,
+            cfg.n_ff,
+            cfg.n_head,
+            cfg.n_head_kv,
+            cfg.head_dim,
+            cfg.n_vocab,
+            cfg.swa_window,
+            cfg.final_logit_softcap
         );
         let backend = ModelBackend::load(&gguf, &cfg)?;
         (cfg, tok, backend)
@@ -382,6 +390,9 @@ fn main() -> Result<()> {
                 serve_max_slots,
                 *args,
                 kv_disk_fingerprint,
+                startup_t0,
+                vram_before,
+                &model_path,
             )?;
         }
         // Handled before the model load; unreachable by construction.

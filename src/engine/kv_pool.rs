@@ -142,7 +142,7 @@ impl PagedKvPool {
         )?;
         let free_pages = (0..max_global_pages as i32).rev().collect();
 
-        tracing::info!(
+        tracing::debug!(
             "Allocated PagedKvPool: {} global pages ({} tokens, {:.2} GiB) + {} SWA slots ({:.1} MiB)",
             max_global_pages,
             max_global_pages * KV_GLOBAL_PAGE,

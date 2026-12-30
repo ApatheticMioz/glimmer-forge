@@ -101,11 +101,7 @@ impl GlimmerEngine {
             }
         }
         let after = vram_info()?.0;
-        if n - keep <= 2 {
-            tracing::debug!("graph cache: dropped {} of {} graphs, free VRAM {} -> {} MiB", n - keep, n, before >> 20, after >> 20);
-        } else {
-            tracing::info!("graph cache: dropped {} of {} graphs, free VRAM {} -> {} MiB", n - keep, n, before >> 20, after >> 20);
-        }
+        tracing::debug!("graph cache: dropped {} of {} graphs, free VRAM {} -> {} MiB", n - keep, n, before >> 20, after >> 20);
         Ok(())
     }
 
@@ -131,7 +127,7 @@ impl GlimmerEngine {
             let mut map = graph_lru_map().lock().unwrap();
             let st = map.entry(self.stream.raw as usize).or_insert_with(GraphLruState::new);
             if free < st.min_free && n < st.cap {
-                tracing::info!("graph cache: limited to {} graphs, free VRAM {} MiB", n, free >> 20);
+                tracing::debug!("graph cache: limited to {} graphs, free VRAM {} MiB", n, free >> 20);
                 st.cap = n;
             }
             if self.graphs.len() >= st.cap {
@@ -525,7 +521,7 @@ impl GlimmerEngine {
                         self.graphs.insert(key, g);
                         self.touch_graph_lru(key);
                         if self.graphs.len().is_multiple_of(8) {
-                            tracing::info!("graph cache: {} graphs, free VRAM {} MiB", self.graphs.len(), vram_info()?.0 >> 20);
+                            tracing::debug!("graph cache: {} graphs, free VRAM {} MiB", self.graphs.len(), vram_info()?.0 >> 20);
                         }
                     }
                     Err(e) => {

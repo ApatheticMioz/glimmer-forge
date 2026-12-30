@@ -81,6 +81,10 @@ pub struct ServerOptions {
     /// `AppState::diagnostics`. Kept optional so existing
     /// `ServerOptions { ..Default::default() }` callers keep compiling.
     pub diagnostics: Option<Arc<crate::diagnostics::DiagnosticsSink>>,
+    /// Invoked once with the bound address after `TcpListener::bind`,
+    /// only on a stderr TTY without `RUST_LOG` (Ready Card path).
+    /// `None` (the default) preserves the plain `listening on` log line.
+    pub on_ready: Option<Box<dyn FnOnce(SocketAddr) + Send>>,
 }
 
 impl Default for ServerOptions {
@@ -94,6 +98,7 @@ impl Default for ServerOptions {
             video_cfg: None,
             default_reasoning_strength: 512,
             diagnostics: None,
+            on_ready: None,
         }
     }
 }
@@ -310,17 +315,35 @@ pub fn build_router_with_options(state: Arc<AppState>, opts: ServerOptions) -> R
 pub async fn run_http_server_with_options(
     addr: SocketAddr,
     state: Arc<AppState>,
-    opts: ServerOptions,
+    mut opts: ServerOptions,
 ) -> anyhow::Result<()> {
+    // Take the callback before `build_router_with_options` consumes `opts`.
+    let on_ready = opts.on_ready.take();
     let app = build_router_with_options(state, opts);
 
-    use axum::serve::ListenerExt as _;
+    use axum::serve::{Listener as _, ListenerExt as _};
     let listener = tokio::net::TcpListener::bind(addr).await?.tap_io(|tcp| {
         if let Err(err) = tcp.set_nodelay(true) {
             tracing::warn!("failed to set TCP_NODELAY on accepted socket: {}", err);
         }
     });
-    tracing::info!("Glimmer Forge HTTP/SSE server listening on http://{}", addr);
+    let bound_addr = listener.local_addr().unwrap_or(addr);
+    let tc = crate::cli::ui::caps();
+    if tc.stderr_tty && !tc.rust_log_set {
+        if let Some(cb) = on_ready {
+            cb(bound_addr);
+        } else {
+            tracing::info!(
+                "Glimmer Forge HTTP/SSE server listening on http://{}",
+                bound_addr
+            );
+        }
+    } else {
+        tracing::info!(
+            "Glimmer Forge HTTP/SSE server listening on http://{}",
+            bound_addr
+        );
+    }
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
