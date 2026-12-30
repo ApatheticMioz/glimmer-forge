@@ -111,26 +111,25 @@ Profile 2 (`ISTA IQ3_XXS`, 2M KV) refreshed for `v0.3.9` on an RTX 3090 at `262.
 
 Profile 2 `CODE GEN` is `147.7 tok/s` in `v0.3.9`, with `CODE EDIT` at `596.6 tok/s` in the table above, and P2 draft latency of `4.07-4.18 ms`.
 
-### Table 2: Same-Box Head-to-Head (`v0.3.2`/`v0.3.3` vs `QEngine v2.7.1`, RTX 3090 @ 262.5 W, Windows 11)
+### Table 2: Same-Box Head-to-Head (`v0.3.10` vs `QEngine v2.7.1`, RTX 3090 @ 262.5 W, Windows 11)
 
-Same-box measurements (`262.5 W` cap, Win11, 32 GB RAM, `--release --locked`) comparing `glimmer-forge v0.3.2` (same CUDA kernels as `v0.3.3`; P1 `UD-Q4_K_XL` and `Meta-INT4` + Meta DFlash-2) against **`QEngine v2.7.1`** (`6c62e6d`, Meta INT4 safetensors + assistant drafter). Both Forge wins and QEngine leads are shown in full.
+Same-box measurements (`262.5 W` cap, Win11, 32 GB RAM, `--release --locked`) comparing `glimmer-forge v0.3.10` (P1 `UD-Q4_K_XL` + Meta DFlash-2, `2026-12-30` receipts) against **`QEngine v2.7.1`** (`6c62e6d`, Meta INT4 safetensors + assistant drafter). Both Forge wins and QEngine leads are shown in full.
 
-| Workload | `glimmer-forge v0.3.2` (P1) | `QEngine v2.7.1` (`6c62e6d`) | Notes |
+| Workload | `glimmer-forge v0.3.10` (P1) | `QEngine v2.7.1` (`6c62e6d`) | Notes |
 |---|---:|---:|---|
-| `club-3090` Narrative (`greedy / T=0.6 / Meta T=1.0`) | 152.1 / **233.5** / **192.9 tok/s** | **161.8** / 153.4 / 141.1 tok/s | **Forge leads `T=0.6` (`1.52x`) & `T=1.0` (`1.37x`)** |
-| `club-3090` Code (`greedy / T=0.6 / Meta T=1.0`) | 164.4 / 190.3 / 177.8 tok/s | **218.6 / 208.3 / 218.7 tok/s**\* | \*QEngine `QE_THINK_TAIL=auto` force-closes reasoning mid-run |
-| Multi-turn Band B (`12K-20K`) Warm TTFT / Prev-Hit | **1,126.9 ms** / 99.92% | 1,209.9 ms / 100.00% | **Forge `-6.9%` TTFT**; alternating 59K cache hit `99.96%` |
-| `480K` Cold Prefill | **1,308.9 tok/s** | 1,305.0 tok/s | **Forge leads**; Meta-INT4 warm TTFT **`78.3 ms`** vs `92.3 ms` |
-| `480K` Cold / Warm Decode (`step_ms`) | **28.26 / 28.87 ms/step** (70.2 / 74.8 tok/s) | 32.65 / 32.63 ms/step (**82.7 / 85.2 tok/s**) | **Forge `-11.5%` to `-13.4%` `step_ms`** (QEngine leads `acc/step`) |
-| `900K` Cold / Warm Decode (`step_ms`) | **34.28 / 37.25 ms/step** (52.1 / 71.0 tok/s) | 38.51 / 38.83 ms/step (64.5 / **74.2 tok/s**) | **Forge `-4.1%` to `-11.0%` `step_ms`**; Meta-INT4 cold **`68.1 tok/s`** |
-| `N=8` Multi-Project (`8192`) Wall / E2E Combined | 113.1 s / 989.2 tok/s (`8/8` stop) | **109.95 s / 1,012.7 tok/s** | Steady `563.0` (`622.9` peak run, `830.3` peak 2s) vs QEngine **`742.1`** |
-| Controlled `B=8` (`pt=9138`) `T=0 / T=1` | **801.6 / 747.1 tok/s** (`~35.8 ms/step`) | 768.0 / 730.9 tok/s (`36.4 ms/step`) | **Forge leads both `T=0` (`+4.4%`) and `T=1` (`+2.2%`)** |
-| Free VRAM (`480K / 900K / club`) | **1,871 / 1,814 / 1,898 MiB** | 293 / 285 / 325 MiB | **Forge `5.8x to 6.4x` more free VRAM** (Meta-INT4 `1,989-2,020 MiB`) |
+| `club-3090` Narrative (`greedy / T=0.6 / Meta T=1.0`) | **166.4 / 211.7 / 185.5 tok/s** | 161.8 / 153.4 / 141.1 tok/s | **Forge sweeps 3-0** (`TTFT 44.3-49.1 ms` vs `68.6-83.7 ms`) |
+| `club-3090` Code (`greedy / T=0.6 / Meta T=1.0`) | 165.1 / 170.4 / 163.1 tok/s | **218.6 / 208.3 / 218.7 tok/s**\* | \*QEngine `QE_THINK_TAIL=auto` force-closes reasoning; Forge TTFT `30.6-50.9 ms` |
+| Multi-turn Band B (`12K-20K`) Warm TTFT / Prev-Hit | **1,168.7 ms** / 99.94% | 1,209.9 ms / 100.00% | **Forge `-3.4%` TTFT**; Band A `402.5 ms` / `99.30%` prev-hit |
+| `480K` Cold / Warm Decode (`tok/s`) | 75.0 / 73.8 tok/s (`f9d8c5c`)\*\* | **82.7 / 85.2 tok/s** | \*\*`v0.3.2` `step_ms`: `28.26/28.87` vs QEngine `32.65/32.63`; QEngine leads warm TTFT (`92.3` vs `596.7 ms`) |
+| `900K` Cold / Warm Decode (`tok/s`) | **66.5** / 59.9 tok/s (`f9d8c5c`)\*\* | 64.5 / **74.2 tok/s** | \*\*`v0.3.2` `step_ms`: `34.28/37.25` vs QEngine `38.51/38.83`; QEngine leads warm TTFT (`352.5` vs `898.6 ms`) |
+| `N=8` Multi-Project (`8192`) Wall / E2E Combined | **103.39 s** / 988.8 tok/s (`8/8` stop) | 109.95 s / **1,012.7 tok/s** | **Forge `-6.6 s` wall**, **peak 2s `811.0` vs `764.7`**, TTFT p50 **`14.0` vs `16.1 s`**; QEngine leads steady (`742.1` vs `586.5`) |
+| Controlled `B=8` (`pt=9138`) `T=0 / T=1` | **801.6 / 747.1 tok/s** (`v0.3.2`) | 768.0 / 730.9 tok/s | **Forge leads both `T=0` (`+4.4%`) and `T=1` (`+2.2%`)** (`v0.3.2` receipt) |
+| Free VRAM (`club / 480K / 900K / N=8`) | **1,892 / 1,948 / 1,863 / 1,931 MiB** | 325 / 293 / 285 / 320 MiB | **Forge `5.8x to 6.6x` more free VRAM** |
 | WDDM `process_shared` (`480K / 900K / N=8`) | **100.0 MiB flat** (P1) | 5,124-7,748 MiB | **Forge `51x to 77x` less** (P2 maps `2,570 MiB` host `token_embd`, excess `93.8 MiB`) |
-| Host RAM WorkingSet (post-`N=8`) | **1.01 GiB** (`1,034.8 MiB`) | 7.56 GiB (`7,743.5 MiB`) | **Forge `7.48x` less WorkingSet** (`v0.3.0` receipt) |
-| Weight Format & Extras | **GGUF, 2M IQ3_XXS, F16 LoRA, ViT-G/14, MP4** | HF INT4 safetensors | Single binary, OpenAI + Anthropic, Prometheus `/metrics` |
+| Host RAM WorkingSet (post-`N=8`) | **2.45 GiB** (`2,508 MiB`) | 6.07-8.65 GiB (`6,219-8,858 MiB`) | **Forge `2.5x to 3.5x` less WorkingSet** (`v0.3.10` receipt) |
+| Weight Format & Extras | **GGUF, 2M IQ3_XXS, F16 LoRA, ViT-G/14, MP4** | HF INT4 safetensors | Single binary, OpenAI + Anthropic, JSONL diagnostics, Prometheus `/metrics` |
 
-Earlier `v0.3.0` H2H and `v0.2.5` `43.6K` / `179.6K` repo prefill (`17.2 s` / `88.9 s`, `2.3x to 2.4x` faster than `llama.cpp b13717`) receipts remain archived in [RELEASE_NOTES.md](RELEASE_NOTES.md) and [results/](results/).
+`480K` / `900K` rows reflect the `2026-12-30` `f9d8c5c` receipts (retained without re-run during the `v0.3.10` verification pass); earlier `v0.3.2` `step_ms` and `v0.3.0` H2H receipts remain archived in [RELEASE_NOTES.md](RELEASE_NOTES.md) and [results/](results/).
 
 ### Concurrent Coding Agents (Castor)
 
@@ -156,13 +155,13 @@ Independent user reports across Windows and native Linux hardware (recorded verb
 
 ### Table 3: Production HTTP Serving and Quality (262.5 W, Meta sampling)
 
-Production HTTP serving from `production_gate.py` (`v0.3.0` baseline, P2 row refreshed for `v0.3.9`, 262.5 W, Meta sampling): **all three profiles pass `6/6`** with `0` errors and `<= 144.3 MiB` soak RSS growth (`SNAP_BUDGET_BYTES = 384 MiB`).
+Production HTTP serving from `production_gate.py` (P1 refreshed for `v0.3.10`, P2 refreshed for `v0.3.9`, P3 from `v0.3.0` baseline; 262.5 W, Meta sampling): **all three profiles pass `6/6`** with `0` errors and `<= 144.1 MiB` soak RSS growth (`--snapshot-cache-mib` default `384 MiB`).
 
 | Profile | production_gate.py | Asymmetric (TTFT / TPOT p50) | Sat `c=8` aggregate | Soak VRAM Δ / RSS Δ / WDDM Shared |
 |---|---|---|---|---|
-| P1 UD-Q4_K_XL (1M/8) | **6/6** | 320.9 / 11.5 ms | 464.2 tok/s | `+6.0 MiB` / `+144.3 MiB` / **`98.0 MiB`** |
-| P2 2M ISTA IQ3_XXS (2M/8) | **6/6** | 332.6 / 21.8 ms | 358.5 tok/s | `0.0 MiB` / `+2.5 MiB` / `2,666.0 MiB`* |
-| P3 Unbound + Spellbreak F16 LoRA:1.0 (1M/8) | **6/6** | 330.1 / 12.5 ms | 356.2 tok/s | `-3.0 MiB` / `+144.1 MiB` / **`100.0 MiB`** |
+| P1 UD-Q4_K_XL (1M/8, `v0.3.10`) | **6/6** | **137.4 / 10.4 ms** | **573.4 tok/s** | `+67.0 MiB` / `+0.11 MiB` / **`100.0 MiB`** |
+| P2 2M ISTA IQ3_XXS (2M/8, `v0.3.9`) | **6/6** | 332.6 / 21.8 ms | 358.5 tok/s | `0.0 MiB` / `+2.5 MiB` / `2,666.0 MiB`* |
+| P3 Unbound + Spellbreak F16 LoRA:1.0 (1M/8, `v0.3.0`) | **6/6** | 330.1 / 12.5 ms | 356.2 tok/s | `-3.0 MiB` / `+144.1 MiB` / **`100.0 MiB`** |
 
 \* P2 intentionally maps `2,570.24 MiB` host BF16 `token_embd` (`93.8 MiB` excess). Earlier `v0.2.5` P1 vision (`2.8 s`), P2 8-stream 2M endurance (`955.8K` KV, `0` leaks), and P3 abliteration (`5/5` cap, `12/12` benign, `16/16` harmful, `0` refusals) gates remain verified.
 
