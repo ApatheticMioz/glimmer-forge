@@ -452,14 +452,14 @@ cargo test --release
 | `python -I` [`scripts/check_hygiene.py`](scripts/check_hygiene.py) | OK |
 | `GLIMMER_CHECK_ONLY=1 cargo clippy --all-targets -- -D warnings` | 0 warnings |
 | `cargo test --profile dev-release --target-dir target\staging` (`v0.3.10`) | 445/445 passed (`0` clippy warnings, including `doc_recipe_tests`, LoRA [#24](https://github.com/ApatheticMioz/glimmer-forge/issues/24), and terminal UI suites) |
-| `cargo test --profile dev-release --locked --bin glimmer-forge` Windows CUDA CI (`v0.3.9`) | 334 passed, 5 skipped (release run `52692441408`; `339/339` passed locally) |
+| `cargo test --profile dev-release --locked --bin glimmer-forge` Windows CUDA CI (`v0.3.10`) | 439 passed, 6 skipped (release run `52850164672`; `445/445` passed locally; `sm_89` and `sm_120` clean compile) |
 | `selftest` (P1 and P2) & live GPU verification (`v0.3.10`) | P1 `selftest` PASS (`max_logit_diff = 0.00000`, `16/16` exact graph parity), `production_gate.py` `6/6` PASS on P1, and live [#23](https://github.com/ApatheticMioz/glimmer-forge/issues/23) `3/3` JSONL diagnostics smoke PASS (`v0.3.9` P2 `selftest` `366/366` and `sm_89`/`sm_120` compile retained) |
 
 Release history (full changelog and SHA-256 hashes in [RELEASE_NOTES.md](RELEASE_NOTES.md) and [results/MANIFEST.json](results/MANIFEST.json)):
 
 | Version | Commit | Highlights |
 |---|---|---|
-| [v0.3.10](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.3.10) | `pending` | [#22](https://github.com/ApatheticMioz/glimmer-forge/issues/22) radix; [#23](https://github.com/ApatheticMioz/glimmer-forge/issues/23) diag; [#24](https://github.com/ApatheticMioz/glimmer-forge/issues/24) LoRA; UI v2 |
+| [v0.3.10](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.3.10) | `289d5ae` | [#22](https://github.com/ApatheticMioz/glimmer-forge/issues/22) radix; [#23](https://github.com/ApatheticMioz/glimmer-forge/issues/23) diag; [#24](https://github.com/ApatheticMioz/glimmer-forge/issues/24) LoRA; UI v2 |
 | [v0.3.9](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.3.9) | `3c37494` | `sm_120`/`sm_89` PTX hardening & `--min-free-vram-mib` ([#21](https://github.com/ApatheticMioz/glimmer-forge/issues/21)); native `Q4K-QE` drafter; 13-kind `IQ-QE` engine; tool `<\|eot\|>` fix |
 | [v0.3.8](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.3.8) | `8ed0a7d` | Disk-tier reserve eviction, commit-after-write, restore pinning, format v2 & `--kv-cache-disk-min-free-gib` ([#20](https://github.com/ApatheticMioz/glimmer-forge/issues/20)); multi-agent hardening |
 
