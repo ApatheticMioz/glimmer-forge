@@ -68,7 +68,9 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   check and the flag overriding the environment): `kv_pool`, `kv_groups` (host-built variable-group
   shared-KV plan), `scratch`, `forward_q4tc` (+ `q4tc_layers` per-layer loop),
   `forward_iq`, `lm_head` (chunked `lm_head` tail reusing
-  `scratch.max_logit_rows` scratch, plus `masked_topk_row` full-vocab
+  `scratch.max_logit_rows` scratch, `output.weight` `lm_head` LoRA application
+  (`#24`) reusing `lora.x_buf` from the fused QE `output_norm` write or
+  normalizing standalone on the non-QE path, plus `masked_topk_row` full-vocab
   fallback over `logits_raw` under a `json_guard` mask when no top-64
   candidate is allowed),
   `graph`, `bench_ops`, `bench_layers` (per-layer launch helpers for the
@@ -104,7 +106,9 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   fallback is removed), and `lora` (`LoraSpec`, `LoraSlice`, `LoraGroup`,
   `LayerLora`, `TargetLora` loading & validation; slices sharing an input
   are stacked at load into one `a_stacked` per group, `glimmer_lora_init()`
-  runs eagerly in `TargetLora::load`).
+  runs eagerly in `TargetLora::load`; `alpha == 0.0` falls back to `rank`
+  with a warning so `eff_scale == user_scale`, and `output.weight` maps to
+  `TargetLora::lm_head` (`#24`)).
 - `iq/` (via `src/iq/mod.rs`, which holds `BlockKind`, `MixedMatrix`,
   `MixedLayerWeights`, `MixedIqWeights`): `loader` (GGUF tensor loading,
   `MixedIqWeights::load`, validation), `pack`, `tables`, `dequant_ref`
@@ -112,7 +116,9 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
 - `cli/` (via `src/cli/mod.rs`, which holds `format_chat` and
   `run_spec_generate`): `generate` (`run_generate`), `spec_bench`
   (`run_spec_bench`), `long_ctx` (`run_long_ctx_bench`), `vision`
-  (`run_vision_test`), `serve` (`run_serve`), plus `tests.rs` and `qe_tests.rs`
+  (`run_vision_test`), `serve` (`run_serve`), `ui` (Option B ember Ready Card,
+  24-cell stacked VRAM bar, compact TTY logging via `CompactFormat`, and
+  pure-ASCII / `NO_COLOR` / piped fallback), plus `tests.rs` and `qe_tests.rs`
   parity suites and `doc_recipe_tests.rs` (clap parsing of all `README.md` and `docs/SERVING_PROFILES.md` CLI snippets). The `Bench` subcommand is a one-line `run_fast_roi_bench`
   dispatch in `main.rs`.
 - `selftest/` (via `src/selftest/mod.rs`, which holds `run_selftest` and the
