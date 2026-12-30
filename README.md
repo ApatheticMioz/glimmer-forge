@@ -483,11 +483,12 @@ Full PR, issue, and hardware-test history lives in [CONTRIBUTORS.md](CONTRIBUTOR
 |---|---|
 | [@ChriZzn](https://github.com/ChriZzn) | KV admission, graph/vision caches, DFlash guard, JSON decoding, Linux 3090/3090 Ti testing |
 | [@mkjplayer](https://github.com/mkjplayer) | Native Linux 3090 and Blackwell `sm_120` testing, CUDA hardening, `--min-free-vram-mib` |
-| [@paciox](https://github.com/paciox) | RTX A4500 20 GB traces, `SnapCache` tiering, RAM/disk KV tier field reports |
+| [@paciox](https://github.com/paciox) | RTX A4500 20 GB traces, `SnapCache` tiering, disk-KV (#20, #22), diagnostics spec (#23) |
 | [@Johnniedarkoo](https://github.com/Johnniedarkoo) | Turn checkpointing and `prompt_progress.processed` alignment |
 | [@marvinhinz](https://github.com/marvinhinz) | Multibyte UTF-8 streaming and `Q4TC_QE` `warpsplit` / parity |
 | [@plantpalboy](https://github.com/plantpalboy) | Uniform `Q4_K` load validation and Windows CUDA auto-detection |
 | [@ShockWave2048](https://github.com/ShockWave2048) | Missing `cublas64_13.dll` report prompting the optional CUDA 13.1 runtime pack |
+| [@Supio](https://github.com/Supio) | `alpha=0.0` LoRA fallback & `output.weight` `lm_head` LoRA spec (#24) |
 
 ## License and Attributions
 
