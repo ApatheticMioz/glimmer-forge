@@ -158,7 +158,10 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   `resolve_snap_budget_bytes`): `blocks`
   (refcounted 128-token global Q4_1 pages and 16-token sub-page radix blocks,
   with `PendingDisk` commit-after-write state while a tracked disk write is in
-  flight, startup chain validation that requires full-page ancestors while
+  flight, leaf-only `evict_one_leaf` LRU selection and leaf-only
+  `prune_spilled_block` that never cascade-delete durable RAM/Disk descendants
+  (a parent with structural children is kept until they are gone), startup
+  chain validation that requires full-page ancestors while
   allowing a valid aligned sub-page leaf (`RADIX_SUB_ALIGN..=KV_GLOBAL_PAGE`,
   including sub-page root `block_idx == 0` and tail leaves) and synchronously
   prunes only orphans/cycles/orphan snaps, never valid partial records, so
@@ -217,6 +220,7 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
 
 ## Invariants
 
+- **Radix eviction/prune is leaf-only:** `evict_one_leaf` and `prune_spilled_block` remove only a true leaf (no structural children in any tier, including RAM/Disk) and never cascade-delete durable descendants; forward/drop failures keep non-leaf parents. Startup chain validation remains the only orphan cleanup.
 - **Cross-state index consistency:** any change that expands which block states can own an entry in `disk_snaps` or `disk_persisted` must audit every read, eviction, prune, and drop site (`evict_one_leaf`, `prune_spilled_block`, `reconcile_disk_drops`) in the same pass.
 - **Custom code boundary:** hand-rolled code belongs strictly to CUDA kernels,
   paged KV/radix/`SnapCache`, and the speculative scheduler; non-kernel
