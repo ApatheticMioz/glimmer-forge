@@ -8,9 +8,9 @@ use axum::Json;
 
 fn done_timings(queue_wait_ms: f64) -> crate::scheduler::RequestTimings {
     crate::scheduler::RequestTimings {
-        queue_wait_ms,
-        prefill_ms: 4.0,
-        decode_ms: 2.0,
+        queue_wait_ms: Some(queue_wait_ms),
+        prefill_ms: Some(4.0),
+        decode_ms: Some(2.0),
         total_ms: 10.0,
         ttft_ms: Some(6.0),
         ..crate::scheduler::RequestTimings::default()
@@ -74,7 +74,7 @@ async fn n_done_requests_yield_queue_histogram_count_n() {
                 draft_n_accepted: 0,
                 finish_reason: "stop".to_string(),
                 logprobs: None,
-                timings: done_timings(20.0),
+                timings: Box::new(done_timings(20.0)),
             });
         }
     });

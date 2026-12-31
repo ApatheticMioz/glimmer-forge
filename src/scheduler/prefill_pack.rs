@@ -12,7 +12,7 @@
 
 use super::logprobs::LogitRow;
 use super::prefill::{sample_with_guard, save_prefill_checkpoint, turn_ckpt_target};
-use super::state::ActiveSeq;
+use super::state::{ActiveSeq, ServerMetrics};
 use crate::dflash::{DFlash2Drafter, DF_RING_CAP};
 use crate::engine::{GlimmerEngine, MAX_TOPK};
 use crate::ffi::TokenMeta;
@@ -332,6 +332,7 @@ pub(super) fn step_packed_prefill(
     eot: u32,
     eom: u32,
     pack_budget: usize,
+    metrics: &ServerMetrics,
 ) -> Result<()> {
     if indices.is_empty() {
         return Ok(());
@@ -498,7 +499,7 @@ pub(super) fn step_packed_prefill(
         }
         let row_ids = &ti[j * MAX_TOPK..(j + 1) * MAX_TOPK];
         let row_vals = &tv[j * MAX_TOPK..(j + 1) * MAX_TOPK];
-        let (first, emitted_logit) = match sample_with_guard(row_ids, row_vals, &seq.params, seq.pos, &mut seq.json_guard, &mut *eng, j) {
+        let (first, emitted_logit) = match sample_with_guard(row_ids, row_vals, &seq.params, seq.pos, &mut seq.json_guard, &mut *eng, j, metrics) {
             Ok(pair) => pair,
             Err(e) => {
                 let _ = seq.tx.send(super::state::StreamEvent::Error(format!("grammar error: {}", e)));
@@ -508,6 +509,7 @@ pub(super) fn step_packed_prefill(
                 continue;
             }
         };
+        seq.t_prefill_done = Some(std::time::Instant::now());
         seq.anchor = first;
         seq.first_emitted = true;
         let lr = if seq.logprobs_top_n.is_some() {

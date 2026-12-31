@@ -2,7 +2,7 @@
 
 use super::json_rows::allowed_candidates;
 use super::logprobs::{emit_seq_token_isolated, LogitRow};
-use super::state::ActiveSeq;
+use super::state::{ActiveSeq, ServerMetrics};
 use crate::chat::FastJsonGuard;
 use crate::dflash::{DFlash2Drafter, DF_RING_CAP, HD_TOK_Q8_BYTES};
 use crate::engine::{GlimmerEngine, KV_GLOBAL_PAGE, MAX_TOPK};
@@ -21,6 +21,7 @@ pub(super) fn sample_with_guard(
     guard: &mut FastJsonGuard,
     eng: &mut GlimmerEngine,
     logit_row_idx: usize,
+    metrics: &ServerMetrics,
 ) -> Result<(u32, Option<f32>)> {
     if !guard.enabled {
         let dist = target_dist(ids, vals, params);
@@ -34,7 +35,7 @@ pub(super) fn sample_with_guard(
         ));
     }
     let mut fallback = |mask: &llguidance::toktrie::SimpleVob| eng.masked_topk_row(logit_row_idx, mask, MAX_TOPK);
-    let (f_ids, f_vals, used_fallback) = allowed_candidates(ids, vals, guard, Some(&mut fallback))?;
+    let (f_ids, f_vals, used_fallback) = allowed_candidates(ids, vals, guard, Some(&mut fallback), Some(metrics))?;
     let dist = target_dist(&f_ids, &f_vals, params);
     let chosen = if params.temperature <= 1e-5 {
         dist[0].0
@@ -372,11 +373,12 @@ pub(super) fn finish_prefill_seq(
     eos: u32,
     eot: u32,
     eom: u32,
+    metrics: &ServerMetrics,
 ) -> Result<()> {
     // Only mark prefill done once sampling succeeds; on failure release
     // the in-flight hold and flag the seq errored so no caller treats a
     // half-finished prefill as ready to decode or caches it.
-    let (first, emitted_logit) = match sample_with_guard(ti_row, tv_row, &seq.params, seq.pos, &mut seq.json_guard, &mut *eng, logit_row_idx) {
+    let (first, emitted_logit) = match sample_with_guard(ti_row, tv_row, &seq.params, seq.pos, &mut seq.json_guard, &mut *eng, logit_row_idx, metrics) {
         Ok(pair) => pair,
         Err(e) => {
             rkv.in_flight.retain(|inf| inf.req_id != seq.req_id);
@@ -491,6 +493,7 @@ pub(super) fn step_prefill_chunk(
     eos: u32,
     eot: u32,
     eom: u32,
+    metrics: &ServerMetrics,
 ) -> Result<()> {
     // Between chunks: a disconnected client cancels immediately
     // instead of burning a 480K/900K prefill. Returning Ok leaves
@@ -615,7 +618,7 @@ pub(super) fn step_prefill_chunk(
     }
     if is_last {
         let lse_val = if need_lse { Some(eng.last_topk_lse[0]) } else { None };
-        finish_prefill_seq(eng, drafter, rkv, seq, &ti, &tv, lse_val, 0, tok, eos, eot, eom)?;
+        finish_prefill_seq(eng, drafter, rkv, seq, &ti, &tv, lse_val, 0, tok, eos, eot, eom, metrics)?;
         // Deferred turn checkpoint: token 0 is already emitted, so this
         // D2H sync is off the TTFT path. `finish_prefill_seq` may have
         // already inserted the full-prompt snap (tier upgrade only if

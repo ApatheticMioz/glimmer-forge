@@ -3,6 +3,7 @@
 use super::telemetry::PromHistogram;
 use super::HttpState;
 use crate::cuda::vram_info;
+use crate::engine::{DRAFT_GRAPH_CACHE_METRICS, GRAPH_CACHE_METRICS};
 use axum::extract::State;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -144,7 +145,6 @@ pub(crate) fn render_prometheus(st: &HttpState, vram_free: usize, vram_total: us
     let prompt_toks = m.prompt_tokens_total.load(Ordering::Relaxed);
     let cached_toks = m.cached_tokens_total.load(Ordering::Relaxed);
     let gen_toks = m.gen_tokens_total.load(Ordering::Relaxed);
-    let preemptions = tel.preemptions_total.load(Ordering::Relaxed);
 
     let steps = m.spec_steps_total.load(Ordering::Relaxed);
     let acc = m.spec_accepted_total.load(Ordering::Relaxed);
@@ -211,14 +211,6 @@ pub(crate) fn render_prometheus(st: &HttpState, vram_free: usize, vram_total: us
         "Number of generation tokens processed.",
         Some(&model_lbl),
         gen_toks,
-    );
-    write_sample(
-        &mut out,
-        "vllm:num_preemptions_total",
-        "counter",
-        "Cumulative number of request preemptions.",
-        Some(&model_lbl),
-        preemptions,
     );
 
     // Canonical vLLM histograms.
@@ -553,6 +545,78 @@ pub(crate) fn render_prometheus(st: &HttpState, vram_free: usize, vram_total: us
         "Pure queue wait in milliseconds (excludes restore/allocation) for the most recently admitted request.",
         None,
         m.queue_wait_ms_last.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
+        "forge_json_guard_fallbacks_total",
+        "counter",
+        "Total full-vocab fallbacks triggered when the JSON guard excluded all top-k candidates.",
+        None,
+        m.json_guard_fallbacks_total.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
+        "forge_graph_cache_captures_total",
+        "counter",
+        "Total target decode CUDA graph captures.",
+        None,
+        GRAPH_CACHE_METRICS.captures_total.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
+        "forge_graph_cache_drops_total",
+        "counter",
+        "Total target decode CUDA graphs dropped from the cache.",
+        None,
+        GRAPH_CACHE_METRICS.drops_total.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
+        "forge_graph_cache_cap",
+        "gauge",
+        "Current target decode CUDA graph cache cap.",
+        None,
+        GRAPH_CACHE_METRICS.cap.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
+        "forge_graph_cache_size",
+        "gauge",
+        "Current number of cached target decode CUDA graphs.",
+        None,
+        GRAPH_CACHE_METRICS.size.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
+        "forge_draft_graph_cache_captures_total",
+        "counter",
+        "Total DFlash draft CUDA graph captures.",
+        None,
+        DRAFT_GRAPH_CACHE_METRICS.captures_total.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
+        "forge_draft_graph_cache_drops_total",
+        "counter",
+        "Total DFlash draft CUDA graphs dropped from the cache.",
+        None,
+        DRAFT_GRAPH_CACHE_METRICS.drops_total.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
+        "forge_draft_graph_cache_cap",
+        "gauge",
+        "Current DFlash draft CUDA graph cache cap.",
+        None,
+        DRAFT_GRAPH_CACHE_METRICS.cap.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
+        "forge_draft_graph_cache_size",
+        "gauge",
+        "Current number of cached DFlash draft CUDA graphs.",
+        None,
+        DRAFT_GRAPH_CACHE_METRICS.size.load(Ordering::Relaxed),
     );
 
     out

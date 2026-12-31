@@ -45,7 +45,10 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   typed errors), `openai`, `anthropic`, `stream` (SSE adapters), `health`
   (Prometheus `/metrics`, `/health`, `/v1/models`), `discovery` (`/props`,
   `/slots`, `/tokenize`, `/detokenize`, `/v1/messages/count_tokens`),
-  `telemetry` (lock-free `PromHistogram`, `PromTelemetry`, `SlotSnapshot`),
+  `telemetry` (lock-free `PromHistogram`, `PromTelemetry`, `SlotSnapshot`;
+  phase histograms observe only phases the scheduler actually reached, so
+  cancelled/errored requests never fabricate zeroed queue/prefill/decode/TTFT
+  samples),
   plus `tests`; the router, `auth_middleware`, `run_http_server_with_options`,
   `ServerOptions`, and `AppState` live in `mod.rs`. `openai` validates
   `response_format` strictly (`json_object` and Draft 2020-12 `json_schema`
@@ -73,7 +76,11 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   normalizing standalone on the non-QE path, plus `masked_topk_row` full-vocab
   fallback over `logits_raw` under a `json_guard` mask when no top-64
   candidate is allowed),
-  `graph`, `bench_ops`, `bench_layers` (per-layer launch helpers for the
+  `graph` (forward entry points, CUDA graph capture/replay, and the shared
+  `plan_cache_room` cap policy used by the target decode and DFlash draft
+  caches: shrink under VRAM pressure, recover with hysteresis, INFO-level
+  cap/capture/drop logs, and `forge_*graph_cache_*` Prometheus counters/gauges),
+  `bench_ops`, `bench_layers` (per-layer launch helpers for the
   all-52-layer profiler), `bench_roofline` (all-52-layer per-op profiler + RTX
   3090 roofline accounting).
 - `scheduler/` (via `src/scheduler/mod.rs`, which holds `spawn_scheduler`
@@ -89,12 +96,15 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   (mixed-step decode dispatch and HiDraft pending flush), `decode_plain`,
   `json_rows` (JSON-mode candidate filtering for single rows and draft trees so
   JSON requests speculate cleanly without silent prompt-tail schema injection,
-  with full-vocab fallback when no top-64 candidate is allowed), and
+  with full-vocab fallback when no top-64 candidate is allowed; each fallback
+  increments `forge_json_guard_fallbacks_total` and logs at INFO), and
   `logprobs` (pre-mask full-vocab `row_lse` logprobs; `LogitRow.emitted_logit`
   carries the exact logit for a fallback token outside the top-`k` row).
 - `dflash/` (via `src/dflash/mod.rs`, which holds `DFlash2Drafter` and the
   `DF_*`/`HD_*` constants): `weights` (GGUF loading, tensor validation,
-  weight packing), `draft` (tap injection and `draft_block*`), `graph`
+  weight packing), `draft` (tap injection and `draft_block*`; its graph cache
+  uses the same `plan_cache_room` policy and Prometheus metrics as
+  `engine/graph.rs`), `graph`
   (CUDA graph capture/replay enqueue), and `hidraft` (HiDraft page
   scoring/staging).
 - `weights/` (via `src/weights/mod.rs`, which holds `TargetWeights`,
