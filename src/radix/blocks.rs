@@ -31,7 +31,8 @@ const PRUNE_WARN_INTERVAL: Duration = Duration::from_secs(2);
 const PRUNE_WARN_FIRST: u32 = 5;
 
 /// One `prune_spilled_block` event, drained via `take_prune_events()`.
-/// `descendants_removed` counts removed blocks other than the pruned root.
+/// `descendants_removed` is retained for event schema compatibility and is
+/// always 0 under leaf-only pruning (descendants are never cascaded).
 #[derive(Debug, Clone)]
 pub struct DiskPruneEvent {
     pub page_idx: usize,
@@ -289,21 +290,6 @@ impl RadixKvManager {
     #[allow(dead_code)]
     pub(super) fn clear_blocks(&mut self) { self.blocks.clear(); self.children.clear(); self.children_indexed_len = 0; }
 
-    /// Subtree rooted at `root` (root first, then descendants) in
-    /// `O(|subtree|)` via the `children` index; cycle-guarded.
-    fn collect_subtree(&mut self, root: u64) -> Vec<u64> {
-        self.ensure_children_index();
-        let mut out = vec![root];
-        let mut seen: FxHashSet<u64> = FxHashSet::default();
-        seen.insert(root);
-        let mut cursor = 0usize;
-        while cursor < out.len() {
-            let cur = out[cursor]; cursor += 1;
-            if let Some(children) = self.children.get(&cur).cloned() { for child in children { if seen.insert(child) { out.push(child); } } }
-        }
-        out
-    }
-
     pub fn alloc_pages(&mut self, kv: &mut PagedKvPool, n: usize) -> Result<Vec<i32>> {
         self.reconcile_disk_acks();
         while kv.free_pages.len() < n {
@@ -464,50 +450,39 @@ impl RadixKvManager {
         }
     }
 
-    /// Remove a non-resident block and its non-resident descendant
-    /// subtree (no-op for missing/`Resident`). Only `parent.pin_children`
-    /// is decremented, once per removed child whose parent survives.
+    /// Remove one non-resident leaf block (no-op for missing, `Resident`,
+    /// or a block with structural children in any tier). A non-leaf parent
+    /// is kept until its children are gone: pruning never cascades into
+    /// durable RAM/Disk descendants. Only `parent.pin_children` is
+    /// decremented.
     pub(super) fn prune_spilled_block(&mut self, h: u64) -> bool {
         self.prune_spilled_block_with_reason(h, "spilled")
     }
 
     fn prune_spilled_block_with_reason(&mut self, h: u64, reason: &'static str) -> bool {
-        let (root_loc, page_idx) = match self.blocks.get(&h).map(|b| (b.loc, b.block_idx)) {
+        let (root_loc, page_idx, parent_hash) = match self.blocks.get(&h).map(|b| (b.loc, b.block_idx, b.parent_hash)) {
             Some(v) => v,
             None => return false,
         };
         if !matches!(root_loc, BlockLoc::Ram(_) | BlockLoc::Disk(_) | BlockLoc::PendingDisk { .. }) {
             return false;
         }
-        let mut removed: Vec<(u64, u64, BlockLoc)> = Vec::new();
-        let mut hit_turn_ckpt = false;
-        for &desc in &self.collect_subtree(h) {
-            if let Some(blk) = self.blocks.get(&desc) {
-                if !matches!(blk.loc, BlockLoc::Resident(_)) {
-                    removed.push((desc, blk.parent_hash, blk.loc));
-                    if self.swa_snaps.get_mut(&desc).is_some_and(|s| s.tier == SnapTier::TurnCkpt) { hit_turn_ckpt = true; }
-                }
-            }
+        self.ensure_children_index();
+        if self.children.get(&h).is_some_and(|children| !children.is_empty()) {
+            return false;
         }
-        if removed.is_empty() { return false; }
-        let had_durable_copy = self.disk_persisted.contains(&h) || removed.iter().any(|&(d, _, loc)| self.disk_persisted.contains(&d) || matches!(loc, BlockLoc::Disk(_)));
+        let had_durable_copy = self.disk_persisted.contains(&h) || matches!(root_loc, BlockLoc::Disk(_));
+        let hit_turn_ckpt = self.swa_snaps.get_mut(&h).is_some_and(|s| s.tier == SnapTier::TurnCkpt);
         let (disk_pending_jobs, disk_pending_bytes) = self.disk_tier.as_ref().map(|t| (t.pending_jobs(), t.pending_bytes())).unwrap_or((0, 0));
-        let descendants_removed = removed.iter().filter(|&&(d, _, _)| d != h).count();
-        // Descendants first (they reference their parent).
-        for &(desc, _, loc) in removed.iter().rev() {
-            if self.remove_block_entry(desc).is_some() {
-                if let BlockLoc::Ram(rh) = loc { self.ram_tier.remove_page(rh); self.ram_tier.remove_snap(rh); }
-                self.discard_disk_state(desc, loc); self.swa_snaps.remove(&desc);
-            }
-        }
-        let removed_set: FxHashSet<u64> = removed.iter().map(|&(d, _, _)| d).collect();
-        for &(_, parent_hash, _) in &removed {
-            if parent_hash != 0 && !removed_set.contains(&parent_hash) {
-                if let Some(par) = self.blocks.get_mut(&parent_hash) { par.pin_children = par.pin_children.saturating_sub(1); }
-            }
+        if self.remove_block_entry(h).is_none() { return false; }
+        if let BlockLoc::Ram(rh) = root_loc { self.ram_tier.remove_page(rh); self.ram_tier.remove_snap(rh); }
+        self.discard_disk_state(h, root_loc);
+        self.swa_snaps.remove(&h);
+        if parent_hash != 0 {
+            if let Some(par) = self.blocks.get_mut(&parent_hash) { par.pin_children = par.pin_children.saturating_sub(1); }
         }
         self.record_prune_event(&DiskPruneEvent {
-            page_idx, block_hash: h, reason, had_durable_copy, descendants_removed,
+            page_idx, block_hash: h, reason, had_durable_copy, descendants_removed: 0,
             hit_turn_ckpt, disk_pending_jobs, disk_pending_bytes,
         });
         true
@@ -809,54 +784,34 @@ impl RadixKvManager {
         true
     }
 
+    /// Evict the LRU true leaf: no structural children in any tier (RAM /
+    /// Disk / PendingDisk children count), resident and not used by an
+    /// active sequence. Removes only that victim; never cascades into a
+    /// descendant subtree. Returns false if no leaf is eligible.
     pub(super) fn evict_one_leaf(&mut self, kv: &mut PagedKvPool) -> bool {
-        let mut candidates: Vec<(u64, u64)> = self.blocks.values()
-            .filter(|b| b.resident_children == 0 && b.loc.resident_page().is_some_and(|p| self.active_refs[p as usize] == 0))
-            .map(|b| (b.last_tick, b.hash)).collect();
-        candidates.sort_unstable();
-        for (_, victim_hash) in candidates {
-            let to_remove = self.collect_subtree(victim_hash);
-            // P0 guard: never evict a candidate whose collected subtree
-            // contains any active Resident page (stale `resident_children`
-            // must not free a live child's GPU page). Skip to the next
-            // candidate; commit only a fully inactive subtree.
-            if to_remove.iter().any(|&h| self.blocks.get(&h).and_then(|b| b.loc.resident_page())
-                .is_some_and(|p| self.active_refs[p as usize] > 0)) { continue; }
-            for &h in to_remove.iter().rev() {
-                if h == victim_hash { continue; }
-                if let Some(blk) = self.remove_block_entry(h) {
-                    match blk.loc {
-                        BlockLoc::Ram(rh) => { self.ram_tier.remove_page(rh); self.ram_tier.remove_snap(rh); }
-                        BlockLoc::Resident(p) => {
-                            let idx = p as usize;
-                            self.block_refs[idx] = self.block_refs[idx].saturating_sub(1);
-                            if self.active_refs[idx] == 0 && self.block_refs[idx] == 0 { kv.free_pages.push(p); }
-                        }
-                        _ => {}
-                    }
-                    self.discard_disk_state(h, blk.loc);
-                    self.swa_snaps.remove(&h);
-                }
-            }
-            if let Some(blk) = self.remove_block_entry(victim_hash) {
-                self.swa_snaps.remove(&victim_hash);
-                self.discard_disk_state(victim_hash, blk.loc);
-                if blk.parent_hash != 0 {
-                    if let Some(par) = self.blocks.get_mut(&blk.parent_hash) {
-                        par.pin_children = par.pin_children.saturating_sub(1);
-                        par.resident_children = par.resident_children.saturating_sub(1);
-                    }
-                }
-                if let BlockLoc::Resident(p) = blk.loc {
-                    let idx = p as usize;
-                    self.block_refs[idx] = self.block_refs[idx].saturating_sub(1);
-                    if self.active_refs[idx] == 0 && self.block_refs[idx] == 0 { kv.free_pages.push(p); }
-                }
-                self.evictions += 1;
-                return true;
+        self.ensure_children_index();
+        let Some((victim_hash, victim_page)) = self.blocks.values()
+            .filter(|b| self.children.get(&b.hash).is_none_or(Vec::is_empty)
+                && b.loc.resident_page().is_some_and(|p| self.active_refs[p as usize] == 0))
+            .min_by_key(|b| (b.last_tick, b.hash))
+            .map(|b| (b.hash, b.loc.resident_page().unwrap()))
+        else {
+            return false;
+        };
+        let Some(blk) = self.remove_block_entry(victim_hash) else { return false; };
+        self.swa_snaps.remove(&victim_hash);
+        self.discard_disk_state(victim_hash, blk.loc);
+        if blk.parent_hash != 0 {
+            if let Some(par) = self.blocks.get_mut(&blk.parent_hash) {
+                par.pin_children = par.pin_children.saturating_sub(1);
+                par.resident_children = par.resident_children.saturating_sub(1);
             }
         }
-        false
+        let idx = victim_page as usize;
+        self.block_refs[idx] = self.block_refs[idx].saturating_sub(1);
+        if self.active_refs[idx] == 0 && self.block_refs[idx] == 0 { kv.free_pages.push(victim_page); }
+        self.evictions += 1;
+        true
     }
 
     /// Count physical KV pages currently referenced by active sequences.
@@ -865,18 +820,23 @@ impl RadixKvManager {
     }
 
     /// Count how many physical KV pages could actually be freed by
-    /// repeated `evict_one_leaf()` / `spill_one_leaf()` calls without
-    /// mutating `blocks`: peel Resident leaves with no resident children
-    /// and inactive pages; `Ram`/`Disk` blocks never count and never
-    /// block peeling (their parent's `resident_children` excludes them).
+    /// repeated `evict_one_leaf()` calls without mutating `blocks`: peel
+    /// inactive Resident true leaves only. Any structural child in any
+    /// tier (including RAM/Disk) blocks its parent until removed, matching
+    /// `evict_one_leaf`.
     pub fn count_evictable_pages(&self) -> usize {
-        let mut sim_res_children: FxHashMap<u64, u32> =
+        let mut sim_children: FxHashMap<u64, u32> =
             FxHashMap::with_capacity_and_hasher(self.blocks.len(), Default::default());
+        for b in self.blocks.values() { sim_children.insert(b.hash, 0); }
+        for b in self.blocks.values() {
+            if b.parent_hash != 0 && self.blocks.contains_key(&b.parent_hash) {
+                if let Some(c) = sim_children.get_mut(&b.parent_hash) { *c += 1; }
+            }
+        }
         let mut sim_block_refs = self.block_refs.clone();
         let mut queue: Vec<u64> = Vec::new();
         for b in self.blocks.values() {
-            sim_res_children.insert(b.hash, b.resident_children);
-            if b.resident_children == 0 {
+            if sim_children.get(&b.hash).copied().unwrap_or(0) == 0 {
                 if let Some(p) = b.loc.resident_page() {
                     if self.active_refs[p as usize] == 0 {
                         queue.push(b.hash);
@@ -895,7 +855,7 @@ impl RadixKvManager {
             sim_block_refs[idx] = sim_block_refs[idx].saturating_sub(1);
             if self.active_refs[idx] == 0 { evictable += 1; }
             if blk.parent_hash != 0 {
-                if let Some(c) = sim_res_children.get_mut(&blk.parent_hash) {
+                if let Some(c) = sim_children.get_mut(&blk.parent_hash) {
                     *c = c.saturating_sub(1);
                     if *c == 0 {
                         if let Some(par) = self.blocks.get(&blk.parent_hash) {

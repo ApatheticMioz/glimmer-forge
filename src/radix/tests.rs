@@ -410,7 +410,7 @@ fn test_disk_snap_corrupt_or_missing_falls_back_to_earlier_ckpt_and_clears_ghost
 }
 
 #[test]
-fn test_evict_one_leaf_clears_disk_spilled_snap_for_resident_and_ram_blocks() {
+fn test_evict_one_leaf_clears_disk_spilled_snap_for_resident_leaf_and_preserves_ram_child() {
     // Resident victim: its snap was spilled to disk by SnapCache eviction.
     let dir = tempfile::tempdir().unwrap();
     let mut rkv = RadixKvManager::new(8);
@@ -433,8 +433,8 @@ fn test_evict_one_leaf_clears_disk_spilled_snap_for_resident_and_ram_blocks() {
     assert!(!rkv.swa_snaps.contains_key(&h_res));
     assert_eq!(rkv.evictions, 1);
 
-    // Ram descendant: evicting its Resident parent removes the Ram
-    // child and must clear the child's disk-tier ghost entries too.
+    // Resident parent with a durable Ram child is not a leaf: it must stay,
+    // and the child's Ram/disk state must survive until the child is gone.
     let dir2 = tempfile::tempdir().unwrap();
     let mut rkv = RadixKvManager::new(8);
     rkv.swa_snaps = SnapCache::new(16);
@@ -460,11 +460,15 @@ fn test_evict_one_leaf_clears_disk_spilled_snap_for_resident_and_ram_blocks() {
     rkv.disk_persisted.insert(h_child);
     rkv.block_refs[0] = 1;
     let mut kv = dummy_kv();
-    assert!(rkv.evict_one_leaf(&mut kv), "resident root must be evictable");
+    assert!(!rkv.evict_one_leaf(&mut kv), "parent with durable Ram child is not a leaf");
+    assert!(rkv.blocks.contains_key(&h_root) && rkv.blocks.contains_key(&h_child));
+    assert!(rkv.ram_tier.contains_page(h_child));
+    assert!(rkv.disk_snaps.contains(&h_child) && rkv.disk_persisted.contains(&h_child));
+    assert_eq!(rkv.evictions, 0);
+    // Once the child leaf is pruned, the parent becomes evictable.
+    assert!(rkv.prune_spilled_block(h_child));
+    assert!(rkv.evict_one_leaf(&mut kv), "resident root becomes a leaf after child removal");
     assert!(!rkv.blocks.contains_key(&h_root) && !rkv.blocks.contains_key(&h_child));
-    assert!(!rkv.disk_snaps.contains(&h_child), "stale disk_snaps orphan for Ram descendant");
-    assert!(!rkv.disk_persisted.contains(&h_child), "stale disk_persisted orphan for Ram descendant");
-    assert!(!rkv.ram_tier.contains_page(h_child));
     assert_eq!(rkv.evictions, 1);
 }
 
@@ -686,7 +690,9 @@ fn resilience_unwinnable_deficit_preserves_cache_and_retry_falls_back() {
     rkv.blocks.get_mut(&hashes[2]).unwrap().loc = BlockLoc::Ram(hashes[2]); // dead: no Ram entry
     rkv.swa_snaps.insert(snap(hashes[1], 0x11, 1, SnapTier::Reply));
     rkv.swa_snaps.insert(snap(hashes[3], 0x22, 2, SnapTier::Reply));
-    assert!(rkv.prune_spilled_block(hashes[2]));
+    // `hashes[2]` has a child, so leaf-only pruning keeps it and the subtree.
+    assert!(!rkv.prune_spilled_block(hashes[2]));
+    assert!(rkv.blocks.contains_key(&hashes[2]) && rkv.blocks.contains_key(&hashes[3]));
     let mut prompt: Vec<u32> = (1..=512).collect();
     prompt.extend(9000..9010);
     let (found, _longest, reason) = rkv.find_and_resolve_snap(&prompt, 3, 16, Some(256));
@@ -725,7 +731,8 @@ fn resilience_bounded_retry_missing_page_and_root() {
     kv.n_swa_layers = 0;
     let out = rkv.match_and_restore(&mut kv, None, &(1..=256u32).chain(9000..9010).collect::<Vec<_>>(), 0, 0, std::ptr::null_mut()).unwrap();
     assert_eq!((out.matched_tokens, out.page_tbl, out.df_restored, out.hd_restored), (0, Vec::new(), false, None));
-    assert!(!rkv.blocks.contains_key(&hashes[0]));
+    assert!(rkv.blocks.contains_key(&hashes[0]), "missing non-leaf root is kept so durable descendants are not destroyed");
+    assert!(rkv.blocks.contains_key(&hashes[1]));
     assert!(rkv.active_refs.iter().all(|&r| r == 0));
 }
 
