@@ -4,7 +4,7 @@ use super::types::{
     count_reasoning_tokens, openai_error_response, openai_invalid_request,
     openai_rejection_response, openai_scheduler_error, parse_openai_logprobs_params,
     parse_reasoning_effort_with_default,
-    parse_stops, validate_unsupported_openai_params, ChatCompletionReq,
+    parse_stops, validate_tools, validate_unsupported_openai_params, ChatCompletionReq,
 };
 use axum::http::StatusCode;
 use super::telemetry::{diag_outcome_from_finish_reason, record_diag_request_summary};
@@ -93,7 +93,9 @@ pub(crate) async fn chat_completions_handler(
         Ok(j) => j,
         Err(rej) => {
             let msg = rej.body_text();
-            let param = if msg.contains("top_logprobs") {
+            let param = if msg.contains("tools") {
+                Some("tools")
+            } else if msg.contains("top_logprobs") {
                 Some("top_logprobs")
             } else if msg.contains("logprobs") {
                 Some("logprobs")
@@ -107,6 +109,10 @@ pub(crate) async fn chat_completions_handler(
             return openai_rejection_response(&rej, param);
         }
     };
+
+    if let Err(msg) = validate_tools(req.tools.as_deref()) {
+        return openai_invalid_request(&msg, Some("tools"));
+    }
 
     if let Err((msg, param)) = validate_unsupported_openai_params(
         req.presence_penalty,

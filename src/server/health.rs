@@ -550,7 +550,7 @@ pub(crate) fn render_prometheus(st: &HttpState, vram_free: usize, vram_total: us
         &mut out,
         "forge_queue_wait_ms_last",
         "gauge",
-        "Queue wait duration in milliseconds for the most recently admitted request.",
+        "Pure queue wait in milliseconds (excludes restore/allocation) for the most recently admitted request.",
         None,
         m.queue_wait_ms_last.load(Ordering::Relaxed),
     );

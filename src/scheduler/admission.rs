@@ -3,8 +3,8 @@
 
 use super::spec_mixed::flush_all_hidraft_pending;
 use super::state::{
-    build_request_timings, flush_hidraft_pending, prefix_hash_1k, ActiveSeq, GenRequest,
-    PendingRequest, ServerMetrics, StreamEvent,
+    admission_queue_wait_ms, build_request_timings, flush_hidraft_pending, prefix_hash_1k,
+    ActiveSeq, GenRequest, PendingRequest, ServerMetrics, StreamEvent,
 };
 use crate::chat::{FastJsonGuard, PromptPart};
 use crate::dflash::{DFlash2Drafter, DF_RING_CAP, HD_TOK_Q8_BYTES};
@@ -589,7 +589,6 @@ pub(super) fn admit_waiting(
     img_start_id: u32,
     img_end_id: u32,
     metrics: &ServerMetrics,
-    telemetry: &crate::server::PromTelemetry,
     drafter_reload_pending: &mut bool,
     drafter_reload_last_attempt: &mut Option<Instant>,
 ) -> bool {
@@ -657,6 +656,8 @@ pub(super) fn admit_waiting(
             Err(e) => { let _ = req.tx.send(StreamEvent::Error(format!("{}", e))); }
         }
     }
+    // Pure queue wait ends before parked-vision release, restore, and page allocation.
+    let admission_start = Instant::now();
     // All waiting images are encoded: release GPU buffers before the next model
     // step, then reload DFlash once if any request in this batch swapped it out.
     if let Some(pv) = parked_vision.as_mut() {
@@ -861,10 +862,9 @@ pub(super) fn admit_waiting(
         let history = ptoks.clone();
 
         let prefill_start = Instant::now();
-        let queue_wait_ms = prefill_start.saturating_duration_since(t_queue_enter).as_millis() as u64;
+        let queue_wait_ms = admission_queue_wait_ms(t_queue_enter, admission_start);
         metrics.queue_wait_ms_total.fetch_add(queue_wait_ms, Ordering::Relaxed);
         metrics.queue_wait_ms_last.store(queue_wait_ms, Ordering::Relaxed);
-        telemetry.request_queue_time_seconds.observe_seconds(queue_wait_ms as f64 / 1000.0);
         let _ = req.tx.send(StreamEvent::PromptInfo { total: prompt_len, cache: matched });
         if req.return_progress && matched > 0 {
             let _ = req.tx.send(StreamEvent::PromptProgress {
@@ -930,7 +930,7 @@ pub(super) fn admit_waiting(
             ignore_eos: req.ignore_eos,
             cache_prompt: req.cache_prompt,
             t_first_tok: None,
-            t_http_recv: req.t_http_recv, t_prep_done: Some(t_prep_done), t_queue_enter, t_admit: prefill_start,
+            t_http_recv: req.t_http_recv, t_prep_done: Some(t_prep_done), t_queue_enter, t_admit: admission_start,
             t_restore_start, t_restore_done, t_prefill_done: None, t_last_tok: None, t_finish: None,
             prefix_hash_1k: p1k,
             restore_tier, restore_initial_structural_tokens: restore_initial, restore_effective_tokens: restore_effective,

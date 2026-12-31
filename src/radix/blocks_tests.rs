@@ -206,6 +206,21 @@ fn count_evictable_pages_excludes_ram_and_disk_blocks() {
 }
 
 #[test]
+fn active_pages_drops_to_zero_after_prefix_release_while_resident_remains() {
+    let mut rkv = RadixKvManager::new(4);
+    rkv.blocks.insert(10, blk(10, 0, BlockLoc::Resident(0), 0, 0));
+    rkv.block_refs[0] = 1;
+    rkv.active_refs[0] = 1;
+    assert_eq!(rkv.active_pages(), 1);
+    let mut kv = dummy_kv();
+    rkv.release_pages(&mut kv, &[0]);
+    assert_eq!(rkv.active_pages(), 0);
+    assert_eq!(rkv.blocks.get(&10).map(|b| b.loc), Some(BlockLoc::Resident(0)));
+    assert_eq!(rkv.block_refs[0], 1);
+    assert!(kv.free_pages.is_empty());
+}
+
+#[test]
 fn telemetry_getters_default_to_zero() {
     let rkv = RadixKvManager::new(4);
     assert_eq!(

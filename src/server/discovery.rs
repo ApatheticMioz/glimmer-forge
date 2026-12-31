@@ -5,7 +5,7 @@
 use super::types::{
     anthropic_error_response, anthropic_invalid_request, anthropic_rejection_response,
     openai_error_response, openai_rejection_response, parse_anthropic_thinking_with_default,
-    AnthropicCountTokensReq, DetokenizeReq, TokenizeReq,
+    validate_tools, AnthropicCountTokensReq, DetokenizeReq, TokenizeReq,
 };
 use super::HttpState;
 use crate::chat::{render_muse_chat_chunks_with_replay, ChatMessage, PromptPart};
@@ -116,6 +116,9 @@ pub(crate) async fn anthropic_count_tokens_handler(
         Ok(j) => j,
         Err(rej) => return anthropic_rejection_response(&rej),
     };
+    if let Err(msg) = validate_tools(req.tools.as_deref()) {
+        return anthropic_invalid_request(&msg);
+    }
     let (anth_thinking, anth_strength) =
         match parse_anthropic_thinking_with_default(
             req.thinking.as_ref(),

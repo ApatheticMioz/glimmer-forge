@@ -228,6 +228,12 @@ impl ServerMetrics {
     }
 }
 
+/// Pure queue wait in milliseconds: from enqueue to admission start,
+/// excluding restore/allocation work after admission begins.
+pub(super) fn admission_queue_wait_ms(t_queue_enter: Instant, admission_start: Instant) -> u64 {
+    admission_start.saturating_duration_since(t_queue_enter).as_millis() as u64
+}
+
 /// Hash of the first `min(len, 1024)` prompt tokens (LE `u32` bytes,
 /// mirroring `radix::restore::prefix_1k_hash`): an opaque, run-local
 /// prefix identity that never exposes token text. `None` for an empty
@@ -267,7 +273,7 @@ pub(super) fn build_request_timings(
             _ => 0.0,
         },
         prefill_ms: span(
-            seq.t_restore_done.unwrap_or(seq.t_admit),
+            seq.t_restore_done.unwrap_or(seq.prefill_start),
             seq.t_prefill_done,
             first.unwrap_or(t_finish),
         ),
@@ -359,6 +365,7 @@ pub(super) struct ActiveSeq {
     pub(super) t_http_recv: Instant,
     pub(super) t_prep_done: Option<Instant>,
     pub(super) t_queue_enter: Instant,
+    /// Admission start, captured before restore/allocation work.
     pub(super) t_admit: Instant,
     pub(super) t_restore_start: Option<Instant>,
     pub(super) t_restore_done: Option<Instant>,

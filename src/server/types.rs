@@ -172,6 +172,50 @@ pub fn validate_unsupported_openai_params(
     Ok(())
 }
 
+/// Validate the `tools` array for both OpenAI and Anthropic request shapes.
+/// Accepts OpenAI `{function:{name}}`, Anthropic/direct `{name}`, and
+/// namespace `{type:"namespace", name, tools:[...]}` entries.
+pub fn validate_tools(tools: Option<&[Value]>) -> Result<(), String> {
+    let Some(tools) = tools else {
+        return Ok(());
+    };
+    for (i, tool) in tools.iter().enumerate() {
+        validate_tool(tool).map_err(|e| format!("invalid 'tools[{}]': {}", i, e))?;
+    }
+    Ok(())
+}
+
+fn validate_tool(tool: &Value) -> Result<(), String> {
+    let Some(obj) = tool.as_object() else {
+        return Err("tool must be an object".to_string());
+    };
+    if obj.get("type").and_then(|v| v.as_str()) == Some("namespace") {
+        validate_tool_name(obj.get("name"))?;
+        let Some(members) = obj.get("tools").and_then(|v| v.as_array()) else {
+            return Err("namespace 'tools' must be an array".to_string());
+        };
+        for (i, member) in members.iter().enumerate() {
+            validate_tool(member).map_err(|e| format!("tools[{}]: {}", i, e))?;
+        }
+        return Ok(());
+    }
+    if let Some(func) = obj.get("function") {
+        let Some(func) = func.as_object() else {
+            return Err("'function' must be an object".to_string());
+        };
+        return validate_tool_name(func.get("name"));
+    }
+    validate_tool_name(obj.get("name"))
+}
+
+fn validate_tool_name(name: Option<&Value>) -> Result<(), String> {
+    match name {
+        Some(Value::String(s)) if !s.trim().is_empty() => Ok(()),
+        Some(_) => Err("'name' must be a non-empty string".to_string()),
+        None => Err("missing 'name'".to_string()),
+    }
+}
+
 /// Strictly validate Anthropic `thinking` object + `reasoning_effort`.
 /// Returns `(thinking_enabled, strength)`.
 /// When `thinking.budget_tokens` is provided and `reasoning_effort` is omitted,
@@ -340,12 +384,25 @@ pub(crate) fn openai_invalid_request(message: &str, param: Option<&str>) -> Resp
     )
 }
 
+/// Map serde deserialization failures (`JsonDataError`, 422) to 400 while
+/// preserving 413 payload-too-large, 400 syntax, and 415 media-type statuses.
+fn json_rejection_status(rej: &axum::extract::rejection::JsonRejection) -> StatusCode {
+    if matches!(
+        rej,
+        axum::extract::rejection::JsonRejection::JsonDataError(_)
+    ) {
+        StatusCode::BAD_REQUEST
+    } else {
+        rej.status()
+    }
+}
+
 pub(crate) fn openai_rejection_response(
     rej: &axum::extract::rejection::JsonRejection,
     param: Option<&str>,
 ) -> Response {
     openai_error_response(
-        rej.status(),
+        json_rejection_status(rej),
         &rej.body_text(),
         "invalid_request_error",
         param,
@@ -397,7 +454,11 @@ pub(crate) fn anthropic_invalid_request(message: &str) -> Response {
 pub(crate) fn anthropic_rejection_response(
     rej: &axum::extract::rejection::JsonRejection,
 ) -> Response {
-    anthropic_error_response(rej.status(), "invalid_request_error", &rej.body_text())
+    anthropic_error_response(
+        json_rejection_status(rej),
+        "invalid_request_error",
+        &rej.body_text(),
+    )
 }
 
 pub(crate) fn anthropic_scheduler_error(message: &str) -> Response {

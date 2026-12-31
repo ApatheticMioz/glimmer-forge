@@ -203,7 +203,7 @@ fn sync_telemetry(
         metrics.diag_dropped_events.store(sink.dropped_events(), std::sync::atomic::Ordering::Relaxed);
     }
     let pool = eng.kv.max_global_pages as u64;
-    let used = eng.kv.max_global_pages.saturating_sub(eng.kv.free_pages.len()) as u64;
+    let used = rkv.active_pages() as u64;
     telemetry.set_kv_pages(used, pool, KV_GLOBAL_PAGE as u64);
     if active.is_empty() && !*slots_had_active {
         return;
@@ -396,7 +396,6 @@ pub fn spawn_scheduler(
                     img_start_id,
                     img_end_id,
                     &m_bg,
-                    &telemetry,
                     &mut drafter_reload_pending,
                     &mut drafter_reload_last_attempt,
                 ) {

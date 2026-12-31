@@ -814,6 +814,7 @@ async fn bearer_and_x_api_key_auth_middleware() {
 
 #[path = "tests_disk_metrics.rs"]
 mod disk_metrics;
+#[path = "tests_validation.rs"] mod validation;
 
 #[test]
 fn json_schema_meta_validation_rejects_non_bool_strict_and_empty_name() {

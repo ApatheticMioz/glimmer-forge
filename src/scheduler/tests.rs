@@ -4,14 +4,14 @@ use super::admission::decode_reserve_pages;
 use super::asymmetric_interleave_plan;
 use super::logprobs::{compute_emitted_and_top_logprobs, emit_seq_token_isolated, LogitRow};
 use super::prefill::prefill_boundary_cap;
-use super::state::{ActiveSeq, StreamEvent};
+use super::state::{build_request_timings, ActiveSeq, ServerMetrics, StreamEvent};
 use crate::chat::FastJsonGuard;
 use crate::planner::HybridDraftPlanner;
 use crate::spec::{SampleParams, SpecGovernor};
 use crate::tokenizer::Tokenizer;
 use crate::vision::EncodedImage;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 fn test_seq(prompt_tokens: Vec<u32>, pos: usize) -> (ActiveSeq, mpsc::UnboundedReceiver<StreamEvent>) {
@@ -302,6 +302,58 @@ fn admission_decode_reserve_backpressures_262k_pool_without_blocking_single_requ
         active_1m.push((5500, 0));
     }
     assert_eq!(active_1m.len(), 20);
+}
+
+fn zero_metrics() -> ServerMetrics {
+    use std::sync::atomic::AtomicU64;
+    ServerMetrics {
+        requests_total: AtomicU64::new(0), active_seqs: AtomicU64::new(0),
+        waiting_seqs: AtomicU64::new(0), prompt_tokens_total: AtomicU64::new(0),
+        cached_tokens_total: AtomicU64::new(0), gen_tokens_total: AtomicU64::new(0),
+        spec_steps_total: AtomicU64::new(0), spec_accepted_total: AtomicU64::new(0),
+        radix_evictions_total: AtomicU64::new(0), snap_evictions_total: AtomicU64::new(0),
+        hidraft_strips_total: AtomicU64::new(0), radix_miss_no_snap_total: AtomicU64::new(0),
+        queue_wait_ms_total: AtomicU64::new(0), queue_wait_ms_last: AtomicU64::new(0),
+        swa_snaps_count: AtomicU64::new(0), swa_dflash_bytes: AtomicU64::new(0),
+        hidraft_snap_bytes: AtomicU64::new(0), vis_cache_bytes: AtomicU64::new(0),
+        dflash_strips_total: AtomicU64::new(0), kv_ram_spills_total: AtomicU64::new(0),
+        kv_ram_restores_total: AtomicU64::new(0), kv_ram_evictions_total: AtomicU64::new(0),
+        kv_ram_bytes: AtomicU64::new(0), kv_disk_writes_total: AtomicU64::new(0),
+        kv_disk_restores_total: AtomicU64::new(0), kv_disk_errors_total: AtomicU64::new(0),
+        kv_disk_evictions_total: AtomicU64::new(0), kv_disk_dropped_total: AtomicU64::new(0),
+        kv_disk_free_bytes: AtomicU64::new(0), kv_disk_reserve_bytes: AtomicU64::new(0),
+        kv_disk_drops_by_reason: [const { AtomicU64::new(0) }; 14],
+        kv_disk_evictions_by_reason: [const { AtomicU64::new(0) }; 14],
+        kv_disk_pending_jobs: AtomicU64::new(0), kv_disk_pending_bytes: AtomicU64::new(0),
+        kv_disk_dropped_duplicate: AtomicU64::new(0), diag_dropped_events: AtomicU64::new(0),
+        kv_disk_bytes: AtomicU64::new(0), max_ctx: 1024, max_slots: 1,
+        model_name: "m".to_string(),
+    }
+}
+
+#[test]
+fn queue_wait_excludes_restore_and_alloc_time() {
+    use super::state::admission_queue_wait_ms;
+    let t_queue_enter = Instant::now();
+    let admission_start = t_queue_enter + Duration::from_millis(12);
+    let prefill_start = admission_start + Duration::from_millis(80); // restore + alloc
+    assert_eq!(admission_queue_wait_ms(t_queue_enter, admission_start), 12);
+    assert_eq!(admission_queue_wait_ms(t_queue_enter, prefill_start), 92);
+
+    let mut seq = test_seq(vec![1; 8], 0).0;
+    seq.t_queue_enter = t_queue_enter;
+    seq.t_admit = admission_start;
+    seq.prefill_start = prefill_start;
+    seq.t_restore_start = Some(admission_start);
+    seq.t_restore_done = None;
+    seq.t_first_tok = Some(prefill_start + Duration::from_millis(10));
+    let timings = build_request_timings(
+        &seq,
+        prefill_start + Duration::from_millis(10),
+        &zero_metrics(),
+    );
+    assert!((timings.queue_wait_ms - 12.0).abs() < 1e-6, "queue_wait_ms={}", timings.queue_wait_ms);
+    assert!((timings.prefill_ms - 10.0).abs() < 1e-6, "prefill_ms={}", timings.prefill_ms);
 }
 
 #[test]

@@ -49,7 +49,8 @@ pub use types::{
     parse_anthropic_thinking, parse_anthropic_thinking_with_default,
     parse_default_reasoning_effort, parse_openai_logprobs_params, parse_reasoning_effort,
     parse_reasoning_effort_with_default, resolve_default_reasoning_effort,
-    validate_unsupported_openai_params, AnthropicCountTokensReq, AnthropicReq, ChatCompletionReq,
+    validate_tools, validate_unsupported_openai_params, AnthropicCountTokensReq, AnthropicReq,
+    ChatCompletionReq,
     DetokenizeReq, StreamOptions, TokenizeReq,
 };
 #[allow(unused_imports)]

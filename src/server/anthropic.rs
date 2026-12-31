@@ -3,7 +3,8 @@
 use super::openai::atem_tool_grammar_lark;
 use super::types::{
     anthropic_error_response, anthropic_invalid_request, anthropic_rejection_response,
-    anthropic_scheduler_error, parse_anthropic_thinking_with_default, AnthropicReq,
+    anthropic_scheduler_error, parse_anthropic_thinking_with_default, validate_tools,
+    AnthropicReq,
 };
 use axum::http::StatusCode;
 use super::telemetry::{diag_outcome_from_finish_reason, record_diag_request_summary};
@@ -32,6 +33,10 @@ pub(crate) async fn anthropic_messages_handler(
         Ok(j) => j,
         Err(rej) => return anthropic_rejection_response(&rej),
     };
+
+    if let Err(msg) = validate_tools(req.tools.as_deref()) {
+        return anthropic_invalid_request(&msg);
+    }
 
     let (anth_thinking, anth_strength) =
         match parse_anthropic_thinking_with_default(

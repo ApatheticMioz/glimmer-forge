@@ -859,6 +859,11 @@ impl RadixKvManager {
         false
     }
 
+    /// Count physical KV pages currently referenced by active sequences.
+    pub fn active_pages(&self) -> usize {
+        self.active_refs.iter().filter(|&&refs| refs > 0).count()
+    }
+
     /// Count how many physical KV pages could actually be freed by
     /// repeated `evict_one_leaf()` / `spill_one_leaf()` calls without
     /// mutating `blocks`: peel Resident leaves with no resident children
