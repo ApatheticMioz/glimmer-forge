@@ -533,3 +533,101 @@ fn forward_page_evictions_transient_not_poisoned_by_prior_oversize() {
     gate.released.store(true, Ordering::SeqCst);
 }
 
+fn discovered_page(hash: u64, parent_hash: u64, block_idx: u32, block_len: u16) -> DiscoveredBlock {
+    DiscoveredBlock { hash, parent_hash, block_idx, block_len }
+}
+
+fn kept_hashes(discovered: Vec<DiscoveredBlock>) -> Vec<u64> {
+    let dir = tempfile::tempdir().unwrap();
+    let tier = make_disk_tier(dir.path(), 0x9001, u64::MAX / 2);
+    let mgr = RadixKvManager::new_with_tiers(
+        64,
+        0,
+        0,
+        Some((tier, discovered, Vec::new())),
+        std::ptr::null_mut(),
+    )
+    .unwrap();
+    let mut kept: Vec<u64> = mgr.blocks.keys().copied().collect();
+    kept.sort_unstable();
+    kept
+}
+
+#[test]
+fn startup_chain_prunes_missing_parent_and_keeps_root() {
+    let full = KV_GLOBAL_PAGE as u16;
+    assert_eq!(
+        kept_hashes(vec![
+            discovered_page(0x10, 0, 0, full),
+            discovered_page(0x11, 0x99, 1, full),
+        ]),
+        vec![0x10]
+    );
+}
+
+#[test]
+fn startup_chain_prunes_cycle() {
+    let full = KV_GLOBAL_PAGE as u16;
+    assert!(kept_hashes(vec![
+        discovered_page(0x20, 0x21, 1, full),
+        discovered_page(0x21, 0x20, 0, full),
+    ])
+    .is_empty());
+}
+
+#[test]
+fn startup_chain_prunes_partial_root() {
+    let full = KV_GLOBAL_PAGE as u16;
+    assert_eq!(
+        kept_hashes(vec![
+            discovered_page(0x40, 0, 1, full),
+            discovered_page(0x41, 0, 0, full),
+        ]),
+        vec![0x41]
+    );
+}
+
+#[test]
+fn startup_chain_validates_leaf_block_len() {
+    let full = KV_GLOBAL_PAGE as u16;
+    assert!(kept_hashes(vec![discovered_page(0x50, 0, 0, full - 1)]).is_empty());
+    assert_eq!(
+        kept_hashes(vec![
+            discovered_page(0x52, 0, 0, full),
+            discovered_page(0x53, 0x52, 1, full - 1),
+        ]),
+        vec![0x52]
+    );
+}
+
+#[test]
+fn startup_chain_prunes_orphan_snap_file_and_keeps_root_snap() {
+    let dir = tempfile::tempdir().unwrap();
+    let fp = 0x9002;
+    let tier = make_disk_tier(dir.path(), fp, u64::MAX / 2);
+    tier.enqueue_snap(0x99, Arc::from([9u8; 4]));
+    wait_until(
+        || tier.writes.load(std::sync::atomic::Ordering::SeqCst) == 1,
+        "orphan snap write",
+    );
+    let ns = tier.namespace_dir.clone();
+    let orphan_path = super::super::disk_index::snap_path(&ns, 0x99);
+    assert!(orphan_path.exists());
+    let full = KV_GLOBAL_PAGE as u16;
+    let mgr = RadixKvManager::new_with_tiers(
+        64,
+        0,
+        0,
+        Some((
+            tier,
+            vec![discovered_page(0x10, 0, 0, full)],
+            vec![0x10, 0x99],
+        )),
+        std::ptr::null_mut(),
+    )
+    .unwrap();
+    assert!(mgr.disk_snaps.contains(&0x10));
+    assert!(!mgr.disk_snaps.contains(&0x99), "orphan snap must be pruned");
+    assert!(!orphan_path.exists(), "orphan snap file must be synchronously removed at startup");
+}
+

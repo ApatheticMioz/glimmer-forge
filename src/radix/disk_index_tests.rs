@@ -1,6 +1,6 @@
 use super::*;
 use crate::radix::disk_tier::{
-    fingerprint_hex, DiskKvTier, FreeSpaceProvider, HEADER_LEN,
+    encode_header, fingerprint_hex, DiskKvTier, DiskRecordKind, FreeSpaceProvider, HEADER_LEN,
 };
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -119,8 +119,32 @@ fn journal_replays_writes_deletes_and_touches() {
     wait_writes(&tier, 1);
     tier.enqueue_delete_page(0x10);
     wait_used(&tier, record_len(16) + record_len(8));
+    std::thread::sleep(Duration::from_millis(5));
     assert_eq!(&*tier.read_page(0x30, 16).unwrap(), &[3u8; 16]);
     drop(tier);
+
+    let ns = ns_dir(dir.path(), fp);
+    reset_opens();
+    let detailed = open_namespace_index_detailed(&ns, fp).unwrap();
+    assert_eq!(detailed.source, "index");
+    assert_eq!(detailed.errors, 0);
+    assert_eq!(record_opens(), 0);
+    assert_eq!(
+        detailed.blocks,
+        vec![DiscoveredBlock {
+            hash: 0x30,
+            parent_hash: 0x10,
+            block_idx: 1,
+            block_len: 128,
+        }]
+    );
+    assert_eq!(detailed.snaps, vec![0x20]);
+    let touched = detailed.index.entries.get(&(false, 0x30)).unwrap();
+    assert!(
+        touched.mtime > touched.file_mtime,
+        "touch journal must advance LRU mtime beyond the file mtime"
+    );
+    drop(detailed);
 
     let (reopened, blocks, snaps) = open_tier(dir.path(), fp, 1 << 30);
     assert_eq!(
@@ -149,7 +173,17 @@ fn touch_journal_is_replayed_into_index_mtime() {
     let ns = ns_dir(dir.path(), fp);
     fs::create_dir_all(&ns).unwrap();
     let path = page_path(&ns, 0xABC);
-    fs::write(&path, vec![0u8; record_len(4) as usize]).unwrap();
+    let header = encode_header(DiskRecordKind::Page, 0xABC, 0, 0, 128, &[7u8; 4]);
+    let mut bytes = header.to_vec();
+    bytes.extend_from_slice(&[7u8; 4]);
+    fs::write(&path, bytes).unwrap();
+    let old = UNIX_EPOCH + Duration::from_secs(1_000);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
     let mut index = DiskIndex::new(fp);
     let seq = index.take_seq();
     index.insert(IndexEntry {
@@ -160,7 +194,8 @@ fn touch_journal_is_replayed_into_index_mtime() {
         block_idx: 0,
         block_len: 128,
         len: record_len(4),
-        mtime: UNIX_EPOCH,
+        mtime: old,
+        file_mtime: old,
         insert_seq: seq,
     });
     persist_snapshot(&ns, &index, 1).unwrap();
@@ -169,9 +204,11 @@ fn touch_journal_is_replayed_into_index_mtime() {
     index.touch(false, 0xABC);
     drop(index);
 
-    let (_blocks, _snaps, _used, loaded) = open_namespace_index(&ns, fp);
-    let entry = loaded.entries.get(&(false, 0xABC)).unwrap();
-    assert!(entry.mtime > UNIX_EPOCH, "touch mtime must survive replay");
+    let detailed = open_namespace_index_detailed(&ns, fp).unwrap();
+    assert_eq!(detailed.source, "index");
+    let entry = detailed.index.entries.get(&(false, 0xABC)).unwrap();
+    assert!(entry.mtime > old, "touch mtime must survive replay");
+    assert_eq!(entry.file_mtime, old, "touch must not rewrite file_mtime");
 }
 
 #[test]

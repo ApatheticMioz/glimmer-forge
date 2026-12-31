@@ -15,6 +15,8 @@ mod spec_single;
 mod state;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod spawn_tests;
 
 pub(crate) use logprobs::TokenLogprob;
 #[allow(unused_imports)]
@@ -139,7 +141,7 @@ pub(crate) fn publish_initial_disk_metrics(metrics: &ServerMetrics, tier: Option
         used_bytes = s.used_bytes,
         free_bytes = s.free_bytes,
         reserve_bytes = s.reserve_bytes,
-        ready = true,
+        ready = tier.startup_ready(),
         "disk KV metrics published before HTTP ready"
     );
 }
@@ -292,8 +294,8 @@ pub fn spawn_scheduler(
         max_slots: eng.kv.max_swa_slots,
         model_name,
     });
-    publish_initial_disk_metrics(&metrics, disk_tier.as_ref().map(|(tier, _, _)| tier));
     let m_bg = metrics.clone();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
 
     std::thread::Builder::new()
         .name("glimmer-gpu-sched".into())
@@ -310,13 +312,21 @@ pub fn spawn_scheduler(
                 )
                 .unwrap_or_else(|e| panic!("failed to initialize tiered RadixKvManager: {e:#}"))
             };
+            // Publish disk metrics after rkv construction / startup chain
+            // pruning so /metrics reports the post-prune state, and signal
+            // ready only after the values are visible.
+            publish_initial_disk_metrics(&m_bg, rkv.disk_tier_ref());
+            let disk_ready = rkv
+                .disk_tier_ref()
+                .is_none_or(|tier| tier.startup_ready());
             tracing::info!(
                 disk_used_bytes = rkv.disk_used_bytes(),
                 disk_free_bytes = rkv.disk_free_bytes(),
                 disk_reserve_bytes = rkv.disk_reserve_bytes(),
-                ready = true,
+                ready = disk_ready,
                 "KV scheduler initialized"
             );
+            let _ = ready_tx.send(());
             let mut waiting: VecDeque<PendingRequest> = VecDeque::new();
             let mut active: Vec<ActiveSeq> = Vec::new();
             let mut free_swa: Vec<usize> = (0..eng.kv.max_swa_slots).rev().collect();
@@ -669,6 +679,9 @@ pub fn spawn_scheduler(
             }
         })
         .expect("failed to spawn scheduler thread");
+    if ready_rx.recv().is_err() {
+        panic!("scheduler thread exited during initialization");
+    }
 
     EngineSchedulerHandle {
         req_tx,

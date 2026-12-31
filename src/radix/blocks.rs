@@ -185,6 +185,10 @@ impl RadixKvManager {
         }
     }
 
+    pub fn disk_tier_ref(&self) -> Option<&DiskKvTier> {
+        self.disk_tier.as_ref()
+    }
+
     pub fn new_with_tiers(
         max_global_pages: usize,
         page_bytes: usize,
@@ -212,9 +216,12 @@ impl RadixKvManager {
                 let mut cur = start;
                 loop {
                     if !seen.insert(cur.hash) { return false; }
+                    // Validate the leaf and every ancestor: block_len must
+                    // match a full global page before trusting any link.
+                    if cur.block_len as usize != KV_GLOBAL_PAGE { return false; }
                     if cur.parent_hash == 0 { return cur.block_idx == 0; }
                     let Some(par) = by_hash.get(&cur.parent_hash) else { return false };
-                    if par.block_len as usize != KV_GLOBAL_PAGE || cur.block_idx as usize != par.block_idx as usize + 1 { return false; }
+                    if cur.block_idx as usize != par.block_idx as usize + 1 { return false; }
                     cur = par;
                 }
             };
@@ -228,8 +235,8 @@ impl RadixKvManager {
                 if d.parent_hash != 0 { if let Some(par) = mgr.blocks.get_mut(&d.parent_hash) { par.pin_children += 1; } }
             }
             if let Some(tier) = mgr.disk_tier.as_ref() {
-                for d in &pruned { tier.enqueue_delete_page(d.hash); }
-                for &h in &snaps { if !mgr.blocks.contains_key(&h) { tier.enqueue_delete_snap(h); } }
+                for d in &pruned { tier.remove_record_now(false, d.hash); }
+                for &h in &snaps { if !mgr.blocks.contains_key(&h) { tier.remove_record_now(true, h); } }
             }
             mgr.disk_snaps.extend(snaps.into_iter().filter(|h| mgr.blocks.contains_key(h)));
         }

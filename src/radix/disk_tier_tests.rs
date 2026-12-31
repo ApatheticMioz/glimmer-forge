@@ -744,3 +744,89 @@
         assert!(page_path(&t.namespace_dir, 0x11).exists(), "shallower page survives");
         assert!(!snap_path(&t.namespace_dir, 0x22).exists(), "deep snap at block_idx=5 evicted first");
     }
+
+    fn writer_ctx_for(t: &DiskKvTier) -> WriterCtx {
+        WriterCtx {
+            ns_dir: t.namespace_dir.clone(),
+            max_bytes: u64::MAX,
+            reserve_override: None,
+            provider: t.provider.clone(),
+            pages: t.in_flight_pages.clone(),
+            snaps: t.in_flight_snaps.clone(),
+            index: t.index.clone(),
+            writes: t.writes.clone(),
+            errors: t.errors.clone(),
+            evictions: t.evictions.clone(),
+            dropped: t.dropped.clone(),
+            used_bytes: t.used_bytes.clone(),
+            acks: t.acks.clone(),
+            drop_counts: t.drop_counts.clone(),
+            evictions_by_reason: t.evictions_by_reason.clone(),
+            last_drop_reason: t.last_drop_reason.clone(),
+            free_bytes: t.free_bytes_gauge.clone(),
+            reserve_bytes: t.reserve_bytes_gauge.clone(),
+            pending_bytes: t.pending_bytes.clone(),
+            pending_jobs: t.pending_jobs.clone(),
+            delete_retry: t.delete_retry.clone(),
+        }
+    }
+
+    #[test]
+    fn concurrent_eviction_and_quarantine_subtract_used_bytes_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = std::sync::Arc::new(tier(dir.path(), 0x7013, 1 << 30, generous()));
+        t.enqueue_page(0x66, 0, 0, 128, Arc::from([1u8; 4]));
+        wait_writes(&t, 1);
+        let used = HEADER_LEN as u64 + 4;
+        assert_eq!(t.used_bytes.load(Ordering::SeqCst), used);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        *TEST_AFTER_UNLINK.lock().unwrap() =
+            Some(std::sync::Arc::new(move || { barrier.wait(); }));
+        let path = page_path(&t.namespace_dir, 0x66);
+        let t1 = t.clone();
+        let t2 = t.clone();
+        let h1 = std::thread::spawn(move || {
+            let ctx = writer_ctx_for(&t1);
+            evict_one(&ctx, Path::new("<not-the-victim>"), DiskDropReason::CapFull)
+        });
+        let h2 = std::thread::spawn(move || {
+            t2.quarantine_corrupt(&path, false, 0x66, 4);
+        });
+        let evicted = h1.join().unwrap();
+        h2.join().unwrap();
+        *TEST_AFTER_UNLINK.lock().unwrap() = None;
+        assert_eq!(t.used_bytes.load(Ordering::SeqCst), 0, "used_bytes must be subtracted exactly once");
+        assert!(!page_path(&t.namespace_dir, 0x66).exists());
+        assert!(
+            evicted.is_some()
+                || !lock_index(&t.index).entries.contains_key(&(false, 0x66u64)),
+            "eviction or quarantine must own the removal"
+        );
+    }
+
+    #[test]
+    fn touch_mtime_survives_restart_and_drives_eviction_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = HEADER_LEN as u64 + 16;
+        let fp = 0x7014;
+        {
+            let t = tier(dir.path(), fp, 2 * rec, generous());
+            // B is written first (older on disk); A is newer on disk.
+            t.enqueue_page(0xB, 0, 0, 128, Arc::from([1u8; 16]));
+            wait_writes(&t, 1);
+            std::thread::sleep(Duration::from_millis(20));
+            t.enqueue_page(0xA, 0, 0, 128, Arc::from([2u8; 16]));
+            wait_writes(&t, 2);
+            std::thread::sleep(Duration::from_millis(20));
+            // Touch B through a disk read so its LRU mtime becomes newest.
+            assert_eq!(&*t.read_page(0xB, 16).unwrap(), &[1u8; 16]);
+        }
+        {
+            let t = tier(dir.path(), fp, 2 * rec, generous());
+            t.enqueue_page(0xC, 0, 0, 128, Arc::from([3u8; 16]));
+            wait_writes(&t, 1);
+            assert!(page_path(&t.namespace_dir, 0xB).exists(), "touched B must survive restart + eviction");
+            assert!(!page_path(&t.namespace_dir, 0xA).exists(), "untouched older A is evicted");
+            assert!(page_path(&t.namespace_dir, 0xC).exists());
+        }
+    }

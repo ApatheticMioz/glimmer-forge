@@ -435,10 +435,11 @@ fn test_evict_one_leaf_clears_disk_spilled_snap_for_resident_and_ram_blocks() {
 
     // Ram descendant: evicting its Resident parent removes the Ram
     // child and must clear the child's disk-tier ghost entries too.
+    let dir2 = tempfile::tempdir().unwrap();
     let mut rkv = RadixKvManager::new(8);
     rkv.swa_snaps = SnapCache::new(16);
     rkv.ram_tier = RamKvTier::new(1024);
-    rkv.disk_tier = Some(make_disk_tier(dir.path()));
+    rkv.disk_tier = Some(make_disk_tier(dir2.path()));
     let tokens: Vec<u32> = (1..=256).collect();
     let hashes = insert_resident_chain(&mut rkv, &tokens);
     let (h_root, h_child) = (hashes[0], hashes[1]);

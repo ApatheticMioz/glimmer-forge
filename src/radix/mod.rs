@@ -13,7 +13,9 @@
 
 mod blocks;
 mod disk_index;
+mod disk_index_format;
 mod disk_tier;
+mod namespace_lock;
 mod ram_tier;
 mod restore;
 mod snaps;

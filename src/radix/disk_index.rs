@@ -3,80 +3,73 @@
 //! A compact, versioned, checksummed snapshot of the namespace is written
 //! atomically at startup, and every add/remove/touch mutation afterwards is
 //! appended to a checksummed journal. A warm restart loads the snapshot,
-//! validates indexed files with a single metadata stat per entry (never
-//! opening the KV records), replays the journal, and compacts. Any version or
-//! fingerprint mismatch, checksum failure, or truncated snapshot falls back to
-//! the full single-read header scan. A partial journal tail (crash mid-append)
-//! is discarded while the valid prefix is replayed.
-use super::disk_tier::{
-    fingerprint_hex, is_transient_io, parse_header, read_at_exact, DiscoveredBlock,
-    DiskRecordKind, FGKV_MAGIC, HEADER_LEN, KV_DISK_FORMAT_VERSION,
+//! replays the journal, validates each indexed file against its stored size
+//! and on-disk mtime (re-probing only changed files), and compacts. Any
+//! version or fingerprint mismatch, checksum failure, or truncated snapshot
+//! falls back to the full single-read header scan. A partial journal tail
+//! (crash mid-append) is discarded while the valid prefix is replayed.
+use super::disk_index_format::{
+    decode_snapshot, encode_journal_header, encode_journal_record, replay_journal_file,
+    LoadedSnapshot,
 };
-
-#[cfg(test)]
-thread_local! {
-    pub(super) static TEST_SCAN_RECORD_OPENS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-#[cfg(test)]
-fn count_test_record_open() {
-    TEST_SCAN_RECORD_OPENS.with(|count| count.set(count.get() + 1));
-}
-#[cfg(not(test))]
-#[inline]
-fn count_test_record_open() {}
-use rustc_hash::{FxHashMap, FxHashSet};
+use super::disk_tier::{fingerprint_hex, DiscoveredBlock};
+use super::namespace_lock::NamespaceLock;
+use rustc_hash::FxHashMap;
 use std::fs::{self, File};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use xxhash_rust::xxh3::{xxh3_128, Xxh3};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-pub(super) const INDEX_SNAPSHOT_NAME: &str = ".kv_index.snapshot";
-pub(super) const INDEX_JOURNAL_NAME: &str = ".kv_index.journal";
-const SNAPSHOT_MAGIC: [u8; 4] = *b"FGKI";
-const JOURNAL_MAGIC: [u8; 4] = *b"FGKJ";
-const RECORD_MAGIC: [u8; 4] = *b"FGJR";
-const INDEX_VERSION: u32 = 1;
-const SNAPSHOT_PREFIX_LEN: usize = 48;
-const SNAPSHOT_HEADER_LEN: usize = 64;
-const SNAPSHOT_ENTRY_LEN: usize = 51;
-const JOURNAL_HEADER_LEN: usize = 24;
-const JOURNAL_RECORD_PREFIX_LEN: usize = 60;
-const JOURNAL_RECORD_LEN: usize = 76;
-const OP_UPSERT: u8 = 1;
-const OP_REMOVE: u8 = 2;
-const OP_TOUCH: u8 = 3;
+pub(crate) use super::disk_index_format::IndexEntry;
+pub(super) use super::disk_index_format::{page_path, snap_path};
+pub(super) use super::disk_index_format::{
+    INDEX_JOURNAL_NAME, INDEX_SNAPSHOT_NAME, JOURNAL_HEADER_LEN, OP_REMOVE, OP_TOUCH, OP_UPSERT,
+};
+#[cfg(test)]
+pub(super) use super::disk_index_format::JOURNAL_RECORD_LEN;
 
-pub(super) fn page_path(ns_dir: &Path, hash: u64) -> PathBuf {
-    ns_dir.join(format!("blk_{hash:016x}.fgkv"))
-}
-pub(super) fn snap_path(ns_dir: &Path, hash: u64) -> PathBuf {
-    ns_dir.join(format!("snp_{hash:016x}.fgsnp"))
-}
+#[path = "disk_index_scan.rs"]
+mod disk_index_scan;
+use disk_index_scan::{can_persist_index, reconcile_warm_index, scan_namespace};
+#[cfg(test)]
+use disk_index_scan::{
+    parse_record_name, TEST_FAIL_READ_DIR, TEST_FAIL_REMOVE, TEST_SCAN_RECORD_OPENS,
+};
 
-#[derive(Clone, Debug)]
-pub(crate) struct IndexEntry {
-    pub path: PathBuf,
-    pub is_snap: bool,
-    pub hash: u64,
-    pub parent_hash: u64,
-    pub block_idx: u32,
-    pub block_len: u16,
-    pub len: u64,
-    pub mtime: SystemTime,
-    pub insert_seq: u64,
-}
+pub(super) const JOURNAL_COMPACT_RECORDS: u64 = 2048;
+pub(super) const JOURNAL_COMPACT_BYTES: u64 = 512 * 1024;
 
 pub(crate) struct DiskIndex {
     pub entries: FxHashMap<(bool, u64), IndexEntry>,
     pub next_seq: u64,
     journal: Option<File>,
     fingerprint: u128,
+    ns_dir: Option<PathBuf>,
+    files: u64,
+    journal_records: u64,
+    journal_bytes: u64,
+    persistence_errors: u64,
+    last_persistence_error: Option<String>,
+    namespace_lock: Option<NamespaceLock>,
+    startup_ready: bool,
 }
 
 impl DiskIndex {
     pub fn new(fingerprint: u128) -> Self {
-        Self { entries: FxHashMap::default(), next_seq: 1, journal: None, fingerprint }
+        Self {
+            entries: FxHashMap::default(),
+            next_seq: 1,
+            journal: None,
+            fingerprint,
+            ns_dir: None,
+            files: 0,
+            journal_records: 0,
+            journal_bytes: JOURNAL_HEADER_LEN as u64,
+            persistence_errors: 0,
+            last_persistence_error: None,
+            namespace_lock: None,
+            startup_ready: true,
+        }
     }
     /// In-memory insert only (cold scan, replay, or rollback after a failed
     /// unlink). Journaled mutations go through `upsert_persisted` /
@@ -89,6 +82,34 @@ impl DiskIndex {
         self.next_seq += 1;
         seq
     }
+    pub(super) fn startup_ready(&self) -> bool {
+        self.startup_ready
+    }
+    #[cfg(test)]
+    pub(super) fn persistence_errors(&self) -> u64 {
+        self.persistence_errors
+    }
+    #[cfg(test)]
+    pub(super) fn last_persistence_error(&self) -> Option<&str> {
+        self.last_persistence_error.as_deref()
+    }
+    fn record_persistence_error(&mut self, op: &str, error: &io::Error) {
+        self.persistence_errors += 1;
+        let namespace = self
+            .ns_dir
+            .as_deref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        tracing::warn!(
+            namespace = %namespace,
+            op,
+            error = %error,
+            persistence_errors = self.persistence_errors,
+            "disk KV index journal persistence failed"
+        );
+        self.last_persistence_error = Some(format!("{op}: {error}"));
+    }
+    #[allow(clippy::too_many_arguments)]
     fn append(
         &mut self,
         op: u8,
@@ -99,19 +120,45 @@ impl DiskIndex {
         block_len: u16,
         len: u64,
         mtime: SystemTime,
+        file_mtime: SystemTime,
         insert_seq: u64,
     ) {
-        let Some(file) = self.journal.as_mut() else { return };
         let record = encode_journal_record(
-            op, is_snap, hash, parent_hash, block_idx, block_len, len, mtime, insert_seq,
+            op,
+            is_snap,
+            hash,
+            parent_hash,
+            block_idx,
+            block_len,
+            len,
+            mtime,
+            file_mtime,
+            insert_seq,
         );
-        if let Err(e) = file.write_all(&record) {
-            tracing::warn!(error = %e, op, "failed to append disk KV index journal record");
+        let write_result = match self.journal.as_mut() {
+            Some(file) => file.write_all(&record),
+            None => return,
+        };
+        if let Err(e) = write_result {
+            self.record_persistence_error("append", &e);
+            return;
         }
+        self.journal_records += 1;
+        self.journal_bytes += record.len() as u64;
+        self.maybe_compact();
     }
     pub fn upsert_persisted(&mut self, entry: IndexEntry) {
-        self.append(
-            OP_UPSERT,
+        let (
+            is_snap,
+            hash,
+            parent_hash,
+            block_idx,
+            block_len,
+            len,
+            mtime,
+            file_mtime,
+            insert_seq,
+        ) = (
             entry.is_snap,
             entry.hash,
             entry.parent_hash,
@@ -119,9 +166,22 @@ impl DiskIndex {
             entry.block_len,
             entry.len,
             entry.mtime,
+            entry.file_mtime,
             entry.insert_seq,
         );
         self.insert(entry);
+        self.append(
+            OP_UPSERT,
+            is_snap,
+            hash,
+            parent_hash,
+            block_idx,
+            block_len,
+            len,
+            mtime,
+            file_mtime,
+            insert_seq,
+        );
     }
     pub fn remove_persisted(&mut self, is_snap: bool, hash: u64) -> Option<IndexEntry> {
         let entry = self.entries.remove(&(is_snap, hash));
@@ -131,7 +191,18 @@ impl DiskIndex {
         entry
     }
     pub fn note_removed(&mut self, is_snap: bool, hash: u64) {
-        self.append(OP_REMOVE, is_snap, hash, 0, 0, 0, 0, UNIX_EPOCH, 0);
+        self.append(
+            OP_REMOVE,
+            is_snap,
+            hash,
+            0,
+            0,
+            0,
+            0,
+            UNIX_EPOCH,
+            UNIX_EPOCH,
+            0,
+        );
     }
     /// LRU touch on a disk hit: refresh the in-memory `mtime` and journal it
     /// (the KV record file itself is untouched) so a hot record keeps its
@@ -144,186 +215,66 @@ impl DiskIndex {
         if let Some(entry) = self.entries.get_mut(&(is_snap, hash)) {
             entry.mtime = mtime;
         }
-        self.append(OP_TOUCH, is_snap, hash, 0, 0, 0, 0, mtime, 0);
-    }
-}
-
-fn u32_at(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
-}
-fn u64_at(bytes: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
-}
-fn u128_at(bytes: &[u8], offset: usize) -> u128 {
-    u128::from_le_bytes(bytes[offset..offset + 16].try_into().unwrap())
-}
-fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
-    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-}
-fn put_u64(bytes: &mut [u8], offset: usize, value: u64) {
-    bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
-}
-
-fn system_time_parts(t: SystemTime) -> (u64, u32) {
-    match t.duration_since(UNIX_EPOCH) {
-        Ok(d) => (d.as_secs(), d.subsec_nanos()),
-        Err(_) => (0, 0),
-    }
-}
-fn system_time_from_parts(secs: u64, nanos: u32) -> SystemTime {
-    UNIX_EPOCH + Duration::new(secs, nanos.min(999_999_999))
-}
-
-fn encode_snapshot(index: &DiskIndex, files: u64) -> Vec<u8> {
-    let mut entries: Vec<&IndexEntry> = index.entries.values().collect();
-    entries.sort_unstable_by_key(|e| (e.is_snap, e.hash));
-    let mut payload = Vec::with_capacity(entries.len() * SNAPSHOT_ENTRY_LEN);
-    for entry in entries {
-        let mut b = [0u8; SNAPSHOT_ENTRY_LEN];
-        b[0] = entry.is_snap as u8;
-        put_u64(&mut b, 1, entry.hash);
-        put_u64(&mut b, 9, entry.parent_hash);
-        put_u32(&mut b, 17, entry.block_idx);
-        b[21..23].copy_from_slice(&entry.block_len.to_le_bytes());
-        put_u64(&mut b, 23, entry.len);
-        let (secs, nanos) = system_time_parts(entry.mtime);
-        put_u64(&mut b, 31, secs);
-        put_u32(&mut b, 39, nanos);
-        put_u64(&mut b, 43, entry.insert_seq);
-        payload.extend_from_slice(&b);
-    }
-    let mut prefix = [0u8; SNAPSHOT_PREFIX_LEN];
-    prefix[0..4].copy_from_slice(&SNAPSHOT_MAGIC);
-    put_u32(&mut prefix, 4, INDEX_VERSION);
-    prefix[8..24].copy_from_slice(&index.fingerprint.to_le_bytes());
-    put_u64(&mut prefix, 24, index.next_seq);
-    put_u64(&mut prefix, 32, index.entries.len() as u64);
-    put_u64(&mut prefix, 40, files);
-    let mut hasher = Xxh3::new();
-    hasher.update(&prefix);
-    hasher.update(&payload);
-    let checksum = hasher.digest128();
-    let mut out = Vec::with_capacity(SNAPSHOT_HEADER_LEN + payload.len());
-    out.extend_from_slice(&prefix);
-    out.extend_from_slice(&checksum.to_le_bytes());
-    out.extend_from_slice(&payload);
-    out
-}
-
-struct LoadedSnapshot {
-    entries: FxHashMap<(bool, u64), IndexEntry>,
-    next_seq: u64,
-    files: u64,
-}
-
-fn decode_snapshot(
-    bytes: &[u8],
-    ns_dir: &Path,
-    fingerprint: u128,
-) -> Result<LoadedSnapshot, String> {
-    if bytes.len() < SNAPSHOT_HEADER_LEN {
-        return Err(format!("snapshot truncated ({} bytes)", bytes.len()));
-    }
-    if bytes[0..4] != SNAPSHOT_MAGIC {
-        return Err("snapshot magic mismatch".to_string());
-    }
-    let version = u32_at(bytes, 4);
-    if version != INDEX_VERSION {
-        return Err(format!("snapshot version {version} != {INDEX_VERSION}"));
-    }
-    if u128_at(bytes, 8) != fingerprint {
-        return Err("snapshot fingerprint mismatch".to_string());
-    }
-    let next_seq = u64_at(bytes, 24);
-    let entry_count = u64_at(bytes, 32);
-    let files = u64_at(bytes, 40);
-    let checksum = u128_at(bytes, 48);
-    let payload = &bytes[SNAPSHOT_HEADER_LEN..];
-    let expected_len = (entry_count as usize)
-        .checked_mul(SNAPSHOT_ENTRY_LEN)
-        .ok_or_else(|| "snapshot entry count overflow".to_string())?;
-    if payload.len() != expected_len {
-        return Err(format!(
-            "snapshot payload length {} != expected {}",
-            payload.len(),
-            expected_len
-        ));
-    }
-    let mut hasher = Xxh3::new();
-    hasher.update(&bytes[..SNAPSHOT_PREFIX_LEN]);
-    hasher.update(payload);
-    if hasher.digest128() != checksum {
-        return Err("snapshot checksum mismatch".to_string());
-    }
-    let mut entries = FxHashMap::default();
-    for chunk in payload.chunks_exact(SNAPSHOT_ENTRY_LEN) {
-        let is_snap = match chunk[0] {
-            0 => false,
-            1 => true,
-            other => return Err(format!("snapshot entry kind {other} invalid")),
-        };
-        let hash = u64_at(chunk, 1);
-        let parent_hash = u64_at(chunk, 9);
-        let block_idx = u32_at(chunk, 17);
-        let block_len = u16::from_le_bytes(chunk[21..23].try_into().unwrap());
-        let len = u64_at(chunk, 23);
-        let mtime = system_time_from_parts(u64_at(chunk, 31), u32_at(chunk, 39));
-        let insert_seq = u64_at(chunk, 43);
-        let path = if is_snap { snap_path(ns_dir, hash) } else { page_path(ns_dir, hash) };
-        entries.insert(
-            (is_snap, hash),
-            IndexEntry {
-                path,
-                is_snap,
-                hash,
-                parent_hash,
-                block_idx,
-                block_len,
-                len,
-                mtime,
-                insert_seq,
-            },
+        self.append(
+            OP_TOUCH,
+            is_snap,
+            hash,
+            0,
+            0,
+            0,
+            0,
+            mtime,
+            UNIX_EPOCH,
+            0,
         );
     }
-    Ok(LoadedSnapshot { entries, next_seq, files })
-}
-
-fn encode_journal_header(fingerprint: u128) -> [u8; JOURNAL_HEADER_LEN] {
-    let mut header = [0u8; JOURNAL_HEADER_LEN];
-    header[0..4].copy_from_slice(&JOURNAL_MAGIC);
-    put_u32(&mut header, 4, INDEX_VERSION);
-    header[8..24].copy_from_slice(&fingerprint.to_le_bytes());
-    header
-}
-
-fn encode_journal_record(
-    op: u8,
-    is_snap: bool,
-    hash: u64,
-    parent_hash: u64,
-    block_idx: u32,
-    block_len: u16,
-    len: u64,
-    mtime: SystemTime,
-    insert_seq: u64,
-) -> [u8; JOURNAL_RECORD_LEN] {
-    let mut r = [0u8; JOURNAL_RECORD_LEN];
-    r[0..4].copy_from_slice(&RECORD_MAGIC);
-    put_u32(&mut r, 4, INDEX_VERSION);
-    r[8] = op;
-    r[9] = is_snap as u8;
-    put_u64(&mut r, 10, hash);
-    put_u64(&mut r, 18, parent_hash);
-    put_u32(&mut r, 26, block_idx);
-    r[30..32].copy_from_slice(&block_len.to_le_bytes());
-    put_u64(&mut r, 32, len);
-    let (secs, nanos) = system_time_parts(mtime);
-    put_u64(&mut r, 40, secs);
-    put_u32(&mut r, 48, nanos);
-    put_u64(&mut r, 52, insert_seq);
-    let checksum = xxh3_128(&r[..JOURNAL_RECORD_PREFIX_LEN]);
-    r[60..76].copy_from_slice(&checksum.to_le_bytes());
-    r
+    fn maybe_compact(&mut self) {
+        if self.journal_records < JOURNAL_COMPACT_RECORDS
+            && self.journal_bytes < JOURNAL_COMPACT_BYTES
+        {
+            return;
+        }
+        let Some(ns_dir) = self.ns_dir.clone() else {
+            return;
+        };
+        let snapshot_result = persist_snapshot_internal(
+            &ns_dir,
+            &self.entries,
+            self.next_seq,
+            self.fingerprint,
+            self.files,
+        );
+        if let Err(e) = snapshot_result {
+            self.record_persistence_error("compaction snapshot", &e);
+            return;
+        }
+        // Close the current journal handle before replacing it; Windows cannot
+        // rename over an open file handle reliably.
+        self.journal = None;
+        match persist_journal_header(&ns_dir, self.fingerprint) {
+            Ok(()) => match open_journal_append(&ns_dir) {
+                Ok(file) => {
+                    self.journal = Some(file);
+                    self.journal_records = 0;
+                    self.journal_bytes = JOURNAL_HEADER_LEN as u64;
+                    tracing::info!(
+                        namespace = %ns_dir.display(),
+                        entries = self.entries.len(),
+                        files = self.files,
+                        "compacted disk KV index journal"
+                    );
+                }
+                Err(e) => {
+                    self.journal = None;
+                    self.record_persistence_error("reopening compacted journal", &e);
+                }
+            },
+            Err(e) => {
+                self.journal = None;
+                self.record_persistence_error("resetting compacted journal", &e);
+            }
+        }
+    }
 }
 
 fn load_snapshot_file(ns_dir: &Path, fingerprint: u128) -> Result<Option<LoadedSnapshot>, String> {
@@ -336,101 +287,35 @@ fn load_snapshot_file(ns_dir: &Path, fingerprint: u128) -> Result<Option<LoadedS
     decode_snapshot(&bytes, ns_dir, fingerprint).map(Some)
 }
 
-fn replay_journal_file(
+fn persist_snapshot_internal(
     ns_dir: &Path,
+    entries: &FxHashMap<(bool, u64), IndexEntry>,
+    next_seq: u64,
     fingerprint: u128,
-    snapshot: &mut LoadedSnapshot,
-) -> Result<u64, String> {
-    let path = ns_dir.join(INDEX_JOURNAL_NAME);
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(format!("reading journal: {e}")),
-    };
-    if bytes.len() < JOURNAL_HEADER_LEN {
-        return Err(format!("journal truncated before header ({} bytes)", bytes.len()));
-    }
-    if bytes[0..4] != JOURNAL_MAGIC {
-        return Err("journal magic mismatch".to_string());
-    }
-    let version = u32_at(&bytes, 4);
-    if version != INDEX_VERSION {
-        return Err(format!("journal version {version} != {INDEX_VERSION}"));
-    }
-    if u128_at(&bytes, 8) != fingerprint {
-        return Err("journal fingerprint mismatch".to_string());
-    }
-    let mut offset = JOURNAL_HEADER_LEN;
-    let mut records = 0u64;
-    while offset < bytes.len() {
-        if bytes.len() - offset < JOURNAL_RECORD_LEN {
-            tracing::warn!(
-                trailing_bytes = bytes.len() - offset,
-                "ignoring partial disk KV index journal tail"
-            );
-            break;
-        }
-        let rec = &bytes[offset..offset + JOURNAL_RECORD_LEN];
-        if rec[0..4] != RECORD_MAGIC {
-            return Err("journal record magic mismatch".to_string());
-        }
-        if u32_at(rec, 4) != INDEX_VERSION {
-            return Err("journal record version mismatch".to_string());
-        }
-        if u128_at(rec, 60) != xxh3_128(&rec[..JOURNAL_RECORD_PREFIX_LEN]) {
-            return Err("journal record checksum mismatch".to_string());
-        }
-        let op = rec[8];
-        let is_snap = match rec[9] {
-            0 => false,
-            1 => true,
-            other => return Err(format!("journal record kind {other} invalid")),
-        };
-        let hash = u64_at(rec, 10);
-        match op {
-            OP_UPSERT => {
-                let insert_seq = u64_at(rec, 52);
-                let path =
-                    if is_snap { snap_path(ns_dir, hash) } else { page_path(ns_dir, hash) };
-                snapshot.entries.insert(
-                    (is_snap, hash),
-                    IndexEntry {
-                        path,
-                        is_snap,
-                        hash,
-                        parent_hash: u64_at(rec, 18),
-                        block_idx: u32_at(rec, 26),
-                        block_len: u16::from_le_bytes(rec[30..32].try_into().unwrap()),
-                        len: u64_at(rec, 32),
-                        mtime: system_time_from_parts(u64_at(rec, 40), u32_at(rec, 48)),
-                        insert_seq,
-                    },
-                );
-                snapshot.next_seq = snapshot.next_seq.max(insert_seq.saturating_add(1));
-            }
-            OP_REMOVE => {
-                snapshot.entries.remove(&(is_snap, hash));
-            }
-            OP_TOUCH => {
-                if let Some(entry) = snapshot.entries.get_mut(&(is_snap, hash)) {
-                    entry.mtime = system_time_from_parts(u64_at(rec, 40), u32_at(rec, 48));
-                }
-            }
-            other => return Err(format!("journal record op {other} invalid")),
-        }
-        records += 1;
-        offset += JOURNAL_RECORD_LEN;
-    }
-    Ok(records)
-}
-
-fn persist_snapshot(ns_dir: &Path, index: &DiskIndex, files: u64) -> io::Result<()> {
-    let bytes = encode_snapshot(index, files);
+    files: u64,
+) -> io::Result<()> {
+    let bytes = super::disk_index_format::encode_snapshot(
+        entries,
+        next_seq,
+        fingerprint,
+        files,
+    );
     let tmp = tempfile::Builder::new().prefix(".tmp-").tempfile_in(ns_dir)?;
     tmp.as_file().write_all(&bytes)?;
     tmp.as_file().flush()?;
-    tmp.persist(ns_dir.join(INDEX_SNAPSHOT_NAME)).map_err(io::Error::other)?;
+    tmp.persist(ns_dir.join(INDEX_SNAPSHOT_NAME))
+        .map_err(io::Error::other)?;
     Ok(())
+}
+
+fn persist_snapshot(ns_dir: &Path, index: &DiskIndex, files: u64) -> io::Result<()> {
+    persist_snapshot_internal(
+        ns_dir,
+        &index.entries,
+        index.next_seq,
+        index.fingerprint,
+        files,
+    )
 }
 
 fn persist_journal_header(ns_dir: &Path, fingerprint: u128) -> io::Result<()> {
@@ -438,7 +323,8 @@ fn persist_journal_header(ns_dir: &Path, fingerprint: u128) -> io::Result<()> {
     let tmp = tempfile::Builder::new().prefix(".tmp-").tempfile_in(ns_dir)?;
     tmp.as_file().write_all(&header)?;
     tmp.as_file().flush()?;
-    tmp.persist(ns_dir.join(INDEX_JOURNAL_NAME)).map_err(io::Error::other)?;
+    tmp.persist(ns_dir.join(INDEX_JOURNAL_NAME))
+        .map_err(io::Error::other)?;
     Ok(())
 }
 
@@ -471,265 +357,48 @@ fn blocks_from_index(index: &DiskIndex) -> (Vec<DiscoveredBlock>, Vec<u64>) {
     (blocks, snaps)
 }
 
-struct ScanResult {
-    blocks: Vec<DiscoveredBlock>,
-    snaps: Vec<u64>,
-    used: u64,
-    index: DiskIndex,
-    checked: u64,
-    accepted: u64,
-    purged: u64,
+
+#[allow(dead_code)] // surfaced through startup logs and inspected by disk_index tests
+pub(super) struct NamespaceOpen {
+    pub blocks: Vec<DiscoveredBlock>,
+    pub snaps: Vec<u64>,
+    pub used: u64,
+    pub index: DiskIndex,
+    pub source: &'static str,
+    pub ready: bool,
+    pub files: u64,
+    pub accepted: u64,
+    pub errors: u64,
+    pub purged: u64,
+    pub elapsed_ms: u64,
+    pub fallback_reason: Option<String>,
 }
 
-enum Probe {
-    Accept(super::disk_tier::RecordHeader),
-    Purge,
-    Skip,
-}
-
-/// Single-read header validation for one record file: accept a matching v2
-/// header, purge a recognizable other-version header, skip anything else.
-fn probe_record(file: &File, md_len: u64, expected_hash: u64, kind: DiskRecordKind) -> Probe {
-    let mut hdr = [0u8; HEADER_LEN];
-    if read_at_exact(file, &mut hdr, 0).is_err() {
-        let mut prefix = [0u8; 8];
-        if read_at_exact(file, &mut prefix, 0).is_err() || prefix[0..4] != FGKV_MAGIC {
-            return Probe::Skip;
-        }
-        if u32::from_le_bytes(prefix[4..8].try_into().unwrap()) != KV_DISK_FORMAT_VERSION {
-            return Probe::Purge;
-        }
-        return Probe::Skip;
-    }
-    if hdr[0..4] != FGKV_MAGIC {
-        return Probe::Skip;
-    }
-    if u32::from_le_bytes(hdr[4..8].try_into().unwrap()) != KV_DISK_FORMAT_VERSION {
-        return Probe::Purge;
-    }
-    let Some(header) = parse_header(&hdr) else { return Probe::Skip };
-    if header.kind != kind
-        || header.hash != expected_hash
-        || md_len != HEADER_LEN as u64 + header.payload_len as u64
-    {
-        return Probe::Skip;
-    }
-    Probe::Accept(header)
-}
-
-fn parse_record_name(name: &str) -> Option<(u64, DiskRecordKind)> {
-    let (hex, kind) = if let Some(h) = name.strip_prefix("blk_").and_then(|s| s.strip_suffix(".fgkv")) {
-        (h, DiskRecordKind::Page)
-    } else {
-        let h = name.strip_prefix("snp_").and_then(|s| s.strip_suffix(".fgsnp"))?;
-        (h, DiskRecordKind::SwaSnap)
-    };
-    if hex.len() != 16 {
-        return None;
-    }
-    Some((u64::from_str_radix(hex, 16).ok()?, kind))
-}
-
-#[derive(Default)]
-struct ReconcileStats {
-    checked: u64,
-    missing: u64,
-    size_mismatch: u64,
-    extra_accepted: u64,
-    purged: u64,
-}
-
-/// Reconcile a loaded index against the namespace directory without opening
-/// any already-indexed record: indexed files are checked by directory entry
-/// metadata only; unindexed files get one header read (valid v2 records are
-/// added, foreign versions are purged); indexed names absent from the
-/// directory are dropped and never resurrected.
-fn reconcile_warm_index(ns_dir: &Path, index: &mut DiskIndex) -> Result<ReconcileStats, String> {
-    let dir_entries = fs::read_dir(ns_dir).map_err(|e| format!("reading namespace dir: {e}"))?;
-    let mut seen: FxHashSet<(bool, u64)> = FxHashSet::default();
-    let mut stats = ReconcileStats::default();
-    for entry in dir_entries.flatten() {
-        stats.checked += 1;
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with(".tmp-") {
-            let _ = fs::remove_file(&path);
-            continue;
-        }
-        let Some((hash, kind)) = parse_record_name(&name) else { continue };
-        let is_snap = kind == DiskRecordKind::SwaSnap;
-        let key = (is_snap, hash);
-        seen.insert(key);
-        if let Some(existing) = index.entries.get(&key) {
-            match entry.metadata() {
-                Ok(md) if md.len() == existing.len => {}
-                Ok(_) => {
-                    index.entries.remove(&key);
-                    stats.size_mismatch += 1;
-                }
-                Err(_) => {
-                    index.entries.remove(&key);
-                    stats.missing += 1;
-                }
-            }
-            continue;
-        }
-        let file = match File::open(&path) {
-            Ok(f) => f,
-            Err(e) if is_transient_io(&e) => continue,
-            Err(_) => continue,
-        };
-        let Ok(md) = entry.metadata() else { continue };
-        match probe_record(&file, md.len(), hash, kind) {
-            Probe::Accept(header) => {
-                let insert_seq = index.take_seq();
-                index.insert(IndexEntry {
-                    path,
-                    is_snap,
-                    hash,
-                    parent_hash: header.parent_hash,
-                    block_idx: header.block_idx,
-                    block_len: header.block_len,
-                    len: md.len(),
-                    mtime: md.modified().unwrap_or(UNIX_EPOCH),
-                    insert_seq,
-                });
-                stats.extra_accepted += 1;
-            }
-            Probe::Purge => {
-                let _ = fs::remove_file(&path);
-                stats.purged += 1;
-            }
-            Probe::Skip => {}
-        }
-    }
-    let before = index.entries.len();
-    index.entries.retain(|key, _| seen.contains(key));
-    stats.missing += (before - index.entries.len()) as u64;
-    Ok(stats)
-}
-
-/// Header-only rescan: invalid/truncated entries are skipped, stale `.tmp-*`
-/// files are removed, and files from any other format version are unlinked
-/// (logged once, aggregated) and excluded.
-fn scan_namespace(ns_dir: &Path, fingerprint: u128) -> ScanResult {
-    let mut blocks = Vec::new();
-    let mut snaps = Vec::new();
-    let mut used = 0u64;
-    let mut index = DiskIndex::new(fingerprint);
-    let mut purged: u64 = 0;
-    let (mut checked, mut accepted) = (0u64, 0u64);
-    let (started, mut last_progress) = (Instant::now(), Instant::now());
-    let Ok(entries) = fs::read_dir(ns_dir) else {
-        return ScanResult { blocks, snaps, used, index, checked, accepted, purged };
-    };
-    tracing::info!(dir = %ns_dir.display(), "scanning disk KV namespace");
-    for entry in entries.flatten() {
-        checked += 1;
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with(".tmp-") {
-            let _ = fs::remove_file(&path);
-            continue;
-        }
-        let Some((hash, kind)) = parse_record_name(&name) else { continue };
-        count_test_record_open();
-        let file = match File::open(&path) {
-            Ok(f) => f,
-            Err(e) if is_transient_io(&e) => continue, // NTFS lock: retry next open, never purge
-            Err(_) => continue,
-        };
-        let Ok(md) = entry.metadata() else { continue };
-        let header = match probe_record(&file, md.len(), hash, kind) {
-            Probe::Accept(header) => header,
-            Probe::Purge => {
-                let _ = fs::remove_file(&path);
-                purged += 1;
-                continue;
-            }
-            Probe::Skip => continue,
-        };
-        used += md.len();
-        accepted += 1;
-        let insert_seq = index.take_seq();
-        index.insert(IndexEntry {
-            path,
-            is_snap: kind == DiskRecordKind::SwaSnap,
-            hash,
-            parent_hash: header.parent_hash,
-            block_idx: header.block_idx,
-            block_len: header.block_len,
-            len: md.len(),
-            mtime: md.modified().unwrap_or(UNIX_EPOCH),
-            insert_seq,
-        });
-        match kind {
-            DiskRecordKind::Page => blocks.push(DiscoveredBlock {
-                hash,
-                parent_hash: header.parent_hash,
-                block_idx: header.block_idx,
-                block_len: header.block_len,
-            }),
-            DiskRecordKind::SwaSnap => snaps.push(hash),
-        }
-        if checked.is_multiple_of(4096) && last_progress.elapsed().as_secs() >= 2 {
-            tracing::info!(
-                dir = %ns_dir.display(),
-                checked,
-                accepted,
-                purged,
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                "disk KV namespace scan progress"
-            );
-            last_progress = Instant::now();
-        }
-    }
-    blocks.sort_by_key(|b| (b.block_idx, b.hash));
-    snaps.sort_unstable();
-    if purged > 0 {
-        tracing::info!(
-            dir = %ns_dir.display(),
-            purged,
-            "purged disk KV files with unsupported format version"
-        );
-    }
-    tracing::info!(
-        dir = %ns_dir.display(),
-        checked,
-        accepted,
-        purged,
-        used_bytes = used,
-        blocks = blocks.len(),
-        snaps = snaps.len(),
-        elapsed_ms = started.elapsed().as_millis() as u64,
-        "disk KV namespace scan complete"
-    );
-    ScanResult { blocks, snaps, used, index, checked, accepted, purged }
-}
-
-/// Load the persistent namespace index or fall back to a full header scan,
-/// then persist a fresh snapshot and empty journal for the next warm start.
-pub(super) fn open_namespace_index(
+pub(super) fn open_namespace_index_detailed(
     ns_dir: &Path,
     fingerprint: u128,
-) -> (Vec<DiscoveredBlock>, Vec<u64>, u64, DiskIndex) {
+) -> Result<NamespaceOpen, String> {
     let started = Instant::now();
     tracing::info!(
         namespace = %ns_dir.display(),
         fingerprint = %fingerprint_hex(fingerprint),
         "opening disk KV namespace"
     );
-    let mut source = "index";
+    let namespace_lock = NamespaceLock::acquire(ns_dir)?;
+    let mut source = "scan";
     let mut journal_records = 0u64;
     let mut fallback_reason: Option<String> = None;
     let mut files = 0u64;
     let mut purged = 0u64;
+    let mut errors = 0u64;
+    let mut dir_ok = true;
     let loaded = match load_snapshot_file(ns_dir, fingerprint) {
         Ok(Some(mut snapshot)) => {
             files = snapshot.files;
             match replay_journal_file(ns_dir, fingerprint, &mut snapshot) {
                 Ok(records) => {
                     journal_records = records;
+                    source = "index";
                     Some(snapshot)
                 }
                 Err(reason) => {
@@ -738,10 +407,7 @@ pub(super) fn open_namespace_index(
                 }
             }
         }
-        Ok(None) => {
-            source = "scan";
-            None
-        }
+        Ok(None) => None,
         Err(reason) => {
             fallback_reason = Some(format!("snapshot: {reason}"));
             None
@@ -754,16 +420,26 @@ pub(super) fn open_namespace_index(
         let snapshot_entries = index.entries.len() as u64;
         match reconcile_warm_index(ns_dir, &mut index) {
             Ok(stats) => {
+                source = "index";
                 files = stats.checked;
                 purged = stats.purged;
+                errors = stats.errors;
                 let used: u64 = index.entries.values().map(|e| e.len).sum();
-                if stats.missing > 0 || stats.size_mismatch > 0 {
+                let accepted = index.entries.len() as u64;
+                if stats.missing > 0
+                    || stats.size_mismatch > 0
+                    || stats.rejected > 0
+                    || stats.errors > 0
+                {
                     tracing::warn!(
                         namespace = %ns_dir.display(),
                         missing = stats.missing,
-                        size_mismatch = stats.size_mismatch,
+                        changed = stats.size_mismatch,
+                        reindexed = stats.reindexed,
+                        rejected = stats.rejected,
+                        errors = stats.errors,
                         kept = index.entries.len(),
-                        "disk KV index dropped missing or size-changed entries"
+                        "disk KV index reconciled with changed or invalid entries"
                     );
                 }
                 let (blocks, snaps) = blocks_from_index(&index);
@@ -772,17 +448,19 @@ pub(super) fn open_namespace_index(
                     source,
                     files,
                     snapshot_entries,
-                    accepted = index.entries.len(),
+                    accepted,
+                    reindexed = stats.reindexed,
+                    rejected = stats.rejected,
                     dropped_missing = stats.missing,
                     dropped_size_mismatch = stats.size_mismatch,
                     extra_accepted = stats.extra_accepted,
                     purged = stats.purged,
+                    errors = stats.errors,
                     indexed_bytes = used,
                     journal_records,
                     elapsed_ms = started.elapsed().as_millis() as u64,
-                    "disk KV namespace index loaded without opening indexed records"
+                    "disk KV namespace index loaded"
                 );
-                let accepted = index.entries.len() as u64;
                 Some((index, blocks, snaps, used, accepted))
             }
             Err(reason) => {
@@ -796,6 +474,7 @@ pub(super) fn open_namespace_index(
     let (mut index, blocks, snaps, used, accepted) = match warm {
         Some(warm) => warm,
         None => {
+            source = "scan";
             if let Some(reason) = fallback_reason.as_deref() {
                 tracing::warn!(
                     namespace = %ns_dir.display(),
@@ -806,30 +485,70 @@ pub(super) fn open_namespace_index(
             let scanned = scan_namespace(ns_dir, fingerprint);
             files = scanned.checked;
             purged = scanned.purged;
-            (scanned.index, scanned.blocks, scanned.snaps, scanned.used, scanned.accepted)
+            errors = scanned.errors;
+            dir_ok = scanned.dir_ok;
+            (
+                scanned.index,
+                scanned.blocks,
+                scanned.snaps,
+                scanned.used,
+                scanned.accepted,
+            )
         }
     };
-    if let Err(e) = persist_snapshot(ns_dir, &index, files) {
+    let persist_allowed = can_persist_index(dir_ok, accepted, errors);
+    let mut ready = true;
+    if persist_allowed {
+        match persist_snapshot(ns_dir, &index, files) {
+            Err(e) => {
+                tracing::warn!(
+                    namespace = %ns_dir.display(),
+                    error = %e,
+                    "failed to persist disk KV index snapshot"
+                );
+                ready = false;
+            }
+            Ok(()) => match persist_journal_header(ns_dir, fingerprint) {
+                Err(e) => {
+                    tracing::warn!(
+                        namespace = %ns_dir.display(),
+                        error = %e,
+                        "failed to reset disk KV index journal"
+                    );
+                    ready = false;
+                }
+                Ok(()) => match open_journal_append(ns_dir) {
+                    Ok(file) => index.journal = Some(file),
+                    Err(e) => {
+                        tracing::warn!(
+                            namespace = %ns_dir.display(),
+                            error = %e,
+                            "failed to open disk KV index journal for append"
+                        );
+                        ready = false;
+                    }
+                },
+            },
+        }
+    } else {
         tracing::warn!(
             namespace = %ns_dir.display(),
-            error = %e,
-            "failed to persist disk KV index snapshot"
+            source,
+            checked = files,
+            accepted,
+            errors,
+            dir_ok,
+            "disk KV namespace scan incomplete; preserving existing index snapshot and journal"
         );
-    } else if let Err(e) = persist_journal_header(ns_dir, fingerprint) {
-        tracing::warn!(
-            namespace = %ns_dir.display(),
-            error = %e,
-            "failed to reset disk KV index journal"
-        );
+        ready = false;
     }
-    match open_journal_append(ns_dir) {
-        Ok(file) => index.journal = Some(file),
-        Err(e) => tracing::warn!(
-            namespace = %ns_dir.display(),
-            error = %e,
-            "failed to open disk KV index journal for append"
-        ),
-    }
+    index.ns_dir = Some(ns_dir.to_path_buf());
+    index.files = files;
+    index.journal_records = 0;
+    index.journal_bytes = JOURNAL_HEADER_LEN as u64;
+    index.namespace_lock = Some(namespace_lock);
+    index.startup_ready = ready;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
     tracing::info!(
         namespace = %ns_dir.display(),
         source,
@@ -839,13 +558,42 @@ pub(super) fn open_namespace_index(
         snaps = snaps.len(),
         indexed_bytes = used,
         purged,
-        elapsed_ms = started.elapsed().as_millis() as u64,
-        ready = true,
+        errors,
+        journal_records,
+        fallback_reason = fallback_reason.as_deref().unwrap_or(""),
+        elapsed_ms,
+        ready,
         "disk KV namespace startup summary"
     );
-    (blocks, snaps, used, index)
+    Ok(NamespaceOpen {
+        blocks,
+        snaps,
+        used,
+        index,
+        source,
+        ready,
+        files,
+        accepted,
+        errors,
+        purged,
+        elapsed_ms,
+        fallback_reason,
+    })
+}
+
+/// Load the persistent namespace index or fall back to a full header scan,
+/// then persist a fresh snapshot and empty journal for the next warm start.
+pub(super) fn open_namespace_index(
+    ns_dir: &Path,
+    fingerprint: u128,
+) -> Result<(Vec<DiscoveredBlock>, Vec<u64>, u64, DiskIndex), String> {
+    let opened = open_namespace_index_detailed(ns_dir, fingerprint)?;
+    Ok((opened.blocks, opened.snaps, opened.used, opened.index))
 }
 
 #[cfg(test)]
 #[path = "disk_index_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "disk_index_warm_tests.rs"]
+mod warm_tests;

@@ -143,7 +143,9 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   `resolve_snap_budget_bytes`): `blocks`
   (refcounted 128-token global Q4_1 pages and 16-token sub-page radix blocks,
   with `PendingDisk` commit-after-write state while a tracked disk write is in
-  flight, plus `blocks_tests`),
+  flight, startup chain validation that includes leaf `block_len` and
+  synchronously prunes orphans/cycles/orphan snaps so initial metrics are
+  post-prune, plus `blocks_tests`),
   `snaps` (decoupled byte-budgeted LRU `SnapCache`: `SNAP_BUDGET_BYTES` /
   `GLIMMER_SNAPSHOT_CACHE_MIB` for SWA+DFlash separate from
   `GLIMMER_HIDRAFT_SNAP_MIB` HiDraft LRU-strip; `SnapCache` evictions spill SWA-only payloads to `disk_tier` when enabled, `SNAP_MIN_TOKENS = 512`, `keep`
@@ -162,13 +164,19 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   hashes reconciled out of `disk_persisted`/`disk_snaps` via
   `reconcile_disk_drops`, with `disk_dropped()` counting drops, plus
   `disk_tier_tests`),
-  `disk_index` (persistent disk-KV namespace index: versioned, checksummed,
-  fingerprint-scoped snapshot written atomically plus an append-only journal
-  for add/remove/touch mutations; warm starts load the snapshot + journal and
-  reconcile directory metadata without opening indexed records; corruption,
-  truncation, or version/fingerprint mismatch falls back to the single-read
-  header scan; missing files are dropped from the index; legacy/short files
-  are still purged; plus `disk_index_tests`), and
+  `disk_index` / `disk_index_format` (persistent disk-KV namespace index:
+  versioned, checksummed, fingerprint-scoped snapshot written atomically plus
+  a checksummed append-only journal for add/remove/touch mutations, compacted
+  when it exceeds size/record thresholds; warm starts load snapshot + journal
+  and reconcile only by canonical lowercase record names, trusting indexed
+  entries only when stored size and file mtime match and re-probing only
+  changed files; corruption, truncation, or version/fingerprint mismatch falls
+  back to the single-read header scan; incomplete scans/read_dir failures
+  never overwrite the snapshot or reset the journal; missing files are dropped
+  from the index; legacy/short files are purged only on successful unlink;
+  `namespace_lock` holds an OS exclusive lock on `.kv_index.lock` for the
+  namespace lifetime so a second open fails clearly; plus `disk_index_tests` /
+  `disk_index_warm_tests`), and
   `restore` (`find_best_match`, CoW restore, `insert_prefix*`, DFlash
   upgrade, true snap-independent `structural_prefix_len`, restore-time
   `RamKvTier` pinning via `pin_page` / `unpin_page` with pins released on
