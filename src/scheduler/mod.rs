@@ -2,6 +2,7 @@
 //! + 16-Tok CoW Radix Prefix Cache + Exact ZE DFlash-2 (Single & Batched) Scheduler!
 
 mod admission;
+mod admission_policy;
 mod decode_plain;
 mod draft_pool;
 mod json_rows;
@@ -164,6 +165,7 @@ fn sync_telemetry(
     rkv: &mut RadixKvManager,
     diagnostics: Option<&DiagnosticsSink>,
 ) {
+    rkv.attach_ready_disk_warmup();
     rkv.refresh_disk_free_space();
     let (drops, evictions, disk_vals) = match rkv.disk_stats() {
         Some(s) => (
@@ -203,8 +205,9 @@ fn sync_telemetry(
         metrics.diag_dropped_events.store(sink.dropped_events(), std::sync::atomic::Ordering::Relaxed);
     }
     let pool = eng.kv.max_global_pages as u64;
-    let used = rkv.active_pages() as u64;
-    telemetry.set_kv_pages(used, pool, KV_GLOBAL_PAGE as u64);
+    let occupied = rkv.occupied_pages(&eng.kv) as u64;
+    let active_pg = rkv.active_pages() as u64;
+    telemetry.set_kv_pages_with_active(occupied, active_pg, pool, KV_GLOBAL_PAGE as u64);
     if active.is_empty() && !*slots_had_active {
         return;
     }
@@ -348,7 +351,7 @@ pub fn spawn_scheduler(
             let mut free_df: Vec<usize> = (0..max_df_slots).rev().collect();
             let mut vis_cache = admission::VisCache::default();
             let mut slots_had_active = false;
-            telemetry.set_kv_pages(0, eng.kv.max_global_pages as u64, KV_GLOBAL_PAGE as u64);
+            telemetry.set_kv_pages_with_active(0, 0, eng.kv.max_global_pages as u64, KV_GLOBAL_PAGE as u64);
 
             let eos = eng.cfg().eos_token_id;
             let eot = eng.cfg().eot_token_id;
@@ -363,10 +366,13 @@ pub fn spawn_scheduler(
                 .expect("tokenizer missing required <|image_end|> special token");
 
 
-            if let Some(pv) = parked_vision.as_ref() {
-                // Reserve VRAM headroom for parked vision weights plus encoder work buffers.
-                eng.set_graph_min_free(pv.weight_bytes() + 448 * 1024 * 1024);
-            }
+            // Do NOT pin graph_min_free to parked_vision.weight_bytes() + 448 MiB:
+            // LRU graph drops free 0 MiB from the CUDA driver pool, so raising
+            // min_free above steady-state free VRAM (~2 GiB on 24 GB GPUs) only
+            // traps the target graph cache at its floor and causes capture thrash.
+            // `prepare_request` calls `clear_graphs()` (and DFlash swap if still
+            // tight) when a vision request actually uploads.
+            let _ = parked_vision.as_ref();
             if let Some(df) = drafter.as_ref() {
                 warmup_draft_graphs(&mut eng, df, &mut rkv);
             }

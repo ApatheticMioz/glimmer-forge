@@ -31,6 +31,7 @@ pub(super) use super::disk_index_format::JOURNAL_RECORD_LEN;
 #[path = "disk_index_scan.rs"]
 mod disk_index_scan;
 use disk_index_scan::{can_persist_index, reconcile_warm_index, scan_namespace};
+pub(super) use disk_index_scan::ProgressSink;
 #[cfg(test)]
 use disk_index_scan::{
     parse_record_name, TEST_FAIL_READ_DIR, TEST_FAIL_REMOVE, TEST_SCAN_RECORD_OPENS,
@@ -54,6 +55,12 @@ pub(crate) struct DiskIndex {
     last_persistence_error: Option<String>,
     journal_degraded: bool,
     journal_recovery_pending: bool,
+    /// Startup scan was incomplete (`can_persist_index == false`); recovery
+    /// must run a clean directory scan before overwriting any snapshot.
+    startup_incomplete: bool,
+    /// Threshold crossed but snapshot/journal compaction deferred to the
+    /// background writer thread (`drain_pending_compaction`).
+    compaction_pending: bool,
     namespace_lock: Option<NamespaceLock>,
     startup_ready: bool,
 }
@@ -73,9 +80,29 @@ impl DiskIndex {
             last_persistence_error: None,
             journal_degraded: false,
             journal_recovery_pending: false,
+            startup_incomplete: false,
+            compaction_pending: false,
             namespace_lock: None,
             startup_ready: true,
         }
+    }
+    /// Placeholder index for a non-blocking warm-up: not ready until the
+    /// background scan attaches the real index atomically.
+    pub(super) fn new_warming(fingerprint: u128) -> Self {
+        let mut index = Self::new(fingerprint);
+        index.startup_ready = false;
+        index
+    }
+    pub(super) fn files(&self) -> u64 {
+        self.files
+    }
+    #[allow(dead_code)]
+    pub(super) fn journal_recovery_pending(&self) -> bool {
+        self.journal_recovery_pending
+    }
+    #[allow(dead_code)]
+    pub(super) fn compaction_pending(&self) -> bool {
+        self.compaction_pending
     }
     /// In-memory insert only (cold scan, replay, or rollback after a failed
     /// unlink). Journaled mutations go through `upsert_persisted` /
@@ -101,9 +128,31 @@ impl DiskIndex {
     pub(super) fn journal_degraded(&self) -> bool {
         self.journal_degraded
     }
+    /// Surface a journal that cannot be opened/persisted (startup scan
+    /// incomplete, or no journal handle) instead of silently dropping
+    /// mutations: count the error, degrade, and force a recovery attempt
+    /// on the next append.
+    fn record_journal_unavailable(&mut self, op: &str) {
+        self.persistence_errors += 1;
+        self.journal_degraded = true;
+        self.journal_recovery_pending = true;
+        let namespace = self.ns_dir.as_deref().map(|p| p.display().to_string()).unwrap_or_default();
+        tracing::warn!(namespace = %namespace, op, persistence_errors = self.persistence_errors,
+            journal_degraded = self.journal_degraded, journal_recovery_pending = self.journal_recovery_pending,
+            "disk KV index journal unavailable; mutations will attempt recovery instead of being dropped");
+        self.last_persistence_error = Some(format!("{op}: journal unavailable"));
+    }
+    pub(super) fn mark_startup_persistence_unavailable(&mut self) {
+        self.startup_incomplete = true;
+        self.record_journal_unavailable("initial journal persistence");
+    }
     fn record_persistence_error(&mut self, op: &str, error: &io::Error) {
         self.persistence_errors += 1;
         self.journal_degraded = true;
+        // Drop the dead handle so the next append attempts `recover_journal`
+        // instead of failing forever on the same broken handle.
+        self.journal = None;
+        self.journal_recovery_pending = true;
         let namespace = self
             .ns_dir
             .as_deref()
@@ -146,8 +195,10 @@ impl DiskIndex {
             insert_seq,
         );
         if self.journal.is_none() {
+            // Never silently drop: mark recovery, count the failure, and
+            // attempt to re-establish the journal before writing.
             if !self.journal_recovery_pending {
-                return;
+                self.record_journal_unavailable("append");
             }
             if !self.recover_journal() {
                 return;
@@ -155,7 +206,10 @@ impl DiskIndex {
         }
         let write_result = match self.journal.as_mut() {
             Some(file) => file.write_all(&record),
-            None => return,
+            None => {
+                self.record_journal_unavailable("append");
+                return;
+            }
         };
         if let Err(e) = write_result {
             self.record_persistence_error("append", &e);
@@ -164,7 +218,13 @@ impl DiskIndex {
         self.journal_degraded = false;
         self.journal_records += 1;
         self.journal_bytes += record.len() as u64;
-        self.maybe_compact();
+        // Compaction is deferred to the background writer thread: a restore
+        // `touch` must never stall on an O(N) snapshot rewrite.
+        if self.journal_records >= JOURNAL_COMPACT_RECORDS
+            || self.journal_bytes >= JOURNAL_COMPACT_BYTES
+        {
+            self.compaction_pending = true;
+        }
     }
     pub fn upsert_persisted(&mut self, entry: IndexEntry) {
         let (
@@ -254,6 +314,42 @@ impl DiskIndex {
         let Some(ns_dir) = self.ns_dir.clone() else {
             return false;
         };
+        if self.startup_incomplete {
+            let scanned = scan_namespace(&ns_dir, self.fingerprint, None);
+            if !can_persist_index(scanned.dir_ok, scanned.accepted, scanned.errors) {
+                let err = io::Error::other(format!(
+                    "recovery scan incomplete (dir_ok={}, errors={})",
+                    scanned.dir_ok, scanned.errors
+                ));
+                self.record_persistence_error("journal recovery scan", &err);
+                return false;
+            }
+            // The clean rescan is authoritative: replace the index with its
+            // truth and drop every pre-scan entry absent from disk (phantom
+            // entries must not be persisted into the fresh snapshot). Only
+            // live metadata (LRU `mtime` / `insert_seq`) is preserved, and
+            // only for keys the scan actually found on disk; structural
+            // fields are refreshed from the scanned header.
+            let mut scanned_entries = scanned.index.entries;
+            let mut preserved_entries: Vec<((bool, u64), IndexEntry)> = Vec::new();
+            for (k, scanned_entry) in &scanned_entries {
+                if let Some(old) = self.entries.get(k) {
+                    let mut preserved = old.clone();
+                    preserved.path = scanned_entry.path.clone();
+                    preserved.parent_hash = scanned_entry.parent_hash;
+                    preserved.block_idx = scanned_entry.block_idx;
+                    preserved.block_len = scanned_entry.block_len;
+                    preserved.len = scanned_entry.len;
+                    preserved.file_mtime = scanned_entry.file_mtime;
+                    preserved_entries.push((*k, preserved));
+                }
+            }
+            for (k, preserved) in preserved_entries { scanned_entries.insert(k, preserved); }
+            self.entries = scanned_entries;
+            self.next_seq = self.next_seq.max(scanned.index.next_seq);
+            self.files = scanned.checked;
+            self.startup_incomplete = false;
+        }
         if let Err(e) = persist_snapshot_internal(
             &ns_dir,
             &self.entries,
@@ -275,6 +371,8 @@ impl DiskIndex {
                 self.journal_bytes = JOURNAL_HEADER_LEN as u64;
                 self.journal_degraded = false;
                 self.journal_recovery_pending = false;
+                self.compaction_pending = false;
+                self.startup_ready = true;
                 tracing::info!(
                     namespace = %ns_dir.display(),
                     entries = self.entries.len(),
@@ -288,14 +386,17 @@ impl DiskIndex {
             }
         }
     }
-    fn maybe_compact(&mut self) {
-        if self.journal_records < JOURNAL_COMPACT_RECORDS
-            && self.journal_bytes < JOURNAL_COMPACT_BYTES
-        {
-            return;
+    /// Run a deferred compaction when the journal crossed a threshold.
+    /// Called only from the background disk writer thread (or directly by
+    /// tests), never from `append`/`touch` on a restore path. Returns
+    /// whether a compaction was attempted.
+    pub(super) fn drain_pending_compaction(&mut self) -> bool {
+        if !self.compaction_pending {
+            return false;
         }
+        self.compaction_pending = false;
         let Some(ns_dir) = self.ns_dir.clone() else {
-            return;
+            return true;
         };
         let snapshot_result = persist_snapshot_internal(
             &ns_dir,
@@ -305,8 +406,9 @@ impl DiskIndex {
             self.files,
         );
         if let Err(e) = snapshot_result {
+            self.compaction_pending = true;
             self.record_persistence_error("compaction snapshot", &e);
-            return;
+            return true;
         }
         // Close the current journal handle before replacing it; Windows cannot
         // rename over an open file handle reliably.
@@ -319,6 +421,7 @@ impl DiskIndex {
                     self.journal_bytes = JOURNAL_HEADER_LEN as u64;
                     self.journal_degraded = false;
                     self.journal_recovery_pending = false;
+                    self.compaction_pending = false;
                     tracing::info!(
                         namespace = %ns_dir.display(),
                         entries = self.entries.len(),
@@ -329,15 +432,18 @@ impl DiskIndex {
                 Err(e) => {
                     self.journal = None;
                     self.journal_recovery_pending = true;
+                    self.compaction_pending = true;
                     self.record_persistence_error("reopening compacted journal", &e);
                 }
             },
             Err(e) => {
                 self.journal = None;
                 self.journal_recovery_pending = true;
+                self.compaction_pending = true;
                 self.record_persistence_error("resetting compacted journal", &e);
             }
         }
+        true
     }
 }
 
@@ -367,6 +473,10 @@ fn persist_snapshot_internal(
     let tmp = tempfile::Builder::new().prefix(".tmp-").tempfile_in(ns_dir)?;
     tmp.as_file().write_all(&bytes)?;
     tmp.as_file().flush()?;
+    // Snapshot/journal-header writes are rare and must survive OS/power
+    // crashes, so fsync the temp file before the atomic rename. Per-page
+    // journal record appends deliberately do not sync (throughput).
+    tmp.as_file().sync_data()?;
     tmp.persist(ns_dir.join(INDEX_SNAPSHOT_NAME))
         .map_err(io::Error::other)?;
     Ok(())
@@ -387,6 +497,7 @@ fn persist_journal_header(ns_dir: &Path, fingerprint: u128) -> io::Result<()> {
     let tmp = tempfile::Builder::new().prefix(".tmp-").tempfile_in(ns_dir)?;
     tmp.as_file().write_all(&header)?;
     tmp.as_file().flush()?;
+    tmp.as_file().sync_data()?;
     tmp.persist(ns_dir.join(INDEX_JOURNAL_NAME))
         .map_err(io::Error::other)?;
     Ok(())
@@ -436,11 +547,27 @@ pub(super) struct NamespaceOpen {
     pub purged: u64,
     pub elapsed_ms: u64,
     pub fallback_reason: Option<String>,
+    /// Warm open rewrote nothing: snapshot and (when pristine) journal kept.
+    pub skip_rewrite: bool,
 }
 
 pub(super) fn open_namespace_index_detailed(
     ns_dir: &Path,
     fingerprint: u128,
+) -> Result<NamespaceOpen, String> {
+    let namespace_lock = NamespaceLock::acquire(ns_dir)?;
+    open_namespace_index_detailed_with_lock(ns_dir, fingerprint, namespace_lock, None)
+}
+
+/// Open with a namespace lock already acquired by the caller (the
+/// non-blocking warm-up path binds the lock immediately, then scans in the
+/// background). `progress` receives live scanned/indexed atomics while
+/// scanning or reconciling.
+pub(super) fn open_namespace_index_detailed_with_lock(
+    ns_dir: &Path,
+    fingerprint: u128,
+    namespace_lock: NamespaceLock,
+    progress: Option<&ProgressSink>,
 ) -> Result<NamespaceOpen, String> {
     let started = Instant::now();
     tracing::info!(
@@ -448,7 +575,6 @@ pub(super) fn open_namespace_index_detailed(
         fingerprint = %fingerprint_hex(fingerprint),
         "opening disk KV namespace"
     );
-    let namespace_lock = NamespaceLock::acquire(ns_dir)?;
     let mut source = "scan";
     let mut journal_records = 0u64;
     let mut fallback_reason: Option<String> = None;
@@ -456,6 +582,7 @@ pub(super) fn open_namespace_index_detailed(
     let mut purged = 0u64;
     let mut errors = 0u64;
     let mut dir_ok = true;
+    let mut warm_clean_candidate = false;
     let loaded = match load_snapshot_file(ns_dir, fingerprint) {
         Ok(Some(mut snapshot)) => {
             files = snapshot.files;
@@ -482,7 +609,7 @@ pub(super) fn open_namespace_index_detailed(
         index.entries = snapshot.entries;
         index.next_seq = snapshot.next_seq;
         let snapshot_entries = index.entries.len() as u64;
-        match reconcile_warm_index(ns_dir, &mut index) {
+        match reconcile_warm_index(ns_dir, &mut index, progress) {
             Ok(stats) => {
                 source = "index";
                 files = stats.checked;
@@ -490,6 +617,18 @@ pub(super) fn open_namespace_index_detailed(
                 errors = stats.errors;
                 let used: u64 = index.entries.values().map(|e| e.len).sum();
                 let accepted = index.entries.len() as u64;
+                // No-rewrite: an empty replayed journal and a reconcile
+                // with zero deltas (nothing extra accepted, removed, or
+                // repaired, and no purges/errors) means the on-disk
+                // snapshot/journal already describe this index exactly.
+                warm_clean_candidate = journal_records == 0
+                    && stats.extra_accepted == 0
+                    && stats.removed == 0
+                    && stats.repaired == 0
+                    && stats.purged == 0
+                    && stats.rejected == 0
+                    && stats.errors == 0
+                    && stats.size_mismatch == 0;
                 if stats.missing > 0
                     || stats.size_mismatch > 0
                     || stats.rejected > 0
@@ -522,6 +661,7 @@ pub(super) fn open_namespace_index_detailed(
                     errors = stats.errors,
                     indexed_bytes = used,
                     journal_records,
+                    warm_clean_candidate,
                     elapsed_ms = started.elapsed().as_millis() as u64,
                     "disk KV namespace index loaded"
                 );
@@ -546,7 +686,7 @@ pub(super) fn open_namespace_index_detailed(
                     "disk KV index rejected; falling back to full header scan"
                 );
             }
-            let scanned = scan_namespace(ns_dir, fingerprint);
+            let scanned = scan_namespace(ns_dir, fingerprint, progress);
             files = scanned.checked;
             purged = scanned.purged;
             errors = scanned.errors;
@@ -564,7 +704,44 @@ pub(super) fn open_namespace_index_detailed(
     index.files = files;
     let persist_allowed = can_persist_index(dir_ok, accepted, errors);
     let mut ready = true;
-    if persist_allowed {
+    let mut skip_rewrite = false;
+    if persist_allowed && warm_clean_candidate {
+        // Skip the snapshot rewrite (and journal reset when the journal is
+        // already a pristine header): the next warm start will re-derive
+        // exactly this state. Only create a journal header if one is
+        // missing or not pristine.
+        skip_rewrite = true;
+        let journal_path = ns_dir.join(INDEX_JOURNAL_NAME);
+        let pristine = fs::metadata(&journal_path)
+            .map(|md| md.len() == JOURNAL_HEADER_LEN as u64)
+            .unwrap_or(false);
+        if !pristine {
+            match persist_journal_header(ns_dir, fingerprint) {
+                Err(e) => {
+                    index.journal_recovery_pending = true;
+                    index.record_persistence_error("initial journal reset", &e);
+                    ready = false;
+                }
+                Ok(()) => match open_journal_append(ns_dir) {
+                    Ok(file) => index.journal = Some(file),
+                    Err(e) => {
+                        index.journal_recovery_pending = true;
+                        index.record_persistence_error("initial journal open", &e);
+                        ready = false;
+                    }
+                },
+            }
+        } else {
+            match open_journal_append(ns_dir) {
+                Ok(file) => index.journal = Some(file),
+                Err(e) => {
+                    index.journal_recovery_pending = true;
+                    index.record_persistence_error("initial journal open", &e);
+                    ready = false;
+                }
+            }
+        }
+    } else if persist_allowed {
         match persist_snapshot(ns_dir, &index, files) {
             Err(e) => {
                 index.journal_recovery_pending = true;
@@ -597,6 +774,7 @@ pub(super) fn open_namespace_index_detailed(
             dir_ok,
             "disk KV namespace scan incomplete; preserving existing index snapshot and journal"
         );
+        index.mark_startup_persistence_unavailable();
         ready = false;
     }
     index.journal_records = 0;
@@ -615,29 +793,21 @@ pub(super) fn open_namespace_index_detailed(
         purged,
         errors,
         journal_records,
+        skip_rewrite,
         fallback_reason = fallback_reason.as_deref().unwrap_or(""),
         elapsed_ms,
         ready,
         "disk KV namespace startup summary"
     );
     Ok(NamespaceOpen {
-        blocks,
-        snaps,
-        used,
-        index,
-        source,
-        ready,
-        files,
-        accepted,
-        errors,
-        purged,
-        elapsed_ms,
-        fallback_reason,
+        blocks, snaps, used, index, source, ready, files, accepted, errors, purged,
+        elapsed_ms, fallback_reason, skip_rewrite,
     })
 }
 
 /// Load the persistent namespace index or fall back to a full header scan,
-/// then persist a fresh snapshot and empty journal for the next warm start.
+/// then persist a fresh snapshot and empty journal for the next warm start
+/// (skipped on a clean warm open).
 pub(super) fn open_namespace_index(
     ns_dir: &Path,
     fingerprint: u128,

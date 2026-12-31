@@ -4,6 +4,21 @@
 use super::*;
 use crate::radix::DiskKvTier;
 use crate::scheduler::publish_initial_disk_metrics;
+use std::sync::LazyLock;
+use tokio::sync::Mutex;
+
+/// Serializes tests that open a `DiskKvTier` and then read the
+/// process-global live disk-tier registry (`LIVE_DISK_KV`) through
+/// `/health` / `/metrics`. Opening a tier overwrites that registry, so
+/// two such tests running in parallel can overwrite each other's live
+/// gauges; holding this lock from before the open until after the
+/// assertions (and the tier's `Drop`) keeps the registry belonging to
+/// the test that is currently scraping it.
+static LIVE_DISK_TIER_TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+async fn live_disk_tier_test_lock() -> tokio::sync::MutexGuard<'static, ()> {
+    LIVE_DISK_TIER_TEST_LOCK.lock().await
+}
 
 #[tokio::test]
 async fn small_endpoints_reject_oversized_body_with_413() {
@@ -33,6 +48,7 @@ async fn small_endpoints_reject_oversized_body_with_413() {
 
 #[tokio::test]
 async fn disk_metrics_are_nonzero_before_first_request() {
+    let _live_guard = live_disk_tier_test_lock().await;
     let dir = tempfile::tempdir().unwrap();
     let (tier, _blocks, _snaps) =
         DiskKvTier::open_with_reserve(dir.path(), 0x5151_5151, 1 << 30, Some(1024)).unwrap();
@@ -90,4 +106,38 @@ async fn graph_cache_metrics_are_exposed() {
         );
     }
     handle.abort();
+}
+
+#[tokio::test]
+async fn disk_kv_state_and_live_gauges_exposed_before_first_request() {
+    let _live_guard = live_disk_tier_test_lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (tier, blocks, snaps) = DiskKvTier::open_with_reserve_nonblocking(
+        dir.path(), 0x5152_5152, 1 << 30, Some(1024),
+    ).unwrap();
+    assert!(blocks.is_empty() && snaps.is_empty(), "non-blocking open discovers nothing synchronously");
+    assert!(tier.wait_ready(), "warm-up must complete for this test");
+    assert_eq!(tier.disk_kv_state().as_str(), "ready");
+    tier.enqueue_page(0x78, 0, 0, 128, Arc::from([1u8; 8]));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while tier.writes.load(Ordering::SeqCst) == 0 {
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for disk write");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let (state, _rx) = make_test_state();
+    let (addr, handle) = spawn_server(state, ServerOptions::default()).await;
+    let (status, _, body) = http_req(addr, "GET", "/health", &[], None).await;
+    assert_eq!(status, 200);
+    let health: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(health["disk_kv_state"], "ready", "health body: {body}");
+    assert!(health["disk_kv_scanned_files"].as_u64().unwrap_or(0) > 0, "health body: {body}");
+    let (status, _, body) = http_req(addr, "GET", "/metrics", &[], None).await;
+    assert_eq!(status, 200);
+    assert!(body.lines().any(|line| line.starts_with("forge_kv_disk_state_code 1")), "metrics: {body}");
+    assert!(body.lines().any(|line| line.starts_with("forge_kv_disk_ready 1")), "metrics: {body}");
+    assert!(body.lines().any(|line| line.starts_with("forge_kv_disk_scanned_files ")), "metrics: {body}");
+    assert!(body.lines().any(|line| line.starts_with("forge_kv_disk_free_bytes_live ")), "metrics: {body}");
+    assert!(body.lines().any(|line| line.starts_with("forge_kv_disk_reserve_bytes_live 1024")), "metrics: {body}");
+    handle.abort();
+    drop(tier);
 }

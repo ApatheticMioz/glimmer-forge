@@ -911,3 +911,49 @@ fn startup_chain_prunes_orphan_snap_file_and_keeps_root_snap() {
     assert!(!orphan_path.exists(), "orphan snap file must be synchronously removed at startup");
 }
 
+#[test]
+fn occupied_pages_is_max_minus_free_and_distinct_from_active_pages() {
+    let mut rkv = RadixKvManager::new(4);
+    let mut kv = dummy_kv();
+    kv.max_global_pages = 4;
+    assert_eq!((rkv.occupied_pages(&kv), rkv.active_pages()), (4, 0));
+    kv.free_pages = vec![0, 2];
+    assert_eq!(rkv.occupied_pages(&kv), 2);
+    rkv.active_refs[1] = 1;
+    assert_eq!((rkv.occupied_pages(&kv), rkv.active_pages()), (2, 1));
+    kv.free_pages = vec![0, 1, 2, 3, 99];
+    assert_eq!(rkv.occupied_pages(&kv), 0, "saturating: over-full free list never underflows");
+}
+
+#[test]
+fn deferred_disk_snap_flushes_on_reconcile() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rkv = RadixKvManager::new(8);
+    rkv.disk_tier = Some(make_disk_tier(dir.path(), 51, u64::MAX / 2));
+    assert!(rkv.defer_disk_snap(7, 0, vec![3u8; 4]) && rkv.defer_disk_snap(8, 1, vec![4u8; 4]));
+    assert!(!rkv.defer_disk_snap(7, 0, vec![3u8; 4]), "duplicate hash is not parked twice");
+    assert_eq!((rkv.deferred_disk_snap_count(), rkv.deferred_disk_snap_bytes()), (2, 8));
+    rkv.poll_disk_acks();
+    assert_eq!(rkv.deferred_disk_snap_count(), 0);
+    assert!(rkv.pending_disk_snaps.contains_key(&7) && rkv.pending_disk_snaps.contains_key(&8));
+}
+
+#[test]
+fn pending_snap_ack_promotion_clears_restore_miss_cache() {
+    use super::super::disk_tier::{DiskAck, DiskAckOutcome};
+    let mut rkv = RadixKvManager::new(4);
+    rkv.pending_disk_snaps.insert(9, 7);
+    rkv.restore_miss_cache.insert(123, ("snap_missing", 512));
+    rkv.apply_disk_ack(DiskAck { gen: 7, is_snap: true, hash: 9, outcome: DiskAckOutcome::Committed });
+    assert!(rkv.disk_snaps.contains(&9) && rkv.restore_miss_cache.is_empty());
+}
+
+#[test]
+fn spill_snap_to_ram_tier_clears_restore_miss_cache() {
+    let mut rkv = RadixKvManager::new(8);
+    rkv.ram_tier = RamKvTier::new(10_000);
+    rkv.restore_miss_cache.insert(42, ("snap_missing", 512));
+    assert!(rkv.spill_snap_to_ram_tier(None, 9, swa_snap(9)));
+    assert!(rkv.ram_tier.contains_snap(9) && rkv.restore_miss_cache.is_empty());
+}
+

@@ -227,31 +227,52 @@ pub(crate) fn run_activation_lora_section(eng: &mut GlimmerEngine, next_u32: &mu
     //    via `glimmer_lora_apply_group_fast`): M <= 32 across TM = 1/4/8/16,
     //    gy = 1/2, multiple tiles and partial 64-row output tiles. Override the
     //    M ceiling to 32 during the test so TM=16 is always exercised even if
-    //    GLIMMER_LORA_FAST_MAX_M is set below 16, then restore it.
+    //    GLIMMER_LORA_FAST_MAX_M is set below 16, then restore it. Ranks run
+    //    up to 64 so the `r += 32` B sub-loop (ranks 32 and 64 take a second
+    //    uint4 chunk) and the TM=16 `max_rank` SMEM sizing
+    //    (`TM * max_rank * sizeof(float)` = 4096 bytes at rank 64) are both
+    //    exercised. Tolerances are tight (0.002/0.002) because
+    //    `check_lora_fast_ab` now models the kernel's FP16-rounded H and
+    //    FP16-rounded final Y instead of covering that rounding with slack.
     let prev_fast_max_m = unsafe { glimmer_lora_fast_max_m() };
     unsafe { glimmer_lora_set_fast_max_m(prev_fast_max_m.max(32)) };
     let fast_ab = (|| -> Result<()> {
+        // All four ranks at once: total_rank 120, max_rank 64, 4 slices.
         check_lora_fast_ab(
             stream,
             next_u32,
             &[1usize, 3, 5, 8, 12, 16, 24, 32],
             64,
-            &[8, 16],
-            &[96, 80],
-            &[0.75, -0.5],
-            0.01,
-            0.01,
+            &[8, 16, 32, 64],
+            &[40, 64, 80, 96],
+            &[0.75, -0.5, 1.25, 0.5],
+            0.002,
+            0.002,
         )?;
+        // Single rank-64 slice over a wider K: the `r += 32` loop alone,
+        // with TM=16 at M=24/32.
         check_lora_fast_ab(
             stream,
             next_u32,
-            &[1usize, 4, 9, 16, 24],
+            &[1usize, 4, 9, 16, 24, 32],
             128,
-            &[8, 8, 8],
-            &[40, 70, 64],
-            &[0.75, -0.5, 1.25],
-            0.01,
-            0.01,
+            &[64],
+            &[128],
+            &[0.75],
+            0.002,
+            0.002,
+        )?;
+        // Rank-32 + rank-64 pair: second-iteration B chunks in both slices.
+        check_lora_fast_ab(
+            stream,
+            next_u32,
+            &[1usize, 2, 8, 16, 24, 32],
+            64,
+            &[32, 64],
+            &[96, 80],
+            &[-0.5, 1.25],
+            0.002,
+            0.002,
         )?;
         Ok(())
     })();
@@ -263,9 +284,15 @@ pub(crate) fn run_activation_lora_section(eng: &mut GlimmerEngine, next_u32: &mu
 
 /// Direct oracle for the fused LoRA fast path (`glimmer_lora_apply_group_fast`
 /// -> `lora_group_fused_ab_kernel<TM>`): `M <= 32` across TM = 1/4/8/16 and
-/// gy = ceil(M/TM) = 1/2, multi-slice and partial 64-row output tiles.
-/// Compares Y against a CPU FP64 reference (the kernel rounds H to FP16, so
-/// the tolerance covers that single rounding); untouched trailing columns
+/// gy = ceil(M/TM) = 1/2, multi-slice and partial 64-row output tiles, ranks
+/// up to 64. Compares Y against a CPU FP32 reference that models the
+/// kernel's actual intermediates exactly: H is accumulated in FP32 and then
+/// rounded through `f16` (the kernel's `__float2half(v)` into `H_f16`, which
+/// the B phase re-reads via `__half2float`), and the final Y update
+/// (`__float2half(__half2float(*yp) + eff_scale * dot)`) is likewise
+/// FP16-rounded. An FP64 H reference would instead need slack for the
+/// systematic H rounding, masking a real H-rounding bug; with the rounding
+/// modelled, callers can use tight tolerances. Untouched trailing columns
 /// must stay bit-exact.
 #[allow(clippy::too_many_arguments)]
 fn check_lora_fast_ab(
@@ -386,26 +413,28 @@ fn check_lora_fast_ab(
                     m
                 );
             }
-            let mut h_ref = vec![0.0f64; total_rank];
+            // FP32 H accumulation, then FP16 rounding exactly as the
+            // kernel stores H_f16 (see check_lora_fast_ab doc).
+            let mut h_ref = vec![0.0f32; total_rank];
             for r in 0..total_rank {
-                h_ref[r] = (0..k_in)
-                    .map(|k| {
-                        f16::from_bits(a_stacked_host[r * k_in + k]).to_f32() as f64
-                            * f16::from_bits(x_host[t * k_in + k]).to_f32() as f64
-                    })
-                    .sum();
+                let mut acc = 0.0f32;
+                for k in 0..k_in {
+                    acc += f16::from_bits(a_stacked_host[r * k_in + k]).to_f32()
+                        * f16::from_bits(x_host[t * k_in + k]).to_f32();
+                }
+                h_ref[r] = f16::from_f32(acc).to_f32();
             }
             for (si, &out_dim) in out_dims.iter().enumerate() {
                 for n in 0..out_dim {
-                    let dot: f64 = (0..ranks[si])
-                        .map(|r| {
-                            f16::from_bits(b_hosts[si][n * ranks[si] + r]).to_f32() as f64
-                                * h_ref[rank_offsets[si] + r]
-                        })
-                        .sum();
+                    let mut dot = 0.0f32;
+                    for r in 0..ranks[si] {
+                        dot += f16::from_bits(b_hosts[si][n * ranks[si] + r]).to_f32()
+                            * h_ref[rank_offsets[si] + r];
+                    }
                     let base =
-                        f16::from_bits(y_init[t * y_stride + out_offsets[si] + n]).to_f32() as f64;
-                    refr.push((base + eff_scales[si] as f64 * dot) as f32);
+                        f16::from_bits(y_init[t * y_stride + out_offsets[si] + n]).to_f32();
+                    // Kernel final update is also FP16-rounded.
+                    refr.push(f16::from_f32(base + eff_scales[si] * dot).to_f32());
                     got.push(
                         f16::from_bits(y_gpu[t * y_stride + out_offsets[si] + n]).to_f32(),
                     );
@@ -899,3 +928,4 @@ fn check_lora_x_fused_parity(
     }
     Ok(())
 }
+

@@ -373,15 +373,15 @@ pub(crate) fn record_request_summary(
             in_tok = prompt_tokens,
             cached = cached_tokens,
             out_tok = completion_tokens,
-            queue_ms = %fmt_ms(queue_wait_ms),
-            queue_wait_ms = %fmt_ms(queue_wait_ms),
+            queue_ms = %OneDec(timings.and_then(|t| t.queue_wait_ms)),
+            queue_wait_ms = %OneDec(timings.and_then(|t| t.queue_wait_ms)),
             prep_ms = %fmt_ms(prep_ms),
             restore_ms = %fmt_ms(restore_ms),
             restore_tier = %log_restore_tier,
             restore_outcome = %log_restore_outcome,
             restore_reason = %log_restore_reason,
-            prefill_ms = %fmt_ms(prefill_ms),
-            decode_ms = %fmt_ms(decode_ms),
+            prefill_ms = %OneDec(timings.and_then(|t| t.prefill_ms)),
+            decode_ms = %OneDec(timings.and_then(|t| t.decode_ms)),
             ttft_ms = %OneDec(timings.and_then(|t| t.ttft_ms)),
             total_ms = %fmt_ms(total_ms),
             wall_ms = %fmt_ms(total_ms),
@@ -645,7 +645,11 @@ pub struct SlotSnapshot {
 /// Lock-free Prometheus histograms, KV pool gauges, and slot snapshots exposed on `/metrics` & `/slots`.
 pub struct PromTelemetry {
     pub kv_pool_pages: AtomicU64,
-    pub kv_used_pages: AtomicU64,
+    /// `(used_pages << 32) | active_pages` in a single word, so a
+    /// `/metrics` scrape can never observe a torn pair (new `used` with a
+    /// stale, larger `active`). Every packed value satisfies
+    /// `active <= used`; see `pack_kv_pages`.
+    pub kv_used_active_pages: AtomicU64,
     pub kv_page_tokens: AtomicU64,
     pub ttft_seconds: PromHistogram,
     pub itl_seconds: PromHistogram,
@@ -665,7 +669,7 @@ impl PromTelemetry {
     pub fn new() -> Self {
         Self {
             kv_pool_pages: AtomicU64::new(0),
-            kv_used_pages: AtomicU64::new(0),
+            kv_used_active_pages: AtomicU64::new(0),
             kv_page_tokens: AtomicU64::new(128),
             ttft_seconds: PromHistogram::new(VLLM_TTFT_BUCKETS),
             itl_seconds: PromHistogram::new(VLLM_ITL_BUCKETS),
@@ -705,35 +709,63 @@ impl PromTelemetry {
         }
     }
 
-    pub fn kv_cache_usage_frac(&self) -> f64 {
-        let pool = self.kv_pool_pages.load(Ordering::Relaxed);
-        if pool == 0 {
-            return 0.0;
-        }
-        let used = self.kv_used_pages.load(Ordering::Relaxed);
-        (used as f64 / pool as f64).clamp(0.0, 1.0)
+    // Pack `(used, active)` into one word, clamping both to 32 bits and
+    // `active` to `used` (active pages are a subset of occupied pages).
+    fn pack_kv_pages(used: u64, active: u64) -> u64 {
+        let used = used.min(u64::from(u32::MAX));
+        (used << 32) | active.min(used)
     }
+    fn unpack_kv_pages(packed: u64) -> (u64, u64) { (packed >> 32, packed & 0xFFFF_FFFF) }
+    pub fn kv_pages_snapshot(&self) -> (u64, u64) {
+        Self::unpack_kv_pages(self.kv_used_active_pages.load(Ordering::Relaxed))
+    }
+    fn kv_frac(&self, active_only: bool) -> f64 {
+        let pool = self.kv_pool_pages.load(Ordering::Relaxed);
+        if pool == 0 { return 0.0; }
+        let (used, active) = self.kv_pages_snapshot();
+        (if active_only { active.min(used) } else { used } as f64 / pool as f64).clamp(0.0, 1.0)
+    }
+    pub fn kv_cache_active_frac(&self) -> f64 { self.kv_frac(true) }
+    pub fn kv_cache_usage_frac(&self) -> f64 { self.kv_frac(false) }
 
     pub fn kv_pool_tokens(&self, fallback_max_ctx: usize) -> usize {
-        let pool = self.kv_pool_pages.load(Ordering::Relaxed);
-        let page = self.kv_page_tokens.load(Ordering::Relaxed);
-        if pool > 0 && page > 0 {
-            (pool as usize).saturating_mul(page as usize)
-        } else {
-            fallback_max_ctx
-        }
+        let (pool, page) = (self.kv_pool_pages.load(Ordering::Relaxed), self.kv_page_tokens.load(Ordering::Relaxed));
+        if pool > 0 && page > 0 { (pool as usize).saturating_mul(page as usize) } else { fallback_max_ctx }
     }
 
-    pub fn set_kv_pages(&self, used_pages: u64, pool_pages: u64, page_tokens: u64) {
-        self.kv_used_pages.store(used_pages, Ordering::Relaxed);
+    // CAS-replace the packed pair, so concurrent setters never publish
+    // a torn `(used, active)` combination.
+    fn replace_kv_pages(&self, update: impl Fn(u64, u64) -> (u64, u64)) {
+        let mut current = self.kv_used_active_pages.load(Ordering::Relaxed);
+        loop {
+            let (used, active) = Self::unpack_kv_pages(current);
+            let (new_used, new_active) = update(used, active);
+            match self.kv_used_active_pages.compare_exchange_weak(
+                current, Self::pack_kv_pages(new_used, new_active), Ordering::Relaxed, Ordering::Relaxed,
+            ) { Ok(_) => return, Err(observed) => current = observed }
+        }
+    }
+    /// Publish `(used_pages, active_pages)` in a single packed store.
+    pub fn set_kv_pages_with_active(&self, used_pages: u64, active_pages: u64, pool_pages: u64, page_tokens: u64) {
         self.kv_pool_pages.store(pool_pages, Ordering::Relaxed);
         self.kv_page_tokens.store(page_tokens, Ordering::Relaxed);
+        self.kv_used_active_pages.store(Self::pack_kv_pages(used_pages, active_pages), Ordering::Relaxed);
+    }
+    // Single-field setters retained for callers that update one side;
+    // production now uses `set_kv_pages_with_active`.
+    #[allow(dead_code)]
+    pub fn set_kv_pages(&self, used_pages: u64, pool_pages: u64, page_tokens: u64) {
+        self.kv_pool_pages.store(pool_pages, Ordering::Relaxed);
+        self.kv_page_tokens.store(page_tokens, Ordering::Relaxed);
+        self.replace_kv_pages(|_, active| (used_pages, active));
+    }
+    #[allow(dead_code)]
+    pub fn set_kv_active_pages(&self, active_pages: u64) {
+        self.replace_kv_pages(|used, _| (used, active_pages));
     }
 
     pub fn set_slots(&self, snaps: Vec<SlotSnapshot>) {
-        if let Ok(mut guard) = self.slots.write() {
-            *guard = snaps;
-        }
+        if let Ok(mut guard) = self.slots.write() { *guard = snaps; }
     }
 
     pub fn slots_snapshot(

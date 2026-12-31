@@ -23,7 +23,8 @@ pub(crate) const GRAPH_MIN_FREE_BYTES: usize = 512 * 1024 * 1024;
 pub(crate) const CACHE_CAP_GROW_HYSTERESIS_BYTES: usize = 256 * 1024 * 1024;
 const CACHE_CAP_HIGH_VRAM_BYTES: usize = 1500 * 1024 * 1024;
 const CACHE_CAP_LOW_VRAM_FLOOR: usize = 16;
-const CACHE_CAP_HIGH_VRAM_FLOOR: usize = 32;
+const CACHE_CAP_HIGH_VRAM_FLOOR: usize = 64;
+pub(crate) const DEFAULT_MAX_GRAPHS: usize = 128;
 
 pub(crate) struct GraphCacheMetrics {
     pub captures_total: AtomicU64,
@@ -108,7 +109,7 @@ pub(crate) fn plan_cache_room(
         grew = true;
     }
     let drop_to = if live >= next_cap {
-        if free_bytes < GRAPH_MIN_FREE_BYTES {
+        if free_bytes < min_free_bytes {
             Some(next_cap / 2)
         } else {
             Some(next_cap.saturating_sub(1))
@@ -146,11 +147,11 @@ impl GraphLruState {
     }
 }
 
-/// Most decode graphs kept at once (`GLIMMER_MAX_GRAPHS`, default 64).
+/// Most decode graphs kept at once (`GLIMMER_MAX_GRAPHS`, default 128).
 pub(super) fn max_graphs() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
-        std::env::var("GLIMMER_MAX_GRAPHS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64).max(2)
+        std::env::var("GLIMMER_MAX_GRAPHS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(DEFAULT_MAX_GRAPHS).max(2)
     })
 }
 
@@ -160,12 +161,6 @@ fn graph_lru_map() -> &'static Mutex<HashMap<usize, GraphLruState>> {
 }
 
 impl GlimmerEngine {
-    pub(crate) fn set_graph_min_free(&self, bytes: usize) {
-        let mut map = graph_lru_map().lock().unwrap();
-        let st = map.entry(self.stream.raw as usize).or_insert_with(GraphLruState::new);
-        st.min_free = bytes;
-    }
-
     fn touch_graph_lru(&self, key: GraphKey) -> usize {
         let mut map = graph_lru_map().lock().unwrap();
         let st = map.entry(self.stream.raw as usize).or_insert_with(GraphLruState::new);
@@ -217,8 +212,8 @@ impl GlimmerEngine {
     }
 
     /// Drop every cached decode graph and its LRU tracking (e.g. before
-    /// uploading parked vision weights). `cap` / `min_free` policy is
-    /// preserved, so a `set_graph_min_free` reservation survives the trim.
+    /// uploading parked vision weights). The LRU entry's `cap` / `min_free`
+    /// policy state is preserved across the trim.
     pub fn clear_graphs(&mut self) {
         let _ = self.stream.sync();
         let cleared = self.graphs.len();
@@ -869,131 +864,5 @@ impl GlimmerEngine {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::GlimmerEngine;
-    use crate::ffi::TokenMeta;
-
-    fn row(pos: i32, kv_pos: i32, kv_len: i32, page_off: i32, swa_slot: i32) -> TokenMeta {
-        TokenMeta {
-            pos,
-            kv_pos,
-            kv_len,
-            page_off,
-            swa_slot,
-            tree_base_kv: -1,
-            tree_mask: 0,
-        }
-    }
-
-    /// Single-sequence causal prefix (the `lm_head_chunk` / prefill shape).
-    fn causal_chunk(start: i32, n: usize) -> Vec<TokenMeta> {
-        (0..n as i32)
-            .map(|i| row(start + i, start + i, start + i + 1, 0, 0))
-            .collect()
-    }
-
-    #[test]
-    fn detect_causal_prefill_accepts_single_sequence_prefix() {
-        assert_eq!(GlimmerEngine::detect_causal_prefill(&causal_chunk(0, 72)), (true, 0, 0));
-        // Continuation chunk away from position 0: stage_pos0 must be kv_pos.
-        assert_eq!(GlimmerEngine::detect_causal_prefill(&causal_chunk(100, 32)), (true, 0, 100));
-    }
-
-    #[test]
-    fn detect_causal_prefill_rejects_below_16_and_tree() {
-        assert_eq!(GlimmerEngine::detect_causal_prefill(&causal_chunk(0, 15)), (false, 0, 0));
-        let mut meta = causal_chunk(0, 32);
-        meta[7].tree_base_kv = 0;
-        assert_eq!(GlimmerEngine::detect_causal_prefill(&meta), (false, 0, 0));
-    }
-
-    #[test]
-    fn detect_causal_prefill_rejects_decode_plain_shape_at_m72() {
-        // `decode_plain`: one token per sequence, `pos == kv_pos == j`
-        // (consecutive — the trap), `kv_len == kv_pos + 1`, but a distinct
-        // `page_off` (flat page-table offset) and `swa_slot` per sequence.
-        let meta: Vec<TokenMeta> = (0..72i32)
-            .map(|j| row(j, j, j + 1, j, j))
-            .collect();
-        assert_eq!(GlimmerEngine::detect_causal_prefill(&meta), (false, 0, 0));
-    }
-
-    #[test]
-    fn detect_causal_prefill_rejects_shared_slot_with_pos_gap() {
-        // Shared page_off/swa_slot and consecutive kv_pos, but `pos` jumps:
-        // not one contiguous chunk (RoPE positions would be wrong).
-        let mut meta = causal_chunk(0, 32);
-        meta[16].pos = 100;
-        assert_eq!(GlimmerEngine::detect_causal_prefill(&meta), (false, 0, 0));
-    }
-
-    #[test]
-    fn detect_causal_prefill_rejects_shared_slot_with_history_kv_len() {
-        // Shared page_off/swa_slot and consecutive pos/kv_pos, but rows
-        // attend history beyond the causal prefix (`kv_len != kv_pos + 1`).
-        let mut meta = causal_chunk(0, 32);
-        meta[16].kv_len = 100;
-        assert_eq!(GlimmerEngine::detect_causal_prefill(&meta), (false, 0, 0));
-    }
-
-    #[test]
-    fn detect_causal_prefill_rejects_kv_pos_gap() {
-        let mut meta = causal_chunk(0, 32);
-        meta[16].kv_pos = 17;
-        meta[16].kv_len = 18;
-        assert_eq!(GlimmerEngine::detect_causal_prefill(&meta), (false, 0, 0));
-    }
-
-    #[test]
-    fn cache_cap_shrinks_under_vram_pressure_and_recovers_with_hysteresis() {
-        use super::{
-            plan_cache_room, CACHE_CAP_GROW_HYSTERESIS_BYTES, GRAPH_MIN_FREE_BYTES,
-        };
-        const MIB: usize = 1024 * 1024;
-        let min_free = GRAPH_MIN_FREE_BYTES;
-        let grow_at = min_free + CACHE_CAP_GROW_HYSTERESIS_BYTES;
-
-        // Plenty of VRAM at max cap: no shrink, no grow, no drop.
-        let p = plan_cache_room(64, 64, 10, 1024 * MIB, min_free);
-        assert_eq!((p.cap, p.limited, p.grew, p.drop_to), (64, false, false, None));
-
-        // Low VRAM shrinks to the max(live, floor) cap (floor 16 below 1500 MiB).
-        let p = plan_cache_room(64, 64, 10, 400 * MIB, min_free);
-        assert_eq!((p.cap, p.limited, p.grew), (16, true, false));
-        let p = plan_cache_room(64, 64, 40, 400 * MIB, min_free);
-        assert_eq!((p.cap, p.limited, p.grew), (40, true, false));
-
-        // Hysteresis band: free >= min_free but < grow_at keeps the shrunk cap.
-        assert!(min_free < grow_at);
-        let p = plan_cache_room(32, 64, 10, min_free, min_free);
-        assert_eq!((p.cap, p.limited, p.grew), (32, false, false));
-        let p = plan_cache_room(32, 64, 10, grow_at - 1, min_free);
-        assert_eq!((p.cap, p.limited, p.grew), (32, false, false));
-
-        // At/above grow_at the cap recovers in steps of max_cap/4 up to max_cap.
-        let p = plan_cache_room(32, 64, 10, grow_at, min_free);
-        assert_eq!((p.cap, p.limited, p.grew), (48, false, true));
-        let p = plan_cache_room(48, 64, 10, grow_at, min_free);
-        assert_eq!((p.cap, p.limited, p.grew), (64, false, true));
-        let p = plan_cache_room(64, 64, 10, grow_at, min_free);
-        assert_eq!((p.cap, p.limited, p.grew), (64, false, false));
-
-        // Full cache drops one at healthy VRAM, halves under the 512 MiB floor.
-        let p = plan_cache_room(64, 64, 64, 1024 * MIB, min_free);
-        assert_eq!(p.drop_to, Some(63));
-        let p = plan_cache_room(16, 64, 16, 400 * MIB, min_free);
-        assert_eq!(p.drop_to, Some(8));
-
-        // DFlash draft cache uses the same policy with its 32-graph max.
-        let p = plan_cache_room(32, 32, 4, 400 * MIB, min_free);
-        assert_eq!((p.cap, p.limited), (16, true));
-        let p = plan_cache_room(16, 32, 4, grow_at, min_free);
-        assert_eq!((p.cap, p.grew), (24, true));
-        let p = plan_cache_room(24, 32, 4, grow_at, min_free);
-        assert_eq!((p.cap, p.grew), (32, true));
-        let p = plan_cache_room(32, 32, 32, 1024 * MIB, min_free);
-        assert_eq!(p.drop_to, Some(31));
-        let p = plan_cache_room(32, 32, 32, 400 * MIB, min_free);
-        assert_eq!(p.drop_to, Some(16));
-    }
-}
+#[path = "graph_tests.rs"]
+mod tests;

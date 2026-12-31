@@ -1,6 +1,6 @@
 use super::*;
 use crate::radix::disk_tier::{
-    encode_header, fingerprint_hex, DiskKvTier, DiskRecordKind, FreeSpaceProvider, HEADER_LEN,
+    encode_header, fingerprint_hex, DiskKvState, DiskKvTier, DiskRecordKind, FreeSpaceProvider, HEADER_LEN,
 };
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -53,10 +53,10 @@ fn wait_used(tier: &DiskKvTier, expected: u64) {
     }
 }
 fn reset_opens() {
-    TEST_SCAN_RECORD_OPENS.with(|count| count.set(0));
+    TEST_SCAN_RECORD_OPENS.with(|c| c.borrow().store(0, Ordering::SeqCst));
 }
 fn record_opens() -> u64 {
-    TEST_SCAN_RECORD_OPENS.with(|count| count.get())
+    TEST_SCAN_RECORD_OPENS.with(|c| c.borrow().load(Ordering::SeqCst))
 }
 
 #[test]
@@ -431,4 +431,222 @@ fn warm_index_still_purges_legacy_and_short_v1_files() {
     assert_eq!(blocks.len(), 1);
     assert_eq!(blocks[0].hash, 0xDEAD);
     assert_eq!(tier.used_bytes.load(Ordering::SeqCst), record_len(8));
+}
+
+#[test]
+fn clean_warm_open_skips_snapshot_and_journal_rewrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let fp = 0x1357_9BDF_2468_ACE0u128;
+    {
+        let (tier, _, _) = open_tier(dir.path(), fp, 1 << 30);
+        drop(tier);
+    }
+    let snap_before = fs::read(snapshot_file(dir.path(), fp)).unwrap();
+    let journal_before = fs::read(journal_file(dir.path(), fp)).unwrap();
+    reset_opens();
+    let detailed = open_namespace_index_detailed(&ns_dir(dir.path(), fp), fp).unwrap();
+    assert_eq!(detailed.source, "index");
+    assert!(detailed.ready);
+    assert!(detailed.skip_rewrite, "clean warm open must not rewrite snapshot/journal");
+    assert_eq!(record_opens(), 0);
+    assert_eq!(fs::read(snapshot_file(dir.path(), fp)).unwrap(), snap_before, "snapshot must be untouched");
+    assert_eq!(fs::read(journal_file(dir.path(), fp)).unwrap(), journal_before, "journal must be untouched");
+    drop(detailed);
+}
+
+#[test]
+fn nonblocking_open_attaches_index_and_defers_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let fp = 0x2468_BACE_1357_9DF0u128;
+    {
+        let (tier, _, _) = open_tier(dir.path(), fp, 1 << 30);
+        tier.enqueue_page(0xA1, 0, 0, 128, Arc::from([1u8; 16]));
+        tier.enqueue_page(0xA2, 0xA1, 1, 128, Arc::from([2u8; 16]));
+        wait_writes(&tier, 2);
+    }
+    let (tier, blocks, snaps) = DiskKvTier::open_with_provider_and_reserve_nonblocking(
+        dir.path(), fp, 1 << 30, Arc::new(GenerousSpace), None,
+    ).unwrap();
+    assert!(blocks.is_empty() && snaps.is_empty(), "non-blocking open returns no discoveries yet");
+    // Enqueue before waiting: the writer must defer until the index attaches.
+    assert!(tier.enqueue_page(0x99, 0, 0, 128, Arc::from([9u8; 16])));
+    assert!(tier.wait_ready(), "warm-up must attach the index");
+    assert_eq!(tier.disk_kv_state(), DiskKvState::Ready);
+    assert!(tier.scanned_files() >= 2, "scanned_files must be live after warm-up");
+    assert_eq!(tier.indexed_bytes(), 2 * record_len(16));
+    let (discovered, _snaps, used) = tier.take_discovered().expect("discovered index after warm-up");
+    assert_eq!(discovered.len(), 2);
+    assert_eq!(used, 2 * record_len(16));
+    wait_writes(&tier, 1);
+    assert_eq!(&*tier.read_page(0x99, 16).unwrap(), &[9u8; 16]);
+    assert_eq!(&*tier.read_page(0xA1, 16).unwrap(), &[1u8; 16]);
+}
+
+#[test]
+fn incomplete_scan_marks_journal_degraded_and_recovery_pending() {
+    let dir = tempfile::tempdir().unwrap();
+    let fp = 0x1122_3344_5566_7788u128;
+    {
+        let (tier, _, _) = open_tier(dir.path(), fp, 1 << 30);
+        tier.enqueue_page(0x55, 0, 0, 128, Arc::from([5u8; 16]));
+        wait_writes(&tier, 1);
+    }
+    TEST_FAIL_READ_DIR.with(|c| c.borrow().store(true, Ordering::SeqCst));
+    let mut detailed = open_namespace_index_detailed(&ns_dir(dir.path(), fp), fp).unwrap();
+    TEST_FAIL_READ_DIR.with(|c| c.borrow().store(false, Ordering::SeqCst));
+    assert!(!detailed.ready, "unreadable directory must not be ready");
+    assert!(detailed.index.persistence_errors() >= 1, "P1-3: persistence failure must be counted, not silent");
+    assert!(detailed.index.journal_degraded());
+    assert!(detailed.index.journal_recovery_pending(), "recovery must be explicitly pending");
+    // While the directory is still unreadable, a mutation must NOT
+    // overwrite the existing snapshot and must stay degraded.
+    let snap_path = ns_dir(dir.path(), fp).join(INDEX_SNAPSHOT_NAME);
+    let snap_before = fs::read(&snap_path).unwrap();
+    TEST_FAIL_READ_DIR.with(|c| c.borrow().store(true, Ordering::SeqCst));
+    detailed.index.note_removed(false, 0x99);
+    TEST_FAIL_READ_DIR.with(|c| c.borrow().store(false, Ordering::SeqCst));
+    assert!(detailed.index.journal.is_none(), "must not recover while dir scan fails");
+    assert!(detailed.index.journal_degraded());
+    assert_eq!(fs::read(&snap_path).unwrap(), snap_before, "existing snapshot must be preserved");
+    // Once a clean directory pass succeeds, recovery re-establishes the journal.
+    detailed.index.note_removed(false, 0x99);
+    assert!(detailed.index.persistence_errors() >= 2);
+    assert!(detailed.index.journal.is_some(), "append must recover journal after clean scan");
+    assert!(!detailed.index.journal_degraded());
+    assert!(detailed.index.entries.contains_key(&(false, 0x55)), "recovery scan preserves on-disk entries");
+}
+
+// ---------------------------------------------------------------------------
+// Adversarial (red-team) tests. Each asserts a recovery invariant that the
+// existing happy-path tests never exercise; see the defect list in the
+// audit report. They are expected to FAIL against the current code.
+// ---------------------------------------------------------------------------
+
+/// A write failure on a dead journal handle must not be retried forever on
+/// the same handle. `DiskIndex::append` currently only counts the error and
+/// leaves `journal` as `Some(dead_handle)` with `journal_recovery_pending`
+/// false, so every later touch/upsert fails identically and journaling is
+/// permanently degraded even though the file itself may be writable again.
+#[test]
+fn adversarial_journal_write_failure_drops_handle_and_schedules_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let fp = 0xA1A1_B2B2_C3C3_D4D4u128;
+    {
+        let (tier, _, _) = open_tier(dir.path(), fp, 1 << 30);
+        tier.enqueue_page(0xABC, 0, 0, 128, Arc::from([1u8; 16]));
+        wait_writes(&tier, 1);
+    }
+    let ns = ns_dir(dir.path(), fp);
+    let mut detailed = open_namespace_index_detailed(&ns, fp).unwrap();
+    // Swap in a read-only handle so the next append fails, as in the
+    // existing journal_append_failure test -- but now demand recovery.
+    detailed.index.journal = Some(File::open(journal_file(dir.path(), fp)).unwrap());
+    detailed.index.touch(false, 0xABC);
+    assert!(detailed.index.persistence_errors() >= 1);
+    assert!(
+        detailed.index.journal.is_none() || detailed.index.journal_recovery_pending(),
+        "failed append must drop the dead journal handle / schedule recovery; \
+         got journal.is_some()={}, recovery_pending={}",
+        detailed.index.journal.is_some(),
+        detailed.index.journal_recovery_pending(),
+    );
+}
+
+/// `recover_journal` merges a clean rescan with `entry(k).or_insert(v)`,
+/// which keeps pre-scan (possibly phantom) entries whose files are absent
+/// from the clean scan and then persists them into a fresh snapshot. The
+/// clean scan is authoritative: entries it did not find must be dropped.
+#[test]
+fn adversarial_recovery_scan_drops_phantom_entry_absent_from_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let fp = 0xB2B2_C3C3_D4D4_E5E5u128;
+    {
+        let (tier, _, _) = open_tier(dir.path(), fp, 1 << 30);
+        tier.enqueue_page(0x55, 0, 0, 128, Arc::from([5u8; 16]));
+        wait_writes(&tier, 1);
+    }
+    let ns = ns_dir(dir.path(), fp);
+    // Force an incomplete startup so the index is marked degraded and the
+    // first append after the failure must run recover_journal().
+    TEST_FAIL_READ_DIR.with(|c| c.borrow().store(true, Ordering::SeqCst));
+    let mut detailed = open_namespace_index_detailed(&ns, fp).unwrap();
+    TEST_FAIL_READ_DIR.with(|c| c.borrow().store(false, Ordering::SeqCst));
+    assert!(!detailed.ready);
+    assert!(detailed.index.startup_incomplete);
+    // Plant a phantom entry for a hash with no file on disk.
+    let phantom = 0x5EAD;
+    let seq = detailed.index.take_seq();
+    detailed.index.insert(IndexEntry {
+        path: page_path(&ns, phantom),
+        is_snap: false,
+        hash: phantom,
+        parent_hash: 0,
+        block_idx: 0,
+        block_len: 128,
+        len: record_len(16),
+        mtime: UNIX_EPOCH,
+        file_mtime: UNIX_EPOCH,
+        insert_seq: seq,
+    });
+    // Clean scan now succeeds; recovery must drop the phantom, not keep it.
+    detailed.index.note_removed(false, 0x99);
+    assert!(
+        !detailed.index.entries.contains_key(&(false, phantom)),
+        "recovery scan must drop entries absent from the clean directory scan",
+    );
+    let snap = decode_snapshot(&fs::read(snapshot_file(dir.path(), fp)).unwrap(), &ns, fp).unwrap();
+    assert!(
+        !snap.entries.contains_key(&(false, phantom)),
+        "persisted snapshot after recovery must not resurrect the phantom entry",
+    );
+}
+
+/// A successful journal recovery must restore `startup_ready`. Currently
+/// `recover_journal` clears `journal_degraded`/`journal_recovery_pending`
+/// but never sets `startup_ready`, so a tier that recovers cleanly still
+/// reports `startup_ready() == false` forever (and, via the warmup state,
+/// `is_ready() == false`, so reads keep missing).
+#[test]
+fn adversarial_recovery_restores_startup_ready_after_clean_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let fp = 0xC3C3_D4D4_E5E5_F6F6u128;
+    {
+        let (tier, _, _) = open_tier(dir.path(), fp, 1 << 30);
+        tier.enqueue_page(0x55, 0, 0, 128, Arc::from([5u8; 16]));
+        wait_writes(&tier, 1);
+    }
+    TEST_FAIL_READ_DIR.with(|c| c.borrow().store(true, Ordering::SeqCst));
+    let mut detailed = open_namespace_index_detailed(&ns_dir(dir.path(), fp), fp).unwrap();
+    TEST_FAIL_READ_DIR.with(|c| c.borrow().store(false, Ordering::SeqCst));
+    assert!(!detailed.index.startup_ready(), "precondition: degraded startup");
+    detailed.index.note_removed(false, 0x99);
+    assert!(detailed.index.journal.is_some(), "precondition: recovery succeeded");
+    assert!(
+        detailed.index.startup_ready(),
+        "successful recovery must mark the index startup-ready again",
+    );
+}
+
+/// Hostile guard (passes today): a `.tmp-` file left by a crashed snapshot
+/// write must be cleaned by the scan and must not shadow the real snapshot.
+#[test]
+fn adversarial_leftover_tmp_file_is_cleaned_and_snapshot_preserved() {
+    let dir = tempfile::tempdir().unwrap();
+    let fp = 0xD4D4_E5E5_F6F6_0707u128;
+    {
+        let (tier, _, _) = open_tier(dir.path(), fp, 1 << 30);
+        tier.enqueue_page(0x77, 0, 0, 128, Arc::from([7u8; 16]));
+        wait_writes(&tier, 1);
+    }
+    let ns = ns_dir(dir.path(), fp);
+    let stray = ns.join(".tmp-garbage-from-crash");
+    fs::write(&stray, b"half a snapshot").unwrap();
+    let detailed = open_namespace_index_detailed(&ns, fp).unwrap();
+    assert!(detailed.ready, "stray .tmp- file must not block readiness");
+    assert_eq!(detailed.blocks.len(), 1);
+    assert!(!stray.exists(), "scan must remove stale .tmp- files");
+    // The journaled upsert must survive the open (snapshot may be rewritten
+    // to fold the journal; the stray file must not shadow it).
+    let snap = decode_snapshot(&fs::read(snapshot_file(dir.path(), fp)).unwrap(), &ns, fp).unwrap();
+    assert!(snap.entries.contains_key(&(false, 0x77)), "real snapshot entry must survive stray .tmp- cleanup");
 }

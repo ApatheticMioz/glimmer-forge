@@ -18,12 +18,86 @@ permissions:
   attestations: write
 
 jobs:
+  # CPU-only verification on the exact tagged SHA, with no `if:` gate and no
+  # dependence on a previous CI run.  Full `cargo test` cannot run here:
+  # build.rs compiles cuda/**/*.cu unless GLIMMER_CHECK_ONLY=1, and in
+  # check-only mode no CUDA objects are produced, so test binaries cannot
+  # link CUDA symbols.  The unconditional `cargo test` therefore lives in
+  # build-windows; this job runs the CPU-runnable gates (hygiene, pending
+  # placeholder scan, check-only clippy over every target).
+  cpu-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag != '' && inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Verify checkout is the exact tagged SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag }}"
+          if [ -z "$TAG" ]; then TAG="${{ github.ref_name }}"; fi
+          case "$TAG" in v[0-9]*.[0-9]*.[0-9]*) ;; *) echo "::error::Release tag must be vX.Y.Z (got '$TAG')"; exit 1 ;; esac
+          EXPECTED=$(git rev-parse --verify "${TAG}^{commit}")
+          ACTUAL=$(git rev-parse HEAD)
+          if [ "$EXPECTED" != "$ACTUAL" ]; then
+            echo "::error::HEAD $ACTUAL is not the tagged commit $TAG ($EXPECTED)"
+            exit 1
+          fi
+          echo "Verified HEAD $ACTUAL == $TAG"
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Reject pending-* placeholders at tag time
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in results/MANIFEST.json README.md RELEASE_NOTES.md; do
+            if [ ! -f "$f" ]; then echo "::error::missing $f"; exit 1; fi
+            if grep -nEi 'pending-' "$f"; then
+              echo "::error::pending-* placeholder found in $f (release tags must be final)"
+              exit 1
+            fi
+          done
+          echo "No pending-* placeholders in results/MANIFEST.json, README.md, RELEASE_NOTES.md"
+
+      - name: Verify source hygiene (no --allow-pending at tag time)
+        run: python -I scripts/check_hygiene.py
+
+      - name: Clippy (deny warnings) without CUDA toolkit
+        env:
+          GLIMMER_CHECK_ONLY: "1"
+        run: cargo clippy --all-targets -- -D warnings
+
   build-windows:
+    needs: cpu-tests
     runs-on: windows-2022
     env:
       GLIMMER_CUDA_ARCH: sm_86
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag != '' && inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Verify checkout is the exact tagged SHA
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "${{ inputs.tag }}"
+          if (-not $tag) { $tag = "${{ github.ref_name }}" }
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') { throw "Release tag must be vX.Y.Z (got '$tag')" }
+          $expected = (git rev-parse --verify "$tag^{commit}").Trim()
+          $actual = (git rev-parse HEAD).Trim()
+          if ($expected -ne $actual) { throw "HEAD $actual is not the tagged commit $tag ($expected)" }
+          Write-Host "Verified HEAD $actual == $tag"
 
       - uses: actions/setup-python@v7
         with:
@@ -109,8 +183,22 @@ jobs:
           }
           Write-Host "Release tag v$expected matches Cargo.toml version $cargoVersion"
 
-      - name: Verify source hygiene
-        run: python -I scripts/check_hygiene.py --allow-pending
+      - name: Verify source hygiene (no --allow-pending at tag time)
+        run: python -I scripts/check_hygiene.py
+
+      - name: Reject pending-* placeholders at tag time
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($rel in @('results/MANIFEST.json', 'README.md', 'RELEASE_NOTES.md')) {
+            if (-not (Test-Path -LiteralPath $rel)) { throw "missing $rel" }
+            $hits = Select-String -LiteralPath $rel -Pattern 'pending-' -CaseSensitive:$false
+            if ($hits) {
+              $hits | ForEach-Object { Write-Error "$rel:$($_.LineNumber): $($_.Line.Trim())" }
+              throw "pending-* placeholder found in $rel (release tags must be final)"
+            }
+          }
+          Write-Host 'No pending-* placeholders in results/MANIFEST.json, README.md, RELEASE_NOTES.md'
 
       - name: Add CUDA runtime DLLs to PATH
         shell: pwsh
@@ -120,22 +208,11 @@ jobs:
           if (-not (Test-Path -LiteralPath $dir)) { $dir = Join-Path $env:CUDA_PATH 'bin' }
           $dir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
-      - name: Check CI already green for this commit
-        id: ci
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $sha = (git rev-parse HEAD).Trim()
-          $green = $false
-          try {
-            $runs = gh api "repos/${{ github.repository }}/actions/workflows/ci.yml/runs?head_sha=$sha&status=completed&per_page=20" | ConvertFrom-Json
-            $green = @($runs.workflow_runs | Where-Object { $_.conclusion -eq 'success' }).Count -gt 0
-          } catch { $green = $false }
-          "green=$($green.ToString().ToLower())" >> $env:GITHUB_OUTPUT
-
-      - name: Run dev-release tests before packaging
-        if: steps.ci.outputs.green != 'true'
+      # Always run tests on the tagged SHA checked out above.  A previous
+      # green CI run is not a substitute: ci.yml only triggers on main / PRs
+      # (never on tags), and a cached `green` lookup could match a run for
+      # a different tree.  There is deliberately no `if:` on this step.
+      - name: Run dev-release tests before packaging (unconditional)
         run: cargo test --profile dev-release --locked -- --skip ista_gguf_header_731_tensors_and_real_block_parity_all_13_kinds --skip qe_glu_split_lora_parity --skip stage_resident_ancestors_partial_chunk_reads_exact_slots
 
       - name: Build release binary

@@ -4,7 +4,7 @@
 //! (lower for `SnapTier::System`) decides whether a checkpoint hits.
 
 use super::blocks::{hash_span, BlockLoc, RadixBlock, RadixKvManager, RADIX_SUB_ALIGN};
-use super::disk_tier::DiskRead;
+use super::disk_tier::{DiskKvTier, DiskRead};
 use super::snaps::{SnapTier, SwaTailSnap, SNAP_MIN_TOKENS, SNAP_SYSTEM_MIN_TOKENS};
 use crate::cuda::{
     cudaMemcpyAsync, cudaStreamSynchronize, cuda_check, CUDA_MEMCPY_DEVICE_TO_DEVICE,
@@ -16,6 +16,7 @@ use anyhow::Result;
 use rustc_hash::FxHashSet;
 use std::ffi::c_void;
 use std::sync::Arc;
+use std::time::Duration;
 use xxhash_rust::xxh3::xxh3_64;
 
 /// Diagnostics truth for one `match_and_restore` call (Issue #22).
@@ -157,6 +158,41 @@ impl RadixKvManager {
     /// ground truth for `find_and_resolve_snap`: a value far above the
     /// snap-backed match means snaps were lost, not that the prompt
     /// changed.
+    /// Side-effect-free prefix-match probe: `(matched_tokens, matched_pages)`
+    /// a `match_and_restore` would return, from structural radix presence plus
+    /// `has_any_snap` only. No `reconcile_disk_acks`, tick/`last_tick`, miss
+    /// counters, `restore_miss_cache`, pool, or eviction side effects;
+    /// `Dead`/`DeferredDisk` blocks are excluded (unrestorable payloads).
+    pub fn estimate_matched_prefix(&self, tokens: &[u32]) -> (usize, usize) {
+        let max_aligned = (tokens.len().saturating_sub(1) / RADIX_SUB_ALIGN) * RADIX_SUB_ALIGN;
+        if max_aligned == 0 { return (0, 0); }
+        let restorable = |b: &RadixBlock| !matches!(b.loc, BlockLoc::Dead | BlockLoc::DeferredDisk(_));
+        let (mut cur, mut off, mut bidx, mut full_hashes) = (0u64, 0usize, 0usize, Vec::new());
+        while off + KV_GLOBAL_PAGE <= max_aligned {
+            let h = hash_span(cur, &tokens[off..off + KV_GLOBAL_PAGE]);
+            if !self.blocks.get(&h).is_some_and(|b| b.parent_hash == cur && b.block_idx == bidx && b.block_len == KV_GLOBAL_PAGE && restorable(b)) { break; }
+            full_hashes.push(h); cur = h; off += KV_GLOBAL_PAGE; bidx += 1;
+        }
+        let rem = (max_aligned - off).min(KV_GLOBAL_PAGE - RADIX_SUB_ALIGN);
+        let mut sub = (rem / RADIX_SUB_ALIGN) * RADIX_SUB_ALIGN;
+        while sub >= RADIX_SUB_ALIGN {
+            let h = hash_span(cur, &tokens[off..off + sub]);
+            if self.blocks.get(&h).is_some_and(|b| b.parent_hash == cur && b.block_idx == bidx && b.block_len == sub && restorable(b)) && self.has_any_snap(h) { return (off + sub, full_hashes.len() + 1); }
+            sub -= RADIX_SUB_ALIGN;
+        }
+        for i in (0..full_hashes.len()).rev() {
+            if self.has_any_snap(full_hashes[i]) { return ((i + 1) * KV_GLOBAL_PAGE, i + 1); }
+            let (par, page_off) = (if i == 0 { 0 } else { full_hashes[i - 1] }, i * KV_GLOBAL_PAGE);
+            let mut psub = KV_GLOBAL_PAGE - RADIX_SUB_ALIGN;
+            while psub >= RADIX_SUB_ALIGN {
+                let ph = hash_span(par, &tokens[page_off..page_off + psub]);
+                if self.has_any_snap(ph) && self.blocks.get(&ph).is_some_and(|b| b.parent_hash == par && b.block_idx == i && b.block_len == psub && restorable(b)) { return (page_off + psub, i + 1); }
+                psub -= RADIX_SUB_ALIGN;
+            }
+        }
+        (0, 0)
+    }
+
     #[allow(dead_code)]
     pub(super) fn structural_prefix_len(&mut self, tokens: &[u32]) -> usize {
         self.reconcile_disk_acks();
@@ -170,7 +206,7 @@ impl RadixKvManager {
         let mut bidx = 0usize;
         while off + KV_GLOBAL_PAGE <= max_aligned {
             let h = hash_span(cur_hash, &tokens[off..off + KV_GLOBAL_PAGE]);
-            if !self.blocks.get(&h).is_some_and(|b| b.parent_hash == cur_hash && b.block_idx == bidx && b.block_len == KV_GLOBAL_PAGE) {
+            if !self.blocks.get(&h).is_some_and(|b| b.parent_hash == cur_hash && b.block_idx == bidx && b.block_len == KV_GLOBAL_PAGE && !matches!(b.loc, BlockLoc::Dead | BlockLoc::DeferredDisk(_))) {
                 break;
             }
             cur_hash = h;
@@ -184,7 +220,7 @@ impl RadixKvManager {
         let mut sub = (rem / RADIX_SUB_ALIGN) * RADIX_SUB_ALIGN;
         while sub >= RADIX_SUB_ALIGN {
             let h = hash_span(cur_hash, &tokens[off..off + sub]);
-            if self.blocks.get(&h).is_some_and(|b| b.parent_hash == cur_hash && b.block_idx == bidx && b.block_len == sub) {
+            if self.blocks.get(&h).is_some_and(|b| b.parent_hash == cur_hash && b.block_idx == bidx && b.block_len == sub && !matches!(b.loc, BlockLoc::Dead | BlockLoc::DeferredDisk(_))) {
                 longest = off + sub;
                 break;
             }
@@ -223,7 +259,7 @@ impl RadixKvManager {
         while off + KV_GLOBAL_PAGE <= max_aligned {
             let h = hash_span(cur_hash, &tokens[off..off + KV_GLOBAL_PAGE]);
             let loc = self.blocks.get(&h).and_then(|b| {
-                (b.parent_hash == cur_hash && b.block_idx == bidx && b.block_len == KV_GLOBAL_PAGE).then_some(b.loc)
+                (b.parent_hash == cur_hash && b.block_idx == bidx && b.block_len == KV_GLOBAL_PAGE && !matches!(b.loc, BlockLoc::Dead | BlockLoc::DeferredDisk(_))).then_some(b.loc)
             });
             if let Some(loc) = loc {
                 if let Some(blk) = self.blocks.get_mut(&h) {
@@ -251,7 +287,7 @@ impl RadixKvManager {
         while sub >= RADIX_SUB_ALIGN {
             let h = hash_span(cur_hash, &tokens[off..off + sub]);
             let loc = self.blocks.get(&h).and_then(|b| {
-                (b.parent_hash == cur_hash && b.block_idx == bidx && b.block_len == sub).then_some(b.loc)
+                (b.parent_hash == cur_hash && b.block_idx == bidx && b.block_len == sub && !matches!(b.loc, BlockLoc::Dead | BlockLoc::DeferredDisk(_))).then_some(b.loc)
             });
             if let Some(loc) = loc {
                 if !structural_found {
@@ -294,7 +330,7 @@ impl RadixKvManager {
                 let ph = hash_span(par_hash, &tokens[page_off..page_off + psub]);
                 if self.has_any_snap(ph) {
                     let loc = self.blocks.get(&ph).and_then(|b| {
-                        (b.parent_hash == par_hash && b.block_idx == i && b.block_len == psub).then_some(b.loc)
+                        (b.parent_hash == par_hash && b.block_idx == i && b.block_len == psub && !matches!(b.loc, BlockLoc::Dead | BlockLoc::DeferredDisk(_))).then_some(b.loc)
                     });
                     if let Some(loc) = loc {
                         if let Some(blk) = self.blocks.get_mut(&ph) {
@@ -330,29 +366,39 @@ impl RadixKvManager {
         sync_res
     }
 
+    /// Disk read with bounded transient retry (initial read + 3 retries
+    /// after 2/5/10 ms) before a `Transient` (Windows OS err 32/33 lock)
+    /// is treated as unrestorable; a single lock must not collapse a
+    /// large restore to 0.
+    fn read_disk_with_retry(&self, is_snap: bool, h: u64, expected_len: usize) -> DiskRead {
+        let read = |d: &DiskKvTier| if is_snap { d.read_snap_ex(h, expected_len) } else { d.read_page_ex(h, expected_len) };
+        let mut result = self.disk_tier.as_ref().map(read).unwrap_or(DiskRead::Miss);
+        for delay in [2u64, 5, 10] {
+            if !matches!(result, DiskRead::Transient) { break; }
+            std::thread::sleep(Duration::from_millis(delay));
+            result = self.disk_tier.as_ref().map(read).unwrap_or(DiskRead::Miss);
+        }
+        result
+    }
+
     /// H2D one spilled (Ram/Disk) page into a fresh page and rebind it.
     fn restore_spilled_page(&mut self, kv: &mut PagedKvPool, h: u64, page_bytes: usize, stream: *mut c_void, pending_staging: &mut Vec<Vec<u8>>) -> Result<Option<i32>> {
         // `read_page_ex` serves in-flight payloads first, before commit.
         let bytes = match self.blocks.get(&h).map(|b| b.loc) {
             Some(BlockLoc::Ram(rh)) => match self.ram_tier.get_page_checked(rh, page_bytes) {
                 Some(bytes) if bytes.len() == page_bytes => Some(bytes),
-                _ => { self.prune_spilled_block(h); None }
+                _ => { self.tombstone_dead_spilled_block(h); None }
             },
-            Some(BlockLoc::Disk(dh)) | Some(BlockLoc::PendingDisk { hash: dh, .. }) => match self
-                .disk_tier.as_ref().map(|d| d.read_page_ex(dh, page_bytes))
-            {
-                Some(DiskRead::Hit(bytes)) if bytes.len() == page_bytes => Some(bytes),
-                // Transient lock: return `None` without pruning, discarding
-                // disk state, or enqueueing a delete — the file may still
-                // be valid once the lock clears.
-                Some(DiskRead::Transient) => None,
-                _ => {
-                    self.disk_persisted.remove(&h);
-                    self.disk_snaps.remove(&h);
-                    self.prune_spilled_block(h);
-                    None
-                }
+            Some(BlockLoc::Disk(dh)) | Some(BlockLoc::PendingDisk { hash: dh, .. }) => match self.read_disk_with_retry(false, dh, page_bytes) {
+                DiskRead::Hit(bytes) if bytes.len() == page_bytes => Some(bytes),
+                // Transient lock (after bounded retries): return `None`
+                // without pruning, discarding disk state, or enqueueing a
+                // delete — the file may still be valid once the lock clears.
+                DiskRead::Transient => None,
+                _ => { self.tombstone_dead_spilled_block(h); None }
             },
+            // Parked or confirmed-dead payloads: no disk I/O, no prune.
+            Some(BlockLoc::DeferredDisk(_)) | Some(BlockLoc::Dead) => None,
             _ => None,
         };
         let Some(bytes) = bytes else { return Ok(None) }; if bytes.len() != page_bytes { return Ok(None); }
@@ -426,12 +472,12 @@ impl RadixKvManager {
         if self.disk_snaps.contains(&snap_hash) || self.pending_disk_snaps.contains_key(&snap_hash) {
             // `read_snap_ex` serves in-flight payloads first, so a pending
             // snap is readable before its writer commit lands.
-            return match self.disk_tier.as_ref().map(|disk| disk.read_snap_ex(snap_hash, swa_slot_bytes)) {
-                Some(DiskRead::Hit(bytes)) => SnapResolution::Found((Arc::new(SwaTailSnap {
+            return match self.read_disk_with_retry(true, snap_hash, swa_slot_bytes) {
+                DiskRead::Hit(bytes) => SnapResolution::Found((Arc::new(SwaTailSnap {
                     hash: snap_hash, swa_bytes: bytes, dflash_k: None, dflash_v: None,
                     hidraft_q8: None, last_tick: tick, tier: SnapTier::Reply,
                 }), "disk")),
-                Some(DiskRead::Transient) => SnapResolution::Transient,
+                DiskRead::Transient => SnapResolution::Transient,
                 _ => { self.disk_snaps.remove(&snap_hash); self.pending_disk_snaps.remove(&snap_hash); SnapResolution::Missing }
             };
         }
@@ -499,6 +545,10 @@ impl RadixKvManager {
     ) -> Result<RestoreOutcome> {
         self.tick += 1;
         let tick = self.tick;
+        // Reconcile pending disk acks *before* consulting the negative
+        // cache: a snap whose Committed ack is already queued must be
+        // promoted (and the cache cleared) instead of returning a stale miss.
+        if self.disk_tier.is_some() { self.reconcile_disk_acks(); }
         // A repeated attempt for the exact same prompt while no snapshot was
         // created cannot change the answer: skip the scan, WARN, and metric
         // bump. Snapshot insertion clears this cache immediately.
@@ -546,15 +596,11 @@ impl RadixKvManager {
 
         // Full pages in order: resident go straight in, spilled restored.
         let mut page_tbl: Vec<i32> = Vec::with_capacity(full_pages.len() + usize::from(partial.is_some()));
-        for (i, (_, loc)) in full_pages.iter().enumerate() {
+        for (i, (h, loc)) in full_pages.iter().enumerate() {
             match *loc {
                 BlockLoc::Resident(p) => page_tbl.push(p),
-                BlockLoc::Ram(_) | BlockLoc::Disk(_) | BlockLoc::PendingDisk { .. } => {
-                    let h = match *loc {
-                        BlockLoc::Ram(h) | BlockLoc::Disk(h) => h,
-                        BlockLoc::PendingDisk { hash, .. } => hash,
-                        _ => unreachable!(),
-                    };
+                BlockLoc::Ram(_) | BlockLoc::Disk(_) | BlockLoc::PendingDisk { .. } | BlockLoc::DeferredDisk(_) | BlockLoc::Dead => {
+                    let h = *h;
                     match self.restore_spilled_page(kv, h, page_bytes, stream, &mut pending_staging) {
                         Ok(Some(dst)) => page_tbl.push(dst),
                         Ok(None) => {
@@ -622,7 +668,7 @@ impl RadixKvManager {
                     }
                     page_tbl.push(dst_page);
                 }
-                BlockLoc::Ram(_) | BlockLoc::Disk(_) | BlockLoc::PendingDisk { .. } => {
+                BlockLoc::Ram(_) | BlockLoc::Disk(_) | BlockLoc::PendingDisk { .. } | BlockLoc::DeferredDisk(_) | BlockLoc::Dead => {
                     match self.restore_spilled_page(kv, ph, page_bytes, stream, &mut pending_staging) {
                         Ok(Some(dst)) => page_tbl.push(dst),
                         Ok(None) => {
@@ -778,8 +824,9 @@ impl RadixKvManager {
                     BlockLoc::Resident(p_old) if p_old != p_new && self.active_refs[p_old as usize] == 0 => {
                         Rebind::ResidentOld(p_old)
                     }
-                    BlockLoc::Ram(rh) | BlockLoc::Disk(rh) => Rebind::Spilled(rh),
+                    BlockLoc::Ram(rh) | BlockLoc::Disk(rh) | BlockLoc::DeferredDisk(rh) => Rebind::Spilled(rh),
                     BlockLoc::PendingDisk { hash, .. } => Rebind::Spilled(hash),
+                    BlockLoc::Dead => Rebind::Spilled(h),
                     _ => Rebind::None,
                 },
                 None => Rebind::None,
@@ -848,6 +895,7 @@ impl RadixKvManager {
                         self.spill_evicted_snaps(evicted);
                     }
                 }
+                self.restore_miss_cache.clear();
                 return Ok(());
             }
             self.snapshot_tail(kv, drafter, cur_hash, swa_slot, dflash_slot, hidraft_arc, stream, tick, tier)?;

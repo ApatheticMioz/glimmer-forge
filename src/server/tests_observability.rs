@@ -110,7 +110,14 @@ fn summary_line_has_fields_sanitization_and_terminal_outcomes() {
         },
     );
     let text = buf.text();
-    let lines: Vec<&str> = text.lines().collect();
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| {
+            l.contains("correlation_id=corr-1 ")
+                || l.contains("correlation_id=corr-2 ")
+                || l.contains("correlation_id=corr-3 ")
+        })
+        .collect();
     assert_eq!(lines.len(), 3, "one summary per terminal request: {text}");
     let done = lines[0];
     for needle in [
@@ -150,7 +157,10 @@ fn summary_line_has_fields_sanitization_and_terminal_outcomes() {
     assert!(!failed.contains("sk-secret"), "{failed}");
 }
 
-#[tokio::test(flavor = "current_thread")]
+// multi_thread (not current_thread): handlers run on worker threads, so
+// this is the regression test for the capture helper's globally active
+// buffer — a thread-local capture silently went empty here in 3 of 4 runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pre_enqueue_rejections_log_once_with_bounded_reasons() {
     let (state, _rx) = make_test_state();
     let (addr, handle) = spawn_server(
@@ -162,18 +172,28 @@ async fn pre_enqueue_rejections_log_once_with_bounded_reasons() {
     )
     .await;
     let (buf, _guard) = capture_info();
-    let json = [("Content-Type", "application/json")];
-    let auth_json = [
+    let json_401 = [
+        ("Content-Type", "application/json"),
+        ("x-request-id", "obs-rej-401"),
+    ];
+    let auth_json_tools = [
         ("Content-Type", "application/json"),
         ("Authorization", "Bearer test-key"),
+        ("x-request-id", "obs-rej-400-tools"),
     ];
+    let auth_json_bad = [
+        ("Content-Type", "application/json"),
+        ("Authorization", "Bearer test-key"),
+        ("x-request-id", "obs-rej-400-json"),
+    ];
+    let not_found_hdr = [("x-request-id", "obs-rej-404")];
 
     // 401 auth rejection (no key supplied).
     let (s, _, _) = http_req(
         addr,
         "POST",
         "/v1/chat/completions",
-        &json,
+        &json_401,
         Some(r#"{"messages":[{"role":"user","content":"hi"}]}"#),
     )
     .await;
@@ -184,7 +204,7 @@ async fn pre_enqueue_rejections_log_once_with_bounded_reasons() {
         addr,
         "POST",
         "/v1/chat/completions",
-        &auth_json,
+        &auth_json_tools,
         Some(body),
     )
     .await;
@@ -194,20 +214,23 @@ async fn pre_enqueue_rejections_log_once_with_bounded_reasons() {
         addr,
         "POST",
         "/v1/chat/completions",
-        &auth_json,
+        &auth_json_bad,
         Some("{bad RAW_BODY_SECRET"),
     )
     .await;
     assert_eq!(s, 400);
     // 404 route rejection.
-    let (s, _, _) = http_req(addr, "GET", "/v1/not-a-route", &[], None).await;
+    let (s, _, _) = http_req(addr, "GET", "/v1/not-a-route", &not_found_hdr, None).await;
     assert_eq!(s, 404);
     // 405 method rejection (authenticated so it reaches routing).
     let (s, _, _) = http_req(
         addr,
         "GET",
         "/v1/chat/completions",
-        &[("Authorization", "Bearer test-key")],
+        &[
+            ("Authorization", "Bearer test-key"),
+            ("x-request-id", "obs-rej-405"),
+        ],
         None,
     )
     .await;
@@ -216,7 +239,7 @@ async fn pre_enqueue_rejections_log_once_with_bounded_reasons() {
     let text = buf.text();
     let rejected: Vec<&str> = text
         .lines()
-        .filter(|l| l.contains("request rejected"))
+        .filter(|l| l.contains("request rejected") && l.contains("correlation_id=obs-rej-"))
         .collect();
     assert_eq!(rejected.len(), 5, "one log per rejection: {text}");
     assert!(rejected.iter().all(|l| l.contains("request_id=")), "{text}");
@@ -283,6 +306,7 @@ async fn streaming_tokens_emit_one_summary_not_per_token() {
             });
         }
     });
+    let (buf, _guard) = capture_info();
     let (addr, handle) = spawn_server(
         state,
         ServerOptions {
@@ -291,8 +315,14 @@ async fn streaming_tokens_emit_one_summary_not_per_token() {
         },
     )
     .await;
-    let (buf, _guard) = capture_info();
-    let headers = [("Content-Type", "application/json")];
+    // Unique correlation id for this test's own request: the global
+    // capture buffer can also contain INFO lines emitted by parallel
+    // tests, so every assertion below is scoped to lines carrying this
+    // id instead of counting all INFO / `endpoint=` lines.
+    let headers = [
+        ("Content-Type", "application/json"),
+        ("x-request-id", "obs-stream-1"),
+    ];
     let (s, _, _) = http_req(
         addr,
         "POST",
@@ -303,15 +333,23 @@ async fn streaming_tokens_emit_one_summary_not_per_token() {
     .await;
     assert_eq!(s, 200);
     let text = buf.text();
-    let summaries: Vec<&str> = text.lines().filter(|l| l.contains("endpoint=openai_chat")).collect();
+    let own: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("correlation_id=obs-stream-1"))
+        .collect();
+    let summaries: Vec<&str> = own
+        .iter()
+        .copied()
+        .filter(|l| l.contains("endpoint=openai_chat"))
+        .collect();
     assert_eq!(summaries.len(), 1, "expected one summary line: {text}");
     assert!(summaries[0].contains("outcome=stop"), "{text}");
     assert!(summaries[0].contains("generated_tokens=5"), "{text}");
     assert!(summaries[0].contains("queue_ms=150.0"), "{text}");
     assert_eq!(
-        text.lines().filter(|l| l.contains("INFO")).count(),
+        own.iter().filter(|l| l.contains("INFO")).count(),
         1,
-        "no per-token INFO logs: {text}"
+        "no per-token INFO logs for this request: {text}"
     );
     handle.abort();
 }
@@ -335,7 +373,10 @@ async fn http_error_request_emits_one_sanitized_summary_and_rejection_does_not_d
     )
     .await;
     let (buf, _guard) = capture_info();
-    let headers = [("Content-Type", "application/json")];
+    let headers = [
+        ("Content-Type", "application/json"),
+        ("x-request-id", "obs-http-err-1"),
+    ];
     let (s, _, _) = http_req(
         addr,
         "POST",
@@ -346,15 +387,92 @@ async fn http_error_request_emits_one_sanitized_summary_and_rejection_does_not_d
     .await;
     assert_eq!(s, 500);
     let text = buf.text();
-    let infos: Vec<&str> = text.lines().filter(|l| l.contains("INFO")).collect();
+    let own: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("correlation_id=obs-http-err-1"))
+        .collect();
+    let infos: Vec<&str> = own.iter().copied().filter(|l| l.contains("INFO")).collect();
     assert_eq!(infos.len(), 1, "one INFO summary for failed request: {text}");
     assert!(infos[0].contains("outcome=error"), "{text}");
     assert!(infos[0].contains("finish_reason=error"), "{text}");
     assert!(infos[0].contains("status=500"), "{text}");
     assert!(infos[0].contains("<path>"), "{text}");
     assert!(infos[0].contains("<redacted>"), "{text}");
-    assert!(!text.contains("Apath"), "{text}");
-    assert!(!text.contains("sk-live-xyz"), "{text}");
-    assert!(!text.contains("request rejected"), "post-enqueue error must not double-log: {text}");
+    assert!(!infos[0].contains("Apath"), "{text}");
+    assert!(!infos[0].contains("sk-live-xyz"), "{text}");
+    assert!(
+        !own.iter().any(|l| l.contains("request rejected")),
+        "post-enqueue error must not double-log: {text}"
+    );
     handle.abort();
+}
+
+#[test]
+fn adversarial_summary_does_not_fabricate_unreached_phase_timings() {
+    // Timings with unreached phases (None) — the SseCancelGuard shape
+    // (telemetry.rs:586-593 sets only ttft/decode/total, leaving
+    // queue_wait/prefill/decode None). `record_request_summary`
+    // unwraps None to 0.0 (telemetry.rs:295-305), so the INFO line
+    // claims queue_ms=0.0 / prefill_ms=0.0 for phases that never
+    // happened. Unreached must stay "none" (as ttft_ms already does
+    // via OneDec), not a fabricated zero.
+    let (buf, _guard) = capture_info();
+    let diag = None;
+    let t = RequestTimings {
+        queue_wait_ms: None,
+        prep_ms: 0.0,
+        restore_ms: 0.0,
+        prefill_ms: None,
+        decode_ms: None,
+        total_ms: 100.0,
+        ttft_ms: None,
+        ..RequestTimings::default()
+    };
+    record_request_summary(
+        &diag,
+        777,
+        "openai_chat",
+        true,
+        "cancelled",
+        4,
+        0,
+        1,
+        Some(&t),
+        RequestLogMeta {
+            correlation_id: Some("adv-unreached-1"),
+            model: "muse-test",
+            finish_reason: Some("cancel"),
+            error: None,
+            status: Some(200),
+        },
+    );
+    let text = buf.text();
+    let line = text
+        .lines()
+        .find(|l| l.contains("correlation_id=adv-unreached-1"))
+        .expect("summary line present")
+        .to_owned();
+    assert!(!line.contains("queue_ms=0.0"), "fabricated queue wait: {line}");
+    assert!(!line.contains("prefill_ms=0.0"), "fabricated prefill time: {line}");
+    assert!(!line.contains("decode_ms=0.0"), "fabricated decode time: {line}");
+}
+
+#[test]
+fn adversarial_kv_active_frac_never_exceeds_kv_usage_frac() {
+    // Active pages are a subset of occupied pages, so
+    // forge_kv_cache_active_perc must never exceed
+    // vllm:kv_cache_usage_perc. `sync_telemetry` (scheduler/mod.rs:210-211)
+    // stores used/pool then active in two separate atomic stores, so a
+    // concurrent /metrics scrape can observe the intermediate pair:
+    // new used with a stale, larger active. The setters must not allow
+    // that impossible pair to be published.
+    let tel = super::telemetry::PromTelemetry::new();
+    tel.set_kv_pages(10, 1024, 128);
+    tel.set_kv_active_pages(512);
+    assert!(
+        tel.kv_cache_active_frac() <= tel.kv_cache_usage_frac(),
+        "active {} > usage {}",
+        tel.kv_cache_active_frac(),
+        tel.kv_cache_usage_frac()
+    );
 }

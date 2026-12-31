@@ -17,9 +17,7 @@ use crate::spec::{AsyncSuffixDrafter, SpecGovernor};
 use crate::tokenizer::Tokenizer;
 use crate::vision::{EncodedImage, ParkedVision, VisionEncoder};
 use anyhow::Result;
-use lru::LruCache;
 use std::collections::VecDeque;
-use std::num::NonZeroUsize;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -28,63 +26,7 @@ use tokio::sync::mpsc;
 /// Tokenized prompt text and image placements ready for admission.
 pub(super) type PreparedRequest = (Vec<u32>, Vec<(usize, Arc<EncodedImage>)>);
 
-/// Encoded images (host RAM, ~13 MB each) by content hash. Byte-budgeted true
-/// LRU (512 MiB default, capped at 256 entries as a safety backstop) so long
-/// agent conversations do not re-encode their image history or blow host RAM.
-pub(super) struct VisCache {
-    map: LruCache<u64, Arc<EncodedImage>>,
-    total_bytes: usize,
-}
-
-impl Default for VisCache {
-    fn default() -> Self {
-        Self {
-            map: LruCache::new(NonZeroUsize::new(Self::MAX).expect("non-zero VisCache::MAX")),
-            total_bytes: 0,
-        }
-    }
-}
-
-impl VisCache {
-    pub(super) const MAX: usize = 256;
-    pub(super) const MAX_BYTES: usize = 512 * 1024 * 1024; // 512 MiB
-
-    #[inline]
-    fn image_bytes(image: &EncodedImage) -> usize {
-        image.embds_f16.len().saturating_mul(std::mem::size_of::<u16>())
-            .saturating_add(image.token_ids.len().saturating_mul(std::mem::size_of::<i32>()))
-    }
-
-    pub(super) fn total_bytes(&self) -> usize {
-        self.total_bytes
-    }
-
-    pub(super) fn get(&mut self, hash: u64) -> Option<Arc<EncodedImage>> {
-        self.map.get(&hash).cloned()
-    }
-
-    pub(super) fn insert(&mut self, hash: u64, image: Arc<EncodedImage>) {
-        let add_bytes = Self::image_bytes(&image);
-        if add_bytes > Self::MAX_BYTES {
-            return;
-        }
-        if let Some(old) = self.map.pop(&hash) {
-            self.total_bytes = self.total_bytes.saturating_sub(Self::image_bytes(&old));
-        }
-        while !self.map.is_empty()
-            && (self.map.len() >= Self::MAX
-                || self.total_bytes.saturating_add(add_bytes) > Self::MAX_BYTES)
-        {
-            if let Some((_, evicted)) = self.map.pop_lru() {
-                self.total_bytes = self.total_bytes.saturating_sub(Self::image_bytes(&evicted));
-            } else {
-                break;
-            }
-        }
-        self.total_bytes = self.total_bytes.saturating_add(add_bytes);
-        self.map.put(hash, image);
-    }
-}
+pub(super) use super::admission_policy::VisCache;
 
 pub(super) const DRAFTER_RELOAD_COOLDOWN: Duration = Duration::from_secs(30);
 
@@ -690,6 +632,8 @@ pub(super) fn admit_waiting(
 
     // 2. Admit waiting requests into free SWA slots (with 16-tok CoW Radix restore + in-flight dedup!)
     let mut deferred = VecDeque::new();
+    let mut skipped_for_room = 0usize;
+    let mut oldest_room_wait = Duration::ZERO;
     while let Some((req, ptoks, vimgs, t_queue_enter, t_prep_done)) = waiting.pop_front() {
         // Reject prompts that cannot fit even 1 token inside max_ctx immediately (never hang!)
         if ptoks.len() >= metrics.max_ctx {
@@ -707,21 +651,41 @@ pub(super) fn admit_waiting(
         if req.tx.is_closed() {
             continue;
         }
-        // Cache-independent deferral checks BEFORE restore: a request that must
-        // wait must not rerun a futile restore (and its WARN/metric) per loop.
+        // Estimate prefix hit BEFORE room/in-flight checks so warm hits are
+        // charged only for their uncached delta and do not HoL-block behind
+        // large cold requests. Bounded lookahead + head-age guard prevent
+        // starvation of large cold requests.
         if !active.is_empty() {
-            if rkv.should_defer_for_inflight(&ptoks, 0) {
-                deferred.push_back((req, ptoks, vimgs, t_queue_enter, t_prep_done));
-                continue;
-            }
-            let need_initial_pages = (ptoks.len() + 1).div_ceil(KV_GLOBAL_PAGE);
             let active_pairs: Vec<(usize, usize)> =
                 active.iter().map(|s| (s.max_tokens, s.gen_tokens.len())).collect();
-            let reserve_pages = decode_reserve_pages(&active_pairs, req.max_tokens, true);
-            let avail_plus_evict = eng.kv.free_pages.len() + rkv.count_evictable_pages();
-            if need_initial_pages + reserve_pages > avail_plus_evict {
-                deferred.push_back((req, ptoks, vimgs, t_queue_enter, t_prep_done));
-                break;
+            match super::admission_policy::evaluate_admission_room(
+                rkv,
+                eng.kv.free_pages.len(),
+                &ptoks,
+                req.cache_prompt,
+                req.max_tokens,
+                &active_pairs,
+            ) {
+                super::admission_policy::RoomDecision::Admit { .. } => {}
+                super::admission_policy::RoomDecision::DeferInflight { .. } => {
+                    deferred.push_back((req, ptoks, vimgs, t_queue_enter, t_prep_done));
+                    continue;
+                }
+                super::admission_policy::RoomDecision::DeferRoom { .. } => {
+                    skipped_for_room += 1;
+                    oldest_room_wait =
+                        oldest_room_wait.max(admission_start.saturating_duration_since(t_queue_enter));
+                    deferred.push_back((req, ptoks, vimgs, t_queue_enter, t_prep_done));
+                    if !super::admission_policy::can_look_ahead_past_room_block(
+                        skipped_for_room,
+                        oldest_room_wait,
+                        super::admission_policy::ADMISSION_LOOKAHEAD_CAP,
+                        super::admission_policy::ADMISSION_HEAD_STARVE_LIMIT,
+                    ) {
+                        break;
+                    }
+                    continue;
+                }
             }
         }
         let swa_slot = free_swa.pop().unwrap();
@@ -779,8 +743,19 @@ pub(super) fn admit_waiting(
                     let _ = req.tx.send(StreamEvent::Error(format!("KV OOM admitting request: {}", e)));
                     continue;
                 }
+                skipped_for_room += 1;
+                oldest_room_wait =
+                    oldest_room_wait.max(admission_start.saturating_duration_since(t_queue_enter));
                 deferred.push_back((req, ptoks, vimgs, t_queue_enter, t_prep_done));
-                break;
+                if !super::admission_policy::can_look_ahead_past_room_block(
+                    skipped_for_room,
+                    oldest_room_wait,
+                    super::admission_policy::ADMISSION_LOOKAHEAD_CAP,
+                    super::admission_policy::ADMISSION_HEAD_STARVE_LIMIT,
+                ) {
+                    break;
+                }
+                continue;
             }
         }
 
@@ -932,8 +907,8 @@ pub(super) fn admit_waiting(
             first_emitted: false,
         });
     }
-    while let Some(d) = deferred.pop_front() {
-        waiting.push_back(d);
+    while let Some(d) = deferred.pop_back() {
+        waiting.push_front(d);
     }
     // 2B. Fair dynamic draft-slot rebalance (replaces first-come promotion):
     //     reclaim prefilling/JSON/low-acceptance/aged slots and re-grant

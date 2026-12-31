@@ -392,6 +392,7 @@ async fn prometheus_metrics_and_no_metrics_json() {
     state.sched.metrics.kv_disk_drops_by_reason[3].store(5, Ordering::Relaxed);
     let telemetry = Arc::new(PromTelemetry::default());
     telemetry.set_kv_pages(256, 1024, 128);
+    telemetry.set_kv_active_pages(128);
     state.sched.metrics.json_guard_fallbacks_total.store(3, Ordering::Relaxed);
     telemetry.ttft_seconds.observe_seconds(0.05);
     telemetry.ttft_seconds.observe_seconds(0.5);
@@ -429,6 +430,7 @@ async fn prometheus_metrics_and_no_metrics_json() {
         "vllm:num_requests_running{model_name=\"muse-test\"} 1",
         "vllm:num_requests_waiting{model_name=\"muse-test\"} 2",
         "vllm:kv_cache_usage_perc{model_name=\"muse-test\"} 0.250000",
+        "forge_kv_cache_active_perc{model_name=\"muse-test\"} 0.125000",
         "vllm:prefix_cache_queries_total{model_name=\"muse-test\"} 100",
         "vllm:prefix_cache_hits_total{model_name=\"muse-test\"} 40",
         "vllm:prompt_tokens_total{model_name=\"muse-test\"} 100",
@@ -748,7 +750,7 @@ async fn bearer_and_x_api_key_auth_middleware() {
 #[path = "tests_http.rs"] pub(super) mod http;
 pub(super) use http::{drain_request_body, http_req, spawn_server};
 #[path = "tests_disk_metrics.rs"]
-mod disk_metrics;
+mod tests_disk_metrics;
 #[path = "tests_validation.rs"] mod validation;
 #[path = "tests_tool_names.rs"] mod tool_names;
 

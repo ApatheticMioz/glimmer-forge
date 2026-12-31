@@ -366,3 +366,319 @@ fn repeated_missing_snap_restore_is_cached_and_recovers_after_snapshot() {
     assert_eq!(out.report.reason, "ok");
     assert!(warns.is_empty(), "successful hit must not warn: {warns:?}");
 }
+
+#[test]
+fn estimate_matched_prefix_is_side_effect_free_and_counts_pages() {
+    let mut rkv = RadixKvManager::new(16);
+    let prompt: Vec<u32> = (1..=512u32).collect();
+    let (mut cur, mut hashes) = (0u64, Vec::new());
+    for bidx in 0..4usize {
+        let h = hash_span(cur, &prompt[bidx * KV_GLOBAL_PAGE..(bidx + 1) * KV_GLOBAL_PAGE]);
+        rkv.blocks.insert(h, blk(h, cur, BlockLoc::Resident(bidx as i32), 1, 1, bidx, 128));
+        hashes.push(h); cur = h;
+    }
+    rkv.swa_snaps.insert(snap_for(hashes[1]));
+    let mut next = prompt; next.extend(9000..9010u32);
+    rkv.tick = 5; rkv.miss_no_snap = 3; rkv.restore_miss_cache.insert(12345, ("snap_missing", 512));
+    rkv.blocks.get_mut(&hashes[1]).unwrap().last_tick = 99;
+    assert_eq!(rkv.estimate_matched_prefix(&next), (256, 2));
+    assert_eq!((rkv.tick, rkv.miss_no_snap, rkv.restore_miss_cache.len(), rkv.blocks.get(&hashes[1]).unwrap().last_tick), (5, 3, 1, 99));
+    assert!(rkv.active_refs.iter().all(|&r| r == 0) && rkv.block_refs.iter().all(|&r| r == 0));
+    // Partial snap-backed tail counts one extra page; no snap counts nothing.
+    let mut r2 = RadixKvManager::new(8);
+    let toks: Vec<u32> = (1..=200u32).collect();
+    let h0 = hash_span(0, &toks[0..128]);
+    let h_tail = hash_span(h0, &toks[128..160]);
+    r2.blocks.insert(h0, blk(h0, 0, BlockLoc::Ram(h0), 1, 0, 0, 128));
+    r2.blocks.insert(h_tail, blk(h_tail, h0, BlockLoc::Disk(h_tail), 0, 0, 1, 32));
+    r2.disk_snaps.insert(h_tail);
+    let mut next2 = toks; next2.extend(9000..9010u32);
+    assert_eq!(r2.estimate_matched_prefix(&next2), (160, 2));
+    r2.disk_snaps.remove(&h_tail);
+    assert_eq!(r2.estimate_matched_prefix(&next2), (0, 0));
+    assert_eq!(r2.estimate_matched_prefix(&[]), (0, 0));
+}
+
+#[test]
+fn estimate_matched_prefix_excludes_dead_blocks() {
+    let mut rkv = RadixKvManager::new(8);
+    let prompt: Vec<u32> = (1..=256u32).collect();
+    let h0 = hash_span(0, &prompt[0..128]);
+    let h1 = hash_span(h0, &prompt[128..256]);
+    rkv.blocks.insert(h0, blk(h0, 0, BlockLoc::Resident(0), 1, 1, 0, 128));
+    rkv.blocks.insert(h1, blk(h1, h0, BlockLoc::Dead, 0, 0, 1, 128));
+    rkv.swa_snaps.insert(snap_for(h1));
+    let mut next = prompt; next.extend(9000..9010u32);
+    assert_eq!(rkv.estimate_matched_prefix(&next), (0, 0));
+}
+
+#[test]
+fn confirmed_missing_nonleaf_tombstones_dead_and_preserves_descendants() {
+    let mut rkv = RadixKvManager::new(4);
+    rkv.blocks.insert(42, blk(42, 0, BlockLoc::Disk(42), 1, 0, 0, 128));
+    rkv.blocks.insert(43, blk(43, 42, BlockLoc::Disk(43), 0, 0, 1, 128));
+    rkv.disk_persisted.insert(42); rkv.disk_persisted.insert(43);
+    rkv.disk_snaps.insert(42); rkv.disk_snaps.insert(43);
+    let mut kv = dummy_kv(); let mut pending: Vec<Vec<u8>> = Vec::new();
+    assert_eq!(rkv.restore_spilled_page(&mut kv, 42, 8, std::ptr::null_mut(), &mut pending).unwrap(), None);
+    assert_eq!(rkv.blocks.get(&42).map(|b| b.loc), Some(BlockLoc::Dead));
+    assert_eq!(rkv.blocks.get(&43).map(|b| b.loc), Some(BlockLoc::Disk(43)));
+    assert!(!rkv.disk_persisted.contains(&42) && rkv.disk_persisted.contains(&43));
+    assert!(!rkv.disk_snaps.contains(&42) && rkv.disk_snaps.contains(&43));
+    // Second probe: Dead returns None without I/O or pruning the descendant.
+    assert_eq!(rkv.restore_spilled_page(&mut kv, 42, 8, std::ptr::null_mut(), &mut pending).unwrap(), None);
+    assert!(rkv.blocks.contains_key(&43) && rkv.take_prune_events().is_empty());
+    // RAM non-leaf: missing tier entry tombstones, child stays.
+    let mut r2 = RadixKvManager::new(4); r2.ram_tier = RamKvTier::new(1024);
+    r2.blocks.insert(50, blk(50, 0, BlockLoc::Ram(50), 1, 0, 0, 128));
+    r2.blocks.insert(51, blk(51, 50, BlockLoc::Ram(51), 0, 0, 1, 128));
+    r2.ram_tier.insert_page(51, &[1u8; 8], 50, 1, 128);
+    assert_eq!(r2.restore_spilled_page(&mut kv, 50, 8, std::ptr::null_mut(), &mut pending).unwrap(), None);
+    assert_eq!(r2.blocks.get(&50).map(|b| b.loc), Some(BlockLoc::Dead));
+    assert!(r2.blocks.contains_key(&51) && r2.ram_tier.contains_page(51));
+}
+
+#[test]
+fn transient_disk_page_retries_with_bounded_backoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let tier = make_disk_tier(dir.path());
+    tier.enqueue_page(42, 0, 0, 128, Arc::from([5u8; 8]));
+    wait_disk_writes(&tier, 1);
+    let path = tier.namespace_dir.join(format!("blk_{:016x}.fgkv", 42u64));
+    std::fs::remove_file(&path).unwrap(); std::fs::create_dir(&path).unwrap();
+    let mut rkv = RadixKvManager::new(4);
+    rkv.blocks.insert(42, blk(42, 0, BlockLoc::Disk(42), 0, 0, 0, 128));
+    rkv.disk_persisted.insert(42); rkv.disk_tier = Some(tier);
+    let mut kv = dummy_kv(); let mut pending: Vec<Vec<u8>> = Vec::new();
+    let start = Instant::now();
+    assert_eq!(rkv.restore_spilled_page(&mut kv, 42, 8, std::ptr::null_mut(), &mut pending).unwrap(), None);
+    assert!(start.elapsed() >= Duration::from_millis(17), "2+5+10ms backoff before giving up: {:?}", start.elapsed());
+    assert!(rkv.blocks.contains_key(&42) && rkv.disk_persisted.contains(&42));
+}
+
+#[test]
+fn insert_prefix_existing_snap_clears_restore_miss_cache() {
+    let mut rkv = RadixKvManager::new(16);
+    let tokens: Vec<u32> = (1..=512u32).collect();
+    let (mut cur, mut hashes) = (0u64, Vec::new());
+    for bidx in 0..4usize {
+        let h = hash_span(cur, &tokens[bidx * KV_GLOBAL_PAGE..(bidx + 1) * KV_GLOBAL_PAGE]);
+        rkv.blocks.insert(h, blk(h, cur, BlockLoc::Resident(bidx as i32), 0, 0, bidx, 128));
+        hashes.push(h); cur = h;
+    }
+    rkv.swa_snaps.insert(snap_for(hashes[3]));
+    rkv.restore_miss_cache.insert(hash_span(0, &tokens), ("snap_missing", 512));
+    let mut kv = dummy_kv();
+    rkv.insert_prefix(&mut kv, None, &tokens, &[0, 1, 2, 3], 0, 0, None, std::ptr::null_mut()).unwrap();
+    assert!(rkv.restore_miss_cache.is_empty() && rkv.swa_snaps.contains_key(&hashes[3]));
+}
+
+#[test]
+fn snap_evictions_defer_on_queue_full_and_flush_on_reconcile() {
+    use super::super::disk_tier::{DiskKvTier, HEADER_LEN};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Gate { armed: AtomicBool, blocked: AtomicBool, released: AtomicBool }
+    impl FreeSpaceProvider for Gate {
+        fn volume_space(&self, _: &std::path::Path) -> Option<(u64, u64)> {
+            if self.armed.load(Ordering::SeqCst) && !self.blocked.swap(true, Ordering::SeqCst) {
+                while !self.released.load(Ordering::SeqCst) { std::thread::sleep(Duration::from_millis(1)); }
+            }
+            Some((u64::MAX / 2, 1u64 << 40))
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let gate = Arc::new(Gate { armed: AtomicBool::new(false), blocked: AtomicBool::new(false), released: AtomicBool::new(false) });
+    let tier = DiskKvTier::open_with_provider(dir.path(), 0x8005, (HEADER_LEN + 4) as u64, gate.clone()).unwrap().0;
+    struct Release(Arc<Gate>); impl Drop for Release { fn drop(&mut self) { self.0.released.store(true, Ordering::SeqCst); } }
+    let _release = Release(gate.clone());
+    gate.armed.store(true, Ordering::SeqCst);
+    assert!(tier.enqueue_page_tracked(0x1, 0, 0, 128, Arc::from([1u8; 4])).is_some());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !gate.blocked.load(Ordering::SeqCst) { assert!(Instant::now() < deadline); std::thread::sleep(Duration::from_millis(2)); }
+    for i in 0..2048u64 { assert!(tier.enqueue_page_tracked(0x2000 + i, 0, 0, 128, Arc::from([1u8; 4])).is_some()); }
+    let mut rkv = RadixKvManager::new(8); rkv.disk_tier = Some(tier);
+    rkv.restore_miss_cache.insert(99, ("snap_missing", 512));
+    rkv.forward_snap_evictions(vec![(0x9999, RamSnapEntry { swa_bytes: vec![1u8; 4].into_boxed_slice(), dflash_k: None, dflash_v: None, checksum: 0 })]);
+    rkv.spill_evicted_snaps(vec![(0x999A, snap_for(0x999A))]);
+    assert_eq!(rkv.deferred_disk_snap_count(), 2, "QueueFullJobs must defer, not drop");
+    assert!(rkv.pending_disk_snaps.is_empty() && rkv.restore_miss_cache.is_empty());
+    gate.released.store(true, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while rkv.disk_tier.as_ref().unwrap().pending_jobs() > 0 { assert!(Instant::now() < deadline); std::thread::sleep(Duration::from_millis(2)); }
+    rkv.poll_disk_acks();
+    assert_eq!(rkv.deferred_disk_snap_count(), 0);
+    assert!(rkv.pending_disk_snaps.contains_key(&0x9999) && rkv.pending_disk_snaps.contains_key(&0x999A));
+}
+
+// ---------------------------------------------------------------------------
+// Adversarial (red-team) tests. Expected to FAIL against the current code.
+// ---------------------------------------------------------------------------
+
+/// A tier that started up degraded (journal reset failed, but the record
+/// files and snapshot are valid) must not have disk reads conflated with a
+/// confirmed miss. `read_with_ex` returns `DiskRead::Miss` when
+/// `!is_ready()`, and `restore_spilled_page` treats any non-Hit/non-Transient
+/// as confirmed-missing and tombstones/prunes the leaf -- deleting a good
+/// file because of a persistence-layer failure. Degraded reads must be
+/// `Transient` (retry, never prune).
+#[test]
+fn adversarial_degraded_tier_read_is_transient_not_confirmed_missing() {
+    use super::super::disk_tier::DiskRead;
+    let dir = tempfile::tempdir().unwrap();
+    let ns_dir = {
+        let tier = make_disk_tier(dir.path());
+        tier.enqueue_page(42, 0, 0, 128, Arc::from([5u8; 8]));
+        wait_disk_writes(&tier, 1);
+        tier.namespace_dir.clone()
+    };
+    // Make the journal path a directory so startup resets fail (ready=false)
+    // while the record file itself stays valid.
+    let journal = ns_dir.join(".kv_index.journal");
+    std::fs::remove_file(&journal).unwrap();
+    std::fs::create_dir(&journal).unwrap();
+    let tier = make_disk_tier(dir.path());
+    assert_eq!(tier.disk_kv_state(), super::super::disk_tier::DiskKvState::Degraded);
+    assert!(!tier.is_ready());
+    assert!(
+        matches!(tier.read_page_ex(42, 8), DiskRead::Transient),
+        "degraded (not ready) disk read must be Transient, not a confirmed Miss",
+    );
+    let record = ns_dir.join(format!("blk_{:016x}.fgkv", 42u64));
+    assert!(record.is_file(), "precondition: record file valid");
+    let mut rkv = RadixKvManager::new(4);
+    rkv.blocks.insert(42, blk(42, 0, BlockLoc::Disk(42), 0, 0, 0, 128));
+    rkv.disk_persisted.insert(42);
+    rkv.disk_tier = Some(tier);
+    let mut kv = dummy_kv();
+    let mut pending: Vec<Vec<u8>> = Vec::new();
+    assert_eq!(rkv.restore_spilled_page(&mut kv, 42, 8, std::ptr::null_mut(), &mut pending).unwrap(), None);
+    assert!(rkv.blocks.contains_key(&42), "degraded read must not tombstone/prune a live block");
+    assert!(rkv.disk_persisted.contains(&42), "degraded read must not discard disk state");
+    // Let any erroneously enqueued delete drain, then the file must survive.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while rkv.disk_tier.as_ref().unwrap().pending_jobs() > 0 {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(record.is_file(), "degraded read must not delete the record file");
+}
+
+/// `match_and_restore` checks `restore_miss_cache` BEFORE reconciling disk
+/// acks, so a snap whose writer ack is already queued (pending -> committed)
+/// is never promoted and the cached miss is returned forever until some
+/// unrelated `alloc_pages` happens to reconcile. Reconcile must run before
+/// the negative cache is consulted.
+#[test]
+fn adversarial_restore_miss_cache_bypasses_pending_snap_ack_reconcile() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rkv = RadixKvManager::new(8);
+    let prompt: Vec<u32> = (1..=512u32).collect();
+    let (mut cur, mut hashes) = (0u64, Vec::new());
+    for bidx in 0..4usize {
+        let h = hash_span(cur, &prompt[bidx * KV_GLOBAL_PAGE..(bidx + 1) * KV_GLOBAL_PAGE]);
+        rkv.blocks.insert(h, blk(h, cur, BlockLoc::Resident(bidx as i32), 1, 1, bidx, KV_GLOBAL_PAGE));
+        hashes.push(h);
+        cur = h;
+    }
+    let mut kv = dummy_kv();
+    kv.n_swa_layers = 0; // swa_slot_bytes == 0, so an empty snap payload matches.
+    let mut full = prompt;
+    full.extend(9000..9010u32);
+    let first = rkv.match_and_restore(&mut kv, None, &full, 0, 0, std::ptr::null_mut()).unwrap();
+    assert_eq!(first.matched_tokens, 0, "precondition: first attempt misses");
+    assert!(!rkv.restore_miss_cache.is_empty(), "precondition: miss is cached");
+    // The snap becomes durable on disk, but its Committed ack is still
+    // unreconciled and the miss cache has not been cleared.
+    let tier = make_disk_tier(dir.path());
+    let gen = tier
+        .enqueue_snap_tracked_at(hashes[3], 3, Arc::from(&[] as &[u8]))
+        .expect("snap enqueue must be accepted");
+    wait_disk_writes(&tier, 1);
+    rkv.disk_tier = Some(tier);
+    rkv.pending_disk_snaps.insert(hashes[3], gen);
+    let second = rkv.match_and_restore(&mut kv, None, &full, 0, 0, std::ptr::null_mut()).unwrap();
+    assert_eq!(second.matched_tokens, 512, "pending snap ack must be reconciled before consulting the miss cache");
+    assert_eq!(second.report.reason, "ok");
+    assert!(rkv.disk_snaps.contains(&hashes[3]), "reconcile must promote the committed snap");
+}
+
+/// An `Evicted` ack for a non-leaf `Disk` parent must tombstone it as
+/// `Dead` (anchor for durable descendants), not leave it as `Disk` after
+/// its file has been deleted. `apply_disk_ack` only tries leaf-only
+/// `prune_spilled_block`, which returns false for non-leaves, so the ghost
+/// stays in `find_best_match`'s structural prefix.
+#[test]
+fn adversarial_evicted_nonleaf_disk_parent_is_tombstoned_not_left_as_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let tier = make_disk_tier(dir.path());
+    tier.enqueue_page(42, 0, 0, 128, Arc::from([1u8; 8]));
+    tier.enqueue_page(43, 42, 1, 128, Arc::from([2u8; 8]));
+    wait_disk_writes(&tier, 2);
+    let mut rkv = RadixKvManager::new(4);
+    rkv.blocks.insert(42, blk(42, 0, BlockLoc::Disk(42), 1, 0, 0, 128));
+    rkv.blocks.insert(43, blk(43, 42, BlockLoc::Disk(43), 0, 0, 1, 128));
+    rkv.disk_persisted.insert(42);
+    rkv.disk_persisted.insert(43);
+    rkv.disk_tier = Some(tier);
+    rkv.disk_tier.as_ref().unwrap().enqueue_delete_page(42);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while rkv.disk_tier.as_ref().unwrap().pending_jobs() > 0 {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    rkv.reconcile_disk_acks();
+    assert_eq!(
+        rkv.blocks.get(&42).map(|b| b.loc),
+        Some(BlockLoc::Dead),
+        "evicted non-leaf parent must become a Dead anchor, not a ghost Disk block",
+    );
+    assert_eq!(rkv.blocks.get(&43).map(|b| b.loc), Some(BlockLoc::Disk(43)), "durable child must survive");
+    assert!(!rkv.disk_persisted.contains(&42) && rkv.disk_persisted.contains(&43));
+}
+
+/// A delete whose unlink fails transiently (e.g. Windows sharing violation,
+/// OS 32) must be retried / kept pending. `handle_delete` currently
+/// decrements `pending_jobs` and drops the delete on any non-NotFound
+/// unlink error, so the file, its index entry and `used_bytes` stay forever
+/// and the next restart resurrects the "deleted" record.
+#[test]
+fn adversarial_delete_unlink_failure_is_retried_not_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let tier = make_disk_tier(dir.path());
+    tier.enqueue_page(42, 0, 0, 128, Arc::from([5u8; 8]));
+    wait_disk_writes(&tier, 1);
+    let record_len = 51 + 8u64;
+    assert_eq!(tier.used_bytes.load(std::sync::atomic::Ordering::SeqCst), record_len);
+    let path = tier.namespace_dir.join(format!("blk_{:016x}.fgkv", 42u64));
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap(); // unlink now fails (not NotFound)
+    tier.enqueue_delete_page(42);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while tier.pending_jobs() > 0 {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // Obstruction clears; a retried delete must finish without a second enqueue.
+    std::fs::remove_dir(&path).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        tier.used_bytes.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "failed delete must be retried, not dropped once the obstruction clears",
+    );
+}
+
+#[test]
+fn attach_ready_disk_warmup_does_not_double_attach_sync_open_tier() {
+    let dir = tempfile::tempdir().unwrap();
+    let tier = {
+        let tier = make_disk_tier(dir.path());
+        tier.enqueue_page(42, 0, 0, 128, Arc::from([5u8; 8]));
+        wait_disk_writes(&tier, 1);
+        tier
+    };
+    let mut rkv = RadixKvManager::new(4);
+    rkv.disk_tier = Some(tier);
+    assert!(!rkv.attach_ready_disk_warmup(), "sync-open discoveries are consumed by the caller, not pending");
+    assert!(rkv.blocks.is_empty(), "no double-attach from a cleared discovered_pending flag");
+}

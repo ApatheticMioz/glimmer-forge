@@ -1,4 +1,5 @@
     use super::*;
+    use super::disk_tier_types::DiskKvState;
     use xxhash_rust::xxh3::xxh3_128;
     use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -55,7 +56,10 @@
     fn wait_writes(t: &DiskKvTier, n: u64) { wait_for(t, |t| t.writes.load(Ordering::SeqCst) == n); }
     fn wait_dropped(t: &DiskKvTier, n: u64) { wait_for(t, |t| t.dropped_count() == n); }
     fn inputs<'a>(path: &'a Path, swa_kv_type: &'a str, loras: &'a [(String, f32)]) -> LayoutFingerprintInputs<'a> {
-        LayoutFingerprintInputs { model_path: path, n_global_layers: 8, n_swa_layers: 4, swa_kv_type, swa_window: 2048, loras }
+        LayoutFingerprintInputs { model_path: path, n_global_layers: 8, n_swa_layers: 4, swa_kv_type, swa_window: 2048, loras, projections: &[] }
+    }
+    fn inputs_with_projection<'a>(path: &'a Path, projection: &'a [(String, f32, u128)]) -> LayoutFingerprintInputs<'a> {
+        LayoutFingerprintInputs { model_path: path, n_global_layers: 8, n_swa_layers: 4, swa_kv_type: "q4_1", swa_window: 2048, loras: &[], projections: projection }
     }
     fn tamper_byte(path: &Path, offset: usize) { let mut data = fs::read(path).unwrap(); data[offset] ^= 0xff; fs::write(path, data).unwrap(); }
     fn ack_contains(acks: &[DiskAck], hash: u64, outcome: DiskAckOutcome) -> bool { acks.iter().any(|a| a.hash == hash && a.outcome == outcome) }
@@ -73,6 +77,32 @@
         let mut changed = inputs(&path, "q4_1", &[]); changed.n_global_layers = 9;
         assert_ne!(base, compute_layout_fingerprint(&changed).unwrap());
         assert!(compute_layout_fingerprint(&inputs(&dir.path().join("missing.gguf"), "q4_1", &[])).is_err());
+    }
+    #[test]
+    fn fingerprint_projection_content_hash_invalidates_same_name_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.gguf");
+        fs::write(&path, (0..3 * 1024 * 1024 + 7).map(|i| (i % 251) as u8).collect::<Vec<_>>()).unwrap();
+        let proj_path = dir.path().join("vectors.gguf");
+        fs::write(&proj_path, b"direction.1\x01\x02\x03").unwrap();
+        let hash1 = crate::radix::hash_file_content(&proj_path).unwrap();
+        let proj1: [(String, f32, u128); 1] = [("vectors.gguf".to_string(), 1.0, hash1)];
+        let base = compute_layout_fingerprint(&inputs_with_projection(&path, &proj1)).unwrap();
+        // Same name and dose, identical content: stable.
+        assert_eq!(base, compute_layout_fingerprint(&inputs_with_projection(&path, &proj1)).unwrap());
+        // Editing the vector file in place (same filename, same dose) must
+        // change the fingerprint, or stale projected KV would be served.
+        fs::write(&proj_path, b"direction.1\x01\x02\x04").unwrap();
+        let hash2 = crate::radix::hash_file_content(&proj_path).unwrap();
+        assert_ne!(hash1, hash2);
+        let proj2: [(String, f32, u128); 1] = [("vectors.gguf".to_string(), 1.0, hash2)];
+        assert_ne!(base, compute_layout_fingerprint(&inputs_with_projection(&path, &proj2)).unwrap());
+        // A dose change with the same content also invalidates.
+        let proj_dose: [(String, f32, u128); 1] = [("vectors.gguf".to_string(), 0.5, hash2)];
+        assert_ne!(compute_layout_fingerprint(&inputs_with_projection(&path, &proj2)).unwrap(), compute_layout_fingerprint(&inputs_with_projection(&path, &proj_dose)).unwrap());
+        // Any projection changes the fingerprint vs none.
+        assert_ne!(compute_layout_fingerprint(&inputs(&path, "q4_1", &[])).unwrap(), base);
+        assert!(crate::radix::hash_file_content(&dir.path().join("missing.gguf")).is_err());
     }
     #[test]
     fn min_free_bytes_clamps_to_floor_and_ceiling() {
@@ -779,7 +809,7 @@
             reserve_bytes: t.reserve_bytes_gauge.clone(),
             pending_bytes: t.pending_bytes.clone(),
             pending_jobs: t.pending_jobs.clone(),
-            delete_retry: t.delete_retry.clone(),
+            delete_retry: t.delete_retry.clone(), warmup: t.warmup.clone(),
             before_unlink: t.test_before_unlink.clone(),
         }
     }
@@ -872,4 +902,21 @@
             assert!(!page_path(&t.namespace_dir, 0xA).exists(), "untouched older A is evicted");
             assert!(page_path(&t.namespace_dir, 0xC).exists());
         }
+    }
+
+    #[test]
+    fn nonblocking_tier_waits_for_ready_before_indexed_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = DiskKvTier::open_with_provider_and_reserve_nonblocking(dir.path(), 0xD15C, 1 << 30, generous(), None).unwrap().0;
+        assert!(t.wait_ready_timeout(Duration::from_secs(10)), "warm-up must complete");
+        assert_eq!(t.disk_kv_state(), DiskKvState::Ready);
+        assert!(t.is_ready());
+        assert!(t.scanned_files() >= 1, "scan must have counted directory entries");
+        t.enqueue_page(0x1, 0, 0, 128, Arc::from([7u8; 4]));
+        wait_writes(&t, 1);
+        assert_eq!(t.indexed_bytes(), HEADER_LEN as u64 + 4);
+        assert_eq!(&*t.read_page(0x1, 4).unwrap(), &[7u8; 4]);
+        let stats = t.stats();
+        assert_eq!(stats.disk_kv_state, DiskKvState::Ready);
+        assert_eq!(stats.indexed_bytes, HEADER_LEN as u64 + 4);
     }

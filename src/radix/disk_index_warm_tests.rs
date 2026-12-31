@@ -45,10 +45,10 @@ fn wait_writes(tier: &DiskKvTier, n: u64) {
     }
 }
 fn reset_opens() {
-    TEST_SCAN_RECORD_OPENS.with(|count| count.set(0));
+    TEST_SCAN_RECORD_OPENS.with(|c| c.borrow().store(0, Ordering::SeqCst));
 }
 fn record_opens() -> u64 {
-    TEST_SCAN_RECORD_OPENS.with(|count| count.get())
+    TEST_SCAN_RECORD_OPENS.with(|c| c.borrow().load(Ordering::SeqCst))
 }
 fn write_record_file(path: &Path, header: [u8; HEADER_LEN], payload: &[u8]) {
     let mut bytes = header.to_vec();
@@ -210,9 +210,9 @@ fn purge_unlink_failure_is_not_counted_and_retries_next_scan() {
     v1.extend_from_slice(&[1u8, 2, 3, 4]);
     fs::write(&path, v1).unwrap();
 
-    TEST_FAIL_REMOVE.with(|flag| flag.set(true));
+    TEST_FAIL_REMOVE.with(|c| c.borrow().store(true, Ordering::SeqCst));
     let first = open_namespace_index_detailed(&ns, fp).unwrap();
-    TEST_FAIL_REMOVE.with(|flag| flag.set(false));
+    TEST_FAIL_REMOVE.with(|c| c.borrow().store(false, Ordering::SeqCst));
     assert_eq!(first.purged, 0, "failed unlink must not increment purged");
     assert!(first.errors >= 1);
     assert!(!first.ready, "purge failure makes the scan non-authoritative");
@@ -242,9 +242,9 @@ fn read_dir_failure_does_not_overwrite_snapshot_or_reset_journal() {
     let journal_before = fs::read(&journal).unwrap();
     let ns = ns_dir(dir.path(), fp);
 
-    TEST_FAIL_READ_DIR.with(|flag| flag.set(true));
+    TEST_FAIL_READ_DIR.with(|c| c.borrow().store(true, Ordering::SeqCst));
     let failed = open_namespace_index_detailed(&ns, fp).unwrap();
-    TEST_FAIL_READ_DIR.with(|flag| flag.set(false));
+    TEST_FAIL_READ_DIR.with(|c| c.borrow().store(false, Ordering::SeqCst));
     assert_eq!(failed.source, "scan");
     assert!(!failed.ready);
     assert!(failed.errors >= 1);
@@ -282,9 +282,9 @@ fn partial_scan_returns_valid_entries_in_memory_without_persisting() {
     v1_bytes.extend_from_slice(&[1u8, 2, 3, 4]);
     fs::write(&v1, v1_bytes).unwrap();
 
-    TEST_FAIL_REMOVE.with(|flag| flag.set(true));
+    TEST_FAIL_REMOVE.with(|c| c.borrow().store(true, Ordering::SeqCst));
     let partial = open_namespace_index_detailed(&ns, fp).unwrap();
-    TEST_FAIL_REMOVE.with(|flag| flag.set(false));
+    TEST_FAIL_REMOVE.with(|c| c.borrow().store(false, Ordering::SeqCst));
     assert!(!partial.ready, "per-entry error must block persistence");
     assert_eq!(partial.errors, 1);
     assert_eq!(partial.accepted, 2);
@@ -358,6 +358,9 @@ fn failed_compaction_journal_reset_is_tracked_and_recovers_journaling() {
     detailed.index.ns_dir = Some(broken.clone());
     detailed.index.journal_records = JOURNAL_COMPACT_RECORDS;
     detailed.index.touch(false, 0x123);
+    // Compaction is deferred: drain it as the background writer would.
+    assert!(detailed.index.compaction_pending());
+    detailed.index.drain_pending_compaction();
 
     assert!(detailed.index.journal.is_none());
     assert_eq!(detailed.index.persistence_errors(), 1);
@@ -579,6 +582,19 @@ fn journal_compaction_bounds_growth_and_preserves_touch() {
     for _ in 0..(trigger + 3) {
         detailed.index.touch(false, 0xABC);
     }
+    // Touches only journal and flag compaction; the background writer
+    // drains it. No snapshot rewrite may happen on the touch path itself.
+    assert!(detailed.index.compaction_pending());
+    detailed.index.drain_pending_compaction();
+    assert_eq!(detailed.index.journal_records, 0, "compaction drained all pending records");
+    assert_eq!(
+        fs::metadata(journal_file(dir.path(), fp)).unwrap().len(),
+        JOURNAL_HEADER_LEN as u64
+    );
+    // Subsequent touches journal cleanly on top of the compacted file.
+    for _ in 0..3 {
+        detailed.index.touch(false, 0xABC);
+    }
     assert!(
         detailed.index.journal_records < JOURNAL_COMPACT_RECORDS,
         "journal must have compacted"
@@ -613,4 +629,81 @@ fn can_persist_index_rejects_incomplete_scans() {
     assert!(!can_persist_index(true, 0, 1));
     assert!(!can_persist_index(true, 2, 2));
     assert!(!can_persist_index(false, 5, 0));
+}
+
+#[test]
+fn cold_parallel_scan_discovers_many_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let fp = 0x9876_5432_10FE_DCBAu128;
+    {
+        let (tier, _, _) = open_tier(dir.path(), fp, 1 << 30);
+        for i in 0..200u64 {
+            tier.enqueue_page(0x1000 + i, 0, i as u32, 128, Arc::from([1u8; 8]));
+        }
+        wait_writes(&tier, 200);
+    }
+    fs::remove_file(snapshot_file(dir.path(), fp)).unwrap();
+    fs::remove_file(journal_file(dir.path(), fp)).unwrap();
+    reset_opens();
+    let detailed = open_namespace_index_detailed(&ns_dir(dir.path(), fp), fp).unwrap();
+    assert_eq!(detailed.source, "scan");
+    assert_eq!(detailed.blocks.len(), 200);
+    assert_eq!(detailed.accepted, 200);
+    assert!(record_opens() >= 200, "parallel scan must open every record once");
+    assert_eq!(detailed.used, 200 * record_len(8));
+}
+
+#[test]
+fn sync_open_clears_discovered_pending_but_keeps_peekable_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let fp = 0x1357_9BDF_2468_ACE0u128;
+    {
+        let (tier, _, _) = open_tier(dir.path(), fp, 1 << 30);
+        tier.enqueue_page(0x5A, 0, 0, 128, Arc::from([1u8; 16]));
+        wait_writes(&tier, 1);
+    }
+    let (tier, blocks, _snaps) = open_tier(dir.path(), fp, 1 << 30);
+    assert_eq!(blocks.len(), 1, "sync open returns discoveries directly");
+    assert!(tier.take_discovered().is_none(), "sync open must not leave a pending snapshot for double-attach");
+    assert_eq!(tier.discovered_blocks().len(), 1, "discovered snapshot stays peekable after pending is cleared");
+    assert!(tier.is_ready());
+}
+
+#[test]
+fn nonblocking_take_discovered_is_one_shot() {
+    let dir = tempfile::tempdir().unwrap();
+    let fp = 0x2468_ACE0_1357_9BDFu128;
+    {
+        let (tier, _, _) = open_tier(dir.path(), fp, 1 << 30);
+        tier.enqueue_page(0x6B, 0, 0, 128, Arc::from([1u8; 16]));
+        wait_writes(&tier, 1);
+    }
+    let (tier, _, _) = DiskKvTier::open_with_provider_and_reserve_nonblocking(
+        dir.path(), fp, 1 << 30, Arc::new(GenerousSpace), None,
+    ).unwrap();
+    assert!(tier.wait_ready());
+    let (discovered, _snaps, used) = tier.take_discovered().expect("first take after warm-up");
+    assert_eq!((discovered.len(), used), (1, record_len(16)));
+    assert!(tier.take_discovered().is_none(), "second take must return None");
+}
+
+#[test]
+fn touch_does_not_compact_synchronously() {
+    let dir = tempfile::tempdir().unwrap();
+    let fp = 0x1111_2222_3333_4444u128;
+    {
+        let (tier, _, _) = open_tier(dir.path(), fp, 1 << 30);
+        tier.enqueue_page(0xABC, 0, 0, 128, Arc::from([1u8; 16]));
+        wait_writes(&tier, 1);
+    }
+    let ns = ns_dir(dir.path(), fp);
+    let mut detailed = open_namespace_index_detailed(&ns, fp).unwrap();
+    detailed.index.journal_records = JOURNAL_COMPACT_RECORDS;
+    let journal_before = fs::read(journal_file(dir.path(), fp)).unwrap();
+    detailed.index.touch(false, 0xABC);
+    // Only the flag may move: no snapshot/journal rewrite on the touch path.
+    assert!(detailed.index.compaction_pending());
+    assert_eq!(fs::read(journal_file(dir.path(), fp)).unwrap().len(), journal_before.len() + JOURNAL_RECORD_LEN);
+    detailed.index.drain_pending_compaction();
+    assert!(!detailed.index.compaction_pending());
 }

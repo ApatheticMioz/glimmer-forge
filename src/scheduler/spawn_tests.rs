@@ -137,6 +137,7 @@ fn stub_engine() -> GlimmerEngine {
     GlimmerEngine {
         backend,
         lora: None,
+        projection: None,
         kv,
         scratch,
         stream: crate::cuda::Stream {

@@ -12,6 +12,7 @@
 //!     system prompt (see `blocks::InFlightPrefix`).
 
 mod blocks;
+mod disk_fingerprint;
 mod disk_index;
 mod disk_index_format;
 mod disk_tier;
@@ -23,5 +24,10 @@ mod snaps;
 mod tests;
 
 pub use blocks::{hash_span, InFlightPrefix, RadixKvManager};
+#[cfg(test)]
+pub(crate) use blocks::{BlockLoc, RadixBlock};
+#[cfg(test)]
+pub(crate) use snaps::SwaTailSnap;
+pub use disk_fingerprint::hash_file_content;
 pub use disk_tier::{compute_layout_fingerprint, DiscoveredBlock, DiskKvTier, LayoutFingerprintInputs};
 pub use snaps::{resolve_snap_budget_bytes, set_snap_budget_override_bytes, SnapTier, SNAP_MIN_TOKENS, SNAP_SYSTEM_MIN_TOKENS};

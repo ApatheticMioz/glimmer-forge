@@ -379,7 +379,9 @@ pub fn build_router_with_options(state: Arc<AppState>, opts: ServerOptions) -> R
 
     use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
     use tower_http::set_header::SetResponseHeaderLayer;
-    use tower_http::trace::TraceLayer;
+    use tower_http::trace::{
+        DefaultMakeSpan, DefaultOnRequest, DefaultOnResponse, TraceLayer,
+    };
 
     open.merge(protected)
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
@@ -387,7 +389,17 @@ pub fn build_router_with_options(state: Arc<AppState>, opts: ServerOptions) -> R
             axum::http::header::X_CONTENT_TYPE_OPTIONS,
             axum::http::HeaderValue::from_static("nosniff"),
         ))
-        .layer(TraceLayer::new_for_http())
+        // TraceLayer request/response events and the request span are
+        // DEBUG only: `record_request_summary` is the single structured
+        // INFO line per request. (Explicit, not left to the
+        // new_for_http() defaults, so a default change cannot reintroduce
+        // duplicate INFO lines at the production `info` filter.)
+        .layer(
+            TraceLayer::new_for_http()
+                .make_span_with(DefaultMakeSpan::new().level(tracing::Level::DEBUG))
+                .on_request(DefaultOnRequest::new().level(tracing::Level::DEBUG))
+                .on_response(DefaultOnResponse::new().level(tracing::Level::DEBUG)),
+        )
         .layer(middleware::from_fn(log_rejections_middleware))
         .layer(PropagateRequestIdLayer::x_request_id())
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
