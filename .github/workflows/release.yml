@@ -194,7 +194,7 @@ jobs:
             if (-not (Test-Path -LiteralPath $rel)) { throw "missing $rel" }
             $hits = Select-String -LiteralPath $rel -Pattern 'pending-' -CaseSensitive:$false
             if ($hits) {
-              $hits | ForEach-Object { Write-Error "$rel:$($_.LineNumber): $($_.Line.Trim())" }
+              $hits | ForEach-Object { Write-Error "${rel}:$($_.LineNumber): $($_.Line.Trim())" }
               throw "pending-* placeholder found in $rel (release tags must be final)"
             }
           }
