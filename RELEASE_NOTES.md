@@ -27,14 +27,16 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
 - **CUDA kernel revert:**
   - Reverted the `bcb004f` Q4TC NS and IQ `xq4` changes after P1 / P2 regressions (P2 M=1 -14.9%, P2 lm_head M>=128 +35%).
 
-**Release assets:** Local v0.3.11 prep only. No v0.3.11 binary or archive hash is pinned yet. The split-archive layout is unchanged from v0.3.10, and `results/MANIFEST.json` retains the last pinned v0.3.10 build hashes and says so in `locked_binary.archive_note`.
+**Release assets (provenance-attested via GitHub Actions release run `53022008773`, tag `v0.3.11` @ `61d3311`):**
+- `glimmer-forge-v0.3.11-win-x64-sm86.zip` (`12,186,648 B`, SHA-256 `c53e712ba1f5a874f2c3c48ad48298aaecf7598a7784398db508791ee515ee8c`, inner `glimmer-forge.exe` `28,917,248 B`, SHA-256 `C2C25C3F66544AF57A6E551554AA1333B1E9C44AFC0A0A2330F36A8AA41E079E`)
+- `cuda131-runtime-dlls-win-x64.zip` (`403,887,915 B`, SHA-256 `3dd338d8beca1ab87cbe659363442623f2e56b436f0cfdee7677a18478672d33`, optional reusable CUDA 13.1 runtime pack)
+- `SHA256SUMS.txt` (`206 B`, SHA-256 `bd87bd3babe4301d401828495e3877eecd5be116e4df448d19401b8fdd1d7fcc`)
 
 ## Verification (v0.3.11)
 
-- `python -I scripts/check_hygiene.py`: `hygiene: OK`.
-- `python -m json.tool results/MANIFEST.json`: parses as JSON.
-- `Cargo.toml` and the `glimmer-forge` `Cargo.lock` entry both report version `0.3.11`.
-- No placeholder marker remains in `results/MANIFEST.json`.
+- GitHub Actions CI run `53022008640` (all 5 jobs PASS: `changes`, `check-hygiene`, `cuda-tests`, `cuda-arch-compile` `sm_89` and `sm_120`) and provenance-attested release run `53022008773` (`594 passed, 7 GPU-only skipped`).
+- Local RTX 3090 (`262.5 W`): `601/601` unit tests x 3 consecutive runs (`0` flakes), `cargo clippy --all-targets -- -D warnings` (`0` warnings), P1/P2/P3 `selftest` `504/504` PASS (`0` FAIL, `16/16` exact graph parity), `production_gate.py` `6/6` PASS (`0` errors, `100.0 MiB` WDDM flat).
+- Non-toy real-silicon and live client gates: 50,000-file Windows NTFS cold/warm startup (`30/30`), A4500 20 GiB offload & 271k cold-restart (`25/25`, `0` drops), diagnostics sanitizer allowlist (`16/16`), `B=1..8` cross-slot isolation (`16/16`), and live OpenCode `v2.5.1` + Castor multi-turn traffic (`12/12` turns, `78` tool calls, `2.54M` prompt tokens at `92.71%` cache hit, `0` graph drops).
 
 ---
 

@@ -467,7 +467,7 @@ Release history (full changelog and SHA-256 hashes in [RELEASE_NOTES.md](RELEASE
 
 | Version | Commit | Highlights |
 |---|---|---|
-| [v0.3.11](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.3.11) | `6d980d8` | Disk-KV startup, batched restore, burst backpressure; `eff_grp` fix ([#29](https://github.com/ApatheticMioz/glimmer-forge/pull/29)); projection ([#27](https://github.com/ApatheticMioz/glimmer-forge/pull/27)) |
+| [v0.3.11](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.3.11) | `61d3311` | Disk-KV startup, batched restore, burst backpressure; `eff_grp` fix ([#29](https://github.com/ApatheticMioz/glimmer-forge/pull/29)); projection ([#27](https://github.com/ApatheticMioz/glimmer-forge/pull/27)) |
 | [v0.3.10](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.3.10) | `289d5ae` | [#22](https://github.com/ApatheticMioz/glimmer-forge/issues/22) radix; [#23](https://github.com/ApatheticMioz/glimmer-forge/issues/23) diag; [#24](https://github.com/ApatheticMioz/glimmer-forge/issues/24) LoRA; UI v2 |
 | [v0.3.9](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.3.9) | `3c37494` | `sm_120`/`sm_89` PTX hardening & `--min-free-vram-mib` ([#21](https://github.com/ApatheticMioz/glimmer-forge/issues/21)); native `Q4K-QE` drafter; 13-kind `IQ-QE` engine; tool `<\|eot\|>` fix |
 
