@@ -35,8 +35,11 @@ Route by area; do not re-derive contracts from history — read the linked file 
   - Tier 2 (GPU smoke, ~1–2 min): single-profile `selftest`/repro when GPU is free and behavior changed.
   - Tier 3 (release gate only): `cargo clippy --release --locked --all-targets -- -D warnings`, `cargo test --release --locked`, full GPU `selftest`, and public docs read-back.
 - **Git & PRs:** make clean, atomic commits after verified changes. Never
-  force-push or rewrite published history. Credit adapted contributions with
-  `Co-authored-by:` and a `CONTRIBUTORS.md` / `RELEASE_NOTES.md` entry.
+  force-push or rewrite published history. Never fold-and-close a shipped
+  contributor PR: harden on the contributor's PR branch when maintainer edits
+  are on and merge the PR directly into `main` (or `merge -s ours` if already
+  folded) so GitHub marks the PR Merged and preserves true `Author:` credit,
+  alongside `Co-authored-by:` and `CONTRIBUTORS.md` / `RELEASE_NOTES.md` entries.
 - **Cross-state invariant audit:** when a change expands which states can own
   an entry in a tracked index or set (for example `disk_snaps`,
   `disk_persisted`, or `blocks`), audit every read, eviction, prune, and drop
