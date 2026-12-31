@@ -118,7 +118,10 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   (`Q4TC_QE` repacking), `q4k_qe` (zero-growth `Q4kQeMatrix` non-uniform
   Q4_K-QE packer via `pack_q4k_qe_host` / `pack_q4k_qe_stacked`, with xs32
   sub-block scales for the DFlash drafter; the legacy `StdQ4K` drafter
-  fallback is removed), and `lora` (`LoraSpec`, `LoraSlice`, `LoraGroup`,
+  fallback is removed), `projection` (`ResidualProjection`: unit
+  `direction.<layer>` vectors projected out of each layer's output by the
+  fused QE post-FFN norm, dose in [0, 1], enabled via
+  `GlimmerEngine::set_projection`), and `lora` (`LoraSpec`, `LoraSlice`, `LoraGroup`,
   `LayerLora`, `TargetLora` loading & validation; slices sharing an input
   are stacked at load into one `a_stacked` per group, `glimmer_lora_init()`
   runs eagerly in `TargetLora::load`; `alpha == 0.0` falls back to `rank`
@@ -144,7 +147,9 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
 - `selftest/` (via `src/selftest/mod.rs`, which holds `run_selftest` and the
   shared helpers): `gemm_q4tc` (Q4TC/Q4TC_QE GEMM parity, sections 1A-1D),
   `gemm_iq` (MixedIq GEMM/fused activation parity, 1E-1F), `lora`
-  (activation->matmul parity 2-3 and LoRA epilogue kernels, 4), and
+  (activation->matmul parity 2-3 and LoRA epilogue kernels, 4),
+  `projection` (fused and standalone residual projection vs an FP16-exact
+  CPU reference, isolated `SEED_PROJECTION` stream), and
   `attn_logprobs`.
 - `diagnostics/` (via `src/diagnostics/mod.rs`): off-by-default structured JSONL
   diagnostics (schema v1, `--diagnostics off|summary|trace`) with

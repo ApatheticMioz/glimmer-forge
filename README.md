@@ -367,6 +367,8 @@ Pass `--model`, `--draft`, and `--mmproj`, or set `GLIMMER_MODEL`, `GLIMMER_DRAF
 | --lora / GLIMMER_LORA | none | LoRA adapter GGUF (repeatable) |
 | --lora-scale | 1.0 | Shared scale for --lora flags |
 | --lora-scaled | none | Per-adapter `<path>:<scale>` (repeatable). Profile 1/3 LoRA supports `output.weight` `lm_head` adapters and `alpha=0.0` fallback to `rank` with a startup warning ([#24](https://github.com/ApatheticMioz/glimmer-forge/issues/24)) |
+| --control-vector-project / GLIMMER_CONTROL_VECTOR_PROJECT | none | Control-vector GGUF (`direction.<layer>` tensors) projected out of each layer's output, `x <- x - dose * (x . r) * r` with unit `r` (Profile 1, QE path); works together with `--lora` |
+| --control-vector-project-dose | 1.0 | Projection dose in [0, 1]; `1` removes the direction entirely, `0` is a no-op |
 | --max-ctx | 131072 | Unified global KV capacity (1048576 on P1 / P3, 2097152 on P2) |
 | --max-slots | 8 | Max concurrent SWA-2048 sequence slots |
 | --swa-kv-type | q8_0 | SWA KV quantization: `q8_0` or `q4_1` (q8_0 = 42.73 MiB/slot; q4_1 = 25.14 MiB/slot; saves 2.20 GiB at N=128) |
