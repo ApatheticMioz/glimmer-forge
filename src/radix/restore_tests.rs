@@ -300,3 +300,63 @@ fn partial_failure_with_empty_full_pages_terminates_without_some_zero_retry() {
     assert_eq!(out.report.reason, "partial_missing");
     assert!(!rkv.blocks.contains_key(&h_part), "dead partial page must be pruned");
 }
+
+fn capture_warns<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
+    #[derive(Clone)]
+    struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Buf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    let sink = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let subscriber = tracing_subscriber::fmt::Subscriber::builder()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .with_writer({ let sink = sink.clone(); move || Buf(sink.clone()) })
+        .finish();
+    let out = tracing::subscriber::with_default(subscriber, f);
+    let text = String::from_utf8(sink.lock().unwrap().clone()).unwrap();
+    let warns = text.lines().filter(|l| l.contains(" WARN ")).map(str::to_owned).collect();
+    (out, warns)
+}
+
+#[test]
+fn repeated_missing_snap_restore_is_cached_and_recovers_after_snapshot() {
+    let mut rkv = RadixKvManager::new(8);
+    let tokens: Vec<u32> = (1..=512u32).collect();
+    let (mut cur, mut hashes) = (0u64, Vec::new());
+    for bidx in 0..4usize {
+        let h = hash_span(cur, &tokens[bidx * KV_GLOBAL_PAGE..(bidx + 1) * KV_GLOBAL_PAGE]);
+        rkv.blocks.insert(h, blk(h, cur, BlockLoc::Resident(bidx as i32), 0, 0, bidx, KV_GLOBAL_PAGE));
+        hashes.push(h);
+        cur = h;
+    }
+    let mut prompt = tokens;
+    prompt.extend(9000..9010u32);
+    let mut kv = dummy_kv();
+    kv.n_swa_layers = 0;
+    let miss_before = rkv.miss_no_snap;
+    let (outcomes, warns) = capture_warns(|| {
+        (0..20)
+            .map(|_| rkv.match_and_restore(&mut kv, None, &prompt, 0, 0, std::ptr::null_mut()).unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert!(outcomes.iter().all(|o| {
+        o.matched_tokens == 0
+            && o.report.reason == "snap_missing"
+            && o.report.initial_structural_tokens == 512
+    }));
+    assert_eq!(rkv.miss_no_snap, miss_before + 1, "one miss decision, not one per retry");
+    assert_eq!(warns.len(), 1, "one WARN for the first miss, none for cached repeats: {warns:?}");
+
+    rkv.insert_snap_with_disk_spill(snap_for(hashes[3]));
+    let (out, warns) = capture_warns(|| {
+        rkv.match_and_restore(&mut kv, None, &prompt, 0, 0, std::ptr::null_mut()).unwrap()
+    });
+    assert_eq!(out.matched_tokens, 512, "a snapshot created later must be picked up");
+    assert_eq!(out.report.reason, "ok");
+    assert!(warns.is_empty(), "successful hit must not warn: {warns:?}");
+}

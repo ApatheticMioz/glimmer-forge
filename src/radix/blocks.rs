@@ -121,7 +121,11 @@ pub struct RadixKvManager {
     pub hits_tokens: u64,
     pub hits_count: u64,
     pub evictions: u64,
+    /// Actual no-snap miss decisions; cached retries do not re-count.
     pub miss_no_snap: u64,
+    /// Full-prompt restore misses: prompt_hash -> (reject_reason, structural_tokens).
+    /// Cleared whenever a snapshot is inserted so a later snap is never hidden.
+    pub(super) restore_miss_cache: FxHashMap<u64, (&'static str, usize)>,
     pub(super) ram_tier: RamKvTier,
     pub(super) disk_tier: Option<DiskKvTier>,
     /// Hashes known to have an SWA-only snap on disk (discovery + enqueue).
@@ -166,6 +170,7 @@ impl RadixKvManager {
             hits_count: 0,
             evictions: 0,
             miss_no_snap: 0,
+            restore_miss_cache: FxHashMap::default(),
             ram_tier: RamKvTier::new(0),
             disk_tier: None,
             disk_snaps: FxHashSet::default(),
@@ -676,6 +681,7 @@ impl RadixKvManager {
     pub(super) fn insert_snap_with_disk_spill(&mut self, snap: SwaTailSnap) {
         let evicted = self.swa_snaps.insert(snap);
         self.spill_evicted_snaps(evicted);
+        self.restore_miss_cache.clear();
     }
 
     /// Move a snap companion into the RAM tier. With a disk tier present,
