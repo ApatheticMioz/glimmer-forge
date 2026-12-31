@@ -287,25 +287,27 @@ impl DiskIndex {
     /// (the KV record file itself is untouched) so a hot record keeps its
     /// position across a restart.
     pub fn touch(&mut self, is_snap: bool, hash: u64) {
-        if !self.entries.contains_key(&(is_snap, hash)) {
+        self.touch_many(&[(is_snap, hash)]);
+    }
+    /// Batch LRU touch: one `SystemTime::now()` and one pass over `hits`,
+    /// appending one `OP_TOUCH` journal record per present entry. Callers
+    /// hold the index lock for the whole batch (see
+    /// `DiskKvTier::touch_many`), so a warm restore of thousands of pages
+    /// pays one lock acquisition instead of one per hit. Absent entries
+    /// are skipped exactly as `touch` skips them.
+    pub fn touch_many(&mut self, hits: &[(bool, u64)]) {
+        if hits.is_empty() {
             return;
         }
         let mtime = SystemTime::now();
-        if let Some(entry) = self.entries.get_mut(&(is_snap, hash)) {
-            entry.mtime = mtime;
+        for &(is_snap, hash) in hits {
+            if let Some(entry) = self.entries.get_mut(&(is_snap, hash)) {
+                entry.mtime = mtime;
+            } else {
+                continue;
+            }
+            self.append(OP_TOUCH, is_snap, hash, 0, 0, 0, 0, mtime, UNIX_EPOCH, 0);
         }
-        self.append(
-            OP_TOUCH,
-            is_snap,
-            hash,
-            0,
-            0,
-            0,
-            0,
-            mtime,
-            UNIX_EPOCH,
-            0,
-        );
     }
     /// Re-establish a lost journal after a failed compaction/header reset.
     /// A fresh snapshot is written first so mutations made while degraded are

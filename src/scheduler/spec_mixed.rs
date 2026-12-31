@@ -130,6 +130,14 @@ pub(super) fn flush_all_hidraft_pending(
     Ok(())
 }
 
+/// Indices ready to decode: prefill finished and not errored. An errored
+/// sequence must never get an extra decode step before `reap_finished`.
+pub(super) fn decodable_indices(active: &[ActiveSeq]) -> Vec<usize> {
+    active.iter().enumerate()
+        .filter(|(_, s)| s.prefill_done && !s.errored)
+        .map(|(i, _)| i).collect()
+}
+
 pub(super) fn decode_after_prefill_mixed(
     eng: &mut GlimmerEngine,
     drafter: Option<&DFlash2Drafter>,
@@ -144,12 +152,7 @@ pub(super) fn decode_after_prefill_mixed(
     metrics: &ServerMetrics,
     max_df_slots: usize,
 ) {
-    let dec_indices: Vec<usize> = active
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s.prefill_done)
-        .map(|(i, _)| i)
-        .collect();
+    let dec_indices = decodable_indices(active);
     if let Some(dr) = drafter.filter(|_| {
         dec_indices.len() == 1 && active[dec_indices[0]].dflash_slot.is_some()
     }) {

@@ -19,6 +19,7 @@ use crate::ffi::TokenMeta;
 use crate::radix::{RadixKvManager, SNAP_MIN_TOKENS};
 use crate::tokenizer::Tokenizer;
 use anyhow::Result;
+use std::time::Instant;
 
 /// Alignment of Phase-1 body chunks (tokens per sequence per chunk).
 pub(super) const PACK_ALIGN: usize = 16;
@@ -321,6 +322,26 @@ fn run_nonfinal_pass(
 /// `!hidraft_enabled`, `prompt_len <= 4096`), bounded by `pack_budget`
 /// non-final body tokens. At most one large body pass, then tails, then
 /// one batched final-token pass.
+/// Apply a final-token `sample_with_guard` result. `prefill_done` is set
+/// only on success (matching chunked `finish_prefill_seq`); on error the
+/// sequence is flagged errored/stopped and `prefill_done` stays false, so
+/// no decode step runs before `reap_finished`.
+pub(super) fn record_final_sample(seq: &mut ActiveSeq, sample: Result<(u32, Option<f32>), anyhow::Error>, eos: u32) -> Result<(u32, Option<f32>), anyhow::Error> {
+    match sample {
+        Ok(pair) => {
+            seq.prefill_done = true;
+            seq.t_prefill_done = Some(Instant::now());
+            Ok(pair)
+        }
+        Err(e) => {
+            seq.errored = true;
+            seq.stopped_by_emit = true;
+            seq.anchor = eos;
+            Err(e)
+        }
+    }
+}
+
 pub(super) fn step_packed_prefill(
     eng: &mut GlimmerEngine,
     drafter: Option<&DFlash2Drafter>,
@@ -488,7 +509,6 @@ pub(super) fn step_packed_prefill(
             seq.df_ring_seeded = 0;
         }
         seq.pos = seq.prompt_len;
-        seq.prefill_done = true;
         if seq.return_progress {
             let _ = seq.tx.send(super::state::StreamEvent::PromptProgress {
                 total: seq.prompt_len,
@@ -499,17 +519,14 @@ pub(super) fn step_packed_prefill(
         }
         let row_ids = &ti[j * MAX_TOPK..(j + 1) * MAX_TOPK];
         let row_vals = &tv[j * MAX_TOPK..(j + 1) * MAX_TOPK];
-        let (first, emitted_logit) = match sample_with_guard(row_ids, row_vals, &seq.params, seq.pos, &mut seq.json_guard, &mut *eng, j, metrics) {
+        let sample = sample_with_guard(row_ids, row_vals, &seq.params, seq.pos, &mut seq.json_guard, &mut *eng, j, metrics);
+        let (first, emitted_logit) = match record_final_sample(seq, sample, eos) {
             Ok(pair) => pair,
             Err(e) => {
                 let _ = seq.tx.send(super::state::StreamEvent::Error(format!("grammar error: {}", e)));
-                seq.errored = true;
-                seq.stopped_by_emit = true;
-                seq.anchor = eos;
                 continue;
             }
         };
-        seq.t_prefill_done = Some(std::time::Instant::now());
         seq.anchor = first;
         seq.first_emitted = true;
         let lr = if seq.logprobs_top_n.is_some() {
@@ -689,7 +706,7 @@ mod tests {
             hidraft_pending_off: 0, hidraft_staged_len: 0, hidraft_planned_pages: Vec::new(),
             hidraft_far_staged: false, turn_ckpt_saved: false, page_tbl: Vec::new(),
             prompt_tokens: vec![10; 600], vis_images: Vec::new(), prompt_len: 600,
-            cached_len: 0, pos: 0, prefill_done: false, anchor: 0, gen_tokens: Vec::new(),
+            cached_len: 0, pos: 0, first_eot_aligned: None, last_eot_aligned: None, prefill_done: false, anchor: 0, gen_tokens: Vec::new(),
             decode_steps: 0, logprobs_top_n: None, logprobs: Vec::new(), history: Vec::new(),
             gen_text: String::new(), utf8_pending: Vec::new(), max_tokens: 4,
             params: SampleParams { temperature: 0.0, top_p: 1.0, top_k: 64, min_p: 0.0, seed: 1 },
@@ -697,10 +714,14 @@ mod tests {
             planner: HybridDraftPlanner::new(1), gov: SpecGovernor::default(), tx,
             t_submit: Instant::now(), prefill_start: Instant::now(), return_progress: false,
             ignore_eos: false, cache_prompt: true, t_first_tok: None,
-            t_http_recv: Instant::now(), t_prep_done: None, t_queue_enter: Instant::now(), t_admit: Instant::now(),
+            t_http_recv: Instant::now(), t_prep_done: None, t_queue_enter: Instant::now(), t_admit: Instant::now(), t_admit_decision: None,
             t_restore_start: None, t_restore_done: None, t_prefill_done: None, t_last_tok: None, t_finish: None,
             prefix_hash_1k: None, restore_tier: "none", restore_initial_structural_tokens: 0,
             restore_effective_tokens: 0, restore_retries: 0, restore_reason: "none", restore_missing_page_idx: None,
+            restore_pages_resident: 0, restore_pages_ram: 0, restore_pages_disk: 0, restore_pages_pending_disk: 0,
+            restore_pages_deferred: 0, restore_pages_dead: 0, restore_bytes_spilled: 0, restore_pages_attempted: 0,
+            restore_scan_ms: 0.0, restore_snap_resolve_ms: 0.0, restore_alloc_ms: 0.0, restore_ram_ms: 0.0,
+            restore_disk_ms: 0.0, restore_h2d_ms: 0.0,
             spec_proposed: 0, spec_accepted: 0, spec_steps: 0,
             seen_thinking_switch: false, started_in_thinking: true,
             stopped_by_emit: false, errored: false, first_emitted: false,

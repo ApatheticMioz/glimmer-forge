@@ -17,6 +17,8 @@ use tokio::sync::mpsc;
 fn test_seq(prompt_tokens: Vec<u32>, pos: usize) -> (ActiveSeq, mpsc::UnboundedReceiver<StreamEvent>) {
     let (tx, rx) = mpsc::unbounded_channel();
     let prompt_len = prompt_tokens.len();
+    // All scheduler tests use EOT=999; precompute as admission does.
+    let (first_eot_aligned, last_eot_aligned) = super::prefill::eot_checkpoint_positions(&prompt_tokens, 999);
     let seq = ActiveSeq {
         req_id: 1,
         swa_slot: 0,
@@ -42,6 +44,8 @@ fn test_seq(prompt_tokens: Vec<u32>, pos: usize) -> (ActiveSeq, mpsc::UnboundedR
         prompt_len,
         cached_len: 0,
         pos,
+        first_eot_aligned,
+        last_eot_aligned,
         prefill_done: false,
         anchor: 0,
         gen_tokens: Vec::new(),
@@ -65,10 +69,14 @@ fn test_seq(prompt_tokens: Vec<u32>, pos: usize) -> (ActiveSeq, mpsc::UnboundedR
         ignore_eos: false,
         cache_prompt: true,
         t_first_tok: None,
-        t_http_recv: Instant::now(), t_prep_done: None, t_queue_enter: Instant::now(), t_admit: Instant::now(),
+        t_http_recv: Instant::now(), t_prep_done: None, t_queue_enter: Instant::now(), t_admit: Instant::now(), t_admit_decision: None,
         t_restore_start: None, t_restore_done: None, t_prefill_done: None, t_last_tok: None, t_finish: None,
         prefix_hash_1k: None, restore_tier: "none", restore_initial_structural_tokens: 0, restore_effective_tokens: 0,
-        restore_retries: 0, restore_reason: "none", restore_missing_page_idx: None, spec_proposed: 0, spec_accepted: 0, spec_steps: 0,
+        restore_retries: 0, restore_reason: "none", restore_missing_page_idx: None,
+        restore_pages_resident: 0, restore_pages_ram: 0, restore_pages_disk: 0, restore_pages_pending_disk: 0,
+        restore_pages_deferred: 0, restore_pages_dead: 0, restore_bytes_spilled: 0, restore_pages_attempted: 0,
+        restore_scan_ms: 0.0, restore_snap_resolve_ms: 0.0, restore_alloc_ms: 0.0, restore_ram_ms: 0.0,
+        restore_disk_ms: 0.0, restore_h2d_ms: 0.0, spec_proposed: 0, spec_accepted: 0, spec_steps: 0,
         seen_thinking_switch: false,
         started_in_thinking: true,
         stopped_by_emit: false,
@@ -846,4 +854,96 @@ fn mid_burst_eos_desync_pos_ahead_of_history_is_not_cached() {
     assert!(!should_cache_finish_prefix(&seq));
     seq.pos = SNAP_MIN_TOKENS;
     assert!(should_cache_finish_prefix(&seq));
+}
+
+#[test]
+fn restored_hidraft_tail_cap_enforces_hd_cap_and_aggregate() {
+    use super::admission::{restored_hidraft_tail_cap, HIDRAFT_AGGREGATE_CAP_BYTES};
+    use crate::dflash::HD_TOK_Q8_BYTES;
+    const GIB: usize = 1024 * 1024 * 1024;
+    // Long prompt matching a short snapshot: full-prompt need ~5.2 GiB
+    // exceeds the 1 GiB hd_cap, so HiDraft is dropped (no multi-GB tail).
+    assert_eq!(restored_hidraft_tail_cap(480_000, 32_768, 32_768 * HD_TOK_Q8_BYTES, GIB, 0), None);
+    // Restored bytes must be exactly `matched` tokens.
+    assert_eq!(restored_hidraft_tail_cap(40_000, 20_000, 20_000 * HD_TOK_Q8_BYTES + 1, GIB, 0), None);
+    // Within both caps: tail is prompt-matched + 512 tokens.
+    assert_eq!(restored_hidraft_tail_cap(40_000, 20_000, 20_000 * HD_TOK_Q8_BYTES, GIB, 0), Some((40_000 - 20_000 + 512) * HD_TOK_Q8_BYTES));
+    // Aggregate 12 GiB: cur one byte over the room left by need fails;
+    // exactly the room left passes.
+    let need = (32_768 + 1024) * HD_TOK_Q8_BYTES;
+    assert_eq!(restored_hidraft_tail_cap(32_768, 0, 0, usize::MAX, HIDRAFT_AGGREGATE_CAP_BYTES - need + 1), None);
+    assert_eq!(restored_hidraft_tail_cap(32_768, 0, 0, usize::MAX, HIDRAFT_AGGREGATE_CAP_BYTES - need), Some((32_768 + 512) * HD_TOK_Q8_BYTES));
+}
+
+#[test]
+fn eot_checkpoint_positions_precomputed_once_and_boundary_uses_them() {
+    use super::prefill::eot_checkpoint_positions;
+    let mut prompt = vec![10u32; 287];
+    prompt.push(999);
+    prompt.extend_from_slice(&vec![20; 200]);
+    prompt.push(999);
+    prompt.extend_from_slice(&vec![30; 200]);
+    prompt.push(999);
+    prompt.extend_from_slice(&[1, 2, 3, 4, 5]);
+    assert_eq!(eot_checkpoint_positions(&prompt, 999), (Some(288), Some(480)));
+    // Header EOT alone: first fires, last searches before the header tail.
+    let mut hdr = vec![10u32; 1190];
+    hdr[1184] = 999;
+    hdr[1185..].copy_from_slice(&[1, 2, 3, 4, 5]);
+    assert_eq!(eot_checkpoint_positions(&hdr, 999), (Some(1184), None));
+    assert_eq!(eot_checkpoint_positions(&vec![10; 100], 999), (None, None));
+    // Boundary uses the stored fields: removing the token afterwards
+    // must not move the cap.
+    let mut toks = vec![10u32; 1200];
+    toks[700] = 999;
+    let mut seq = test_seq(toks, 680).0;
+    assert_eq!((seq.first_eot_aligned, seq.last_eot_aligned), (Some(688), Some(688)));
+    seq.prompt_tokens[700] = 10;
+    let pb = prefill_boundary_cap(&seq, 64, 999);
+    assert_eq!(pb.cap, 8);
+    assert!(pb.is_boundary);
+}
+
+#[test]
+fn decodable_indices_excludes_unfinished_and_errored() {
+    use super::spec_mixed::decodable_indices;
+    let mut seqs: Vec<ActiveSeq> = Vec::new();
+    for (done, errored) in [(true, false), (true, true), (false, false), (true, false)] {
+        let mut s = test_seq(vec![1; 8], 0).0;
+        s.prefill_done = done;
+        s.errored = errored;
+        seqs.push(s);
+    }
+    assert_eq!(decodable_indices(&seqs), vec![0, 3]);
+}
+
+#[test]
+fn record_final_sample_marks_prefill_done_only_on_success() {
+    use super::prefill_pack::record_final_sample;
+    let mut seq = test_seq(vec![1; 8], 0).0;
+    assert!(record_final_sample(&mut seq, Ok((42, None)), 7).is_ok());
+    assert!(seq.prefill_done && seq.t_prefill_done.is_some() && !seq.errored);
+    let mut bad = test_seq(vec![1; 8], 0).0;
+    assert!(record_final_sample(&mut bad, Err(anyhow::anyhow!("grammar")), 7).is_err());
+    assert!(!bad.prefill_done && bad.t_prefill_done.is_none() && bad.errored && bad.stopped_by_emit && bad.anchor == 7);
+}
+
+#[test]
+fn build_request_timings_uses_admit_decision_and_restore_span() {
+    let base = Instant::now();
+    let metrics = zero_metrics();
+    let mut seq = test_seq(vec![1; 8], 0).0;
+    seq.t_http_recv = base;
+    seq.t_queue_enter = base + Duration::from_millis(4);
+    seq.t_admit = base + Duration::from_millis(9); // batch admission_start
+    seq.t_admit_decision = Some(base + Duration::from_millis(30)); // #2, after #1's restore
+    seq.t_restore_start = Some(base + Duration::from_millis(35));
+    seq.t_restore_done = Some(base + Duration::from_millis(40));
+    let t = build_request_timings(&seq, base + Duration::from_millis(50), &metrics);
+    assert!((t.queue_wait_ms.unwrap() - 26.0).abs() < 1e-6, "queue_wait_ms={:?}", t.queue_wait_ms);
+    assert!((t.restore_ms - 5.0).abs() < 1e-6, "restore_ms={}", t.restore_ms);
+    // Fixtures without a decision instant fall back to t_admit.
+    seq.t_admit_decision = None;
+    let t = build_request_timings(&seq, base + Duration::from_millis(50), &metrics);
+    assert!((t.queue_wait_ms.unwrap() - 5.0).abs() < 1e-6);
 }

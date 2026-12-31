@@ -456,7 +456,7 @@
         let dir = tempfile::tempdir().unwrap();
         let t = tier(dir.path(), 0x6eee, 1 << 30, generous());
         t.enqueue_page(0xA001, 0, 0, 128, Arc::from([1u8; 4])); wait_writes(&t, 1);
-        assert_eq!(t.read_page_ex(0xA001, 4), DiskRead::Hit(vec![1u8; 4]));
+        assert_eq!(t.read_page_ex(0xA001, 4), DiskRead::Hit(Arc::from([1u8; 4])));
         assert_eq!(t.read_page_ex(0xFFFF, 4), DiskRead::Miss);
         let path = page_path(&t.namespace_dir, 0xA001);
         fs::remove_file(&path).unwrap(); fs::create_dir(&path).unwrap();

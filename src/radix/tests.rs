@@ -263,7 +263,7 @@ type CheckpointHit = (Option<(usize, &'static str, Vec<u8>)>, usize, &'static st
 fn restore_checkpoint(rkv: &mut RadixKvManager, tokens: &[u32], tick: u64) -> CheckpointHit {
     let mut prompt = tokens.to_vec();
     prompt.extend(9000..9016);
-    let (found, longest, reason) = rkv.find_and_resolve_snap(&prompt, tick, 16, None);
+    let (found, longest, reason, _scan_ms, _snap_resolve_ms) = rkv.find_and_resolve_snap(&prompt, tick, 16, None);
     (
         found.map(|found| (found.matched_len, found.snap_tier, found.resolved.swa_bytes.clone())),
         longest,
@@ -333,7 +333,7 @@ fn test_snap_cache_eviction_spills_to_disk_and_restores_interleaved_threads() {
     let miss_before = rkv.miss_no_snap;
     let mut resume = main_tokens.clone();
     resume.extend(9000..9016);
-    let (found, longest, reason) = rkv.find_and_resolve_snap(&resume, 30, 16, None);
+    let (found, longest, reason, _scan_ms, _snap_resolve_ms) = rkv.find_and_resolve_snap(&resume, 30, 16, None);
     assert_eq!(reason, "ok");
     let found = found.expect("Main resume must find its Reply snap on disk");
     assert_eq!((found.matched_len, found.snap_tier, longest), (1024, "disk", 1024));
@@ -354,17 +354,20 @@ fn test_restore_diag_reports_true_structural_prefix_without_snap() {
 
     assert_eq!(rkv.structural_prefix_len(&prompt), 5120);
     let miss_before = rkv.miss_no_snap;
-    let (found, longest, reason) = rkv.find_and_resolve_snap(&prompt, 2, 16, None);
+    let (found, longest, reason, _scan_ms, _snap_resolve_ms) = rkv.find_and_resolve_snap(&prompt, 2, 16, None);
     assert_eq!(reason, "ok");
     let found = found.expect("the 128-token snap must still match");
     assert_eq!(found.matched_len, 128, "snap-backed restore only reaches 128");
     assert!(longest >= 512, "structural prefix must not collapse to the snap length");
     assert_eq!(longest, 5120);
     assert_eq!(rkv.miss_no_snap, miss_before + 1);
-    // The diagnostic gap (5120 vs 128) is a snap-loss warning, not debug.
-    assert!(restore_diag_is_warn(false, longest, found.matched_len));
-    assert!(!restore_diag_is_warn(false, 512, 128), "sub-4096 gaps stay debug");
-    assert!(restore_diag_is_warn(true, 0, 0), "restore failures always warn");
+    // The diagnostic decision depends on reason/retries/failure, not
+    // on the structural-vs-restored gap: a healthy `ok` restore stays
+    // debug even when the structural chain runs past the snap length.
+    assert!(!restore_diag_is_warn("ok", 0, false), "healthy ok restore stays debug despite structural gap");
+    assert!(restore_diag_is_warn("no_snap_match", 0, false), "non-ok reason warns");
+    assert!(restore_diag_is_warn("ok", 1, false), "retried restore warns");
+    assert!(restore_diag_is_warn("ok", 0, true), "restore failures always warn");
 }
 
 #[test]
@@ -397,7 +400,7 @@ fn test_disk_snap_corrupt_or_missing_falls_back_to_earlier_ckpt_and_clears_ghost
     let miss_before = rkv.miss_no_snap;
     let mut resume = tokens;
     resume.extend(9000..9010);
-    let (found, longest, reason) = rkv.find_and_resolve_snap(&resume, 2, 16, None);
+    let (found, longest, reason, _scan_ms, _snap_resolve_ms) = rkv.find_and_resolve_snap(&resume, 2, 16, None);
     assert_eq!(reason, "ok", "corrupt snap must fall back, not fail the restore");
     let found = found.expect("earlier checkpoint must survive");
     assert_eq!((found.matched_len, found.snap_tier, longest), (128, "disk", 512));
@@ -513,7 +516,7 @@ fn test_disk_tier_restart_recovers_spilled_snaps_and_falls_back_on_partial_pages
 
     let mut resume = tokens;
     resume.extend(9000..9010);
-    let (found, longest, reason) = rkv.find_and_resolve_snap(&resume, 2, 16, None);
+    let (found, longest, reason, _scan_ms, _snap_resolve_ms) = rkv.find_and_resolve_snap(&resume, 2, 16, None);
     assert_eq!(reason, "ok", "restart must fall back, not return 0 or loop");
     let found = found.expect("complete-chain checkpoint must restore after restart");
     assert_eq!((found.matched_len, found.snap_tier, longest), (256, "disk", 256));
@@ -695,7 +698,7 @@ fn resilience_unwinnable_deficit_preserves_cache_and_retry_falls_back() {
     assert!(rkv.blocks.contains_key(&hashes[2]) && rkv.blocks.contains_key(&hashes[3]));
     let mut prompt: Vec<u32> = (1..=512).collect();
     prompt.extend(9000..9010);
-    let (found, _longest, reason) = rkv.find_and_resolve_snap(&prompt, 3, 16, Some(256));
+    let (found, _longest, reason, _scan_ms, _snap_resolve_ms) = rkv.find_and_resolve_snap(&prompt, 3, 16, Some(256));
     assert_eq!(reason, "ok");
     let found = found.expect("earlier checkpoint survives, not 0");
     assert_eq!((found.matched_len, found.resolved.swa_bytes.clone()), (256, vec![0x11u8; 16]));

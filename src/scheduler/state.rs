@@ -116,6 +116,22 @@ pub struct RequestTimings {
     pub restore_retries: u32,
     pub restore_reason: &'static str,
     pub restore_missing_page_idx: Option<usize>,
+    // Per-tier page counts and restore subphase timings (Issue #30),
+    // mirroring `RestoreReport`; zero when restore was not attempted.
+    pub restore_pages_resident: u32,
+    pub restore_pages_ram: u32,
+    pub restore_pages_disk: u32,
+    pub restore_pages_pending_disk: u32,
+    pub restore_pages_deferred: u32,
+    pub restore_pages_dead: u32,
+    pub restore_bytes_spilled: u64,
+    pub restore_pages_attempted: u32,
+    pub restore_scan_ms: f64,
+    pub restore_snap_resolve_ms: f64,
+    pub restore_alloc_ms: f64,
+    pub restore_ram_ms: f64,
+    pub restore_disk_ms: f64,
+    pub restore_h2d_ms: f64,
     pub disk_pending_jobs: u64,
     pub disk_pending_bytes: u64,
     pub prefix_hash_1k: Option<u64>,
@@ -282,7 +298,7 @@ pub(super) fn build_request_timings(
     };
     let draft_n_accepted = seq.gen_tokens.len().saturating_sub(seq.decode_steps.max(1)) as u64;
     RequestTimings {
-        queue_wait_ms: Some(span(seq.t_queue_enter, Some(seq.t_admit), seq.t_queue_enter)),
+        queue_wait_ms: Some(span(seq.t_queue_enter, Some(seq.t_admit_decision.unwrap_or(seq.t_admit)), seq.t_queue_enter)),
         prep_ms: span(seq.t_http_recv, seq.t_prep_done, seq.t_queue_enter),
         restore_ms: match (seq.t_restore_start, seq.t_restore_done) {
             (Some(start), Some(end)) => span(start, Some(end), start),
@@ -301,6 +317,20 @@ pub(super) fn build_request_timings(
         restore_retries: seq.restore_retries,
         restore_reason: seq.restore_reason,
         restore_missing_page_idx: seq.restore_missing_page_idx,
+        restore_pages_resident: seq.restore_pages_resident,
+        restore_pages_ram: seq.restore_pages_ram,
+        restore_pages_disk: seq.restore_pages_disk,
+        restore_pages_pending_disk: seq.restore_pages_pending_disk,
+        restore_pages_deferred: seq.restore_pages_deferred,
+        restore_pages_dead: seq.restore_pages_dead,
+        restore_bytes_spilled: seq.restore_bytes_spilled,
+        restore_pages_attempted: seq.restore_pages_attempted,
+        restore_scan_ms: seq.restore_scan_ms,
+        restore_snap_resolve_ms: seq.restore_snap_resolve_ms,
+        restore_alloc_ms: seq.restore_alloc_ms,
+        restore_ram_ms: seq.restore_ram_ms,
+        restore_disk_ms: seq.restore_disk_ms,
+        restore_h2d_ms: seq.restore_h2d_ms,
         disk_pending_jobs: metrics.kv_disk_pending_jobs.load(Ordering::Relaxed),
         disk_pending_bytes: metrics.kv_disk_pending_bytes.load(Ordering::Relaxed),
         prefix_hash_1k: seq.prefix_hash_1k,
@@ -341,6 +371,15 @@ pub(super) struct ActiveSeq {
     pub(super) prompt_len: usize,
     pub(super) cached_len: usize,
     pub(super) pos: usize,         // KV length currently populated
+    /// 16-aligned position just past the first `< |eot|>` in the prompt,
+    /// precomputed once at admission (see `prefill::eot_checkpoint_positions`);
+    /// `None` when the prompt contains no `< |eot|>`. `prefill_boundary_cap`
+    /// must use this instead of rescanning `prompt_tokens` per chunk.
+    pub(super) first_eot_aligned: Option<usize>,
+    /// 16-aligned position just past the last `< |eot|>` before the
+    /// generation-header tail, precomputed once at admission; `None` when
+    /// no `< |eot|>` precedes that tail. See `first_eot_aligned`.
+    pub(super) last_eot_aligned: Option<usize>,
     pub(super) prefill_done: bool,
     pub(super) anchor: u32,        // Next token to feed on decode step
     pub(super) gen_tokens: Vec<u32>,
@@ -379,6 +418,11 @@ pub(super) struct ActiveSeq {
     pub(super) t_queue_enter: Instant,
     /// Admission start, captured before restore/allocation work.
     pub(super) t_admit: Instant,
+    /// Per-request admission-decision instant, captured right after
+    /// `admission_policy` passes for this request (later than `t_admit`
+    /// for batch followers). `build_request_timings` uses it for
+    /// `queue_wait_ms`; `None` for fixtures, which fall back to `t_admit`.
+    pub(super) t_admit_decision: Option<Instant>,
     pub(super) t_restore_start: Option<Instant>,
     pub(super) t_restore_done: Option<Instant>,
     pub(super) t_prefill_done: Option<Instant>,
@@ -391,6 +435,22 @@ pub(super) struct ActiveSeq {
     pub(super) restore_retries: u32,
     pub(super) restore_reason: &'static str,
     pub(super) restore_missing_page_idx: Option<usize>,
+    // Per-tier page counts and restore subphase timings (Issue #30),
+    // mirroring `RestoreReport`; zero when restore was not attempted.
+    pub(super) restore_pages_resident: u32,
+    pub(super) restore_pages_ram: u32,
+    pub(super) restore_pages_disk: u32,
+    pub(super) restore_pages_pending_disk: u32,
+    pub(super) restore_pages_deferred: u32,
+    pub(super) restore_pages_dead: u32,
+    pub(super) restore_bytes_spilled: u64,
+    pub(super) restore_pages_attempted: u32,
+    pub(super) restore_scan_ms: f64,
+    pub(super) restore_snap_resolve_ms: f64,
+    pub(super) restore_alloc_ms: f64,
+    pub(super) restore_ram_ms: f64,
+    pub(super) restore_disk_ms: f64,
+    pub(super) restore_h2d_ms: f64,
     // Per-seq spec counters, bumped alongside `metrics.spec_*_total`
     // by the spec decode workers; `build_request_timings` derives an
     // accepted fallback while they remain zero.

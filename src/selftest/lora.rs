@@ -231,7 +231,8 @@ pub(crate) fn run_activation_lora_section(eng: &mut GlimmerEngine, next_u32: &mu
     //    up to 64 so the `r += 32` B sub-loop (ranks 32 and 64 take a second
     //    uint4 chunk) and the TM=16 `max_rank` SMEM sizing
     //    (`TM * max_rank * sizeof(float)` = 4096 bytes at rank 64) are both
-    //    exercised. Tolerances are tight (0.002/0.002) because
+    //    exercised, as is k_in = 1536 (one full LORA_K_CHUNK=1024 plus a
+    //    partial 512 final chunk). Tolerances are tight (0.002/0.002) because
     //    `check_lora_fast_ab` now models the kernel's FP16-rounded H and
     //    FP16-rounded final Y instead of covering that rounding with slack.
     let prev_fast_max_m = unsafe { glimmer_lora_fast_max_m() };
@@ -268,6 +269,20 @@ pub(crate) fn run_activation_lora_section(eng: &mut GlimmerEngine, next_u32: &mu
             next_u32,
             &[1usize, 2, 8, 16, 24, 32],
             64,
+            &[32, 64],
+            &[96, 80],
+            &[-0.5, 1.25],
+            0.002,
+            0.002,
+        )?;
+        // k_in = 1536 = LORA_K_CHUNK (1024) + 512: the Phase-1 SMEM
+        // staging must run a full chunk plus a partial final chunk
+        // (k_end = 1536, not 2048) instead of a single-chunk K.
+        check_lora_fast_ab(
+            stream,
+            next_u32,
+            &[1usize, 4, 9, 16, 24, 32],
+            1536,
             &[32, 64],
             &[96, 80],
             &[-0.5, 1.25],

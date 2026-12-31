@@ -56,6 +56,9 @@ pub use disk_tier_types::{
     DiskKvState, DiskTierStats, EnqueueSkip,
 };
 use disk_tier_types::{register_live, spawn_warmup, unregister_live, WarmupShared};
+#[path = "disk_read.rs"]
+mod disk_read;
+pub use disk_read::DiskRead;
 use disk_tier_types::kind_index;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadError { Transient, Corrupt }
@@ -63,14 +66,7 @@ impl ReadError {
     #[allow(dead_code)] // Wave 1B branches on this distinction.
     pub fn is_transient(self) -> bool { matches!(self, Self::Transient) }
 }
-/// Outcome of a disk-tier read: a hit, a definite miss, or a transient
-/// lock / permission failure that must never be treated as corruption.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DiskRead {
-    Hit(Vec<u8>),
-    Miss,
-    Transient,
-}
+/// `DiskRead` lives in `disk_read` (see `pub use disk_read::DiskRead`).
 /// Windows sharing/lock violations surface as raw OS errors 32/33; other
 /// OSes use the `PermissionDenied` / `WouldBlock` kinds.
 pub(super) fn is_transient_io(e: &io::Error) -> bool {
@@ -952,38 +948,6 @@ impl DiskKvTier {
                 self.provider.on_reclaimed(entry.len);
             }
         }
-    }
-    fn read_with_ex(&self, is_snap: bool, hash: u64, expected_len: usize) -> DiskRead {
-        let map = if is_snap { &self.in_flight_snaps } else { &self.in_flight_pages };
-        if let Some((_, payload)) = lock_map(map).get(&hash).cloned() {
-            return if payload.len() == expected_len {
-                self.restores.fetch_add(1, Ordering::SeqCst);
-                DiskRead::Hit(payload.to_vec())
-            } else { DiskRead::Miss };
-        }
-        if !self.is_ready() { return DiskRead::Transient; }
-        let (path, kind) = if is_snap { (snap_path(&self.namespace_dir, hash), DiskRecordKind::SwaSnap) } else { (page_path(&self.namespace_dir, hash), DiskRecordKind::Page) };
-        match read_record(&path, hash, expected_len, kind) {
-            ReadOutcome::Found(payload) => {
-                lock_index(&self.index).touch(is_snap, hash);
-                self.restores.fetch_add(1, Ordering::SeqCst); DiskRead::Hit(payload.to_vec())
-            }
-            ReadOutcome::Missing => DiskRead::Miss,
-            ReadOutcome::Err(ReadError::Transient) => DiskRead::Transient,
-            ReadOutcome::Err(ReadError::Corrupt) => {
-                self.errors.fetch_add(1, Ordering::SeqCst);
-                self.quarantine_corrupt(&path, is_snap, hash, expected_len);
-                DiskRead::Miss
-            }
-        }
-    }
-    pub fn read_page_ex(&self, hash: u64, expected_len: usize) -> DiskRead { self.read_with_ex(false, hash, expected_len) }
-    pub fn read_snap_ex(&self, hash: u64, expected_len: usize) -> DiskRead { self.read_with_ex(true, hash, expected_len) }
-    pub fn read_page(&self, hash: u64, expected_len: usize) -> Option<Arc<[u8]>> {
-        match self.read_page_ex(hash, expected_len) { DiskRead::Hit(bytes) => Some(bytes.into()), _ => None }
-    }
-    pub fn read_snap(&self, hash: u64, expected_len: usize) -> Option<Arc<[u8]>> {
-        match self.read_snap_ex(hash, expected_len) { DiskRead::Hit(bytes) => Some(bytes.into()), _ => None }
     }
 }
 impl Drop for DiskKvTier {

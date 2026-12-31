@@ -117,6 +117,19 @@ pub(super) const THIN_CKPT_STRIDE: usize = 32_768;
 /// Minimum prompt length that earns thinned intermediate checkpoints (48K).
 pub(super) const THIN_CKPT_MIN_PROMPT: usize = 49_152; // 48K
 
+/// First and last EOT checkpoint positions, precomputed once at admission:
+/// the 16-aligned position just past each EOT. The last EOT is searched
+/// only before last_message_end (the generation-header tail), exactly as
+/// prefill_boundary_cap previously rescanned per chunk, so a header EOT
+/// alone yields last == None. None means no EOT in the searched range.
+pub(super) fn eot_checkpoint_positions(prompt: &[u32], eot: u32) -> (Option<usize>, Option<usize>) {
+    let first = prompt.iter().position(|&t| t == eot).map(|i| ((i + 1) / 16) * 16);
+    let search_end = last_message_end(prompt, eot);
+    let last = prompt[..search_end].iter().rposition(|&t| t == eot).map(|i| ((i + 1) / 16) * 16);
+    (first, last)
+}
+
+
 /// Compute the safe chunk cap stopping at 16-aligned vision-end, shared `<|eot|>`,
 /// or pre-assistant-header turn-checkpoint boundaries for Radix reuse.
 pub(super) fn prefill_boundary_cap(seq: &ActiveSeq, max_len: usize, eot: u32) -> PrefillBoundary {
@@ -157,8 +170,7 @@ pub(super) fn prefill_boundary_cap(seq: &ActiveSeq, max_len: usize, eot: u32) ->
     // chunk has already shrunk `eff_chunk`, preserving vision precedence
     // (an earlier vision cap excludes the first EOT; a coincident one
     // co-fires `is_system_end` on the same cap).
-    if let Some(first_eot) = seq.prompt_tokens.iter().position(|&t| t == eot) {
-        let first_aligned = ((first_eot + 1) / 16) * 16;
+    if let Some(first_aligned) = seq.first_eot_aligned {
         if first_aligned >= SNAP_SYSTEM_MIN_TOKENS
             && seq.pos < first_aligned
             && first_aligned <= seq.pos + eff_chunk
@@ -170,10 +182,9 @@ pub(super) fn prefill_boundary_cap(seq: &ActiveSeq, max_len: usize, eot: u32) ->
         }
     }
     if !is_boundary && seq.prompt_len >= SNAP_MIN_TOKENS {
-        // Search up to the last message end, even when the last user message is short (< 16 tokens).
-        let search_end = last_message_end(&seq.prompt_tokens, eot);
-        if let Some(last_eot) = seq.prompt_tokens[..search_end].iter().rposition(|&t| t == eot) {
-            let eot_aligned = ((last_eot + 1) / 16) * 16;
+        // Precomputed at admission; search_end was applied there, even
+        // when the last user message is short (< 16 tokens).
+        if let Some(eot_aligned) = seq.last_eot_aligned {
             if eot_aligned >= SNAP_MIN_TOKENS && eot_aligned > seq.pos && eot_aligned <= seq.pos + eff_chunk && eot_aligned < seq.prompt_len {
                 eff_chunk = eot_aligned - seq.pos;
                 is_boundary = true;
@@ -655,6 +666,7 @@ mod tests {
     fn seq_at(prompt_tokens: Vec<u32>, pos: usize) -> ActiveSeq {
         let (tx, _rx) = mpsc::unbounded_channel();
         let prompt_len = prompt_tokens.len();
+        let (first_eot_aligned, last_eot_aligned) = super::eot_checkpoint_positions(&prompt_tokens, EOT);
         ActiveSeq {
             req_id: 1,
             swa_slot: 0,
@@ -680,6 +692,8 @@ mod tests {
             prompt_len,
             cached_len: 0,
             pos,
+            first_eot_aligned,
+            last_eot_aligned,
             prefill_done: false,
             anchor: 0,
             gen_tokens: Vec::new(),
@@ -703,10 +717,14 @@ mod tests {
             ignore_eos: false,
             cache_prompt: true,
             t_first_tok: None,
-            t_http_recv: Instant::now(), t_prep_done: None, t_queue_enter: Instant::now(), t_admit: Instant::now(),
+            t_http_recv: Instant::now(), t_prep_done: None, t_queue_enter: Instant::now(), t_admit: Instant::now(), t_admit_decision: None,
             t_restore_start: None, t_restore_done: None, t_prefill_done: None, t_last_tok: None, t_finish: None,
             prefix_hash_1k: None, restore_tier: "none", restore_initial_structural_tokens: 0, restore_effective_tokens: 0,
             restore_retries: 0, restore_reason: "none", restore_missing_page_idx: None,
+            restore_pages_resident: 0, restore_pages_ram: 0, restore_pages_disk: 0, restore_pages_pending_disk: 0,
+            restore_pages_deferred: 0, restore_pages_dead: 0, restore_bytes_spilled: 0, restore_pages_attempted: 0,
+            restore_scan_ms: 0.0, restore_snap_resolve_ms: 0.0, restore_alloc_ms: 0.0, restore_ram_ms: 0.0,
+            restore_disk_ms: 0.0, restore_h2d_ms: 0.0,
             spec_proposed: 0, spec_accepted: 0, spec_steps: 0,
             seen_thinking_switch: false,
             started_in_thinking: false,

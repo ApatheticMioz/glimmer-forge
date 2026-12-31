@@ -10,7 +10,7 @@ use crate::chat::{FastJsonGuard, PromptPart};
 use crate::dflash::{DFlash2Drafter, DF_RING_CAP, HD_TOK_Q8_BYTES};
 use crate::engine::{GlimmerEngine, KV_GLOBAL_PAGE};
 use crate::ffi::TokenMeta;
-use super::prefill::ensure_seq_pages;
+use super::prefill::{eot_checkpoint_positions, ensure_seq_pages};
 use crate::planner::HybridDraftPlanner;
 use crate::radix::{hash_span, InFlightPrefix, RadixKvManager, SNAP_MIN_TOKENS};
 use crate::spec::{AsyncSuffixDrafter, SpecGovernor};
@@ -30,6 +30,9 @@ pub(super) use super::admission_policy::VisCache;
 
 pub(super) const DRAFTER_RELOAD_COOLDOWN: Duration = Duration::from_secs(30);
 
+/// Issue #30 restore accounting, in `ActiveSeq` field order (pages_resident .. h2d_ms).
+type RestoreAccounting = (u32, u32, u32, u32, u32, u32, u64, u32, f64, f64, f64, f64, f64, f64);
+
 /// Smallest prompt that enables full-history HiDraft tap capture.
 /// Below this, prompts stay on the native 2,592-token DFlash ring:
 /// 4K-20K requests get zero HiDraft D2H capture overhead during
@@ -38,6 +41,9 @@ pub(super) const DRAFTER_RELOAD_COOLDOWN: Duration = Duration::from_secs(30);
 /// any length via `hidraft_allow` at the call sites.
 pub(super) const HIDRAFT_MIN_PROMPT: usize = 32_768;
 
+/// Aggregate host-RAM cap on active HiDraft tails (see `restored_hidraft_tail_cap`).
+pub(super) const HIDRAFT_AGGREGATE_CAP_BYTES: usize = 12 * 1024 * 1024 * 1024;
+
 /// Whether a DFlash reload attempt may start at `now`, given the last
 /// attempt. `None` (no attempt yet, or a fresh vision swap reset it)
 /// attempts immediately; a previous attempt waits the full cooldown
@@ -45,6 +51,19 @@ pub(super) const HIDRAFT_MIN_PROMPT: usize = 32_768;
 /// itself, not just the warning log.
 pub(super) fn drafter_reload_attempt_allowed(last_attempt: Option<Instant>, now: Instant) -> bool {
     last_attempt.is_none_or(|t| now.saturating_duration_since(t) >= DRAFTER_RELOAD_COOLDOWN)
+}
+
+/// Tail capacity for a restored HiDraft snapshot, or `None` to skip HiDraft.
+/// Mirrors the cold path exactly: the full-prompt need
+/// `(prompt_len + 1024) * HD_TOK_Q8_BYTES` must fit `hd_cap` (1 GiB
+/// default) and `cur_hd_bytes + need` must fit the 12 GiB aggregate, and
+/// the restored bytes must be exactly `matched` tokens. A long prompt
+/// matching a short snapshot therefore never allocates a multi-GB tail.
+pub(super) fn restored_hidraft_tail_cap(prompt_len: usize, matched: usize, hd_len: usize, hd_cap: usize, cur_hd_bytes: usize) -> Option<usize> {
+    if hd_len != matched.saturating_mul(HD_TOK_Q8_BYTES) { return None; }
+    let need = prompt_len.saturating_add(1024).saturating_mul(HD_TOK_Q8_BYTES);
+    if need > hd_cap || cur_hd_bytes.saturating_add(need) > HIDRAFT_AGGREGATE_CAP_BYTES { return None; }
+    Some(prompt_len.saturating_sub(matched).saturating_add(512).saturating_mul(HD_TOK_Q8_BYTES))
 }
 
 pub(super) fn prepare_request<'a>(
@@ -688,18 +707,26 @@ pub(super) fn admit_waiting(
                 }
             }
         }
+        // Per-request decision instant: right after admission_policy
+        // passes (above), before restore/alloc for this request.
+        let t_admit_decision = Instant::now();
         let swa_slot = free_swa.pop().unwrap();
         let df_slot = free_df.pop();
 
         // Restore report defaults for the `cache_prompt == false` path;
         // overwritten from `RestoreOutcome::report` on a hit attempt.
         let (mut restore_tier, mut restore_initial, mut restore_effective, mut restore_retries, mut restore_reason, mut restore_missing) = ("none", 0usize, 0usize, 0u32, "none", None);
+        // Issue #30 per-tier / subphase accounting; zeroed, overwritten below.
+        let mut restore_accounting: RestoreAccounting = (0, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
         let (mut t_restore_start, mut t_restore_done): (Option<Instant>, Option<Instant>) = (None, None);
         // Try 16-token sub-page CoW Radix prefix match (skipped when cache_prompt is false).
         // `RestoreOutcome` is a struct with `matched`, `page_tbl`,
         // `df_restored`, `hd_restored`, and `report: RestoreReport`.
         let (matched, mut page_tbl, df_restored, hd_restored) = if req.cache_prompt {
             let restore_start = Instant::now();
+            // Capture unconditionally, before the call, so an Err
+            // restore is timed too (not just the Ok arm below).
+            t_restore_start = Some(restore_start);
             match rkv.match_and_restore(
                 &mut eng.kv,
                 if df_slot.is_some() { drafter.as_ref() } else { None },
@@ -709,7 +736,6 @@ pub(super) fn admit_waiting(
                 eng.stream.raw,
             ) {
                 Ok(outcome) => {
-                    t_restore_start = Some(restore_start);
                     t_restore_done = Some(Instant::now());
                     restore_tier = outcome.report.tier;
                     restore_initial = outcome.report.initial_structural_tokens;
@@ -717,6 +743,9 @@ pub(super) fn admit_waiting(
                     restore_retries = outcome.report.retries;
                     restore_reason = outcome.report.reason;
                     restore_missing = outcome.report.missing_page_idx;
+                    restore_accounting = (outcome.report.pages_resident, outcome.report.pages_ram, outcome.report.pages_disk, outcome.report.pages_pending_disk,
+                        outcome.report.pages_deferred, outcome.report.pages_dead, outcome.report.bytes_spilled, outcome.report.pages_attempted, outcome.report.scan_ms,
+                        outcome.report.snap_resolve_ms, outcome.report.alloc_ms, outcome.report.ram_ms, outcome.report.disk_ms, outcome.report.h2d_ms);
                     (outcome.matched_tokens, outcome.page_tbl, outcome.df_restored, outcome.hd_restored)
                 }
                 Err(e) => {
@@ -802,11 +831,13 @@ pub(super) fn admit_waiting(
         let need_hd_bytes = prompt_len.saturating_add(1024).saturating_mul(HD_TOK_Q8_BYTES);
         let hd_cap = rkv.swa_snaps.hidraft_budget_bytes();
         let (hidraft_enabled, hidraft_base, hidraft_tail) = if let Some(hd_arc) = hd_restored {
-            if hidraft_allow && drafter.is_some() && df_slot.is_some() && hd_arc.len() == matched * HD_TOK_Q8_BYTES && prompt_len >= HIDRAFT_MIN_PROMPT {
-                let tail_cap = (prompt_len.saturating_sub(matched) + 512) * HD_TOK_Q8_BYTES;
-                (true, Some(hd_arc), Vec::with_capacity(tail_cap))
-            } else {
-                (false, None, Vec::new())
+            // Same hd_cap / 12 GiB aggregate caps as the cold path
+            // (restored_hidraft_tail_cap); over cap, drop HiDraft cleanly.
+            match restored_hidraft_tail_cap(prompt_len, matched, hd_arc.len(), hd_cap, cur_hd_bytes) {
+                Some(tail_cap) if hidraft_allow && drafter.is_some() && df_slot.is_some() && prompt_len >= HIDRAFT_MIN_PROMPT => {
+                    (true, Some(hd_arc), Vec::with_capacity(tail_cap))
+                }
+                _ => (false, None, Vec::new()),
             }
         } else if hidraft_allow
             && drafter.is_some()
@@ -817,7 +848,7 @@ pub(super) fn admit_waiting(
             // not just the 12 GiB aggregate: `snapshot_tail` drops a tail
             // over `hd_cap`, so allocating one here would be wasted.
             && need_hd_bytes <= hd_cap
-            && cur_hd_bytes.saturating_add(need_hd_bytes) <= 12usize * 1024 * 1024 * 1024
+            && cur_hd_bytes.saturating_add(need_hd_bytes) <= HIDRAFT_AGGREGATE_CAP_BYTES
         {
             (true, None, Vec::with_capacity(need_hd_bytes))
         } else {
@@ -826,7 +857,7 @@ pub(super) fn admit_waiting(
         let history = ptoks.clone();
 
         let prefill_start = Instant::now();
-        let queue_wait_ms = admission_queue_wait_ms(t_queue_enter, admission_start);
+        let queue_wait_ms = admission_queue_wait_ms(t_queue_enter, t_admit_decision);
         metrics.queue_wait_ms_total.fetch_add(queue_wait_ms, Ordering::Relaxed);
         metrics.queue_wait_ms_last.store(queue_wait_ms, Ordering::Relaxed);
         let _ = req.tx.send(StreamEvent::PromptInfo { total: prompt_len, cache: matched });
@@ -839,6 +870,8 @@ pub(super) fn admit_waiting(
             });
         }
         let p1k = prefix_hash_1k(&ptoks);
+        let (first_eot_aligned, last_eot_aligned) = eot_checkpoint_positions(&ptoks, eng.cfg().eot_token_id);
+        let (restore_pages_resident, restore_pages_ram, restore_pages_disk, restore_pages_pending_disk, restore_pages_deferred, restore_pages_dead, restore_bytes_spilled, restore_pages_attempted, restore_scan_ms, restore_snap_resolve_ms, restore_alloc_ms, restore_ram_ms, restore_disk_ms, restore_h2d_ms) = restore_accounting;
         active.push(ActiveSeq {
             req_id: req.id,
             swa_slot,
@@ -864,6 +897,7 @@ pub(super) fn admit_waiting(
             prompt_len,
             cached_len: matched,
             pos: matched,
+            first_eot_aligned, last_eot_aligned,
             prefill_done: false,
             anchor: 0,
             gen_tokens: Vec::with_capacity(req.max_tokens.min(1024)),
@@ -894,11 +928,14 @@ pub(super) fn admit_waiting(
             ignore_eos: req.ignore_eos,
             cache_prompt: req.cache_prompt,
             t_first_tok: None,
-            t_http_recv: req.t_http_recv, t_prep_done: Some(t_prep_done), t_queue_enter, t_admit: admission_start,
+            t_http_recv: req.t_http_recv, t_prep_done: Some(t_prep_done), t_queue_enter, t_admit: admission_start, t_admit_decision: Some(t_admit_decision),
             t_restore_start, t_restore_done, t_prefill_done: None, t_last_tok: None, t_finish: None,
             prefix_hash_1k: p1k,
             restore_tier, restore_initial_structural_tokens: restore_initial, restore_effective_tokens: restore_effective,
             restore_retries, restore_reason, restore_missing_page_idx: restore_missing,
+            restore_pages_resident, restore_pages_ram, restore_pages_disk, restore_pages_pending_disk,
+            restore_pages_deferred, restore_pages_dead, restore_bytes_spilled, restore_pages_attempted,
+            restore_scan_ms, restore_snap_resolve_ms, restore_alloc_ms, restore_ram_ms, restore_disk_ms, restore_h2d_ms,
             spec_proposed: 0, spec_accepted: 0, spec_steps: 0,
             seen_thinking_switch: false,
             started_in_thinking: req.started_in_thinking,

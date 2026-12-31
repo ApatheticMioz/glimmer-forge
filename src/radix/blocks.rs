@@ -13,7 +13,7 @@ use super::ram_tier::{RamEvictions, RamKvTier, RamSnapEntry};
 use super::snaps::{SnapCache, SnapTier, SwaTailSnap};
 use crate::cuda::{cudaStreamSynchronize, cuda_check, CudaStream, PinnedRing, PINNED_RING_SLOTS};
 use crate::engine::{PagedKvPool, KV_GLOBAL_LAYER_BYTES, KV_GLOBAL_PAGE};
-use anyhow::{bail, Result};
+use anyhow::Result;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
@@ -270,16 +270,6 @@ impl RadixKvManager {
     #[allow(dead_code)]
     pub(super) fn clear_blocks(&mut self) { self.blocks.clear(); self.children.clear(); self.children_indexed_len = 0; }
 
-    pub fn alloc_pages(&mut self, kv: &mut PagedKvPool, n: usize) -> Result<Vec<i32>> {
-        self.reconcile_disk_acks();
-        while kv.free_pages.len() < n {
-            let progressed = if self.ram_tier.is_enabled() || self.disk_tier.is_some() { self.spill_one_leaf(kv) || self.evict_one_leaf(kv) } else { self.evict_one_leaf(kv) };
-            if !progressed { bail!("KV OOM even after radix eviction: need {}, free {}", n, kv.free_pages.len()); }
-        }
-        let pages = kv.alloc_pages(n)?;
-        for &p in &pages { self.active_refs[p as usize] = 1; }
-        Ok(pages)
-    }
 
     pub fn release_pages(&mut self, kv: &mut PagedKvPool, pages: &[i32]) {
         for &p in pages {
@@ -728,87 +718,6 @@ impl RadixKvManager {
         true
     }
 
-    fn spill_one_leaf(&mut self, kv: &mut PagedKvPool) -> bool {
-        if self.spill_ring.is_none() || self.spill_stream.is_none() {
-            return false;
-        }
-        // LRU Resident block with no resident children and no active
-        // sequence using its page (spillable; Ram/Disk blocks excluded).
-        let Some((h, p, parent_hash, block_idx, block_len)) = self
-            .blocks
-            .values()
-            .filter(|b| b.resident_children == 0 && b.loc.resident_page().is_some_and(|pg| self.active_refs[pg as usize] == 0))
-            .min_by_key(|b| b.last_tick)
-            .map(|b| (b.hash, b.loc.resident_page().unwrap(), b.parent_hash, b.block_idx, b.block_len))
-        else {
-            return false;
-        };        let page_bytes = kv.n_global_layers * KV_GLOBAL_LAYER_BYTES;
-        let bytes: Vec<u8> = {
-            let (Some(stream), Some(ring)) = (self.spill_stream, self.spill_ring.as_mut()) else { return false };
-            let src = unsafe { (kv.global_pool.ptr as *const u8).add(p as usize * page_bytes) } as *const std::ffi::c_void;
-            let slot = ring.next_slot();
-            if slot.copy_to_pinned_async(src, page_bytes, stream).is_err() || cuda_check(unsafe { cudaStreamSynchronize(stream) }, "radix spill D2H sync").is_err() { return false; }
-            slot.as_slice()[..page_bytes].to_vec()
-        };
-
-        let mut to_ram = false;
-        let mut spilled = false;
-        if self.ram_tier.is_enabled() && page_bytes <= self.ram_tier.budget_bytes() {
-            let evicted = self.ram_tier.insert_page(h, &bytes, parent_hash, block_idx as u32, block_len.min(u16::MAX as usize) as u16);
-            if evicted.admitted && self.ram_tier.contains_page(h) {
-                // Flip to `Ram` BEFORE forwarding so `ensure_ancestors_on_disk`
-                // reads the Ram copy and never double-enqueues `h` as Resident.
-                if let Some(blk) = self.blocks.get_mut(&h) { blk.loc = BlockLoc::Ram(h); }
-                self.forward_page_evictions(Some(kv), evicted);
-                to_ram = true;
-                spilled = true;
-            } else {
-                // `admitted == false` (all-pinned / over budget) or the entry
-                // is gone: forward what was evicted, then fall back to disk.
-                self.forward_page_evictions(Some(kv), evicted);
-                if let Some(gen) = self.pending_disk_pages.get(&h).copied() { if let Some(blk) = self.blocks.get_mut(&h) { blk.loc = BlockLoc::PendingDisk { hash: h, gen }; } spilled = true; }
-                self.ram_tier.remove_page(h);
-            }
-        }
-        if !spilled {
-            let res = self.disk_tier.as_ref().map(|disk| disk.enqueue_page_tracked_ex(h, parent_hash, block_idx as u32, block_len.min(u16::MAX as usize) as u16, Arc::from(bytes.as_slice())));
-            match res {
-                Some(Ok(gen)) => { if let Some(blk) = self.blocks.get_mut(&h) { blk.loc = BlockLoc::PendingDisk { hash: h, gen }; } self.ensure_ancestors_on_disk(Some(kv), &[parent_hash]); }
-                Some(Err(EnqueueSkip::Duplicate)) => { self.disk_persisted.insert(h); if let Some(blk) = self.blocks.get_mut(&h) { blk.loc = BlockLoc::Disk(h); } }
-                // Transient queue-full: park the payload and free the page
-                // instead of returning false and spuriously OOM-ing `alloc_pages`.
-                Some(Err(EnqueueSkip::Transient(_)))
-                    if self.defer_disk_page(h, parent_hash, block_idx as u32, block_len.min(u16::MAX as usize) as u16, bytes) =>
-                {
-                    if let Some(blk) = self.blocks.get_mut(&h) { blk.loc = BlockLoc::DeferredDisk(h); }
-                }
-                _ => return false, // no disk tier or unrecoverable: stay Resident
-            }
-        }
-
-        // Snapshot companion: move an SWA snap out of `swa_snaps` so the
-        // SnapCache does not evict it independently of the spilled page.
-        if to_ram {
-            if let Some(snap) = self.swa_snaps.remove(&h) {
-                self.spill_snap_to_ram_tier(Some(kv), h, snap);
-            }
-        } else if self.swa_snaps.contains_key(&h) {
-            // Disk-only: peek first; only drop the cache snap on `Some(gen)`
-            // (or when a durable/pending snap already exists) so a failed
-            // enqueue never discards it.
-            if self.disk_snaps.contains(&h) || self.pending_disk_snaps.contains_key(&h) {
-                self.swa_snaps.remove(&h);
-            } else if let Some(swa) = self.swa_snaps.get_mut(&h).map(|s| Arc::from(s.swa_bytes.as_slice())) {
-                if let Some(disk) = self.disk_tier.as_ref() { if let Some(gen) = disk.enqueue_snap_tracked_at(h, block_idx as u32, swa) { self.pending_disk_snaps.insert(h, gen); self.swa_snaps.remove(&h); } }
-            }
-        }
-
-        if parent_hash != 0 { if let Some(par) = self.blocks.get_mut(&parent_hash) { par.resident_children = par.resident_children.saturating_sub(1); } }
-        let idx = p as usize;
-        self.block_refs[idx] = self.block_refs[idx].saturating_sub(1);
-        if self.active_refs[idx] == 0 && self.block_refs[idx] == 0 { kv.free_pages.push(p); }
-        true
-    }
 
     /// Evict the LRU true leaf: no structural children in any tier (RAM /
     /// Disk / PendingDisk children count), resident and not used by an
@@ -933,33 +842,6 @@ impl RadixKvManager {
         self.ram_tier.clear_dflash_bindings();
     }
 
-    /// Check if an in-flight request is already computing a longer shared
-    /// prefix (> have + 64).
-    pub fn should_defer_for_inflight(&self, tokens: &[u32], have_matched: usize) -> bool {
-        if tokens.len() <= have_matched + 64 {
-            return false;
-        }
-        for inf in &self.in_flight {
-            for &(len, h) in &inf.prefix_hashes {
-                if len > have_matched + 64 && len <= tokens.len() {
-                    // Verify chain hash up to `len`
-                    let mut cur = 0u64;
-                    let mut off = 0usize;
-                    while off + KV_GLOBAL_PAGE <= len {
-                        cur = hash_span(cur, &tokens[off..off + KV_GLOBAL_PAGE]);
-                        off += KV_GLOBAL_PAGE;
-                    }
-                    if off < len {
-                        cur = hash_span(cur, &tokens[off..len]);
-                    }
-                    if cur == h {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
 
     // ---- Telemetry ----
 
@@ -994,6 +876,8 @@ impl RadixKvManager {
 
 #[path = "blocks_attach.rs"]
 mod blocks_attach;
+#[path = "blocks_alloc.rs"]
+mod blocks_alloc;
 #[cfg(test)]
 #[path = "blocks_tests.rs"]
 mod blocks_tests;

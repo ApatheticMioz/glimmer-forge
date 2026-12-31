@@ -148,7 +148,7 @@ fn ghost_disk_snap_falls_back_to_earlier_checkpoint() {
     rkv.disk_snaps.insert(h_tail); // ghost: no disk tier / file behind it
     rkv.swa_snaps.insert(snap_for(h_earlier));
     let mut next = prompt; next.extend(9000..9010u32);
-    let (found, longest, reason) = rkv.find_and_resolve_snap(&next, 2, 33 * 34816, None);
+    let (found, longest, reason, _scan_ms, _snap_resolve_ms) = rkv.find_and_resolve_snap(&next, 2, 33 * 34816, None);
     assert_eq!(reason, "ok");
     let found = found.expect("earlier checkpoint must survive");
     assert_eq!((found.matched_len, found.snap_tier, longest), (240, "snap_cache", 288));
@@ -162,8 +162,7 @@ fn restore_spilled_disk_page_missing_clears_disk_sets() {
     rkv.blocks.insert(42, blk(42, 0, BlockLoc::Disk(42), 0, 0, 0, 128));
     rkv.disk_persisted.insert(42); rkv.disk_snaps.insert(42);
     let mut kv = dummy_kv();
-    let mut pending: Vec<Vec<u8>> = Vec::new();
-    assert_eq!(rkv.restore_spilled_page(&mut kv, 42, 8, std::ptr::null_mut(), &mut pending).unwrap(), None); assert!(pending.is_empty());
+    assert_eq!(rkv.restore_spilled_page(&mut kv, 42, 8, std::ptr::null_mut()).unwrap(), None);
     assert!(!rkv.blocks.contains_key(&42) && !rkv.disk_persisted.contains(&42) && !rkv.disk_snaps.contains(&42));
 }
 
@@ -182,8 +181,7 @@ fn transient_disk_page_does_not_prune_live_block() {
     rkv.blocks.insert(42, blk(42, 0, BlockLoc::Disk(42), 0, 0, 0, 128));
     rkv.disk_persisted.insert(42); rkv.disk_snaps.insert(42); rkv.disk_tier = Some(tier);
     let mut kv = dummy_kv();
-    let mut pending: Vec<Vec<u8>> = Vec::new();
-    assert_eq!(rkv.restore_spilled_page(&mut kv, 42, 8, std::ptr::null_mut(), &mut pending).unwrap(), None); assert!(pending.is_empty());
+    assert_eq!(rkv.restore_spilled_page(&mut kv, 42, 8, std::ptr::null_mut()).unwrap(), None);
     assert!(rkv.blocks.contains_key(&42) && rkv.disk_persisted.contains(&42) && rkv.disk_snaps.contains(&42) && path.is_dir());
     assert_eq!(rkv.disk_errors(), 0, "transient read must not count as an error");
 }
@@ -205,14 +203,13 @@ fn transient_disk_snap_does_not_drop_disk_snaps() {
 }
 
 #[test]
-fn rollback_restore_empty_pending_needs_no_sync() {
+fn rollback_restore_empty_staging_needs_no_sync() {
     // All-Resident warm path: no staged H2D, so rollback must return
-    // Ok without touching `stream` (null here proves no sync call).
+    // Ok without touching any event or stream.
     let mut rkv = RadixKvManager::new(4);
     let mut kv = dummy_kv();
-    let mut pending: Vec<Vec<u8>> = Vec::new();
-    assert!(rkv.rollback_restore(&mut kv, &[], None, None, &[], &mut pending, std::ptr::null_mut()).is_ok());
-    assert!(pending.is_empty());
+    let mut staging = super::restore_batch::RestoreStaging::default();
+    assert!(rkv.rollback_restore(&mut kv, &[], None, None, &[], &[], &mut staging, std::ptr::null_mut()).is_ok());
 }
 
 fn cache_snap(hash: u64, bytes: usize, tick: u64) -> SwaTailSnap {
@@ -280,6 +277,16 @@ fn missing_page_at_257_preserves_initial_structural_in_report() {
     assert_eq!(out.report.retries, 1);
     assert_eq!(out.report.missing_page_idx, Some(257));
     assert_eq!(out.report.reason, "ok");
+    // New per-tier / timing fields: final attempt is 256 resident
+    // pages, no spilled pages restored, timings populated.
+    assert_eq!(out.report.pages_resident, 256);
+    assert_eq!(out.report.pages_ram, 0);
+    assert_eq!(out.report.pages_disk, 0);
+    assert_eq!(out.report.pages_attempted, 0, "final attempt is resident-only");
+    assert_eq!(out.report.bytes_spilled, 0);
+    assert!(out.report.scan_ms >= 0.0 && out.report.alloc_ms >= 0.0);
+    assert!(out.report.snap_resolve_ms >= 0.0 && out.report.snap_resolve_ms.is_finite(), "snap resolve measured separately from scan");
+    assert_eq!(out.report.h2d_ms, 0.0, "first attempt died before staging; no H2D was issued");
     // Leaf-only pruning: page 257 still has structural descendants, so the
     // dead spilled parent is kept rather than cascade-deleting durable
     // descendants; its leaf descendants remain prunable one at a time.
@@ -304,7 +311,83 @@ fn partial_failure_with_empty_full_pages_terminates_without_some_zero_retry() {
     assert_eq!(out.report.missing_page_idx, Some(0));
     assert_eq!(out.report.effective_tokens, 0);
     assert_eq!(out.report.reason, "partial_missing");
+    assert_eq!(out.report.pages_dead, 1, "tombstoned Ram partial counts once, not twice");
     assert!(!rkv.blocks.contains_key(&h_part), "dead partial page must be pruned");
+}
+
+#[test]
+fn root_ram_missing_terminal_reports_pages_dead_once() {
+    let mut rkv = RadixKvManager::new(4);
+    let tokens: Vec<u32> = (0..257u32).collect();
+    let h0 = hash_span(0, &tokens[0..128]);
+    let h1 = hash_span(h0, &tokens[128..256]);
+    rkv.blocks.insert(h0, blk(h0, 0, BlockLoc::Ram(h0), 1, 1, 0, 128));
+    rkv.blocks.insert(h1, blk(h1, h0, BlockLoc::Resident(1), 0, 0, 1, 128));
+    rkv.swa_snaps.insert(snap_for(h1));
+    rkv.block_refs[1] = 1;
+    let mut kv = dummy_kv();
+    kv.n_swa_layers = 0;
+    let out = rkv.match_and_restore(&mut kv, None, &tokens, 0, 0, std::ptr::null_mut()).unwrap();
+    assert_eq!((out.matched_tokens, out.report.reason, out.report.retries), (0, "spilled_page_missing", 0));
+    assert_eq!(out.report.pages_dead, 1, "load_spilled_page tombstone must surface in the report");
+    assert_eq!(&rkv.active_refs[..2], &[0, 0], "pre-pinned Resident page released on terminal missing");
+}
+
+#[test]
+fn find_and_resolve_snap_times_scan_and_resolve_separately() {
+    // A transient disk snap makes `resolve_snap` pay the 2+5+10 ms
+    // bounded backoff, while the prefix scan over 256 tokens is
+    // sub-millisecond: the two timers must not be conflated.
+    let dir = tempfile::tempdir().unwrap();
+    let tier = make_disk_tier(dir.path());
+    let tokens: Vec<u32> = (1..=256u32).collect();
+    let h0 = hash_span(0, &tokens[0..128]);
+    let h_tail = hash_span(h0, &tokens[128..160]);
+    tier.enqueue_snap(h_tail, Arc::from([6u8; 16]));
+    wait_disk_writes(&tier, 1);
+    let path = tier.namespace_dir.join(format!("snp_{:016x}.fgsnp", h_tail));
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let mut rkv = RadixKvManager::new(4);
+    rkv.blocks.insert(h0, blk(h0, 0, BlockLoc::Resident(0), 1, 1, 0, 128));
+    rkv.blocks.insert(h_tail, blk(h_tail, h0, BlockLoc::Disk(h_tail), 0, 0, 1, 32));
+    rkv.disk_snaps.insert(h_tail);
+    rkv.disk_tier = Some(tier);
+    let mut prompt = tokens;
+    prompt.extend(9000..9010u32);
+    let (found, _longest, reason, scan_ms, snap_resolve_ms) = rkv.find_and_resolve_snap(&prompt, 2, 16, None);
+    assert!(found.is_none() && reason == "transient");
+    assert!(snap_resolve_ms >= 15.0, "snap resolve must include the transient backoff, got {snap_resolve_ms} ms");
+    assert!(scan_ms >= 0.0 && scan_ms < snap_resolve_ms, "scan ({scan_ms} ms) is separate from snap resolve ({snap_resolve_ms} ms)");
+    assert!(rkv.disk_snaps.contains(&h_tail), "transient snap must not be dropped");
+}
+
+#[test]
+fn match_and_restore_retry_keeps_scan_and_snap_timings_finite_and_positive_scan() {
+    // Leaf Disk page missing on the first attempt, earlier snap on
+    // page 1: one checkpoint retry, then a resident-only success.
+    let mut rkv = RadixKvManager::new(8);
+    let tokens: Vec<u32> = (1..=512u32).collect();
+    let (mut cur, mut hashes) = (0u64, Vec::new());
+    for bidx in 0..4usize {
+        let h = hash_span(cur, &tokens[bidx * KV_GLOBAL_PAGE..(bidx + 1) * KV_GLOBAL_PAGE]);
+        rkv.blocks.insert(h, blk(h, cur, BlockLoc::Resident(bidx as i32), 1, 1, bidx, KV_GLOBAL_PAGE));
+        hashes.push(h);
+        cur = h;
+    }
+    rkv.blocks.get_mut(&hashes[3]).unwrap().loc = BlockLoc::Disk(hashes[3]);
+    rkv.swa_snaps.insert(snap_for(hashes[1]));
+    rkv.swa_snaps.insert(snap_for(hashes[3]));
+    let mut prompt = tokens;
+    prompt.extend(9000..9010u32);
+    let mut kv = dummy_kv();
+    kv.n_swa_layers = 0;
+    let out = rkv.match_and_restore(&mut kv, None, &prompt, 0, 0, std::ptr::null_mut()).unwrap();
+    assert_eq!((out.matched_tokens, out.page_tbl, out.report.retries), (256, vec![0, 1], 1));
+    assert!(out.report.scan_ms > 0.0, "two scans accumulated, not stuck at zero: {}", out.report.scan_ms);
+    assert!(out.report.snap_resolve_ms >= 0.0 && out.report.snap_resolve_ms.is_finite());
+    assert!(out.report.h2d_ms == 0.0, "no staged H2D on either attempt");
+    assert!(!rkv.blocks.contains_key(&hashes[3]), "missing leaf Disk page pruned on first attempt");
 }
 
 fn capture_warns<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
@@ -419,21 +502,21 @@ fn confirmed_missing_nonleaf_tombstones_dead_and_preserves_descendants() {
     rkv.blocks.insert(43, blk(43, 42, BlockLoc::Disk(43), 0, 0, 1, 128));
     rkv.disk_persisted.insert(42); rkv.disk_persisted.insert(43);
     rkv.disk_snaps.insert(42); rkv.disk_snaps.insert(43);
-    let mut kv = dummy_kv(); let mut pending: Vec<Vec<u8>> = Vec::new();
-    assert_eq!(rkv.restore_spilled_page(&mut kv, 42, 8, std::ptr::null_mut(), &mut pending).unwrap(), None);
+    let mut kv = dummy_kv();
+    assert_eq!(rkv.restore_spilled_page(&mut kv, 42, 8, std::ptr::null_mut()).unwrap(), None);
     assert_eq!(rkv.blocks.get(&42).map(|b| b.loc), Some(BlockLoc::Dead));
     assert_eq!(rkv.blocks.get(&43).map(|b| b.loc), Some(BlockLoc::Disk(43)));
     assert!(!rkv.disk_persisted.contains(&42) && rkv.disk_persisted.contains(&43));
     assert!(!rkv.disk_snaps.contains(&42) && rkv.disk_snaps.contains(&43));
     // Second probe: Dead returns None without I/O or pruning the descendant.
-    assert_eq!(rkv.restore_spilled_page(&mut kv, 42, 8, std::ptr::null_mut(), &mut pending).unwrap(), None);
+    assert_eq!(rkv.restore_spilled_page(&mut kv, 42, 8, std::ptr::null_mut()).unwrap(), None);
     assert!(rkv.blocks.contains_key(&43) && rkv.take_prune_events().is_empty());
     // RAM non-leaf: missing tier entry tombstones, child stays.
     let mut r2 = RadixKvManager::new(4); r2.ram_tier = RamKvTier::new(1024);
     r2.blocks.insert(50, blk(50, 0, BlockLoc::Ram(50), 1, 0, 0, 128));
     r2.blocks.insert(51, blk(51, 50, BlockLoc::Ram(51), 0, 0, 1, 128));
     r2.ram_tier.insert_page(51, &[1u8; 8], 50, 1, 128);
-    assert_eq!(r2.restore_spilled_page(&mut kv, 50, 8, std::ptr::null_mut(), &mut pending).unwrap(), None);
+    assert_eq!(r2.restore_spilled_page(&mut kv, 50, 8, std::ptr::null_mut()).unwrap(), None);
     assert_eq!(r2.blocks.get(&50).map(|b| b.loc), Some(BlockLoc::Dead));
     assert!(r2.blocks.contains_key(&51) && r2.ram_tier.contains_page(51));
 }
@@ -449,9 +532,9 @@ fn transient_disk_page_retries_with_bounded_backoff() {
     let mut rkv = RadixKvManager::new(4);
     rkv.blocks.insert(42, blk(42, 0, BlockLoc::Disk(42), 0, 0, 0, 128));
     rkv.disk_persisted.insert(42); rkv.disk_tier = Some(tier);
-    let mut kv = dummy_kv(); let mut pending: Vec<Vec<u8>> = Vec::new();
+    let mut kv = dummy_kv();
     let start = Instant::now();
-    assert_eq!(rkv.restore_spilled_page(&mut kv, 42, 8, std::ptr::null_mut(), &mut pending).unwrap(), None);
+    assert_eq!(rkv.restore_spilled_page(&mut kv, 42, 8, std::ptr::null_mut()).unwrap(), None);
     assert!(start.elapsed() >= Duration::from_millis(17), "2+5+10ms backoff before giving up: {:?}", start.elapsed());
     assert!(rkv.blocks.contains_key(&42) && rkv.disk_persisted.contains(&42));
 }
@@ -550,8 +633,7 @@ fn adversarial_degraded_tier_read_is_transient_not_confirmed_missing() {
     rkv.disk_persisted.insert(42);
     rkv.disk_tier = Some(tier);
     let mut kv = dummy_kv();
-    let mut pending: Vec<Vec<u8>> = Vec::new();
-    assert_eq!(rkv.restore_spilled_page(&mut kv, 42, 8, std::ptr::null_mut(), &mut pending).unwrap(), None);
+    assert_eq!(rkv.restore_spilled_page(&mut kv, 42, 8, std::ptr::null_mut()).unwrap(), None);
     assert!(rkv.blocks.contains_key(&42), "degraded read must not tombstone/prune a live block");
     assert!(rkv.disk_persisted.contains(&42), "degraded read must not discard disk state");
     // Let any erroneously enqueued delete drain, then the file must survive.
