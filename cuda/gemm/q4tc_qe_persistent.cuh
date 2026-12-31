@@ -3,8 +3,8 @@
 
 // Shared QEngine-style Persistent cp.async.cg + mbarrier Kernel (sm_86)
 //   - Used by both prefill (q4tc_qe_prefill.cu) and decode (q4tc_qe_decode_persistent.cu)
-//   - Supports ROWS in {64, 128, 256} and TOK in {16, 32, 64, 128}
-//   - Guards WB/16 < 256 (ROWS=64) and XB/16 < 256 (TOK=16,32) in ptr init & issue
+//   - Supports ROWS in {128, 256} and TOK in {16, 32, 40, 48, 64, 128}
+//   - Guards partial-tile loads (WB/16, XB/16 < 256; min ROWS=128, TOK<64) in ptr init & issue
 //   - Activation layout: uint4 [g][nt][4 k4][32 lanes] = two k32 B fragments per LDS.128
 //   - 4-slot SMEM record ring for per-group scale/offset + activation sums (safe up to NS=11)
 //   - Prefill audit (M=512/1024/2048, 82 SMs): 128x128 (MR=2, NT=8) and
@@ -408,13 +408,13 @@ inline void launch_q4tcqe_persistent_cfg(
         }
         glimmer_q4tcqe_init(stream);
     }
+    static_assert(qe_persistent_shape_registered(RW, TW, MR, NT, NS),
+                  "Q4TC_QE persistent launch shape must be registered in gemm/dispatch.cu");
     constexpr int CTA_TILES = RW * MR;
     constexpr int ROWS = CTA_TILES * 16;
     constexpr int TOK = TW * NT * 8;
     constexpr int NTC = TOK / 8;
-    constexpr int ST = ROWS * 32 + TOK * 64;
-    constexpr int RB = ROWS * 4 + TOK * 4;
-    constexpr int SMEM_BYTES = NS * ST + 2 * NS * 8 + 4 * RB;
+    constexpr int SMEM_BYTES = qe_persistent_smem_bytes(RW, TW, MR, NT, NS);
     const int n_groups = cols / GL_GROUP;
     const int ntb = (total_nt + NTC - 1) / NTC;
     const int max_k = ((n_groups / 2) < 16) ? (n_groups / 2) : 16;

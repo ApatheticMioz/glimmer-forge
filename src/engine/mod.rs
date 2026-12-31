@@ -314,7 +314,7 @@ impl GlimmerEngine {
                     out_offset: s.out_offset as i32,
                     eff_scale: s.eff_scale,
                 };
-                total_n_tiles += s.out_dim.div_ceil(32) as i32;
+                total_n_tiles += s.out_dim.div_ceil(64) as i32;
             }
             let desc = LoraGroupDesc {
                 n_slices: group.slices.len() as i32,

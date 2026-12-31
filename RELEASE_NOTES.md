@@ -17,12 +17,20 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
 - **[Issue #24](https://github.com/ApatheticMioz/glimmer-forge/issues/24) - `alpha=0.0` fallback and `output.weight` `lm_head` LoRA (`f860a37`):**
   - `adapter.lora.alpha == 0.0` now falls back to `rank` with an explicit startup `WARN` log (`eff_scale == user_scale`), matching `llama.cpp` behavior while still surfacing missing explicit alpha values.
   - Added `output.weight.lora_{a,b}` support via `map_lora_module_name()`, `TargetLora::lm_head`, and `enqueue_lm_head_slice()`, reusing `lora.x_buf` on the fused QE `output_norm` path (or normalizing standalone on the non-QE path) with zero overhead when no `lm_head` adapter is loaded.
+- **[Issue #25](https://github.com/ApatheticMioz/glimmer-forge/issues/25) - Persistent disk KV index and startup observability:**
+  - Added a versioned, checksummed, fingerprint-scoped disk KV namespace index (`disk_index`, `disk_index_format`, `disk_index_scan`) with an append-only journal for add/remove/touch mutations, compacted on byte or record thresholds, so warm starts skip opening indexed records and reconcile only changed files.
+  - Corruption, truncation, or version/fingerprint mismatch falls back to the single-read header scan; non-authoritative scans never overwrite the snapshot or reset the journal; an OS exclusive `.kv_index.lock` (`namespace_lock`) fails a second open clearly; startup chain validation accepts valid aligned sub-page leaves and prunes only orphans, cycles, and orphan snaps.
+  - Startup now logs namespace/index summary and `ready` state, and publishes disk metrics before the HTTP listener reports ready; CI caching and OSS HTTP layers were updated alongside.
+- **Kernel and selftest updates (`feat/kernel-next`):**
+  - Fused stacked-LoRA fast path (`lora_group_fused_ab_kernel<TM>`) now supports `TM=1/4/8/16` with `GLIMMER_LORA_FAST_MAX_M` (default 16), validates the fast-path descriptor, and has a direct LoRA fast-path oracle plus persistent M probes in selftest; `M >= 32` remains on the cuBLAS tensor-core path.
+  - Deepened `Q4TC_QE` decode pipelines, deduplicated `IQ_QE` xq4 loads, and centralized persistent `Q4TC_QE` shape registration in `QE_PERSISTENT_SHAPES` (`256x40 NS=8` / `128x40 NS=11`); selftest covers `TM=16` and `Q4TC` `M=24`.
+  - Removed print-only cross-M parity tests from the CLI test suite and dropped their CI/release skip entries.
 - **Terminal UX v2 (`04a9acb`, `198ad83`, `src/cli/ui/`):**
   - Replaced plain startup logs on interactive terminals with the Option B ember Ready Card (dedicated unclipped `vision` row directly under `drafter`, dynamic `8-192+ GiB` stacked VRAM bar sized to remaining row width, Win32/Unix width detection clamped `68..=104`, and `COLUMNS` override).
   - Added a TTY-gated live `%` startup progress bar (`loading` target layers `0-72%`, `kv pool` / `scratch` `73-78%`, `drafter` layers `79-88%`, `vision` layers `89-95%`, `starting` scheduler/bind `97-99%`) scoped by `STARTUP_ACTIVE` so runtime vision swaps never overwrite the terminal, and cleared cleanly before the Ready Card and on error exits.
   - Added single-line per-request completion summaries (`HH:MM:SS  req  200  in ... (85% hit) -> out ...  ttft ...  decode ... tok/s  ...s`, amber `cancel` on disconnects, red status on errors) with automatic fallback to plain `tracing::info!` / ASCII when piped, `NO_COLOR`, or `RUST_LOG` is set.
 - **Performance, usability, and docs:**
-  - Native `TOK=40` persistent `Q4TC_QE` tiles (`256x40 NS=8` / `128x40 NS=8`), `gqa16_combine_gate_to_qe_split_kernel` restricted to `m_pad 32..=64`, `N=8` `spec_grow` fairness, and pinned draft H2D staging (`multiproj N=8` wall `103.39 s`, peak2s `811.0 tok/s`, steady `586.5 tok/s`, `100.0 MiB` WDDM shared).
+  - Native `TOK=40` persistent `Q4TC_QE` tiles (`256x40 NS=8` / `128x40 NS=11`), `gqa16_combine_gate_to_qe_split_kernel` restricted to `m_pad 32..=64`, `N=8` `spec_grow` fairness, and pinned draft H2D staging (`multiproj N=8` wall `103.39 s`, peak2s `811.0 tok/s`, steady `586.5 tok/s`, `100.0 MiB` WDDM shared).
   - Exposed `--snapshot-cache-mib` directly on `serve`, hid unimplemented `--diagnostics-console-interval-s`, and fixed `graph.rs` soft-cap eviction to drop 1 LRU graph instead of thrashing 16 of 32 when free VRAM hovers near parked-vision headroom.
   - Detailed credits live in [`CONTRIBUTORS.md`](CONTRIBUTORS.md) and the 10-row contributor cap was removed from `scripts/check_hygiene.py` (keeping only the 180-char single-line row cap).
 
@@ -318,7 +326,7 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
   - [PR #14](https://github.com/ApatheticMioz/glimmer-forge/pull/14) core wins ([@ChriZzn](https://github.com/ChriZzn)): exact top-8K screen merge, host-planned `kv_groups`, vectorized planner, and `256x64` GEMM tiles.
   - Zero-spill `fast12`/`fast8`/`fast4x2` long-context decode plus `13.4×` FP16-TC HiDraft page scorer: `lc480k` **`28.26 / 28.87 ms/step`** and `lc900k` **`34.28 / 37.25 ms/step`** (beating `QEngine v2.7.1` at `32.65 / 32.63` and `38.51 / 38.83 ms/step`).
   - `M=64 -> 128` safety unlock with `M96/M128` `selftest` parity, DFlash `bidir_attn` wave-fill (`-1.24 ms/step`), and `M=32` `N=8` scheduler improvements.
-  - Native `TOK=48` persistent `Q4TC_QE` tiles, `NS=5` `256x64`, and exact 202K `lm_head` for `out_rows > 16`: `club_t06` **`233.5 tok/s`**, `multiproj N=8` **`113.1 s` wall / `989.2` e2e combined / `100 MiB` WDDM shared**.
+  - Native `TOK=48` persistent `Q4TC_QE` tiles, `NS=7` `256x64`, and exact 202K `lm_head` for `out_rows > 16`: `club_t06` **`233.5 tok/s`**, `multiproj N=8` **`113.1 s` wall / `989.2` e2e combined / `100 MiB` WDDM shared**.
 - **Build, Hygiene & CI:**
   - MSRV raised to `1.87`, enabled `redundant_clone` and `needless_pass_by_value` clippy lints, added CI path filters and `dev-release` CUDA tests (retaining the 5 CPU-runner skips from `0480beb`), and extended `scripts/verify_release_assets.py` to scan delay-load PE imports.
 

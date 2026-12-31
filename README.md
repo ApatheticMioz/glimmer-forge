@@ -397,6 +397,7 @@ Disk KV format: `v0.3.8` writes header-authenticated format v2 files. On first s
 | GLIMMER_MIN_FREE_VRAM_MIB | 512 (Windows) / 256 (Linux) | Minimum free VRAM in MiB after weights, KV, and scratch allocation; `0` disables the check; `--min-free-vram-mib` overrides this variable |
 | GLIMMER_CHECK_ONLY | unset | Set 1 to skip nvcc compilation during check-only builds |
 | GLIMMER_QE | 1 | Enable (1) or disable (0) Q4TC_QE repacked kernels on Profile 1 |
+| GLIMMER_LORA_FAST_MAX_M | 16 | Maximum M for the fused stacked-LoRA fast path (`TM=1/4/8/16`; read on first use, raise above 16 to reach `TM=16`) |
 | GLIMMER_IQ_W8A8 | 1 | Enable (1) or disable (0) WHT-256 INT8 prefill on Profile 2 (for KLD A/B) |
 | GLIMMER_W8A8 | 0 | Force W8A8 prefill on Profile 1 (requires --max-batch >= 1024) |
 | GLIMMER_HIDRAFT | 1 | Set 0 to disable HiDraft host tap staging |

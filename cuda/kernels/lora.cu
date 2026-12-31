@@ -298,7 +298,11 @@ __global__ void lora_b_add_tiled_kernel(
 //   - B: ONE launch per LoraGroup (up to 4 slices via by-value descriptor).
 //        4 lanes cooperate on 1 row of B (uint4 = 8 F16/lane -> 32-rank row
 //        in a single coalesced 64B transaction!). H[TM, rank] cached in SMEM.
-//        grid = (sum_s ceil(out_dim_s / 32), ceil(M / TM)), block = 128.
+//        grid = (sum_s ceil(out_dim_s / 64), ceil(M / TM)), block = 256.
+//        `total_n_tiles` in the descriptor must be the 64-row tile sum; the
+//        launcher validates it instead of silently rewriting it.
+//   - M routing: TM=1 (M=1), TM=4 (M=2..4), TM=8 (M=5..16), TM=16
+//        (M=17..64, gated by GLIMMER_LORA_FAST_MAX_M, default 16).
 // ============================================================================
 struct LoraSliceDesc {
     const void* b;
@@ -311,7 +315,7 @@ struct LoraSliceDesc {
 
 struct LoraGroupDesc {
     int n_slices;
-    int total_n_tiles;
+    int total_n_tiles; // sum_s ceil(out_dim_s / 64)
     LoraSliceDesc slices[4];
 };
 
@@ -471,24 +475,39 @@ lora_group_fused_ab_kernel(
     }
 }
 
+static int g_lora_fast_max_m = -1;
+
+static int lora_fast_max_m() {
+    if (g_lora_fast_max_m < 0) {
+        const char* e = getenv("GLIMMER_LORA_FAST_MAX_M");
+        g_lora_fast_max_m = (e && e[0]) ? atoi(e) : 16;
+    }
+    return g_lora_fast_max_m;
+}
+
+// Effective M ceiling for the fused fast path (default 16; overridable via
+// GLIMMER_LORA_FAST_MAX_M before first use or at runtime from the selftest).
+extern "C" int glimmer_lora_fast_max_m() {
+    return lora_fast_max_m();
+}
+
+extern "C" void glimmer_lora_set_fast_max_m(int max_m) {
+    g_lora_fast_max_m = max_m;
+}
+
 extern "C" int glimmer_lora_apply_group_fast(
     const void* a_stacked, const void* x_f16, void* h_f16, void* y_f16,
     int m, int total_rank, int in_dim, int y_stride,
     const LoraGroupDesc* desc, cudaStream_t stream
 ) {
-    static int max_fast_m = -1;
-    if (max_fast_m < 0) {
-        const char* e = getenv("GLIMMER_LORA_FAST_MAX_M");
-        max_fast_m = (e && e[0]) ? atoi(e) : 16;
-    }
-    if (m <= 0 || m > max_fast_m || total_rank <= 0 || in_dim <= 0 || !desc) return 0;
+    if (m <= 0 || m > lora_fast_max_m() || total_rank <= 0 || in_dim <= 0 || !desc) return 0;
     if (desc->n_slices <= 0 || desc->n_slices > 4) return 0;
     if ((in_dim & 7) != 0) return 0;
     if (((reinterpret_cast<uintptr_t>(a_stacked) | reinterpret_cast<uintptr_t>(x_f16)) & 15u) != 0) return 0;
     if (!g_lora_bar || g_lora_sms <= 0) return 0;
 
     int max_rank = 0;
-    LoraGroupDesc d = *desc;
+    const LoraGroupDesc& d = *desc;
     int tiles64 = 0;
     for (int i = 0; i < d.n_slices; ++i) {
         const LoraSliceDesc& s = d.slices[i];
@@ -497,8 +516,7 @@ extern "C" int glimmer_lora_apply_group_fast(
         if (s.rank > max_rank) max_rank = s.rank;
         tiles64 += (s.out_dim + 63) >> 6;
     }
-    d.total_n_tiles = tiles64;
-    if (tiles64 <= 0) return 0;
+    if (tiles64 <= 0 || d.total_n_tiles != tiles64) return 0;
 
     auto launch = [&](auto tm_tag) {
         constexpr int TM = decltype(tm_tag)::value;
@@ -510,7 +528,13 @@ extern "C" int glimmer_lora_apply_group_fast(
     if (m == 1)       launch(std::integral_constant<int, 1>{});
     else if (m <= 4)  launch(std::integral_constant<int, 4>{});
     else if (m <= 16) launch(std::integral_constant<int, 8>{});
-    else              launch(std::integral_constant<int, 16>{});
+    else               launch(std::integral_constant<int, 16>{});
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        std::fprintf(stderr, "FATAL CUDA error in glimmer_lora_apply_group_fast launch: %s (%d)\n",
+                     cudaGetErrorString(err), (int)err);
+        std::abort();
+    }
     return 1;
 }
 

@@ -170,7 +170,9 @@ impl LoraGroup {
     /// Tensor-core (cuBLAS FP16/FP32-accum) regime: `M >= 32` and a
     /// multiple of 16, with every dimension the GEMMs touch a multiple of
     /// 8. Anything else (including `M = 1..=24` and `M = 72`) takes the
-    /// fused persistent (`M = 1..=16`) or vectorized tiled kernel path.
+    /// fused persistent fast path (`M <= GLIMMER_LORA_FAST_MAX_M`, default
+    /// 16; TM=16 covers `M = 17..64` when the ceiling is raised) or the
+    /// vectorized tiled kernel path.
     ///
     /// Keeping `M = 16` off cuBLAS guarantees exact cross-M parity with
     /// `M = 1` on P3 (`EXACT_MATCH=true` across all LoRA scales and

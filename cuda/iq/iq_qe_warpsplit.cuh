@@ -113,7 +113,7 @@ gemm_iq_qe_warpsplit_kernel(
         if (has_next) load_header(g_next, nd_lo, nd_hi, nscales);
 
         const uint8_t* slab = tile_base + (size_t)g * SLAB_BYTES;
-        auto decode_step = [&](int k32) {
+        auto decode_step = [&](int k32, const uint4 (&bvs)[TN]) {
             uint32_t a0, a1, a2, a3;
             int32_t usc_lo, usc_hi;
             if constexpr (IS_XXS) {
@@ -145,7 +145,7 @@ gemm_iq_qe_warpsplit_kernel(
             }
             #pragma unroll
             for (int tn = 0; tn < TN; ++tn) {
-                const uint4 bv = __ldg(xq4 + (((size_t)g * total_nt + tn) * 4 + (k32 >> 1)) * 32 + lane);
+                const uint4 bv = bvs[tn];
                 const uint32_t bv0 = (k32 & 1) ? bv.z : bv.x;
                 const uint32_t bv1 = (k32 & 1) ? bv.w : bv.y;
                 int32_t d0, d1, d2, d3;
@@ -157,11 +157,25 @@ gemm_iq_qe_warpsplit_kernel(
             }
         };
         if constexpr (TN == 4) {
-            #pragma unroll 2
-            for (int k32 = 0; k32 < 8; ++k32) decode_step(k32);
+            #pragma unroll 1
+            for (int k2 = 0; k2 < 4; ++k2) {
+                uint4 bvs[TN];
+                #pragma unroll
+                for (int tn = 0; tn < TN; ++tn)
+                    bvs[tn] = __ldg(xq4 + (((size_t)g * total_nt + tn) * 4 + k2) * 32 + lane);
+                decode_step(2 * k2, bvs);
+                decode_step(2 * k2 + 1, bvs);
+            }
         } else {
-            #pragma unroll 8
-            for (int k32 = 0; k32 < 8; ++k32) decode_step(k32);
+            #pragma unroll 4
+            for (int k2 = 0; k2 < 4; ++k2) {
+                uint4 bvs[TN];
+                #pragma unroll
+                for (int tn = 0; tn < TN; ++tn)
+                    bvs[tn] = __ldg(xq4 + (((size_t)g * total_nt + tn) * 4 + k2) * 32 + lane);
+                decode_step(2 * k2, bvs);
+                decode_step(2 * k2 + 1, bvs);
+            }
         }
         // Fold once per g, then reset sq for the next group.
         #pragma unroll

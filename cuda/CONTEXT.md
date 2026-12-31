@@ -56,8 +56,9 @@ Present-state contract for `cuda/` only. See `AGENTS.md` for global rules and
   prefill), `q4tc_qe_decode.cu` (QE decode/fast-TC),
   `q4tc_qe_persistent.cuh` + `q4tc_qe_decode_persistent.cu` (shared
   persistent `cp.async.cg` + `mbarrier` template and `M=9..64` decode
-  specializations, including native `TOK=40` `256x40`/`128x40` `NS=8` tiles
-  for `m_pad == 40`), `q4tc_qe_glu.cu` (M==1 QE GEMV GLU epilogue),
+  specializations, including native `TOK=40` `256x40 NS=8` / `128x40 NS=11`
+  tiles for `m_pad == 40`; shape list and registrations share
+  `QE_PERSISTENT_SHAPES` in `gemm/common.cuh`), `q4tc_qe_glu.cu` (M==1 QE GEMV GLU epilogue),
   `q4tc_qe_prefill.cu` (QE persistent prefill), `q4k_qe.cu` + `q4k_qe_persistent.cuh` / `q4k_qe_persistent.cu`
   (native Q4K-QE non-uniform Tensor-Core DFlash drafter GEMMs, replacing
   the deleted legacy `StdQ4K` drafter fallback), and `dispatch.cu` (`extern "C"`
@@ -72,9 +73,12 @@ Present-state contract for `cuda/` only. See `AGENTS.md` for global rules and
   `sampling_topk.cu` (logit softcap + top-K + LSE), `hidraft.cu` (HiDraft
   Q-tap, commit Q path, page scoring; includes `dflash/common.cuh` for the
   `DF_*` constants), and `lora.cu` (LoRA RMSNorm/gate/SwiGLU F16 + stacked-group
-  LoRA: cuBLAS tensor-core A/B for `M >= 16` a multiple of 16,
+  LoRA: cuBLAS tensor-core A/B for `M >= 32` a multiple of 16,
   `uint4`/`half2` tiled `lora_a_proj_tiled_kernel` /
   `lora_b_add_tiled_kernel` for all other `M` (incl. `M = 72`);
+  fused `lora_group_fused_ab_kernel<TM>` fast path for `M <=
+  GLIMMER_LORA_FAST_MAX_M` (default 16; `TM=1/4/8/16`, `M` ceiling also
+  settable at runtime via `glimmer_lora_set_fast_max_m` for the selftest);
   `glimmer_lora_init()` must be called eagerly at load, never in capture).
 - `cuda/dflash/` holds the DFlash-2 drafter units, each including
   `dflash/common.cuh` (`DF_*` architecture constants): `embd_norm.cu`
