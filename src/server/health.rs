@@ -3,6 +3,7 @@
 use super::telemetry::PromHistogram;
 use super::HttpState;
 use crate::cuda::vram_info;
+use crate::engine::{DRAFT_GRAPH_CACHE_METRICS, GRAPH_CACHE_METRICS};
 use axum::extract::State;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -16,6 +17,11 @@ pub(crate) const PROM_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=u
 
 pub(crate) async fn health_handler(State(st): State<Arc<HttpState>>) -> Json<Value> {
     let m = &st.app.sched.metrics;
+    // Live disk-KV warm-up view (process-wide registry on DiskKvTier):
+    // reported immediately, even while a cold scan is still warming.
+    let disk_kv_state = crate::radix::DiskKvTier::live_disk_kv_state()
+        .map(|s| s.as_str())
+        .unwrap_or("unavailable");
     let (free, total) = vram_info().unwrap_or((0, 0));
     let used_gb = (total.saturating_sub(free)) as f64 / (1024.0 * 1024.0 * 1024.0);
     let free_gb = free as f64 / (1024.0 * 1024.0 * 1024.0);
@@ -30,6 +36,9 @@ pub(crate) async fn health_handler(State(st): State<Arc<HttpState>>) -> Json<Val
         "kv_pool_tokens": st.telemetry.kv_pool_tokens(m.max_ctx),
         "vram_used_gb": (used_gb * 100.0).round() / 100.0,
         "vram_free_gb": (free_gb * 100.0).round() / 100.0,
+        "disk_kv_state": disk_kv_state,
+        "disk_kv_scanned_files": crate::radix::DiskKvTier::live_scanned_files().unwrap_or(0),
+        "disk_kv_indexed_bytes": crate::radix::DiskKvTier::live_indexed_bytes().unwrap_or(0).max(m.kv_disk_bytes.load(Ordering::Relaxed)),
     }))
 }
 
@@ -141,10 +150,10 @@ pub(crate) fn render_prometheus(st: &HttpState, vram_free: usize, vram_total: us
     let running = m.active_seqs.load(Ordering::Relaxed);
     let waiting = m.waiting_seqs.load(Ordering::Relaxed);
     let kv_usage = tel.kv_cache_usage_frac();
+    let kv_active = tel.kv_cache_active_frac();
     let prompt_toks = m.prompt_tokens_total.load(Ordering::Relaxed);
     let cached_toks = m.cached_tokens_total.load(Ordering::Relaxed);
     let gen_toks = m.gen_tokens_total.load(Ordering::Relaxed);
-    let preemptions = tel.preemptions_total.load(Ordering::Relaxed);
 
     let steps = m.spec_steps_total.load(Ordering::Relaxed);
     let acc = m.spec_accepted_total.load(Ordering::Relaxed);
@@ -174,9 +183,17 @@ pub(crate) fn render_prometheus(st: &HttpState, vram_free: usize, vram_total: us
         &mut out,
         "vllm:kv_cache_usage_perc",
         "gauge",
-        "KV-cache usage fraction in [0, 1].",
+        "KV-cache occupancy fraction (max_global_pages - free_pages) / max_global_pages in [0, 1].",
         Some(&model_lbl),
         format!("{:.6}", kv_usage),
+    );
+    write_sample(
+        &mut out,
+        "forge_kv_cache_active_perc",
+        "gauge",
+        "Active-only KV-cache page fraction currently referenced by running sequences in [0, 1].",
+        Some(&model_lbl),
+        format!("{:.6}", kv_active),
     );
 
     // Canonical vLLM counters.
@@ -211,14 +228,6 @@ pub(crate) fn render_prometheus(st: &HttpState, vram_free: usize, vram_total: us
         "Number of generation tokens processed.",
         Some(&model_lbl),
         gen_toks,
-    );
-    write_sample(
-        &mut out,
-        "vllm:num_preemptions_total",
-        "counter",
-        "Cumulative number of request preemptions.",
-        Some(&model_lbl),
-        preemptions,
     );
 
     // Canonical vLLM histograms.
@@ -256,6 +265,13 @@ pub(crate) fn render_prometheus(st: &HttpState, vram_free: usize, vram_total: us
         "Histogram of time spent in decode phase for request.",
         &model_lbl,
         &tel.request_decode_time_seconds,
+    );
+    write_histogram(
+        &mut out,
+        "forge_request_restore_time_seconds",
+        "Histogram of time spent restoring a radix prefix for request.",
+        &model_lbl,
+        &tel.forge_request_restore_time_seconds,
     );
 
     // Forge-specific operational metrics.
@@ -309,11 +325,27 @@ pub(crate) fn render_prometheus(st: &HttpState, vram_free: usize, vram_total: us
     );
     write_sample(
         &mut out,
+        "forge_swa_dflash_budget_bytes",
+        "gauge",
+        "Configured host-RAM budget for SWA and DFlash snapshots.",
+        None,
+        m.swa_dflash_budget_bytes.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
         "forge_hidraft_snap_bytes",
         "gauge",
         "Total bytes held in HiDraft snapshots.",
         None,
         m.hidraft_snap_bytes.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
+        "forge_hidraft_snap_budget_bytes",
+        "gauge",
+        "Configured host-RAM budget for HiDraft snapshots.",
+        None,
+        m.hidraft_snap_budget_bytes.load(Ordering::Relaxed),
     );
     write_sample(
         &mut out,
@@ -506,6 +538,18 @@ pub(crate) fn render_prometheus(st: &HttpState, vram_free: usize, vram_total: us
         None,
         m.kv_disk_bytes.load(Ordering::Relaxed),
     );
+    // Live warm-up gauges: read directly from the tier registry so they
+    // move during a background scan, before the scheduler syncs stats.
+    let live_state = crate::radix::DiskKvTier::live_disk_kv_state();
+    let live_state_code = live_state.map_or(0, |s| match s.as_str() { "ready" => 1, "degraded" => 2, _ => 0 });
+    write_sample(&mut out, "forge_kv_disk_state_code", "gauge", "Disk KV warm-up state code: 0 warming/unavailable, 1 ready, 2 degraded.", None, live_state_code);
+    write_sample(&mut out, "forge_kv_disk_warming", "gauge", "Disk KV tier is warming (background scan in progress).", None, if live_state.is_some_and(|s| s.as_str() == "warming") { 1 } else { 0 });
+    write_sample(&mut out, "forge_kv_disk_ready", "gauge", "Disk KV tier index is attached and ready.", None, if live_state.is_some_and(|s| s.as_str() == "ready") { 1 } else { 0 });
+    write_sample(&mut out, "forge_kv_disk_degraded", "gauge", "Disk KV tier warm-up degraded.", None, if live_state.is_some_and(|s| s.as_str() == "degraded") { 1 } else { 0 });
+    write_sample(&mut out, "forge_kv_disk_scanned_files", "gauge", "Disk KV namespace files scanned so far during warm-up.", None, crate::radix::DiskKvTier::live_scanned_files().unwrap_or(0));
+    write_sample(&mut out, "forge_kv_disk_indexed_bytes", "gauge", "Bytes indexed by the disk KV tier (live during warm-up).", None, crate::radix::DiskKvTier::live_indexed_bytes().unwrap_or(0).max(m.kv_disk_bytes.load(Ordering::Relaxed)));
+    write_sample(&mut out, "forge_kv_disk_free_bytes_live", "gauge", "Free bytes on the disk KV tier volume, live from the tier registry.", None, crate::radix::DiskKvTier::live_free_bytes().unwrap_or_else(|| m.kv_disk_free_bytes.load(Ordering::Relaxed)));
+    write_sample(&mut out, "forge_kv_disk_reserve_bytes_live", "gauge", "Free-space reserve defended by the disk KV tier, live from the tier registry.", None, crate::radix::DiskKvTier::live_reserve_bytes().unwrap_or_else(|| m.kv_disk_reserve_bytes.load(Ordering::Relaxed)));
     write_sample(
         &mut out,
         "forge_spec_steps_total",
@@ -550,9 +594,81 @@ pub(crate) fn render_prometheus(st: &HttpState, vram_free: usize, vram_total: us
         &mut out,
         "forge_queue_wait_ms_last",
         "gauge",
-        "Queue wait duration in milliseconds for the most recently admitted request.",
+        "Pure queue wait in milliseconds (excludes restore/allocation) for the most recently admitted request.",
         None,
         m.queue_wait_ms_last.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
+        "forge_json_guard_fallbacks_total",
+        "counter",
+        "Total full-vocab fallbacks triggered when the JSON guard excluded all top-k candidates.",
+        None,
+        m.json_guard_fallbacks_total.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
+        "forge_graph_cache_captures_total",
+        "counter",
+        "Total target decode CUDA graph captures.",
+        None,
+        GRAPH_CACHE_METRICS.captures_total.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
+        "forge_graph_cache_drops_total",
+        "counter",
+        "Total target decode CUDA graphs dropped from the cache.",
+        None,
+        GRAPH_CACHE_METRICS.drops_total.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
+        "forge_graph_cache_cap",
+        "gauge",
+        "Current target decode CUDA graph cache cap.",
+        None,
+        GRAPH_CACHE_METRICS.cap.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
+        "forge_graph_cache_size",
+        "gauge",
+        "Current number of cached target decode CUDA graphs.",
+        None,
+        GRAPH_CACHE_METRICS.size.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
+        "forge_draft_graph_cache_captures_total",
+        "counter",
+        "Total DFlash draft CUDA graph captures.",
+        None,
+        DRAFT_GRAPH_CACHE_METRICS.captures_total.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
+        "forge_draft_graph_cache_drops_total",
+        "counter",
+        "Total DFlash draft CUDA graphs dropped from the cache.",
+        None,
+        DRAFT_GRAPH_CACHE_METRICS.drops_total.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
+        "forge_draft_graph_cache_cap",
+        "gauge",
+        "Current DFlash draft CUDA graph cache cap.",
+        None,
+        DRAFT_GRAPH_CACHE_METRICS.cap.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
+        "forge_draft_graph_cache_size",
+        "gauge",
+        "Current number of cached DFlash draft CUDA graphs.",
+        None,
+        DRAFT_GRAPH_CACHE_METRICS.size.load(Ordering::Relaxed),
     );
 
     out

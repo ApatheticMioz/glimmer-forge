@@ -23,11 +23,8 @@ use crate::scheduler::{
 };
 use crate::tokenizer::Tokenizer;
 use serde_json::{json, Value};
-use std::io::{Read, Write};
-use std::net::TcpStream;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
 fn make_metrics(model_name: &str) -> Arc<ServerMetrics> {
@@ -37,10 +34,12 @@ fn make_metrics(model_name: &str) -> Arc<ServerMetrics> {
         spec_steps_total: AtomicU64::new(10), spec_accepted_total: AtomicU64::new(25),
         radix_evictions_total: AtomicU64::new(3), snap_evictions_total: AtomicU64::new(4),
         hidraft_strips_total: AtomicU64::new(5), radix_miss_no_snap_total: AtomicU64::new(6),
-        queue_wait_ms_total: AtomicU64::new(20), queue_wait_ms_last: AtomicU64::new(7),
+        queue_wait_ms_total: AtomicU64::new(20), queue_wait_ms_last: AtomicU64::new(7), json_guard_fallbacks_total: AtomicU64::new(0),
         swa_snaps_count: AtomicU64::new(8),
         swa_dflash_bytes: AtomicU64::new(1024),
+        swa_dflash_budget_bytes: AtomicU64::new(16384),
         hidraft_snap_bytes: AtomicU64::new(2048),
+        hidraft_snap_budget_bytes: AtomicU64::new(32768),
         vis_cache_bytes: AtomicU64::new(4096),
         dflash_strips_total: AtomicU64::new(11),
         kv_ram_spills_total: AtomicU64::new(12),
@@ -64,7 +63,7 @@ fn make_metrics(model_name: &str) -> Arc<ServerMetrics> {
     })
 }
 
-fn make_test_state() -> (Arc<AppState>, mpsc::Receiver<GenRequest>) {
+pub(super) fn make_test_state() -> (Arc<AppState>, mpsc::Receiver<GenRequest>) {
     let (req_tx, req_rx) = mpsc::channel(64);
     let state = Arc::new(AppState {
         sched: EngineSchedulerHandle {
@@ -80,76 +79,12 @@ fn make_test_state() -> (Arc<AppState>, mpsc::Receiver<GenRequest>) {
     (state, req_rx)
 }
 
-fn make_test_tokenizer() -> Arc<Tokenizer> {
+pub(super) fn make_test_tokenizer() -> Arc<Tokenizer> {
     Arc::new(Tokenizer::from_test_pieces(&[
         ("hello", false),
         ("world", false),
         ("<|eot|>", true),
     ]))
-}
-
-async fn spawn_server(
-    state: Arc<AppState>,
-    opts: ServerOptions,
-) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
-    let app = build_router_with_options(state, opts);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    (addr, handle)
-}
-
-async fn http_req(
-    addr: std::net::SocketAddr,
-    method: &str,
-    path: &str,
-    headers: &[(&str, &str)],
-    body: Option<&str>,
-) -> (u16, String, String) {
-    let body_bytes = body.unwrap_or("").as_bytes().to_vec();
-    let has_body = body.is_some();
-    let mut raw = format!(
-        "{} {} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n",
-        method, path
-    );
-    for (k, v) in headers {
-        raw.push_str(&format!("{}: {}\r\n", k, v));
-    }
-    if has_body {
-        raw.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
-    }
-    raw.push_str("\r\n");
-
-    let resp = tokio::task::spawn_blocking(move || {
-        let mut stream = TcpStream::connect(addr).unwrap();
-        stream.write_all(raw.as_bytes()).unwrap();
-        if !body_bytes.is_empty() {
-            stream.write_all(&body_bytes).unwrap();
-        }
-        stream.flush().unwrap();
-        let mut buf = Vec::new();
-        stream.read_to_end(&mut buf).unwrap();
-        buf
-    })
-    .await
-    .unwrap();
-
-    let text = String::from_utf8_lossy(&resp).into_owned();
-    let (head, body_part) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
-    let mut lines = head.lines();
-    let status_line = lines.next().unwrap_or("");
-    let status: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let content_type = lines
-        .find(|l| l.to_ascii_lowercase().starts_with("content-type:"))
-        .map(|l| l.split_once(':').unwrap().1.trim().to_string())
-        .unwrap_or_default();
-    (status, content_type, body_part.to_string())
 }
 
 #[test]
@@ -459,7 +394,8 @@ async fn prometheus_metrics_and_no_metrics_json() {
     state.sched.metrics.kv_disk_drops_by_reason[3].store(5, Ordering::Relaxed);
     let telemetry = Arc::new(PromTelemetry::default());
     telemetry.set_kv_pages(256, 1024, 128);
-    telemetry.preemptions_total.store(2, Ordering::Relaxed);
+    telemetry.set_kv_active_pages(128);
+    state.sched.metrics.json_guard_fallbacks_total.store(3, Ordering::Relaxed);
     telemetry.ttft_seconds.observe_seconds(0.05);
     telemetry.ttft_seconds.observe_seconds(0.5);
     telemetry.itl_seconds.observe_seconds(0.015);
@@ -496,11 +432,11 @@ async fn prometheus_metrics_and_no_metrics_json() {
         "vllm:num_requests_running{model_name=\"muse-test\"} 1",
         "vllm:num_requests_waiting{model_name=\"muse-test\"} 2",
         "vllm:kv_cache_usage_perc{model_name=\"muse-test\"} 0.250000",
+        "forge_kv_cache_active_perc{model_name=\"muse-test\"} 0.125000",
         "vllm:prefix_cache_queries_total{model_name=\"muse-test\"} 100",
         "vllm:prefix_cache_hits_total{model_name=\"muse-test\"} 40",
         "vllm:prompt_tokens_total{model_name=\"muse-test\"} 100",
         "vllm:generation_tokens_total{model_name=\"muse-test\"} 50",
-        "vllm:num_preemptions_total{model_name=\"muse-test\"} 2",
         "vllm:time_to_first_token_seconds_bucket{model_name=\"muse-test\",le=\"0.06\"} 1",
         "vllm:time_to_first_token_seconds_bucket{model_name=\"muse-test\",le=\"0.5\"} 2",
         "vllm:time_to_first_token_seconds_bucket{model_name=\"muse-test\",le=\"+Inf\"} 2",
@@ -516,7 +452,9 @@ async fn prometheus_metrics_and_no_metrics_json() {
         "forge_radix_miss_no_snap_total 6",
         "forge_swa_snaps_count 8",
         "forge_swa_dflash_bytes 1024",
+        "forge_swa_dflash_budget_bytes 16384",
         "forge_hidraft_snap_bytes 2048",
+        "forge_hidraft_snap_budget_bytes 32768",
         "forge_vis_cache_bytes 4096",
         "forge_dflash_strips_total 11",
         "forge_kv_ram_spills_total 12",
@@ -535,6 +473,7 @@ async fn prometheus_metrics_and_no_metrics_json() {
         "forge_vram_used_bytes",
         "forge_vram_free_bytes",
         "forge_queue_wait_ms_last 7",
+        "forge_json_guard_fallbacks_total 3",
     ] {
         assert!(body.contains(expected), "missing metric line: {}", expected);
     }
@@ -662,7 +601,7 @@ async fn openai_and_anthropic_schema_errors_and_responses() {
                 draft_n_accepted: 0,
                 finish_reason: "stop".to_string(),
                 logprobs: None,
-                timings: crate::scheduler::RequestTimings::default(),
+                timings: Box::new(crate::scheduler::RequestTimings::default()),
             });
         }
     });
@@ -811,6 +750,13 @@ async fn bearer_and_x_api_key_auth_middleware() {
     assert_eq!(s, 200);
     handle.abort();
 }
+
+#[path = "tests_http.rs"] pub(super) mod http;
+pub(super) use http::{drain_request_body, http_req, spawn_server};
+#[path = "tests_disk_metrics.rs"]
+mod tests_disk_metrics;
+#[path = "tests_validation.rs"] mod validation;
+#[path = "tests_tool_names.rs"] mod tool_names;
 
 #[test]
 fn json_schema_meta_validation_rejects_non_bool_strict_and_empty_name() {

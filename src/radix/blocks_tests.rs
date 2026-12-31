@@ -183,26 +183,45 @@ fn count_evictable_pages_ignores_interior_pinned_by_active_child() {
 }
 
 #[test]
-fn count_evictable_pages_peels_resident_children_only() {
+fn count_evictable_pages_requires_true_leaf_including_non_resident() {
     let mut rkv = RadixKvManager::new(8);
     rkv.blocks.insert(1, blk(1, 0, BlockLoc::Resident(0), 1, 1));
     rkv.blocks.insert(2, blk(2, 1, BlockLoc::Resident(1), 2, 1));
     rkv.blocks.insert(3, blk(3, 2, BlockLoc::Resident(2), 0, 0));
     rkv.blocks.insert(4, blk(4, 2, BlockLoc::Ram(4), 0, 0));
     rkv.block_refs[..3].fill(1);
-    assert_eq!(rkv.count_evictable_pages(), 3);
+    // Only Resident true leaf 3 can be freed: Ram child 4 keeps parent 2
+    // non-leaf, and 2 keeps 1 non-leaf.
+    assert_eq!(rkv.count_evictable_pages(), 1);
+    rkv.active_refs[2] = 1;
+    assert_eq!(rkv.count_evictable_pages(), 0);
 }
 
 #[test]
-fn count_evictable_pages_excludes_ram_and_disk_blocks() {
+fn count_evictable_pages_non_resident_children_block_parent() {
     let mut rkv = RadixKvManager::new(4);
     rkv.blocks.insert(1, blk(1, 0, BlockLoc::Resident(0), 2, 0));
     rkv.blocks.insert(2, blk(2, 1, BlockLoc::Ram(2), 0, 0));
     rkv.blocks.insert(3, blk(3, 1, BlockLoc::Disk(3), 0, 0));
     rkv.block_refs[0] = 1;
-    assert_eq!(rkv.count_evictable_pages(), 1);
+    assert_eq!(rkv.count_evictable_pages(), 0);
     rkv.active_refs[0] = 1;
     assert_eq!(rkv.count_evictable_pages(), 0);
+}
+
+#[test]
+fn active_pages_drops_to_zero_after_prefix_release_while_resident_remains() {
+    let mut rkv = RadixKvManager::new(4);
+    rkv.blocks.insert(10, blk(10, 0, BlockLoc::Resident(0), 0, 0));
+    rkv.block_refs[0] = 1;
+    rkv.active_refs[0] = 1;
+    assert_eq!(rkv.active_pages(), 1);
+    let mut kv = dummy_kv();
+    rkv.release_pages(&mut kv, &[0]);
+    assert_eq!(rkv.active_pages(), 0);
+    assert_eq!(rkv.blocks.get(&10).map(|b| b.loc), Some(BlockLoc::Resident(0)));
+    assert_eq!(rkv.block_refs[0], 1);
+    assert!(kv.free_pages.is_empty());
 }
 
 #[test]
@@ -246,7 +265,7 @@ fn forward_page_evictions_without_disk_prunes_ram_block() {
 }
 
 #[test]
-fn prune_spilled_block_removes_subtree_and_only_pin_children() {
+fn prune_spilled_block_is_leaf_only_and_preserves_durable_descendants() {
     let mut rkv = RadixKvManager::new(8);
     rkv.blocks.insert(1, blk(1, 0, BlockLoc::Resident(0), 2, 1));
     rkv.blocks.insert(2, blk(2, 1, BlockLoc::Ram(2), 2, 0));
@@ -256,16 +275,29 @@ fn prune_spilled_block_removes_subtree_and_only_pin_children() {
     rkv.ram_tier.insert_page(2, &[1u8; 8], 1, 0, 128);
     rkv.ram_tier.insert_page(4, &[1u8; 8], 2, 1, 128);
     for h in [2u64, 3, 4] { rkv.disk_persisted.insert(h); rkv.disk_snaps.insert(h); rkv.swa_snaps.insert(swa_snap(h)); }
+    // Non-leaf parent must not be pruned and must not cascade into durable
+    // RAM/Disk descendants.
+    assert!(!rkv.prune_spilled_block(2));
+    for h in [1u64, 2, 3, 4] { assert!(rkv.blocks.contains_key(&h)); }
+    assert!(rkv.ram_tier.contains_page(2) && rkv.ram_tier.contains_page(4));
+    for h in [2u64, 3, 4] { assert!(rkv.disk_persisted.contains(&h) && rkv.disk_snaps.contains(&h) && rkv.swa_snaps.contains_key(&h)); }
+    assert!(rkv.take_prune_events().is_empty());
+    assert_eq!(rkv.blocks.get(&1).map(|b| (b.pin_children, b.resident_children)), Some((2, 1)));
+    // Children are leaves: remove 3 then 4, then parent 2 becomes a leaf.
+    assert!(rkv.prune_spilled_block(3));
+    assert!(rkv.prune_spilled_block(4));
+    assert!(rkv.blocks.contains_key(&2) && !rkv.blocks.contains_key(&3) && !rkv.blocks.contains_key(&4));
+    assert!(rkv.ram_tier.contains_page(2) && !rkv.ram_tier.contains_page(4));
+    assert!(!rkv.prune_spilled_block(1));
     assert!(rkv.prune_spilled_block(2));
-    assert!(rkv.blocks.contains_key(&1));
-    assert!(!rkv.blocks.contains_key(&2) && !rkv.blocks.contains_key(&3) && !rkv.blocks.contains_key(&4));
-    assert!(!rkv.ram_tier.contains_page(2) && !rkv.ram_tier.contains_page(4));
+    assert!(!rkv.blocks.contains_key(&2));
+    assert!(!rkv.ram_tier.contains_page(2));
     for h in [2u64, 3, 4] { assert!(!rkv.swa_snaps.contains_key(&h)); assert!(!rkv.disk_persisted.contains(&h)); assert!(!rkv.disk_snaps.contains(&h)); }
     assert_eq!(rkv.blocks.get(&1).map(|b| (b.pin_children, b.resident_children)), Some((1, 1)));
     let events = rkv.take_prune_events();
-    assert_eq!(events.len(), 1);
-    assert_eq!((events[0].block_hash, events[0].reason, events[0].descendants_removed, events[0].had_durable_copy), (2, "spilled", 2, true));
-    assert!(!rkv.prune_spilled_block(1));
+    assert_eq!(events.len(), 3);
+    assert!(events.iter().all(|e| e.descendants_removed == 0));
+    assert_eq!((events[0].block_hash, events[0].reason, events[0].had_durable_copy), (3, "spilled", true));
     assert!(!rkv.prune_spilled_block(999));
     assert!(rkv.blocks.contains_key(&1));
 }
@@ -309,18 +341,21 @@ fn spill_storm_durable_ancestors_zero_prunes() {
 }
 
 #[test]
-fn prune_12000_chain_under_100ms() {
+fn prune_12000_chain_is_leaf_only_and_fast() {
     let mut rkv = RadixKvManager::new(8);
     for i in 1..=12_000u64 {
         rkv.insert_block(blk(i, i - 1, BlockLoc::Ram(i), 1, 0));
     }
     let start = Instant::now();
-    assert!(rkv.prune_spilled_block(1));
+    assert!(!rkv.prune_spilled_block(1), "root of chain is not a leaf");
+    assert!(rkv.prune_spilled_block(12_000));
+    assert!(rkv.prune_spilled_block(11_999));
     assert!(start.elapsed() < Duration::from_millis(100), "elapsed {:?}", start.elapsed());
-    assert!(rkv.blocks.is_empty());
+    assert_eq!(rkv.blocks.len(), 11_998);
+    assert!(rkv.blocks.contains_key(&1) && !rkv.blocks.contains_key(&11_999) && !rkv.blocks.contains_key(&12_000));
     let events = rkv.take_prune_events();
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].descendants_removed, 11_999);
+    assert_eq!(events.len(), 2);
+    assert!(events.iter().all(|e| e.descendants_removed == 0));
 }
 
 fn snap_with_dflash(hash: u64) -> SwaTailSnap {
@@ -413,16 +448,47 @@ fn repersist_restores_via_batched_ancestors() {
 }
 
 #[test]
-fn evict_one_leaf_removes_children_indexed_descendant() {
+fn evict_one_leaf_requires_true_leaf_and_preserves_ram_child() {
     let mut rkv = RadixKvManager::new(4);
     rkv.blocks.insert(1, blk(1, 0, BlockLoc::Resident(0), 1, 0));
     rkv.blocks.insert(2, blk(2, 1, BlockLoc::Ram(2), 0, 0));
     rkv.block_refs[0] = 1;
     let mut kv = dummy_kv();
+    // Root has a structural Ram child: not a leaf, so nothing is evicted and
+    // the durable Ram descendant is preserved.
+    assert!(!rkv.evict_one_leaf(&mut kv));
+    assert!(rkv.blocks.contains_key(&1) && rkv.blocks.contains_key(&2));
+    assert!(kv.free_pages.is_empty());
+    assert_eq!(rkv.evictions, 0);
+    // Removing the leaf child makes the parent a true leaf.
+    assert!(rkv.prune_spilled_block(2));
     assert!(rkv.evict_one_leaf(&mut kv));
     assert!(rkv.blocks.is_empty());
     assert_eq!(kv.free_pages, vec![0]);
     assert_eq!(rkv.evictions, 1);
+}
+
+#[test]
+fn evict_one_leaf_picks_lru_true_leaf_only() {
+    let mut rkv = RadixKvManager::new(4);
+    // Parent is older than both leaves but is not a leaf.
+    rkv.blocks.insert(1, blk(1, 0, BlockLoc::Resident(0), 2, 2));
+    rkv.blocks.insert(2, blk(2, 1, BlockLoc::Resident(1), 0, 0));
+    rkv.blocks.insert(3, blk(3, 1, BlockLoc::Resident(2), 0, 0));
+    rkv.blocks.get_mut(&2).unwrap().last_tick = 20;
+    rkv.blocks.get_mut(&3).unwrap().last_tick = 10;
+    rkv.block_refs[..3].fill(1);
+    let mut kv = dummy_kv();
+    assert!(rkv.evict_one_leaf(&mut kv));
+    assert!(rkv.blocks.contains_key(&1) && rkv.blocks.contains_key(&2) && !rkv.blocks.contains_key(&3));
+    assert_eq!(kv.free_pages, vec![2]);
+    assert_eq!(rkv.evictions, 1);
+    assert!(rkv.evict_one_leaf(&mut kv));
+    assert!(!rkv.blocks.contains_key(&2) && rkv.blocks.contains_key(&1));
+    assert_eq!(kv.free_pages, vec![2, 1]);
+    assert!(rkv.evict_one_leaf(&mut kv));
+    assert!(rkv.blocks.is_empty());
+    assert_eq!(kv.free_pages, vec![2, 1, 0]);
 }
 
 #[test]
@@ -531,5 +597,363 @@ fn forward_page_evictions_transient_not_poisoned_by_prior_oversize() {
     assert!(rkv.blocks.contains_key(&0x9999));
     assert!(rkv.take_prune_events().is_empty());
     gate.released.store(true, Ordering::SeqCst);
+}
+
+#[test]
+fn forward_no_disk_tier_parent_preserves_durable_child() {
+    let mut rkv = RadixKvManager::new(8);
+    rkv.ram_tier = RamKvTier::new(1024);
+    rkv.blocks.insert(1, blk(1, 0, BlockLoc::Ram(1), 1, 0));
+    rkv.blocks.insert(2, blk(2, 1, BlockLoc::Ram(2), 0, 0));
+    rkv.ram_tier.insert_page(2, &[2u8; 8], 1, 1, 128);
+    rkv.disk_persisted.insert(2); rkv.disk_snaps.insert(2); rkv.swa_snaps.insert(swa_snap(2));
+    rkv.forward_page_evictions(None, RamEvictions::admitted(vec![(1, ram_entry(8))], Vec::new()));
+    assert!(rkv.blocks.contains_key(&1) && rkv.blocks.contains_key(&2));
+    assert_eq!(rkv.blocks.get(&1).map(|b| b.loc), Some(BlockLoc::Ram(1)));
+    assert_eq!(rkv.blocks.get(&2).map(|b| b.loc), Some(BlockLoc::Ram(2)));
+    assert!(rkv.ram_tier.contains_page(2));
+    assert!(rkv.disk_persisted.contains(&2) && rkv.disk_snaps.contains(&2) && rkv.swa_snaps.contains_key(&2));
+    assert!(rkv.take_prune_events().is_empty());
+}
+
+#[test]
+fn unrecoverable_and_deferred_cap_prune_reasons_preserve_durable_descendants() {
+    for reason in ["disk_unrecoverable", "deferred_cap_full"] {
+        let mut rkv = RadixKvManager::new(8);
+        rkv.ram_tier = RamKvTier::new(1024);
+        rkv.blocks.insert(1, blk(1, 0, BlockLoc::Ram(1), 1, 0));
+        rkv.blocks.insert(2, blk(2, 1, BlockLoc::Disk(2), 0, 0));
+        rkv.ram_tier.insert_page(2, &[2u8; 8], 1, 1, 128);
+        rkv.disk_persisted.insert(2);
+        rkv.disk_snaps.insert(2);
+        rkv.swa_snaps.insert(swa_snap(2));
+        assert!(!rkv.prune_spilled_block_with_reason(1, reason), "reason {reason}");
+        assert!(rkv.blocks.contains_key(&1) && rkv.blocks.contains_key(&2), "reason {reason}");
+        assert_eq!(rkv.blocks.get(&2).map(|b| b.loc), Some(BlockLoc::Disk(2)), "reason {reason}");
+        assert!(rkv.disk_persisted.contains(&2) && rkv.disk_snaps.contains(&2) && rkv.swa_snaps.contains_key(&2), "reason {reason}");
+        assert!(rkv.take_prune_events().is_empty(), "reason {reason}");
+    }
+}
+
+#[test]
+fn forward_queue_full_parent_preserves_durable_descendants() {
+    use super::super::disk_tier::HEADER_LEN;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct QueueGateSpace { armed: AtomicBool, blocked: AtomicBool, released: AtomicBool }
+    impl FreeSpaceProvider for QueueGateSpace {
+        fn volume_space(&self, _: &Path) -> Option<(u64, u64)> {
+            if self.armed.load(Ordering::SeqCst) && !self.blocked.swap(true, Ordering::SeqCst) {
+                while !self.released.load(Ordering::SeqCst) { std::thread::sleep(Duration::from_millis(1)); }
+            }
+            Some((u64::MAX / 2, 1u64 << 40))
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let gate = Arc::new(QueueGateSpace {
+        armed: AtomicBool::new(false),
+        blocked: AtomicBool::new(false),
+        released: AtomicBool::new(false),
+    });
+    let tier = DiskKvTier::open_with_provider(dir.path(), 0x8004, (HEADER_LEN + 4) as u64, gate.clone()).unwrap().0;
+    let mut rkv = RadixKvManager::new(8);
+    rkv.disk_tier = Some(tier);
+    struct ReleaseGate(Arc<QueueGateSpace>);
+    impl Drop for ReleaseGate {
+        fn drop(&mut self) { self.0.released.store(true, Ordering::SeqCst); }
+    }
+    let _release_gate = ReleaseGate(gate.clone());
+    gate.armed.store(true, Ordering::SeqCst);
+    assert!(rkv.disk_tier.as_ref().unwrap().enqueue_page_tracked(0x1, 0, 0, 128, Arc::from([1u8; 4])).is_some());
+    wait_until(|| gate.blocked.load(Ordering::SeqCst), "writer blocked");
+    // Fill the queue with records over the tiny cap so draining after release
+    // is fast (one write, the rest Oversize drops).
+    for i in 0..2048u64 {
+        assert!(rkv.disk_tier.as_ref().unwrap().enqueue_page_tracked(0x2000 + i, 0, 0, 128, Arc::from([1u8; 8])).is_some());
+    }
+    rkv.ram_tier = RamKvTier::new(1024);
+    for i in 0..DEFERRED_DISK_MAX_PAGES as u64 {
+        assert!(rkv.defer_disk_page(0x9000 + i, 0, 0, 128, vec![1u8; 8]));
+    }
+    rkv.blocks.insert(1, blk(1, 0, BlockLoc::Ram(1), 1, 0));
+    rkv.blocks.insert(2, blk(2, 1, BlockLoc::Disk(2), 0, 0));
+    rkv.ram_tier.insert_page(2, &[2u8; 8], 1, 1, 128);
+    rkv.disk_persisted.insert(2);
+    rkv.disk_snaps.insert(2);
+    rkv.swa_snaps.insert(swa_snap(2));
+    rkv.forward_page_evictions(None, RamEvictions::admitted(vec![(1, ram_entry(4))], Vec::new()));
+    assert!(rkv.blocks.contains_key(&1) && rkv.blocks.contains_key(&2));
+    assert_eq!(rkv.blocks.get(&2).map(|b| b.loc), Some(BlockLoc::Disk(2)));
+    assert!(rkv.disk_persisted.contains(&2) && rkv.disk_snaps.contains(&2) && rkv.swa_snaps.contains_key(&2));
+    assert!(rkv.take_prune_events().is_empty());
+}
+
+#[test]
+fn dropped_pending_disk_parent_preserves_durable_descendant() {
+    use super::super::disk_tier::{DiskAck, DiskAckOutcome};
+    let mut rkv = RadixKvManager::new(8);
+    rkv.ram_tier = RamKvTier::new(1024);
+    rkv.blocks.insert(1, blk(1, 0, BlockLoc::PendingDisk { hash: 1, gen: 7 }, 1, 0));
+    rkv.blocks.insert(2, blk(2, 1, BlockLoc::Disk(2), 0, 0));
+    rkv.pending_disk_pages.insert(1, 7);
+    rkv.disk_persisted.insert(2);
+    rkv.disk_snaps.insert(2);
+    rkv.swa_snaps.insert(swa_snap(2));
+    rkv.apply_disk_ack(DiskAck { gen: 7, is_snap: false, hash: 1, outcome: DiskAckOutcome::Dropped(DiskDropReason::IoError) });
+    assert!(rkv.blocks.contains_key(&1) && rkv.blocks.contains_key(&2));
+    assert!(!rkv.pending_disk_pages.contains_key(&1) && rkv.disk_persisted.contains(&2));
+    assert!(rkv.disk_snaps.contains(&2) && rkv.swa_snaps.contains_key(&2));
+    assert!(rkv.take_prune_events().is_empty());
+}
+
+#[test]
+fn issue22_disk_evicted_ancestor_ack_preserves_durable_subtree() {
+    use super::super::disk_tier::{DiskAck, DiskAckOutcome};
+    let mut rkv = RadixKvManager::new(8);
+    rkv.ram_tier = RamKvTier::new(1024);
+    rkv.blocks.insert(1, blk(1, 0, BlockLoc::Disk(1), 1, 0));
+    rkv.blocks.insert(2, blk(2, 1, BlockLoc::Disk(2), 1, 0));
+    rkv.blocks.insert(3, blk(3, 2, BlockLoc::Ram(3), 0, 0));
+    rkv.ram_tier.insert_page(3, &[3u8; 8], 2, 2, 128);
+    for h in [1u64, 2, 3] {
+        rkv.disk_persisted.insert(h);
+        rkv.disk_snaps.insert(h);
+        rkv.swa_snaps.insert(swa_snap(h));
+    }
+    rkv.apply_disk_ack(DiskAck { gen: 0, is_snap: false, hash: 1, outcome: DiskAckOutcome::Evicted });
+    assert!(!rkv.disk_persisted.contains(&1), "evicted ancestor's own durable marker clears");
+    assert!(rkv.blocks.contains_key(&1) && rkv.blocks.contains_key(&2) && rkv.blocks.contains_key(&3));
+    for h in [2u64, 3] {
+        assert!(rkv.disk_persisted.contains(&h) && rkv.disk_snaps.contains(&h) && rkv.swa_snaps.contains_key(&h));
+    }
+    assert_eq!(rkv.blocks.get(&2).map(|b| b.loc), Some(BlockLoc::Disk(2)));
+    assert_eq!(rkv.blocks.get(&3).map(|b| b.loc), Some(BlockLoc::Ram(3)));
+    assert!(rkv.ram_tier.contains_page(3));
+    assert!(rkv.take_prune_events().is_empty());
+}
+
+fn discovered_page(hash: u64, parent_hash: u64, block_idx: u32, block_len: u16) -> DiscoveredBlock {
+    DiscoveredBlock { hash, parent_hash, block_idx, block_len }
+}
+
+fn kept_hashes(discovered: Vec<DiscoveredBlock>) -> Vec<u64> {
+    let dir = tempfile::tempdir().unwrap();
+    let tier = make_disk_tier(dir.path(), 0x9001, u64::MAX / 2);
+    let mgr = RadixKvManager::new_with_tiers(
+        64,
+        0,
+        0,
+        Some((tier, discovered, Vec::new())),
+        std::ptr::null_mut(),
+    )
+    .unwrap();
+    let mut kept: Vec<u64> = mgr.blocks.keys().copied().collect();
+    kept.sort_unstable();
+    kept
+}
+
+#[test]
+fn startup_chain_prunes_missing_parent_and_keeps_root() {
+    let full = KV_GLOBAL_PAGE as u16;
+    assert_eq!(
+        kept_hashes(vec![
+            discovered_page(0x10, 0, 0, full),
+            discovered_page(0x11, 0x99, 1, full),
+        ]),
+        vec![0x10]
+    );
+}
+
+#[test]
+fn startup_chain_prunes_cycle() {
+    let full = KV_GLOBAL_PAGE as u16;
+    assert!(kept_hashes(vec![
+        discovered_page(0x20, 0x21, 1, full),
+        discovered_page(0x21, 0x20, 0, full),
+    ])
+    .is_empty());
+}
+
+#[test]
+fn startup_chain_prunes_partial_root() {
+    let full = KV_GLOBAL_PAGE as u16;
+    assert_eq!(
+        kept_hashes(vec![
+            discovered_page(0x40, 0, 1, full),
+            discovered_page(0x41, 0, 0, full),
+        ]),
+        vec![0x41]
+    );
+}
+
+#[test]
+fn startup_chain_validates_leaf_block_len() {
+    let full = KV_GLOBAL_PAGE as u16;
+    let min = RADIX_SUB_ALIGN as u16;
+    // Invalid leaves: below the sub-page alignment, above a global page, or
+    // unaligned are rejected.
+    assert!(kept_hashes(vec![discovered_page(0x50, 0, 0, min - 1)]).is_empty());
+    assert!(kept_hashes(vec![discovered_page(0x51, 0, 0, full + 1)]).is_empty());
+    assert!(kept_hashes(vec![discovered_page(0x52, 0, 0, full - 1)]).is_empty());
+    // A sub-page root leaf is valid.
+    assert_eq!(kept_hashes(vec![discovered_page(0x60, 0, 0, min)]), vec![0x60]);
+    // A full-page root followed by a sub-page tail leaf is valid.
+    assert_eq!(
+        kept_hashes(vec![
+            discovered_page(0x70, 0, 0, full),
+            discovered_page(0x71, 0x70, 1, full - min),
+        ]),
+        vec![0x70, 0x71]
+    );
+    // Invalid leaves under a full root are pruned while the root survives.
+    assert_eq!(
+        kept_hashes(vec![
+            discovered_page(0x80, 0, 0, full),
+            discovered_page(0x81, 0x80, 1, min - 1),
+        ]),
+        vec![0x80]
+    );
+    assert_eq!(
+        kept_hashes(vec![
+            discovered_page(0x82, 0, 0, full),
+            discovered_page(0x83, 0x82, 1, full + 1),
+        ]),
+        vec![0x82]
+    );
+    // Sub-page blocks are valid only as leaves; a full child under a sub-page
+    // root is rejected while the partial root itself survives.
+    assert_eq!(
+        kept_hashes(vec![
+            discovered_page(0x90, 0, 0, min),
+            discovered_page(0x91, 0x90, 1, full),
+        ]),
+        vec![0x90]
+    );
+}
+
+#[test]
+fn startup_chain_keeps_valid_partial_root_and_tail_files_across_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let fp = 0x9100;
+    let full = KV_GLOBAL_PAGE as u16;
+    let min = RADIX_SUB_ALIGN as u16;
+    let ns;
+    {
+        let tier = make_disk_tier(dir.path(), fp, u64::MAX / 2);
+        ns = tier.namespace_dir.clone();
+        assert!(tier.enqueue_page(0x60, 0, 0, min, Arc::from([1u8; 16])));
+        assert!(tier.enqueue_page(0x70, 0, 0, full, Arc::from([2u8; 16])));
+        assert!(tier.enqueue_page(0x71, 0x70, 1, 96, Arc::from([3u8; 16])));
+        wait_until(
+            || tier.writes.load(std::sync::atomic::Ordering::SeqCst) == 3,
+            "partial leaf disk writes",
+        );
+    }
+    let (tier, discovered, _) = DiskKvTier::open_with_provider(
+        dir.path(),
+        fp,
+        1 << 30,
+        Arc::new(TestSpace { free: u64::MAX / 2, total: 1u64 << 40 }),
+    )
+    .unwrap();
+    assert_eq!(discovered.len(), 3);
+    let mgr = RadixKvManager::new_with_tiers(
+        64,
+        0,
+        0,
+        Some((tier, discovered, Vec::new())),
+        std::ptr::null_mut(),
+    )
+    .unwrap();
+    assert_eq!(mgr.blocks.get(&0x60).map(|b| b.block_len), Some(min as usize));
+    assert_eq!(mgr.blocks.get(&0x70).map(|b| b.block_len), Some(full as usize));
+    assert_eq!(mgr.blocks.get(&0x71).map(|b| b.block_len), Some(96));
+    assert_eq!(
+        mgr.disk_tier_ref().unwrap().evictions.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "valid partial leaves must not be pruned or counted as evictions"
+    );
+    for hash in [0x60u64, 0x70, 0x71] {
+        assert!(
+            super::super::disk_index::page_path(&ns, hash).exists(),
+            "valid partial record {hash:#x} must survive restart and startup chain validation"
+        );
+    }
+}
+
+#[test]
+fn startup_chain_prunes_orphan_snap_file_and_keeps_root_snap() {
+    let dir = tempfile::tempdir().unwrap();
+    let fp = 0x9002;
+    let tier = make_disk_tier(dir.path(), fp, u64::MAX / 2);
+    tier.enqueue_snap(0x99, Arc::from([9u8; 4]));
+    wait_until(
+        || tier.writes.load(std::sync::atomic::Ordering::SeqCst) == 1,
+        "orphan snap write",
+    );
+    let ns = tier.namespace_dir.clone();
+    let orphan_path = super::super::disk_index::snap_path(&ns, 0x99);
+    assert!(orphan_path.exists());
+    let full = KV_GLOBAL_PAGE as u16;
+    let mgr = RadixKvManager::new_with_tiers(
+        64,
+        0,
+        0,
+        Some((
+            tier,
+            vec![discovered_page(0x10, 0, 0, full)],
+            vec![0x10, 0x99],
+        )),
+        std::ptr::null_mut(),
+    )
+    .unwrap();
+    assert!(mgr.disk_snaps.contains(&0x10));
+    assert!(!mgr.disk_snaps.contains(&0x99), "orphan snap must be pruned");
+    assert!(!orphan_path.exists(), "orphan snap file must be synchronously removed at startup");
+}
+
+#[test]
+fn occupied_pages_is_max_minus_free_and_distinct_from_active_pages() {
+    let mut rkv = RadixKvManager::new(4);
+    let mut kv = dummy_kv();
+    kv.max_global_pages = 4;
+    assert_eq!((rkv.occupied_pages(&kv), rkv.active_pages()), (4, 0));
+    kv.free_pages = vec![0, 2];
+    assert_eq!(rkv.occupied_pages(&kv), 2);
+    rkv.active_refs[1] = 1;
+    assert_eq!((rkv.occupied_pages(&kv), rkv.active_pages()), (2, 1));
+    kv.free_pages = vec![0, 1, 2, 3, 99];
+    assert_eq!(rkv.occupied_pages(&kv), 0, "saturating: over-full free list never underflows");
+}
+
+#[test]
+fn deferred_disk_snap_flushes_on_reconcile() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rkv = RadixKvManager::new(8);
+    rkv.disk_tier = Some(make_disk_tier(dir.path(), 51, u64::MAX / 2));
+    assert!(rkv.defer_disk_snap(7, 0, vec![3u8; 4]) && rkv.defer_disk_snap(8, 1, vec![4u8; 4]));
+    assert!(!rkv.defer_disk_snap(7, 0, vec![3u8; 4]), "duplicate hash is not parked twice");
+    assert_eq!((rkv.deferred_disk_snap_count(), rkv.deferred_disk_snap_bytes()), (2, 8));
+    rkv.poll_disk_acks();
+    assert_eq!(rkv.deferred_disk_snap_count(), 0);
+    assert!(rkv.pending_disk_snaps.contains_key(&7) && rkv.pending_disk_snaps.contains_key(&8));
+}
+
+#[test]
+fn pending_snap_ack_promotion_clears_restore_miss_cache() {
+    use super::super::disk_tier::{DiskAck, DiskAckOutcome};
+    let mut rkv = RadixKvManager::new(4);
+    rkv.pending_disk_snaps.insert(9, 7);
+    rkv.restore_miss_cache.insert(123, ("snap_missing", 512));
+    rkv.apply_disk_ack(DiskAck { gen: 7, is_snap: true, hash: 9, outcome: DiskAckOutcome::Committed });
+    assert!(rkv.disk_snaps.contains(&9) && rkv.restore_miss_cache.is_empty());
+}
+
+#[test]
+fn spill_snap_to_ram_tier_clears_restore_miss_cache() {
+    let mut rkv = RadixKvManager::new(8);
+    rkv.ram_tier = RamKvTier::new(10_000);
+    rkv.restore_miss_cache.insert(42, ("snap_missing", 512));
+    assert!(rkv.spill_snap_to_ram_tier(None, 9, swa_snap(9)));
+    assert!(rkv.ram_tier.contains_snap(9) && rkv.restore_miss_cache.is_empty());
 }
 

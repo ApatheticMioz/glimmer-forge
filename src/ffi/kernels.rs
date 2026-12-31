@@ -198,6 +198,35 @@ extern "C" {
         lora_x_out: *mut c_void,
         stream: CudaStream,
     );
+    // As above, with the residual projected off the unit direction `dir`
+    // (F32 [6656]) before it is stored, tapped and normed. A null `dir`
+    // runs the plain kernel (regardless of `dose`); `dose` is in [0, 1].
+    pub fn glimmer_post_norm_add_project_rmsnorm_to_qe(
+        delta: *const c_void,
+        post_w_f16: *const c_void,
+        next_pre_w_f16: *const c_void,
+        residual: *mut c_void,
+        tap_dst: *mut c_void,
+        xq: *mut c_void,
+        xs: *mut c_void,
+        sx: *mut f32,
+        m: c_int,
+        m_pad: c_int,
+        post_eps: f32,
+        pre_eps: f32,
+        tap_t0: c_int,
+        lora_x_out: *mut c_void,
+        dir: *const f32,
+        dose: f32,
+        stream: CudaStream,
+    );
+    pub fn glimmer_residual_project(
+        residual: *mut c_void,
+        dir: *const f32,
+        m: c_int,
+        dose: f32,
+        stream: CudaStream,
+    );
     // lora_x_out: non-null selects the WRITE_LORA_X=true kernel, writing
     // the gated F16 [M, 4096] from registers; null selects <false>.
     pub fn glimmer_attn_gate_to_qe(
@@ -321,6 +350,11 @@ extern "C" {
         desc: *const LoraGroupDesc,
         stream: CudaStream,
     ) -> c_int;
+    // Effective M ceiling for the fused fast path (GLIMMER_LORA_FAST_MAX_M,
+    // default 16). The selftest raises it to cover the TM=16 specialization
+    // even when the environment sets it below 16, then restores it.
+    pub fn glimmer_lora_fast_max_m() -> c_int;
+    pub fn glimmer_lora_set_fast_max_m(max_m: c_int);
     // Eager cuBLAS init for stacked-group LoRA; returns 0 on success.
     // Call during TargetLora::load, never lazily inside CUDA Graph capture.
     pub fn glimmer_lora_init() -> c_int;

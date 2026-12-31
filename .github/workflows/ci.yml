@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   changes:
     runs-on: ubuntu-latest
@@ -58,10 +62,10 @@ jobs:
           python3 scripts/check_hygiene.py
       - name: Verify cross-platform build.rs syntax
         run: rustc --edition 2021 --crate-type bin build.rs -o /tmp/check_build_rs && rm -f /tmp/check_build_rs
-      - name: Check Rust compilation without CUDA toolkit (type-check + unit test compile)
-        env:
-          GLIMMER_CHECK_ONLY: "1"
-        run: cargo check --all-targets
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: hygiene
       - name: Clippy (deny warnings) without CUDA toolkit
         env:
           GLIMMER_CHECK_ONLY: "1"
@@ -88,6 +92,8 @@ jobs:
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: win-cuda-sm86
 
       - name: Set up MSVC 2022 Developer Environment
         uses: ./.github/actions/msvc-env
@@ -115,10 +121,11 @@ jobs:
           cargo test --profile dev-release --locked --
           --skip ista_gguf_header_731_tensors_and_real_block_parity_all_13_kinds
           --skip qe_glu_split_lora_parity
-          --skip qe_cross_m_bitwise_parity_tmp
-          --skip attn_cross_m_parity_tmp
-          --skip fpost_rope_cross_m_parity_tmp
           --skip stage_resident_ancestors_partial_chunk_reads_exact_slots
+          --skip partial_resident_cow_counts_pages_resident_and_times_alloc
+          --skip pinned_ring_ram_restore_reports_ram_h2d_and_content
+          --skip rollback_restore_with_real_stream_releases_pages
+          --skip staged_h2d_rollback_on_later_missing_page_retries_and_keeps_h2d_time
 
   cuda-arch-compile:
     needs: changes

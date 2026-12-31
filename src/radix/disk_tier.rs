@@ -8,6 +8,8 @@
 //! scan. Free-space reserve breaches evict leaf-first from an in-memory
 //! index, bounded by the computed deficit and by a shared-volume guard
 //! that never wipes existing cache for a deficit it cannot cover.
+use super::disk_index::{open_namespace_index, page_path, snap_path, DiskIndex, IndexEntry};
+use super::namespace_lock::NamespaceLock;
 use anyhow::{Context, Result};
 use rustc_hash::FxHashMap;
 use std::collections::{HashSet, VecDeque};
@@ -22,19 +24,20 @@ use std::os::windows::fs::FileExt;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime};
 use xxhash_rust::xxh3::Xxh3;
 pub const KV_DISK_FORMAT_VERSION: u32 = 2;
 pub const HEADER_LEN: usize = 51;
 const HEADER_PREFIX_LEN: usize = 35; // magic..payload_len; checksum follows
-const FGKV_MAGIC: [u8; 4] = *b"FGKV";
+pub(super) const FGKV_MAGIC: [u8; 4] = *b"FGKV";
 const SAMPLE_LEN: usize = 1024 * 1024;
 const QUEUE_CAPACITY: usize = 2048;
 const DELETE_RETRY_CAPACITY: usize = 8192;
 const FREE_SPACE_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+const DELETE_RETRY_POLL: Duration = Duration::from_millis(10);
 pub const MAX_PENDING_BYTES: u64 = 256 * 1024 * 1024;
 const MIN_FREE_FLOOR: u64 = 8u64 << 30;
 const MIN_FREE_CEIL: u64 = 32u64 << 30;
@@ -45,82 +48,28 @@ impl DiskRecordKind {
     fn as_u8(self) -> u8 { match self { Self::Page => 0, Self::SwaSnap => 1 } }
     fn from_u8(v: u8) -> Option<Self> { match v { 0 => Some(Self::Page), 1 => Some(Self::SwaSnap), _ => None } }
 }
-fn kind_index(is_snap: bool) -> usize { if is_snap { 1 } else { 0 } }
-/// Why a write was dropped, or why an eviction was charged. `QueueFullJobs`
-/// is the bounded job channel being full; `QueueFullBytes` is the
-/// `MAX_PENDING_BYTES` pending-byte budget being exceeded. The two are
-/// distinct so job-count pressure is never conflated with byte pressure.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum DiskDropReason { LowSpace, CapFull, Oversize, IoError, QueueFullJobs, QueueFullBytes, Closed }
-impl DiskDropReason {
-    #[allow(dead_code)] // Wave 1B surfaces these names in acks / metrics.
-    pub fn as_str(self) -> &'static str {
-        match self { Self::LowSpace => "low_space", Self::CapFull => "cap_full", Self::Oversize => "oversize", Self::IoError => "io_error", Self::QueueFullJobs => "queue_full_jobs", Self::QueueFullBytes => "queue_full_bytes", Self::Closed => "closed" }
-    }
-    pub fn as_index(self) -> usize { match self { Self::LowSpace => 0, Self::CapFull => 1, Self::Oversize => 2, Self::IoError => 3, Self::QueueFullJobs => 4, Self::QueueFullBytes => 5, Self::Closed => 6 } }
-    pub fn is_unrecoverable(self) -> bool { matches!(self, Self::Oversize | Self::Closed | Self::IoError) }
-    pub const COUNT: usize = 7;
-}
-/// Per-call outcome when a tracked page enqueue does not enter the writer queue.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EnqueueSkip { Duplicate, Transient(DiskDropReason), Unrecoverable(DiskDropReason) }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DiskAckOutcome { Committed, Dropped(DiskDropReason), Evicted }
-/// Completion record for one tracked write (`gen` from `*_tracked`) or an
-/// eviction / explicit delete (`gen == 0`, no tracked job).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DiskAck { pub gen: u64, pub is_snap: bool, pub hash: u64, pub outcome: DiskAckOutcome }
-/// Per-reason, per-kind drop counts, indexed `[reason][kind]` where kind
-/// is `0 = page`, `1 = snap` and reasons follow `DiskDropReason::as_index`.
-#[allow(dead_code)] // Consumed by Wave 1B via `RadixKvManager` snapshot accessors.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DiskDropCounts { pub by_reason: [[u64; 2]; DiskDropReason::COUNT] }
-#[allow(dead_code)]
-impl DiskDropCounts {
-    pub fn get(&self, reason: DiskDropReason, is_snap: bool) -> u64 { self.by_reason[reason.as_index()][kind_index(is_snap)] }
-    pub fn total(&self) -> u64 { self.by_reason.iter().flatten().sum() }
-}
-/// Per-reason, per-kind eviction counts, indexed `[reason][kind]` like
-/// `DiskDropCounts`. Evictions (`LowSpace` / `CapFull` victims chosen by
-/// `evict_one`) are counted here only: they are not incoming drops and
-/// never increment `dropped` / `drop_counts`.
-#[allow(dead_code)] // Consumed by Batch 2 via `DiskKvTier::evictions_by_reason` / `stats`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DiskEvictionCounts { pub by_reason: [[u64; 2]; DiskDropReason::COUNT] }
-#[allow(dead_code)]
-impl DiskEvictionCounts {
-    pub fn get(&self, reason: DiskDropReason, is_snap: bool) -> u64 { self.by_reason[reason.as_index()][kind_index(is_snap)] }
-    pub fn get_reason(&self, reason: DiskDropReason) -> u64 { self.by_reason[reason.as_index()].iter().sum() }
-    pub fn total(&self) -> u64 { self.by_reason.iter().flatten().sum() }
-}
-/// Point-in-time snapshot of every `DiskKvTier` gauge/counter, including
-/// the pre-existing fields plus `pending_jobs`, `pending_bytes`,
-/// `dropped_duplicate` and `evictions_by_reason`.
-#[allow(dead_code)] // Consumed by Batch 2 via `DiskKvTier::stats`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DiskTierStats {
-    pub writes: u64, pub restores: u64, pub errors: u64, pub evictions: u64, pub dropped: u64,
-    pub used_bytes: u64, pub pending_jobs: u64, pub pending_bytes: u64, pub dropped_duplicate: u64,
-    pub free_bytes: u64, pub reserve_bytes: u64, pub drop_counts: DiskDropCounts,
-    pub evictions_by_reason: DiskEvictionCounts, pub last_drop_reason: Option<DiskDropReason>,
-}
+#[path = "disk_tier_types.rs"]
+mod disk_tier_types;
+#[allow(unused_imports)]
+pub use disk_tier_types::{
+    DiskAck, DiskAckOutcome, DiskDropCounts, DiskDropReason, DiskEvictionCounts,
+    DiskKvState, DiskTierStats, EnqueueSkip,
+};
+use disk_tier_types::{register_live, spawn_warmup, unregister_live, WarmupShared};
+#[path = "disk_read.rs"]
+mod disk_read;
+pub use disk_read::DiskRead;
+use disk_tier_types::kind_index;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadError { Transient, Corrupt }
 impl ReadError {
     #[allow(dead_code)] // Wave 1B branches on this distinction.
     pub fn is_transient(self) -> bool { matches!(self, Self::Transient) }
 }
-/// Outcome of a disk-tier read: a hit, a definite miss, or a transient
-/// lock / permission failure that must never be treated as corruption.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DiskRead {
-    Hit(Vec<u8>),
-    Miss,
-    Transient,
-}
+/// `DiskRead` lives in `disk_read` (see `pub use disk_read::DiskRead`).
 /// Windows sharing/lock violations surface as raw OS errors 32/33; other
 /// OSes use the `PermissionDenied` / `WouldBlock` kinds.
-fn is_transient_io(e: &io::Error) -> bool {
+pub(super) fn is_transient_io(e: &io::Error) -> bool {
     matches!(e.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::WouldBlock)
         || matches!(e.raw_os_error(), Some(32) | Some(33))
 }
@@ -131,9 +80,12 @@ pub struct LayoutFingerprintInputs<'a> {
     pub swa_kv_type: &'a str,
     pub swa_window: usize,
     pub loras: &'a [(String, f32)],
+    /// Control-vector projections as `(name, dose, whole-file content hash)`;
+    /// editing a vector under the same name changes the fingerprint.
+    pub projections: &'a [(String, f32, u128)],
 }
 pub fn fingerprint_hex(fingerprint: u128) -> String { format!("{fingerprint:032x}") }
-fn read_at_exact(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+pub(super) fn read_at_exact(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
     let mut done = 0usize;
     while done < buf.len() {
         #[cfg(windows)]
@@ -174,6 +126,19 @@ pub fn compute_layout_fingerprint(inp: &LayoutFingerprintInputs<'_>) -> Result<u
         hasher.update(&(name.len() as u64).to_le_bytes());
         hasher.update(name.as_bytes());
         hasher.update(&bits.to_le_bytes());
+    }
+    // Feed projections in only when present, so no-projection fingerprints are unchanged.
+    if !inp.projections.is_empty() {
+        let mut projections: Vec<(&str, u32, u128)> = inp.projections.iter().map(|(n, d, h)| (n.as_str(), d.to_bits(), *h)).collect();
+        projections.sort_unstable();
+        hasher.update(b"FGKV-projections-v1\0");
+        hasher.update(&(projections.len() as u64).to_le_bytes());
+        for &(name, dose_bits, content) in &projections {
+            hasher.update(&(name.len() as u64).to_le_bytes());
+            hasher.update(name.as_bytes());
+            hasher.update(&dose_bits.to_le_bytes());
+            hasher.update(&content.to_le_bytes());
+        }
     }
     Ok(hasher.digest128())
 }
@@ -222,11 +187,11 @@ impl FreeSpaceProvider for OsFreeSpaceProvider {
 // Header v2 layout (51 bytes): magic[4] version u32 kind u8 hash u64
 // parent_hash u64 block_idx u32 block_len u16 payload_len u32 checksum u128.
 // The checksum covers header[0..35] || payload.
-struct RecordHeader { version: u32, kind: DiskRecordKind, hash: u64, parent_hash: u64, block_idx: u32, block_len: u16, payload_len: u32, checksum: u128 }
+pub(super) struct RecordHeader { pub version: u32, pub kind: DiskRecordKind, pub hash: u64, pub parent_hash: u64, pub block_idx: u32, pub block_len: u16, pub payload_len: u32, pub checksum: u128 }
 fn header_checksum(prefix: &[u8; HEADER_PREFIX_LEN], payload: &[u8]) -> u128 {
     let mut h = Xxh3::new(); h.update(prefix); h.update(payload); h.digest128()
 }
-fn encode_header(kind: DiskRecordKind, hash: u64, parent_hash: u64, block_idx: u32, block_len: u16, payload: &[u8]) -> [u8; HEADER_LEN] {
+pub(super) fn encode_header(kind: DiskRecordKind, hash: u64, parent_hash: u64, block_idx: u32, block_len: u16, payload: &[u8]) -> [u8; HEADER_LEN] {
     let mut h = [0u8; HEADER_LEN];
     h[0..4].copy_from_slice(&FGKV_MAGIC);
     h[4..8].copy_from_slice(&KV_DISK_FORMAT_VERSION.to_le_bytes());
@@ -240,7 +205,7 @@ fn encode_header(kind: DiskRecordKind, hash: u64, parent_hash: u64, block_idx: u
     h[35..51].copy_from_slice(&header_checksum(&prefix, payload).to_le_bytes());
     h
 }
-fn parse_header(bytes: &[u8; HEADER_LEN]) -> Option<RecordHeader> {
+pub(super) fn parse_header(bytes: &[u8; HEADER_LEN]) -> Option<RecordHeader> {
     if bytes[0..4] != FGKV_MAGIC { return None; }
     Some(RecordHeader {
         version: u32::from_le_bytes(bytes[4..8].try_into().ok()?),
@@ -253,8 +218,6 @@ fn parse_header(bytes: &[u8; HEADER_LEN]) -> Option<RecordHeader> {
         checksum: u128::from_le_bytes(bytes[35..51].try_into().ok()?),
     })
 }
-fn page_path(ns_dir: &Path, hash: u64) -> PathBuf { ns_dir.join(format!("blk_{hash:016x}.fgkv")) }
-fn snap_path(ns_dir: &Path, hash: u64) -> PathBuf { ns_dir.join(format!("snp_{hash:016x}.fgsnp")) }
 #[derive(Clone, Debug)]
 enum WriteJob {
     Page { gen: u64, hash: u64, parent_hash: u64, block_idx: u32, block_len: u16, payload: Arc<[u8]> },
@@ -268,6 +231,8 @@ impl WriteJob {
     fn is_delete(&self) -> bool { matches!(self, Self::Delete { .. }) }
     fn payload(&self) -> &[u8] { match self { Self::Page { payload, .. } | Self::Snap { payload, .. } => payload, Self::Delete { .. } => &[] } }
     fn block_idx(&self) -> u32 { match self { Self::Page { block_idx, .. } | Self::Snap { block_idx, .. } => *block_idx, Self::Delete { .. } => 0 } }
+    fn parent_hash(&self) -> u64 { match self { Self::Page { parent_hash, .. } => *parent_hash, _ => 0 } }
+    fn block_len(&self) -> u16 { match self { Self::Page { block_len, .. } => *block_len, _ => 0 } }
     fn record_len(&self) -> usize { HEADER_LEN + self.payload().len() }
     fn final_path(&self, ns_dir: &Path) -> PathBuf { if self.is_snap() { snap_path(ns_dir, self.hash()) } else { page_path(ns_dir, self.hash()) } }
     fn header(&self) -> [u8; HEADER_LEN] {
@@ -324,73 +289,6 @@ fn read_record(path: &Path, expected_hash: u64, expected_len: usize, kind: DiskR
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DiscoveredBlock { pub hash: u64, pub parent_hash: u64, pub block_idx: u32, pub block_len: u16 }
-#[derive(Clone, Debug)]
-struct IndexEntry { path: PathBuf, is_snap: bool, hash: u64, block_idx: u32, len: u64, mtime: SystemTime, insert_seq: u64 }
-struct DiskIndex { entries: FxHashMap<(bool, u64), IndexEntry>, next_seq: u64 }
-impl DiskIndex {
-    fn insert(&mut self, entry: IndexEntry) { self.entries.insert((entry.is_snap, entry.hash), entry); }
-    fn take_seq(&mut self) -> u64 { let s = self.next_seq; self.next_seq += 1; s }
-    /// LRU touch on a disk hit: refresh the in-memory `mtime` only (the
-    /// on-disk file is untouched) so a hot record does not age out as
-    /// the oldest candidate in `evict_one`.
-    fn touch(&mut self, is_snap: bool, hash: u64) {
-        if let Some(entry) = self.entries.get_mut(&(is_snap, hash)) { entry.mtime = SystemTime::now(); }
-    }
-}
-/// Header-only rescan: invalid/truncated entries are skipped, stale `.tmp-*`
-/// files are removed, and files from any other format version are unlinked
-/// (logged once, aggregated) and excluded. Returns blocks, snap hashes,
-/// used bytes, and the seeded writer index.
-fn scan_namespace(ns_dir: &Path) -> (Vec<DiscoveredBlock>, Vec<u64>, u64, DiskIndex) {
-    let mut blocks = Vec::new();
-    let mut snaps = Vec::new();
-    let mut used = 0u64;
-    let mut index = DiskIndex { entries: FxHashMap::default(), next_seq: 1 };
-    let mut purged: u64 = 0;
-    let Ok(entries) = fs::read_dir(ns_dir) else { return (blocks, snaps, used, index) };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with(".tmp-") { let _ = fs::remove_file(&path); continue; }
-        let (hex, kind) = if let Some(h) = name.strip_prefix("blk_").and_then(|s| s.strip_suffix(".fgkv")) {
-            (h, DiskRecordKind::Page)
-        } else if let Some(h) = name.strip_prefix("snp_").and_then(|s| s.strip_suffix(".fgsnp")) {
-            (h, DiskRecordKind::SwaSnap)
-        } else { continue };
-        let Some(hash) = (hex.len() == 16).then(|| u64::from_str_radix(hex, 16).ok()).flatten() else { continue };
-        let file = match File::open(&path) {
-            Ok(f) => f,
-            Err(e) if is_transient_io(&e) => continue, // NTFS lock: retry next open, never purge
-            Err(_) => continue,
-        };
-        let Ok(md) = entry.metadata() else { continue };
-        // Version first (8-byte prefix): purge foreign versions even when
-        // the file is too short to hold a full v2 header.
-        let mut prefix = [0u8; 8];
-        if read_at_exact(&file, &mut prefix, 0).is_err() { continue; }
-        if prefix[0..4] != FGKV_MAGIC { continue; }
-        if u32::from_le_bytes(prefix[4..8].try_into().unwrap()) != KV_DISK_FORMAT_VERSION {
-            let _ = fs::remove_file(&path); purged += 1; continue;
-        }
-        let mut hdr = [0u8; HEADER_LEN];
-        if read_at_exact(&file, &mut hdr, 0).is_err() { continue; }
-        let Some(header) = parse_header(&hdr) else { continue };
-        if header.kind != kind || header.hash != hash || md.len() != HEADER_LEN as u64 + header.payload_len as u64 { continue; }
-        used += md.len();
-        let insert_seq = index.take_seq();
-        index.insert(IndexEntry { path, is_snap: kind == DiskRecordKind::SwaSnap, hash, block_idx: header.block_idx, len: md.len(), mtime: md.modified().unwrap_or(UNIX_EPOCH), insert_seq });
-        match kind {
-            DiskRecordKind::Page => blocks.push(DiscoveredBlock { hash, parent_hash: header.parent_hash, block_idx: header.block_idx, block_len: header.block_len }),
-            DiskRecordKind::SwaSnap => snaps.push(hash),
-        }
-    }
-    blocks.sort_by_key(|b| (b.block_idx, b.hash));
-    snaps.sort_unstable();
-    if purged > 0 {
-        tracing::info!(dir = %ns_dir.display(), purged, "purged disk KV files with unsupported format version");
-    }
-    (blocks, snaps, used, index)
-}
 fn lock_map<'a, K, V>(map: &'a Mutex<FxHashMap<K, V>>) -> MutexGuard<'a, FxHashMap<K, V>> where K: Eq + std::hash::Hash {
     map.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -424,9 +322,29 @@ fn update_used_bytes(used: &AtomicU64, old: u64, new_len: u64) {
     }
 }
 fn release_pending(pending: &AtomicU64, len: usize) { atomic_sub_saturating(pending, len as u64); }
-fn should_warn(last: &mut Option<Instant>) -> bool {
-    if last.is_none_or(|t| t.elapsed() >= LOW_SPACE_WARN_INTERVAL) { *last = Some(Instant::now()); true } else { false }
+
+/// Atomically detach one index entry and subtract its bytes from `used_bytes`.
+/// Journaling the removal happens under the same index lock, so concurrent
+/// eviction / quarantine / delete paths can never subtract the same entry twice:
+/// only the caller that actually removed the entry owns the accounting.
+fn take_entry_and_account(index: &Mutex<DiskIndex>, used: &AtomicU64, is_snap: bool, hash: u64) -> Option<IndexEntry> {
+    let mut idx = lock_index(index);
+    let entry = idx.remove_persisted(is_snap, hash)?;
+    atomic_sub_saturating(used, entry.len);
+    Some(entry)
 }
+
+#[cfg(test)]
+pub(super) type BeforeUnlinkHook = Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(test)]
+fn run_before_unlink_hook(hook: &Mutex<Option<BeforeUnlinkHook>>) {
+    let cb = hook.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(cb) = cb {
+        cb();
+    }
+}
+fn should_warn(last: &mut Option<Instant>) -> bool { if last.is_none_or(|t| t.elapsed() >= LOW_SPACE_WARN_INTERVAL) { *last = Some(Instant::now()); true } else { false } }
 struct WriterCtx {
     ns_dir: PathBuf, max_bytes: u64, reserve_override: Option<u64>, provider: Arc<dyn FreeSpaceProvider>,
     pages: InFlightMap, snaps: InFlightMap, index: Arc<Mutex<DiskIndex>>,
@@ -436,7 +354,11 @@ struct WriterCtx {
     evictions_by_reason: Arc<[AtomicU64; DiskDropReason::COUNT * 2]>,
     last_drop_reason: Arc<Mutex<Option<DiskDropReason>>>,
     free_bytes: Arc<AtomicU64>, reserve_bytes: Arc<AtomicU64>, pending_bytes: Arc<AtomicU64>,
-    pending_jobs: Arc<AtomicU64>, delete_retry: Arc<Mutex<VecDeque<DeleteOp>>>,
+    pending_jobs: Arc<AtomicU64>, jobs_done: Arc<AtomicU64>, space_cv: Arc<(Mutex<()>, Condvar)>,
+    delete_retry: Arc<Mutex<VecDeque<DeleteOp>>>,
+    warmup: Arc<WarmupShared>,
+    #[cfg(test)]
+    before_unlink: Arc<Mutex<Option<BeforeUnlinkHook>>>,
 }
 impl WriterCtx {
     fn effective_reserve(&self, total: u64) -> u64 { self.reserve_override.unwrap_or_else(|| min_free_bytes(total)) }
@@ -468,22 +390,24 @@ impl WriterCtx {
         self.evictions.fetch_add(1, Ordering::SeqCst);
         self.evictions_by_reason[reason.as_index() * 2 + kind_index(entry.is_snap)].fetch_add(1, Ordering::SeqCst);
     }
+    fn notify_space(&self) { let _g = self.space_cv.0.lock().unwrap_or_else(|e| e.into_inner()); self.space_cv.1.notify_all(); }
     fn finish_write_job(&self, job: &WriteJob) {
         if job.is_snap() { remove_in_flight_gen(&self.snaps, job.hash(), job.gen()); } else { remove_in_flight_gen(&self.pages, job.hash(), job.gen()); }
         atomic_sub_saturating(&self.pending_jobs, 1);
         release_pending(&self.pending_bytes, job.payload().len());
+        self.jobs_done.fetch_add(1, Ordering::SeqCst);
+        self.notify_space();
     }
     fn old_len_for(&self, job: &WriteJob) -> u64 {
         // Authoritative `DiskIndex` only: never fall back to `fs::metadata`.
         lock_index(&self.index).entries.get(&(job.is_snap(), job.hash())).map_or(0, |e| e.len)
     }
-    fn remove_index_entry(&self, is_snap: bool, hash: u64) -> Option<IndexEntry> { lock_index(&self.index).entries.remove(&(is_snap, hash)) }
     fn index_upsert(&self, job: &WriteJob, len: u64) {
         let path = job.final_path(&self.ns_dir);
-        let mtime = fs::metadata(&path).and_then(|m| m.modified()).unwrap_or_else(|_| SystemTime::now());
+        let file_mtime = fs::metadata(&path).and_then(|m| m.modified()).unwrap_or_else(|_| SystemTime::now());
         let mut idx = lock_index(&self.index);
         let seq = idx.take_seq();
-        idx.insert(IndexEntry { path, is_snap: job.is_snap(), hash: job.hash(), block_idx: job.block_idx(), len, mtime, insert_seq: seq });
+        idx.upsert_persisted(IndexEntry { path, is_snap: job.is_snap(), hash: job.hash(), parent_hash: job.parent_hash(), block_idx: job.block_idx(), block_len: job.block_len(), len, mtime: file_mtime, file_mtime, insert_seq: seq });
     }
 }
 /// Evict the leaf-first victim from the in-memory index: deepest
@@ -491,6 +415,8 @@ impl WriterCtx {
 /// then oldest `mtime` ASC, then earliest insertion, then largest hash.
 /// In-flight hash sets are snapshotted once, outside the filter closure.
 fn evict_one(ctx: &WriterCtx, exclude: &Path, reason: DiskDropReason) -> Option<u64> {
+    #[cfg(test)]
+    run_before_unlink_hook(&ctx.before_unlink);
     let pages_in_flight: HashSet<u64> = lock_map(&ctx.pages).keys().copied().collect();
     let snaps_in_flight: HashSet<u64> = lock_map(&ctx.snaps).keys().copied().collect();
     let victim = {
@@ -502,50 +428,97 @@ fn evict_one(ctx: &WriterCtx, exclude: &Path, reason: DiskDropReason) -> Option<
                 .then_with(|| a.mtime.cmp(&b.mtime)).then_with(|| a.insert_seq.cmp(&b.insert_seq)).then_with(|| b.hash.cmp(&a.hash))
         }).cloned()?
     };
-    ctx.remove_index_entry(victim.is_snap, victim.hash)?;
-    match fs::remove_file(&victim.path) {
-        Ok(()) => {
-            atomic_sub_saturating(&ctx.used_bytes, victim.len);
-            ctx.provider.on_reclaimed(victim.len);
+    let removed_file = match fs::remove_file(&victim.path) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => {
+            tracing::warn!(
+                path = %victim.path.display(),
+                hash = victim.hash,
+                error = %e,
+                "failed to unlink disk KV eviction victim; leaving indexed for retry"
+            );
+            return None;
+        }
+    };
+    let removed_entry = take_entry_and_account(
+        &ctx.index,
+        &ctx.used_bytes,
+        victim.is_snap,
+        victim.hash,
+    );
+    if removed_file {
+        let reclaimed = removed_entry.as_ref().map_or(victim.len, |e| e.len);
+        ctx.provider.on_reclaimed(reclaimed);
+    }
+    if let Some(entry) = removed_entry {
+        if removed_file {
             ctx.evict_record(&victim, reason);
-            Some(victim.len)
+        } else {
+            ctx.push_ack(0, victim.is_snap, victim.hash, DiskAckOutcome::Evicted);
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            // Already gone externally: reclaim the accounting, no drop signal.
-            atomic_sub_saturating(&ctx.used_bytes, victim.len);
-            ctx.provider.on_reclaimed(victim.len);
-            Some(victim.len)
-        }
-        Err(_) => { lock_index(&ctx.index).insert(victim); None }
+        Some(entry.len)
+    } else if removed_file {
+        // Another path (e.g. quarantine) detached the index entry first and
+        // accounted its bytes; the file itself was freed by this eviction.
+        ctx.evict_record(&victim, reason);
+        Some(victim.len)
+    } else {
+        None
     }
 }
+/// Queue a failed delete for bounded retry (capacity-bounded, rate-limited
+/// by `DELETE_RETRY_POLL` in `writer_loop`). Returns whether it was queued.
+fn enqueue_delete_retry(ctx: &WriterCtx, is_snap: bool, hash: u64) -> bool {
+    let mut retry = lock_deque(&ctx.delete_retry);
+    if retry.len() < DELETE_RETRY_CAPACITY { retry.push_back(DeleteOp { is_snap, hash }); true } else { false }
+}
 fn handle_delete(ctx: &WriterCtx, job: &WriteJob) {
-    atomic_sub_saturating(&ctx.pending_jobs, 1);
     let (is_snap, hash) = (job.is_snap(), job.hash());
     let path = job.final_path(&ctx.ns_dir);
-    let entry = ctx.remove_index_entry(is_snap, hash);
-    match fs::remove_file(&path) {
-        Ok(()) => {
-            // Subtract only from the authoritative index entry, never a
-            // `fs::metadata` fallback.
-            if let Some(entry) = entry {
-                atomic_sub_saturating(&ctx.used_bytes, entry.len);
-                ctx.provider.on_reclaimed(entry.len);
+    let removed_file = match fs::remove_file(&path) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => {
+            tracing::warn!(
+                path = %path.display(),
+                hash,
+                error = %e,
+                "failed to delete disk KV record; keeping indexed entry and retrying"
+            );
+            // Keep the index entry / `used_bytes` and schedule a retry
+            // instead of dropping the delete. The retry queue (tracked by
+            // `pending_deletes()`) owns the outstanding delete; this attempt
+            // is consumed, so `pending_jobs` is decremented for the attempt.
+            if !enqueue_delete_retry(ctx, is_snap, hash) {
+                tracing::error!(path = %path.display(), hash, "delete retry queue full; dropping delete after retry bound");
             }
-            ctx.evictions.fetch_add(1, Ordering::SeqCst);
-            ctx.push_ack(0, is_snap, hash, DiskAckOutcome::Evicted);
+            atomic_sub_saturating(&ctx.pending_jobs, 1);
+            ctx.jobs_done.fetch_add(1, Ordering::SeqCst);
+            ctx.notify_space();
+            return;
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            if let Some(entry) = entry {
-                atomic_sub_saturating(&ctx.used_bytes, entry.len);
-                ctx.provider.on_reclaimed(entry.len);
-            }
-            ctx.push_ack(0, is_snap, hash, DiskAckOutcome::Evicted);
+    };
+    let entry = take_entry_and_account(
+        &ctx.index,
+        &ctx.used_bytes,
+        is_snap,
+        hash,
+    );
+    if removed_file {
+        if let Some(entry) = &entry {
+            ctx.provider.on_reclaimed(entry.len);
         }
-        Err(_) => {
-            if let Some(entry) = entry { lock_index(&ctx.index).insert(entry); }
-        }
+        ctx.evictions.fetch_add(1, Ordering::SeqCst);
     }
+    if removed_file || entry.is_some() {
+        ctx.push_ack(0, is_snap, hash, DiskAckOutcome::Evicted);
+    }
+    // Decrement only after the unlink and accounting complete so observers of
+    // pending_jobs() == 0 see the delete fully finished.
+    atomic_sub_saturating(&ctx.pending_jobs, 1);
+    ctx.jobs_done.fetch_add(1, Ordering::SeqCst);
+    ctx.notify_space();
 }
 /// Drain deferred deletes whose hash is not currently in flight, preserving
 /// ordering and keeping in-flight hashes queued until their write finishes.
@@ -564,19 +537,32 @@ fn drain_delete_retry(ctx: &WriterCtx) {
         for op in keep.into_iter().rev() { q.push_front(op); }
     }
 }
-fn writer_loop(rx: &mut Receiver<WriteJob>, ctx: &WriterCtx) {
-    let mut last_warn: Option<Instant> = None;
-    let mut next: Option<WriteJob> = None;
-    loop {
-        let job = match next.take() { Some(j) => j, None => match rx.recv() { Ok(j) => j, Err(_) => break } };
-        process_writer_job(ctx, &job, &mut last_warn);
-        match rx.try_recv() {
-            Ok(j) => next = Some(j),
-            Err(TryRecvError::Empty) => drain_delete_retry(ctx),
-            Err(TryRecvError::Disconnected) => break,
-        }
+fn drain_pending_compaction(ctx: &WriterCtx) {
+    if lock_index(&ctx.index).drain_pending_compaction() {
+        ctx.jobs_done.fetch_add(1, Ordering::SeqCst);
+        ctx.notify_space();
     }
-    drain_delete_retry(ctx);
+}
+fn writer_loop(rx: &mut Receiver<WriteJob>, ctx: &WriterCtx) {
+    // Defer all index mutation until the background warm-up attaches the
+    // scanned index atomically; queued jobs wait in the bounded channel.
+    let _ = ctx.warmup.wait_ready();
+    let mut last_warn: Option<Instant> = None; let mut next: Option<WriteJob> = None;
+    loop {
+        // Poll with a bounded timeout while delete retries are pending so a
+        // blocking `recv()` cannot starve them; jobs arriving meanwhile win.
+        let job = if let Some(j) = next.take() { j } else if !lock_deque(&ctx.delete_retry).is_empty() {
+            match rx.recv_timeout(DELETE_RETRY_POLL) { Ok(j) => j, Err(RecvTimeoutError::Timeout) => { drain_delete_retry(ctx); continue; }, Err(RecvTimeoutError::Disconnected) => break }
+        } else { match rx.recv() { Ok(j) => j, Err(_) => break } };
+        process_writer_job(ctx, &job, &mut last_warn);
+        // Compaction runs here on the writer thread, never on the synchronous restore/touch path.
+        drain_pending_compaction(ctx);
+        if lock_index(&ctx.index).startup_ready() { ctx.warmup.promote_ready(); }
+        match rx.try_recv() { Ok(j) => next = Some(j), Err(TryRecvError::Empty) => drain_delete_retry(ctx), Err(TryRecvError::Disconnected) => break }
+    }
+    drain_delete_retry(ctx); drain_pending_compaction(ctx);
+    if lock_index(&ctx.index).startup_ready() { ctx.warmup.promote_ready(); }
+    ctx.notify_space();
 }
 fn process_writer_job(ctx: &WriterCtx, job: &WriteJob, last_warn: &mut Option<Instant>) {
     if job.is_delete() { handle_delete(ctx, job); return; }
@@ -676,13 +662,19 @@ pub struct DiskKvTier {
     dropped_duplicate: Arc<AtomicU64>,
     last_drop_reason: Arc<Mutex<Option<DiskDropReason>>>,
     free_bytes_gauge: Arc<AtomicU64>, reserve_bytes_gauge: Arc<AtomicU64>,
-    pending_bytes: Arc<AtomicU64>, pending_jobs: Arc<AtomicU64>, next_gen: Arc<AtomicU64>,
+    pending_bytes: Arc<AtomicU64>, pending_jobs: Arc<AtomicU64>,
+    pub(super) jobs_done: Arc<AtomicU64>, pub(super) space_cv: Arc<(Mutex<()>, Condvar)>,
+    next_gen: Arc<AtomicU64>,
     index: Arc<Mutex<DiskIndex>>,
     delete_retry: Arc<Mutex<VecDeque<DeleteOp>>>,
     provider: Arc<dyn FreeSpaceProvider>, reserve_override: Option<u64>,
     last_free_refresh: Mutex<Option<Instant>>,
     tx: Mutex<Option<SyncSender<WriteJob>>>,
-    writer: Mutex<Option<JoinHandle<()>>>
+    writer: Mutex<Option<JoinHandle<()>>>,
+    warmup: Arc<WarmupShared>,
+    warmup_thread: Option<JoinHandle<()>>, // detached on Drop; writer waits for attach
+    #[cfg(test)]
+    test_before_unlink: Arc<Mutex<Option<BeforeUnlinkHook>>>,
 }
 // Tracked / ack / delete APIs are consumed by Wave 1B (`blocks.rs` /
 // `restore.rs` migration); allow their temporary dead-code warnings here
@@ -703,50 +695,41 @@ impl DiskKvTier {
         -> Result<(Self, Vec<DiscoveredBlock>, Vec<u64>)> {
         let ns_dir = root_dir.join(fingerprint_hex(fingerprint));
         fs::create_dir_all(&ns_dir).with_context(|| format!("creating disk KV namespace {}", ns_dir.display()))?;
-        let (blocks, snaps, used, index) = scan_namespace(&ns_dir);
-        let (tx, mut rx) = mpsc::sync_channel::<WriteJob>(QUEUE_CAPACITY);
-        let pages: InFlightMap = Arc::new(Mutex::new(FxHashMap::default()));
-        let snaps_map: InFlightMap = Arc::new(Mutex::new(FxHashMap::default()));
-        let (writes, errors, evictions, dropped, restores) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)),
-            Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
-        let used_bytes = Arc::new(AtomicU64::new(used));
-        let acks: Arc<Mutex<Vec<DiskAck>>> = Arc::new(Mutex::new(Vec::new()));
-        let drop_counts: Arc<[AtomicU64; DiskDropReason::COUNT * 2]> =
-            Arc::from([const { AtomicU64::new(0) }; DiskDropReason::COUNT * 2]);
-        let evictions_by_reason: Arc<[AtomicU64; DiskDropReason::COUNT * 2]> =
-            Arc::from([const { AtomicU64::new(0) }; DiskDropReason::COUNT * 2]);
-        let dropped_duplicate = Arc::new(AtomicU64::new(0));
-        let last_drop_reason: Arc<Mutex<Option<DiskDropReason>>> = Arc::new(Mutex::new(None));
-        let free_bytes_gauge = Arc::new(AtomicU64::new(0));
-        let reserve_bytes_gauge = Arc::new(AtomicU64::new(0));
-        if let Some((free, total)) = provider.volume_space(&ns_dir) {
-            free_bytes_gauge.store(free, Ordering::SeqCst);
-            reserve_bytes_gauge.store(reserve.unwrap_or_else(|| min_free_bytes(total)), Ordering::SeqCst);
-        }
-        let pending_bytes = Arc::new(AtomicU64::new(0));
-        let pending_jobs = Arc::new(AtomicU64::new(0));
-        let delete_retry: Arc<Mutex<VecDeque<DeleteOp>>> = Arc::new(Mutex::new(VecDeque::new()));
-        let next_gen = Arc::new(AtomicU64::new(1));
-        let index = Arc::new(Mutex::new(index));
-        let ctx = WriterCtx {
-            ns_dir: ns_dir.clone(), max_bytes, reserve_override: reserve, provider: provider.clone(),
-            pages: pages.clone(), snaps: snaps_map.clone(), index: index.clone(),
-            writes: writes.clone(), errors: errors.clone(), evictions: evictions.clone(), dropped: dropped.clone(),
-            used_bytes: used_bytes.clone(), acks: acks.clone(),
-            drop_counts: drop_counts.clone(), evictions_by_reason: evictions_by_reason.clone(),
-            last_drop_reason: last_drop_reason.clone(),
-            free_bytes: free_bytes_gauge.clone(), reserve_bytes: reserve_bytes_gauge.clone(),
-            pending_bytes: pending_bytes.clone(), pending_jobs: pending_jobs.clone(),
-            delete_retry: delete_retry.clone(),
-        };
-        let handle = thread::Builder::new().name("glimmer-kv-disk".to_string())
-            .spawn(move || writer_loop(&mut rx, &ctx)).context("spawning glimmer-kv-disk writer thread")?;
-        Ok((Self { namespace_dir: ns_dir, in_flight_pages: pages, in_flight_snaps: snaps_map,
-            writes, restores, errors, evictions, dropped, used_bytes, acks, drop_counts,
-            evictions_by_reason, dropped_duplicate, last_drop_reason, free_bytes_gauge, reserve_bytes_gauge,
-            pending_bytes, pending_jobs, next_gen, index, delete_retry, provider, reserve_override: reserve,
-            last_free_refresh: Mutex::new(None),
-            tx: Mutex::new(Some(tx)), writer: Mutex::new(Some(handle)) }, blocks, snaps))
+        let (blocks, snaps, used, index) = open_namespace_index(&ns_dir, fingerprint)
+            .map_err(|e| anyhow::anyhow!(e))
+            .with_context(|| format!("opening disk KV namespace {}", ns_dir.display()))?;
+        let warmup = Arc::new(WarmupShared::new());
+        warmup.mark_ready(blocks.clone(), snaps.clone(), used, index.files(), index.startup_ready());
+        // Caller attaches `blocks`/`snaps` directly; clear the pending flag so
+        // a later `attach_ready_disk_warmup` cannot double-attach them.
+        warmup.clear_discovered_pending();
+        let tier = disk_tier_types::build_tier(ns_dir, provider, reserve, max_bytes, index, used, warmup.clone())?;
+        register_live(&warmup);
+        Ok((tier, blocks, snaps))
+    }
+    /// Non-blocking open: binds the namespace lock and initializes
+    /// free/reserve gauges immediately, then runs the scan / warm
+    /// reconcile on a background thread. Returns empty discovered
+    /// blocks/snaps; use `wait_ready` / `take_discovered` to observe the
+    /// attached index. Lookups miss while warming; writes are deferred
+    /// by the writer thread until the index attaches atomically.
+    pub fn open_with_reserve_nonblocking(root_dir: &Path, fingerprint: u128, max_bytes: u64, reserve: Option<u64>)
+        -> Result<(Self, Vec<DiscoveredBlock>, Vec<u64>)> {
+        Self::open_with_provider_and_reserve_nonblocking(root_dir, fingerprint, max_bytes, Arc::new(OsFreeSpaceProvider), reserve)
+    }
+    pub fn open_with_provider_and_reserve_nonblocking(root_dir: &Path, fingerprint: u128, max_bytes: u64, provider: Arc<dyn FreeSpaceProvider>, reserve: Option<u64>)
+        -> Result<(Self, Vec<DiscoveredBlock>, Vec<u64>)> {
+        let ns_dir = root_dir.join(fingerprint_hex(fingerprint));
+        fs::create_dir_all(&ns_dir).with_context(|| format!("creating disk KV namespace {}", ns_dir.display()))?;
+        let namespace_lock = NamespaceLock::acquire(&ns_dir)
+            .map_err(|e| anyhow::anyhow!(e))
+            .with_context(|| format!("opening disk KV namespace {}", ns_dir.display()))?;
+        let warmup = Arc::new(WarmupShared::new());
+        let mut tier = disk_tier_types::build_tier(ns_dir.clone(), provider, reserve, max_bytes, DiskIndex::new_warming(fingerprint), 0, warmup.clone())?;
+        let handle = spawn_warmup(ns_dir, fingerprint, namespace_lock, tier.index.clone(), tier.used_bytes.clone(), warmup.clone());
+        tier.warmup_thread = Some(handle);
+        register_live(&warmup);
+        Ok((tier, Vec::new(), Vec::new()))
     }
     fn note_drop_metrics_only(&self, reason: DiskDropReason, is_snap: bool) {
         self.dropped.fetch_add(1, Ordering::SeqCst);
@@ -766,6 +749,7 @@ impl DiskKvTier {
     /// Monotonic count of writer-dropped incoming records (evictions are
     /// counted separately via `evictions` / `evictions_by_reason`).
     pub fn dropped_count(&self) -> u64 { self.dropped.load(Ordering::SeqCst) }
+    pub fn startup_ready(&self) -> bool { lock_index(&self.index).startup_ready() }
     /// Drain completion acks (commits, drops, evictions) in writer order.
     pub fn take_acks(&self) -> Vec<DiskAck> { std::mem::take(&mut *lock_vec(&self.acks)) }
     pub fn last_drop_reason(&self) -> Option<DiskDropReason> { *lock_opt(&self.last_drop_reason) }
@@ -787,6 +771,7 @@ impl DiskKvTier {
     pub fn dropped_duplicate(&self) -> u64 { self.dropped_duplicate.load(Ordering::SeqCst) }
     pub fn pending_deletes(&self) -> usize { lock_deque(&self.delete_retry).len() }
     pub fn stats(&self) -> DiskTierStats {
+        let index = lock_index(&self.index);
         DiskTierStats {
             writes: self.writes.load(Ordering::SeqCst), restores: self.restores.load(Ordering::SeqCst),
             errors: self.errors.load(Ordering::SeqCst), evictions: self.evictions.load(Ordering::SeqCst),
@@ -795,6 +780,9 @@ impl DiskKvTier {
             dropped_duplicate: self.dropped_duplicate(), free_bytes: self.free_bytes(),
             reserve_bytes: self.reserve_bytes(), drop_counts: self.drop_counts_by_reason(),
             evictions_by_reason: self.evictions_by_reason(), last_drop_reason: self.last_drop_reason(),
+            index_persistence_errors: index.persistence_errors(),
+            index_journal_degraded: index.journal_degraded(),
+            disk_kv_state: self.disk_kv_state(), scanned_files: self.scanned_files(), indexed_bytes: self.indexed_bytes(),
         }
     }
     /// Refresh the `free_bytes` / `reserve_bytes` gauges from the
@@ -812,6 +800,15 @@ impl DiskKvTier {
         self.reserve_bytes_gauge.store(self.reserve_override.unwrap_or_else(|| min_free_bytes(total)), Ordering::SeqCst);
         *lock_opt(&self.last_free_refresh) = Some(Instant::now());
         true
+    }
+    pub(super) fn is_closed(&self) -> bool { self.tx.lock().unwrap_or_else(|e| e.into_inner()).is_none() }
+    pub fn has_write_room(&self, need_bytes: usize) -> bool {
+        self.pending_bytes.load(Ordering::SeqCst).saturating_add(need_bytes as u64) <= MAX_PENDING_BYTES
+            && self.pending_jobs.load(Ordering::SeqCst) < QUEUE_CAPACITY as u64
+    }
+    /// Wait for writer-queue headroom while the writer is alive, non-warming, and progressing.
+    pub fn wait_for_write_room(&self, need_bytes: usize, slice: Duration, max_total: Duration) -> bool {
+        disk_tier_types::wait_for_write_room_impl(self, need_bytes, slice, max_total)
     }
     fn dispatch(&self, job: WriteJob) -> Result<(), DiskDropReason> {
         let tx = {
@@ -862,34 +859,18 @@ impl DiskKvTier {
     pub fn enqueue_snap_tracked(&self, hash: u64, payload: Arc<[u8]>) -> Option<u64> {
         self.enqueue_snap_tracked_at(hash, 0, payload)
     }
-    pub fn enqueue_snap_tracked_at(&self, hash: u64, block_idx: u32, payload: Arc<[u8]>) -> Option<u64> {
-        if payload.len() > u32::MAX as usize {
-            if snap_path(&self.namespace_dir, hash).is_file() { self.note_drop_metrics_only(DiskDropReason::Oversize, true); }
-            else { self.note_drop(DiskDropReason::Oversize, true, hash, None); }
-            return None;
-        }
-        let gen = self.next_gen.fetch_add(1, Ordering::SeqCst);
-        let plen = payload.len();
-        let final_path = snap_path(&self.namespace_dir, hash);
-        let prev = self.pending_bytes.fetch_add(plen as u64, Ordering::SeqCst);
-        if prev + plen as u64 > MAX_PENDING_BYTES {
-            release_pending(&self.pending_bytes, plen);
-            if final_path.is_file() { self.note_duplicate(); } else { self.note_drop(DiskDropReason::QueueFullBytes, true, hash, Some(gen)); }
-            return None;
-        }
-        self.pending_jobs.fetch_add(1, Ordering::SeqCst);
-        let mut guard = lock_map(&self.in_flight_snaps);
-        let prev_entry = guard.insert(hash, (gen, payload.clone()));
+    pub fn enqueue_snap_tracked_at(&self, hash: u64, block_idx: u32, payload: Arc<[u8]>) -> Option<u64> { self.enqueue_snap_tracked_at_ex(hash, block_idx, payload).ok() }
+    /// Like `enqueue_page_tracked_ex`: distinguishes transient `QueueFull*`
+    /// from permanent `Oversize`/`Closed` (and already-durable `Duplicate`).
+    pub fn enqueue_snap_tracked_at_ex(&self, hash: u64, block_idx: u32, payload: Arc<[u8]>) -> Result<u64, EnqueueSkip> {
+        if payload.len() > u32::MAX as usize { if snap_path(&self.namespace_dir, hash).is_file() { self.note_drop_metrics_only(DiskDropReason::Oversize, true); } else { self.note_drop(DiskDropReason::Oversize, true, hash, None); } return Err(EnqueueSkip::Unrecoverable(DiskDropReason::Oversize)); }
+        let gen = self.next_gen.fetch_add(1, Ordering::SeqCst); let plen = payload.len(); let final_path = snap_path(&self.namespace_dir, hash);
+        if self.pending_bytes.fetch_add(plen as u64, Ordering::SeqCst) + plen as u64 > MAX_PENDING_BYTES { release_pending(&self.pending_bytes, plen); return if final_path.is_file() { self.note_duplicate(); Err(EnqueueSkip::Duplicate) } else { self.note_drop(DiskDropReason::QueueFullBytes, true, hash, Some(gen)); Err(EnqueueSkip::Transient(DiskDropReason::QueueFullBytes)) }; }
+        self.pending_jobs.fetch_add(1, Ordering::SeqCst); let mut guard = lock_map(&self.in_flight_snaps); let prev_entry = guard.insert(hash, (gen, payload.clone()));
         match self.dispatch(WriteJob::Snap { gen, hash, block_idx, payload }) {
-            Ok(()) => { drop(guard); Some(gen) }
-            Err(reason) => {
-                match prev_entry { Some(old) => { guard.insert(hash, old); } None => { guard.remove(&hash); } }
-                drop(guard);
-                atomic_sub_saturating(&self.pending_jobs, 1);
-                release_pending(&self.pending_bytes, plen);
-                if final_path.is_file() { self.note_duplicate(); } else { self.note_drop(reason, true, hash, Some(gen)); }
-                None
-            }
+            Ok(()) => { drop(guard); Ok(gen) }
+            Err(reason) => { match prev_entry { Some(old) => { guard.insert(hash, old); } None => { guard.remove(&hash); } } drop(guard); atomic_sub_saturating(&self.pending_jobs, 1); release_pending(&self.pending_bytes, plen);
+                if final_path.is_file() { self.note_duplicate(); Err(EnqueueSkip::Duplicate) } else { self.note_drop(reason, true, hash, Some(gen)); Err(if reason.is_unrecoverable() { EnqueueSkip::Unrecoverable(reason) } else { EnqueueSkip::Transient(reason) }) } }
         }
     }
     pub fn enqueue_page(&self, hash: u64, parent_hash: u64, block_idx: u32, block_len: u16, payload: Arc<[u8]>) -> bool {
@@ -925,58 +906,78 @@ impl DiskKvTier {
             None => { atomic_sub_saturating(&self.pending_jobs, 1); }
         }
     }
-    fn remove_index_entry(&self, is_snap: bool, hash: u64) -> Option<IndexEntry> {
-        lock_index(&self.index).entries.remove(&(is_snap, hash))
+    /// Remove a record synchronously during startup chain pruning so the
+    /// metrics published before HTTP ready reflect the post-prune state.
+    /// Falls back to the writer retry queue if the unlink fails.
+    pub(super) fn remove_record_now(&self, is_snap: bool, hash: u64) {
+        if !self.is_ready() { self.enqueue_delete(hash, is_snap); return; }
+        let path = if is_snap {
+            snap_path(&self.namespace_dir, hash)
+        } else {
+            page_path(&self.namespace_dir, hash)
+        };
+        let removed_file = match fs::remove_file(&path) {
+            Ok(()) => true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    hash,
+                    is_snap,
+                    error = %e,
+                    "failed to prune disk KV record synchronously; queueing delete retry"
+                );
+                self.enqueue_delete(hash, is_snap);
+                return;
+            }
+        };
+        let entry = take_entry_and_account(&self.index, &self.used_bytes, is_snap, hash);
+        if removed_file {
+            if let Some(entry) = &entry {
+                self.provider.on_reclaimed(entry.len);
+            }
+            self.evictions.fetch_add(1, Ordering::SeqCst);
+        }
+        if entry.is_some() || removed_file {
+            lock_vec(&self.acks).push(DiskAck {
+                gen: 0,
+                is_snap,
+                hash,
+                outcome: DiskAckOutcome::Evicted,
+            });
+        }
     }
     fn quarantine_corrupt(&self, path: &Path, is_snap: bool, hash: u64, _expected_len: usize) {
-        let entry = self.remove_index_entry(is_snap, hash);
-        match fs::remove_file(path) {
-            Ok(()) => {
-                if let Some(entry) = entry { atomic_sub_saturating(&self.used_bytes, entry.len); }
+        if !self.is_ready() { return; }
+        #[cfg(test)]
+        run_before_unlink_hook(&self.test_before_unlink);
+        let removed_file = match fs::remove_file(path) {
+            Ok(()) => true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    hash,
+                    error = %e,
+                    "failed to quarantine corrupt disk KV record; keeping indexed entry"
+                );
+                return;
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                if let Some(entry) = entry { atomic_sub_saturating(&self.used_bytes, entry.len); }
-            }
-            Err(_) => {
-                if let Some(entry) = entry { lock_index(&self.index).insert(entry); }
-            }
-        }
-    }
-    fn read_with_ex(&self, is_snap: bool, hash: u64, expected_len: usize) -> DiskRead {
-        let map = if is_snap { &self.in_flight_snaps } else { &self.in_flight_pages };
-        if let Some((_, payload)) = lock_map(map).get(&hash).cloned() {
-            return if payload.len() == expected_len {
-                self.restores.fetch_add(1, Ordering::SeqCst);
-                DiskRead::Hit(payload.to_vec())
-            } else { DiskRead::Miss };
-        }
-        let (path, kind) = if is_snap { (snap_path(&self.namespace_dir, hash), DiskRecordKind::SwaSnap) } else { (page_path(&self.namespace_dir, hash), DiskRecordKind::Page) };
-        match read_record(&path, hash, expected_len, kind) {
-            ReadOutcome::Found(payload) => {
-                lock_index(&self.index).touch(is_snap, hash);
-                self.restores.fetch_add(1, Ordering::SeqCst); DiskRead::Hit(payload.to_vec())
-            }
-            ReadOutcome::Missing => DiskRead::Miss,
-            ReadOutcome::Err(ReadError::Transient) => DiskRead::Transient,
-            ReadOutcome::Err(ReadError::Corrupt) => {
-                self.errors.fetch_add(1, Ordering::SeqCst);
-                self.quarantine_corrupt(&path, is_snap, hash, expected_len);
-                DiskRead::Miss
+        };
+        let removed_entry =
+            take_entry_and_account(&self.index, &self.used_bytes, is_snap, hash);
+        if removed_file {
+            if let Some(entry) = &removed_entry {
+                self.provider.on_reclaimed(entry.len);
             }
         }
-    }
-    pub fn read_page_ex(&self, hash: u64, expected_len: usize) -> DiskRead { self.read_with_ex(false, hash, expected_len) }
-    pub fn read_snap_ex(&self, hash: u64, expected_len: usize) -> DiskRead { self.read_with_ex(true, hash, expected_len) }
-    pub fn read_page(&self, hash: u64, expected_len: usize) -> Option<Arc<[u8]>> {
-        match self.read_page_ex(hash, expected_len) { DiskRead::Hit(bytes) => Some(bytes.into()), _ => None }
-    }
-    pub fn read_snap(&self, hash: u64, expected_len: usize) -> Option<Arc<[u8]>> {
-        match self.read_snap_ex(hash, expected_len) { DiskRead::Hit(bytes) => Some(bytes.into()), _ => None }
     }
 }
 impl Drop for DiskKvTier {
     fn drop(&mut self) {
+        unregister_live(&self.warmup);
         if let Ok(mut tx) = self.tx.lock() { tx.take(); } // writer drains queued jobs, then recv() errors out
+        { let _g = self.space_cv.0.lock().unwrap_or_else(|e| e.into_inner()); self.space_cv.1.notify_all(); }
         if let Ok(mut writer) = self.writer.lock() {
             if let Some(handle) = writer.take() { let _ = handle.join(); }
         }

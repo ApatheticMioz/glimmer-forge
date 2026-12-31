@@ -89,10 +89,17 @@ fn extract_unclosed_xml_attr(tag: &str, attr: &str) -> Option<String> {
     None
 }
 
+/// A parsed tool name is allowed when it is well-formed and either no tools
+/// were declared (free-form/legacy) or it matches exactly one declared name
+/// after duplicate-name canonicalization.
+fn allowed_tool_name(name: &str, declared: &[String]) -> bool {
+    is_valid_atem_name(name) && (declared.is_empty() || declared.iter().any(|d| d == name))
+}
+
 /// Parse an `<atem:invoke ...>` header starting at `inv_pos`.
 /// Returns `Ok((Some(name), inner_start))` for a valid (or cleanly repaired)
-/// invoke, `Ok((None, next_cursor))` to skip a malformed invoke safely, or
-/// `Err(())` when truncated with no closing delimiter.
+/// invoke, `Ok((None, next_cursor))` to skip a malformed or undeclared invoke
+/// safely, or `Err(())` when truncated with no closing delimiter.
 pub(super) fn parse_invoke_header(
     block: &str,
     inv_pos: usize,
@@ -116,9 +123,7 @@ pub(super) fn parse_invoke_header(
                 .or_else(|| extract_unclosed_xml_attr(raw_hdr, "name"))
                 .unwrap_or_default();
             let name = normalize_duplicated_tool_name(&raw_name, declared);
-            let allowed = is_valid_atem_name(&name)
-                && (declared.is_empty() || declared.iter().any(|d| d == &name));
-            return Ok((if allowed { Some(name) } else { None }, p_pos));
+            return Ok((if allowed_tool_name(&name, declared) { Some(name) } else { None }, p_pos));
         }
     }
 
@@ -135,8 +140,7 @@ pub(super) fn parse_invoke_header(
     let tag_hdr = &block[hdr_start..tag_end];
     let raw_name = extract_xml_attr(tag_hdr, "name").unwrap_or_default();
     let name = normalize_duplicated_tool_name(&raw_name, declared);
-    let valid = is_valid_atem_name(&name);
-    Ok((if valid { Some(name) } else { None }, tag_end + 1))
+    Ok((if allowed_tool_name(&name, declared) { Some(name) } else { None }, tag_end + 1))
 }
 
 /// Parse an `<atem:parameter ...>` header starting at `p_pos` inside `inner`.

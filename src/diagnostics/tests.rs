@@ -58,6 +58,20 @@ fn request_record(
         restore_retries,
         restore_reason: restore_reason.to_owned(),
         restore_missing_page_idx: None,
+        restore_pages_resident: 3,
+        restore_pages_ram: 2,
+        restore_pages_disk: 1,
+        restore_pages_pending_disk: 1,
+        restore_pages_deferred: 1,
+        restore_pages_dead: 1,
+        restore_bytes_spilled: 4096,
+        restore_pages_attempted: 5,
+        restore_scan_ms: 0.5,
+        restore_snap_resolve_ms: 1.5,
+        restore_alloc_ms: 2.5,
+        restore_ram_ms: 3.5,
+        restore_disk_ms: 4.5,
+        restore_h2d_ms: 5.5,
         disk_pending_jobs: 0,
         disk_pending_bytes: 0,
     }
@@ -489,4 +503,117 @@ fn export_missing_input_is_an_error() {
         anomalies_only: false,
     });
     assert!(result.is_err());
+}
+
+#[test]
+fn sanitized_export_preserves_restore_page_tier_and_subphase_fields() {
+    let dir = TempDir::new().unwrap();
+    let mut input_record = export_request_json(
+        current_ts_unix_ms(),
+        "req_000001",
+        "pfx_0123abcd",
+        "stop",
+        0,
+        120,
+    );
+    let obj = input_record.as_object_mut().unwrap();
+    obj.insert("restore_pages_resident".to_owned(), json!(3));
+    obj.insert("restore_pages_ram".to_owned(), json!(2));
+    obj.insert("restore_pages_disk".to_owned(), json!(1));
+    obj.insert("restore_pages_pending_disk".to_owned(), json!(1));
+    obj.insert("restore_pages_deferred".to_owned(), json!(1));
+    obj.insert("restore_pages_dead".to_owned(), json!(1));
+    obj.insert("restore_bytes_spilled".to_owned(), json!(4096));
+    obj.insert("restore_pages_attempted".to_owned(), json!(5));
+    obj.insert("restore_scan_ms".to_owned(), json!(0.5));
+    obj.insert("restore_snap_resolve_ms".to_owned(), json!(1.5));
+    obj.insert("restore_alloc_ms".to_owned(), json!(2.5));
+    obj.insert("restore_ram_ms".to_owned(), json!(3.5));
+    obj.insert("restore_disk_ms".to_owned(), json!(4.5));
+    obj.insert("restore_h2d_ms".to_owned(), json!(5.5));
+    let input = dir.path().join("input.jsonl");
+    fs::write(&input, format!("{}\n", input_record)).unwrap();
+    let output = dir.path().join("clean.jsonl");
+    let report = export_jsonl(&ExportOptions {
+        input,
+        output: output.clone(),
+        sanitize: true,
+        last_secs: None,
+        anomalies_only: false,
+    })
+    .unwrap();
+    assert_eq!(report.records_written, 1);
+    assert_eq!(report.lines_omitted, 0);
+    assert_eq!(report.fields_stripped, 0, "new fields must not be stripped");
+    let lines = read_lines(&output);
+    assert_eq!(lines.len(), 1);
+    let exported: Value = serde_json::from_str(&lines[0]).unwrap();
+    assert_eq!(exported["restore_pages_resident"], 3);
+    assert_eq!(exported["restore_pages_ram"], 2);
+    assert_eq!(exported["restore_pages_disk"], 1);
+    assert_eq!(exported["restore_pages_pending_disk"], 1);
+    assert_eq!(exported["restore_pages_deferred"], 1);
+    assert_eq!(exported["restore_pages_dead"], 1);
+    assert_eq!(exported["restore_bytes_spilled"], 4096);
+    assert_eq!(exported["restore_pages_attempted"], 5);
+    assert_eq!(exported["restore_scan_ms"], 0.5);
+    assert_eq!(exported["restore_snap_resolve_ms"], 1.5);
+    assert_eq!(exported["restore_alloc_ms"], 2.5);
+    assert_eq!(exported["restore_ram_ms"], 3.5);
+    assert_eq!(exported["restore_disk_ms"], 4.5);
+    assert_eq!(exported["restore_h2d_ms"], 5.5);
+}
+
+#[test]
+fn v1_record_without_restore_page_tier_fields_deserializes_with_defaults() {
+    // A v1 record as written before Issue #30: no restore_pages_* /
+    // restore_*_ms fields at all. A `&'static str` literal is required
+    // because `RequestSummaryRecord` only implements
+    // `Deserialize<'static>` (its `event_type` is `&'static str`).
+    const V1: &str = r#"{"schema_version":1,"event_type":"request_summary","ts_unix_ms":1,"run_id":"test-run","req_alias":"req_000001","prefix_1k_alias":"pfx_0123abcd","endpoint":"openai_chat","stream":false,"outcome":"stop","prompt_tokens":100,"cached_tokens":64,"uncached_tokens":36,"completion_tokens":10,"queue_wait_ms":1,"prep_ms":2,"restore_ms":3,"prefill_ms":10,"decode_ms":20,"total_ms":120,"ttft_ms":12.5,"decode_tps":50.0,"wall_output_tps":40.0,"spec_proposed":4,"spec_accepted":3,"spec_steps":2,"restore_tier":"ram","restore_initial_structural_tokens":64,"restore_effective_tokens":64,"restore_retries":0,"restore_reason":"hit","restore_missing_page_idx":null,"disk_pending_jobs":0,"disk_pending_bytes":0}"#;
+    let mut record: RequestSummaryRecord = serde_json::from_str(V1).unwrap();
+    assert_eq!(record.restore_pages_resident, 0);
+    assert_eq!(record.restore_pages_ram, 0);
+    assert_eq!(record.restore_pages_disk, 0);
+    assert_eq!(record.restore_pages_pending_disk, 0);
+    assert_eq!(record.restore_pages_deferred, 0);
+    assert_eq!(record.restore_pages_dead, 0);
+    assert_eq!(record.restore_bytes_spilled, 0);
+    assert_eq!(record.restore_pages_attempted, 0);
+    assert_eq!(record.restore_scan_ms, 0.0);
+    assert_eq!(record.restore_snap_resolve_ms, 0.0);
+    assert_eq!(record.restore_alloc_ms, 0.0);
+    assert_eq!(record.restore_ram_ms, 0.0);
+    assert_eq!(record.restore_disk_ms, 0.0);
+    assert_eq!(record.restore_h2d_ms, 0.0);
+    assert!(sanitize_request_summary(&mut record), "defaulted v1 record must sanitize");
+}
+
+#[test]
+fn sanitizer_preserves_and_rejects_restore_subphase_fields() {
+    let mut record = request_record(1, 10, 0, "hit", "req_000001".to_owned());
+    assert!(sanitize_request_summary(&mut record));
+    assert_eq!(record.restore_pages_resident, 3);
+    assert_eq!(record.restore_pages_ram, 2);
+    assert_eq!(record.restore_pages_disk, 1);
+    assert_eq!(record.restore_pages_pending_disk, 1);
+    assert_eq!(record.restore_pages_deferred, 1);
+    assert_eq!(record.restore_pages_dead, 1);
+    assert_eq!(record.restore_bytes_spilled, 4096);
+    assert_eq!(record.restore_pages_attempted, 5);
+    assert_eq!(record.restore_scan_ms, 0.5);
+    assert_eq!(record.restore_snap_resolve_ms, 1.5);
+    assert_eq!(record.restore_alloc_ms, 2.5);
+    assert_eq!(record.restore_ram_ms, 3.5);
+    assert_eq!(record.restore_disk_ms, 4.5);
+    assert_eq!(record.restore_h2d_ms, 5.5);
+    let mut record = request_record(1, 10, 0, "hit", "req_000001".to_owned());
+    record.restore_h2d_ms = f64::NAN;
+    assert!(!sanitize_request_summary(&mut record));
+    let mut record = request_record(1, 10, 0, "hit", "req_000001".to_owned());
+    record.restore_scan_ms = -1.0;
+    assert!(!sanitize_request_summary(&mut record));
+    let mut record = request_record(1, 10, 0, "hit", "req_000001".to_owned());
+    record.restore_disk_ms = f64::INFINITY;
+    assert!(!sanitize_request_summary(&mut record));
 }

@@ -190,6 +190,10 @@ impl SnapCache {
         self.entries.len()
     }
 
+    pub fn budget_bytes(&self) -> usize {
+        self.budget_bytes
+    }
+
     pub fn hidraft_budget_bytes(&self) -> usize {
         self.hidraft_budget_bytes
     }
@@ -391,6 +395,7 @@ impl SnapCache {
                 None => break,
             }
         }
+        debug_assert!(self.swa_dflash_total_bytes() <= self.budget_bytes || self.entries.len() <= 1);
         evicted
     }
 
@@ -769,5 +774,75 @@ mod tests {
         assert!(cache.contains_key(&100), "active TurnCkpt must survive Reply insert");
         assert!(cache.contains_key(&101), "fresh Reply must survive");
         assert!(cache.swa_dflash_total_bytes() <= SNAP_BUDGET_BYTES);
+    }
+
+    #[test]
+    fn snap_cache_stays_within_budgets_across_many_full_size_inserts() {
+        const KIB: usize = 1024;
+        // Real full-size snap: 43 MiB SWA + 2 x 25 MiB DFlash = 93 MiB,
+        // under a 4096 MiB budget. Scale both by 1/1024 (43/25/93 KiB,
+        // 4096 KiB budget) so the invariant is exercised without
+        // allocating GiBs in CI; each insert still goes through the
+        // full DFlash-strip then whole-entry eviction path.
+        let mut cache = SnapCache::new(4096 * KIB);
+        assert_eq!(cache.budget_bytes(), 4096 * KIB);
+        for i in 1..=100u64 {
+            cache.insert(snap_dflash(i, 43 * KIB, 25 * KIB, i, SnapTier::Reply));
+            assert!(
+                cache.swa_dflash_total_bytes() <= cache.budget_bytes(),
+                "insert {i}: SWA/DFlash total {} exceeds budget {}",
+                cache.swa_dflash_total_bytes(),
+                cache.budget_bytes()
+            );
+        }
+        // HiDraft is budgeted separately from SWA/DFlash. Enforce it
+        // the way `snapshot_tail` does -- `make_room_for_hidraft`
+        // against `hidraft_budget_bytes()` before inserting -- on a
+        // second cache whose private HiDraft budget is scaled down
+        // in-module (1 GiB default -> 4096 KiB) to match the scale
+        // above, so the bound is asserted against a real cap.
+        let mut hd = SnapCache::new(4096 * KIB);
+        hd.hidraft_budget_bytes = 4096 * KIB;
+        assert_eq!(hd.hidraft_budget_bytes(), 4096 * KIB);
+        for i in 1..=100u64 {
+            let mut s = snap(i, 0, i, SnapTier::Reply);
+            s.hidraft_q8 = Some(Arc::new(vec![0u8; 93 * KIB]));
+            hd.make_room_for_hidraft(93 * KIB, hd.hidraft_budget_bytes());
+            hd.insert(s);
+            assert!(
+                hd.hidraft_total_bytes() <= hd.hidraft_budget_bytes(),
+                "insert {i}: HiDraft total {} exceeds budget {}",
+                hd.hidraft_total_bytes(),
+                hd.hidraft_budget_bytes()
+            );
+            assert!(hd.swa_dflash_total_bytes() <= hd.budget_bytes(), "insert {i}: SWA/DFlash total exceeds budget");
+        }
+    }
+
+    #[test]
+    fn single_oversized_snap_survives_via_len_one_escape() {
+        // A lone snap larger than the budget must be kept: phase 1 strips
+        // its DFlash halves, phase 2 stops at len <= 1, and the
+        // debug_assert! in evict_to_budget must not trip. The SWA payload
+        // stays intact even though the total still exceeds the budget.
+        let mut cache = SnapCache::new(100);
+        let evicted = cache.insert(snap_dflash(1, 150, 50, 1, SnapTier::Reply));
+        assert!(evicted.is_empty());
+        assert_eq!(cache.len(), 1);
+        assert!(cache.contains_key(&1));
+        {
+            let snap = cache.get_mut(&1).unwrap();
+            assert!(snap.dflash_k.is_none() && snap.dflash_v.is_none(), "DFlash halves must be stripped first");
+            assert_eq!(snap.swa_bytes.len(), 150, "oversized SWA payload must be preserved");
+        }
+        assert_eq!(cache.swa_dflash_total_bytes(), 150);
+        assert!(cache.swa_dflash_total_bytes() > cache.budget_bytes(), "lone oversized snap exceeds budget by design");
+        assert_eq!(cache.snap_evictions, 0);
+        // The escape is len <= 1 only: a second insert resumes eviction.
+        let evicted = cache.insert(snap(2, 40, 2, SnapTier::Reply));
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].0, 1);
+        assert!(!cache.contains_key(&1) && cache.contains_key(&2));
+        assert!(cache.swa_dflash_total_bytes() <= cache.budget_bytes());
     }
 }

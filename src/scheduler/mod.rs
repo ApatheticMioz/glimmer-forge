@@ -2,6 +2,7 @@
 //! + 16-Tok CoW Radix Prefix Cache + Exact ZE DFlash-2 (Single & Batched) Scheduler!
 
 mod admission;
+mod admission_policy;
 mod decode_plain;
 mod draft_pool;
 mod json_rows;
@@ -15,6 +16,8 @@ mod spec_single;
 mod state;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod spawn_tests;
 
 pub(crate) use logprobs::TokenLogprob;
 #[allow(unused_imports)]
@@ -122,6 +125,46 @@ fn forward_disk_prune_events(rkv: &mut RadixKvManager, sink: &DiagnosticsSink) {
     }
 }
 
+/// Publish the SnapCache's configured budgets (and zeroed counts) onto
+/// `ServerMetrics` synchronously, before the HTTP listener can accept
+/// `/health` or `/metrics`, so `forge_swa_dflash_budget_bytes` and
+/// `forge_hidraft_snap_budget_bytes` report their configured budgets
+/// immediately at server ready, before the first request.
+pub(crate) fn publish_initial_cache_stats(metrics: &ServerMetrics, rkv: &RadixKvManager) {
+    metrics.sync_cache_stats(rkv, 0);
+}
+
+/// Publish the disk tier's already-loaded gauges/counters onto `ServerMetrics`
+/// synchronously, before the HTTP listener can accept `/health` or `/metrics`.
+pub(crate) fn publish_initial_disk_metrics(metrics: &ServerMetrics, tier: Option<&DiskKvTier>) {
+    let Some(tier) = tier else { return };
+    let s = tier.stats();
+    let disk_errors = s.errors.saturating_add(s.index_persistence_errors);
+    if s.index_journal_degraded || s.index_persistence_errors > 0 {
+        tracing::error!(
+            namespace = %tier.namespace_dir.display(),
+            index_persistence_errors = s.index_persistence_errors,
+            index_journal_degraded = s.index_journal_degraded,
+            "disk KV index journal persistence is degraded at startup"
+        );
+    }
+    metrics.sync_tier_stats(
+        0, 0, 0, 0, 0,
+        s.writes, s.restores, disk_errors, s.evictions, s.used_bytes, s.dropped,
+        s.free_bytes, s.reserve_bytes,
+        &s.drop_counts.by_reason, &s.evictions_by_reason.by_reason,
+        s.pending_jobs, s.pending_bytes, s.dropped_duplicate,
+    );
+    tracing::info!(
+        namespace = %tier.namespace_dir.display(),
+        used_bytes = s.used_bytes,
+        free_bytes = s.free_bytes,
+        reserve_bytes = s.reserve_bytes,
+        ready = tier.startup_ready(),
+        "disk KV metrics published before HTTP ready"
+    );
+}
+
 fn sync_telemetry(
     telemetry: &PromTelemetry,
     eng: &GlimmerEngine,
@@ -131,13 +174,15 @@ fn sync_telemetry(
     rkv: &mut RadixKvManager,
     diagnostics: Option<&DiagnosticsSink>,
 ) {
+    rkv.attach_ready_disk_warmup();
     rkv.refresh_disk_free_space();
     let (drops, evictions, disk_vals) = match rkv.disk_stats() {
         Some(s) => (
             s.drop_counts.by_reason,
             s.evictions_by_reason.by_reason,
             (
-                s.writes, s.restores, s.errors, s.evictions, s.used_bytes, s.dropped,
+                s.writes, s.restores, s.errors.saturating_add(s.index_persistence_errors),
+                s.evictions, s.used_bytes, s.dropped,
                 s.free_bytes, s.reserve_bytes, s.pending_jobs, s.pending_bytes,
                 s.dropped_duplicate,
             ),
@@ -169,8 +214,15 @@ fn sync_telemetry(
         metrics.diag_dropped_events.store(sink.dropped_events(), std::sync::atomic::Ordering::Relaxed);
     }
     let pool = eng.kv.max_global_pages as u64;
-    let used = eng.kv.max_global_pages.saturating_sub(eng.kv.free_pages.len()) as u64;
-    telemetry.set_kv_pages(used, pool, KV_GLOBAL_PAGE as u64);
+    let occupied = rkv.occupied_pages(&eng.kv) as u64;
+    let active_pg = rkv.active_pages() as u64;
+    telemetry.set_kv_pages_with_active(occupied, active_pg, pool, KV_GLOBAL_PAGE as u64);
+    crate::cli::ui::set_ui_snapshot_from_frac(
+        active.len(),
+        metrics.max_slots,
+        metrics.waiting_seqs.load(std::sync::atomic::Ordering::Relaxed) as usize,
+        if pool > 0 { occupied as f64 / pool as f64 } else { 0.0 },
+    );
     if active.is_empty() && !*slots_had_active {
         return;
     }
@@ -243,9 +295,12 @@ pub fn spawn_scheduler(
         radix_miss_no_snap_total: AtomicU64::new(0),
         queue_wait_ms_total: AtomicU64::new(0),
         queue_wait_ms_last: AtomicU64::new(0),
+        json_guard_fallbacks_total: AtomicU64::new(0),
         swa_snaps_count: AtomicU64::new(0),
         swa_dflash_bytes: AtomicU64::new(0),
+        swa_dflash_budget_bytes: AtomicU64::new(0),
         hidraft_snap_bytes: AtomicU64::new(0),
+        hidraft_snap_budget_bytes: AtomicU64::new(0),
         vis_cache_bytes: AtomicU64::new(0),
         dflash_strips_total: AtomicU64::new(0),
         kv_ram_spills_total: AtomicU64::new(0),
@@ -271,6 +326,7 @@ pub fn spawn_scheduler(
         model_name,
     });
     let m_bg = metrics.clone();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
 
     std::thread::Builder::new()
         .name("glimmer-gpu-sched".into())
@@ -287,6 +343,26 @@ pub fn spawn_scheduler(
                 )
                 .unwrap_or_else(|e| panic!("failed to initialize tiered RadixKvManager: {e:#}"))
             };
+            // Publish cache budgets right after rkv construction, before
+            // signaling ready, so /metrics reports the configured
+            // forge_swa_dflash_budget_bytes / forge_hidraft_snap_budget_bytes
+            // immediately at server ready, before the first request.
+            publish_initial_cache_stats(&m_bg, &rkv);
+            // Publish disk metrics after rkv construction / startup chain
+            // pruning so /metrics reports the post-prune state, and signal
+            // ready only after the values are visible.
+            publish_initial_disk_metrics(&m_bg, rkv.disk_tier_ref());
+            let disk_ready = rkv
+                .disk_tier_ref()
+                .is_none_or(|tier| tier.startup_ready());
+            tracing::info!(
+                disk_used_bytes = rkv.disk_used_bytes(),
+                disk_free_bytes = rkv.disk_free_bytes(),
+                disk_reserve_bytes = rkv.disk_reserve_bytes(),
+                ready = disk_ready,
+                "KV scheduler initialized"
+            );
+            let _ = ready_tx.send(());
             let mut waiting: VecDeque<PendingRequest> = VecDeque::new();
             let mut active: Vec<ActiveSeq> = Vec::new();
             let mut free_swa: Vec<usize> = (0..eng.kv.max_swa_slots).rev().collect();
@@ -297,7 +373,8 @@ pub fn spawn_scheduler(
             let mut free_df: Vec<usize> = (0..max_df_slots).rev().collect();
             let mut vis_cache = admission::VisCache::default();
             let mut slots_had_active = false;
-            telemetry.set_kv_pages(0, eng.kv.max_global_pages as u64, KV_GLOBAL_PAGE as u64);
+            telemetry.set_kv_pages_with_active(0, 0, eng.kv.max_global_pages as u64, KV_GLOBAL_PAGE as u64);
+            crate::cli::ui::set_ui_snapshot_from_frac(0, eng.kv.max_swa_slots, 0, 0.0);
 
             let eos = eng.cfg().eos_token_id;
             let eot = eng.cfg().eot_token_id;
@@ -312,10 +389,13 @@ pub fn spawn_scheduler(
                 .expect("tokenizer missing required <|image_end|> special token");
 
 
-            if let Some(pv) = parked_vision.as_ref() {
-                // Reserve VRAM headroom for parked vision weights plus encoder work buffers.
-                eng.set_graph_min_free(pv.weight_bytes() + 448 * 1024 * 1024);
-            }
+            // Do NOT pin graph_min_free to parked_vision.weight_bytes() + 448 MiB:
+            // LRU graph drops free 0 MiB from the CUDA driver pool, so raising
+            // min_free above steady-state free VRAM (~2 GiB on 24 GB GPUs) only
+            // traps the target graph cache at its floor and causes capture thrash.
+            // `prepare_request` calls `clear_graphs()` (and DFlash swap if still
+            // tight) when a vision request actually uploads.
+            let _ = parked_vision.as_ref();
             if let Some(df) = drafter.as_ref() {
                 warmup_draft_graphs(&mut eng, df, &mut rkv);
             }
@@ -346,7 +426,6 @@ pub fn spawn_scheduler(
                     img_start_id,
                     img_end_id,
                     &m_bg,
-                    &telemetry,
                     &mut drafter_reload_pending,
                     &mut drafter_reload_last_attempt,
                 ) {
@@ -413,6 +492,7 @@ pub fn spawn_scheduler(
                             eot,
                             eom,
                             pack_budget,
+                            &m_bg,
                         ) {
                             tracing::error!("packed prefill error: {}", e);
                             let mut rev = packable.clone();
@@ -510,6 +590,7 @@ pub fn spawn_scheduler(
                                 eos,
                                 eot,
                                 eom,
+                                &m_bg,
                             ) {
                                 active[pidx].errored = true;
                                 let _ = active[pidx].tx.send(StreamEvent::Error(format!("prefill error: {}", e)));
@@ -639,6 +720,9 @@ pub fn spawn_scheduler(
             }
         })
         .expect("failed to spawn scheduler thread");
+    if ready_rx.recv().is_err() {
+        panic!("scheduler thread exited during initialization");
+    }
 
     EngineSchedulerHandle {
         req_tx,

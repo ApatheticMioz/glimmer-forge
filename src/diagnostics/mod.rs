@@ -110,6 +110,37 @@ pub struct RequestSummaryRecord {
     pub restore_retries: u64,
     pub restore_reason: String,
     pub restore_missing_page_idx: Option<usize>,
+    // Issue #30 per-tier page counts and restore subphase timings,
+    // mirroring `RestoreReport`. `#[serde(default)]` keeps v1 records
+    // written before these fields existed deserializable (zero-filled).
+    #[serde(default)]
+    pub restore_pages_resident: u64,
+    #[serde(default)]
+    pub restore_pages_ram: u64,
+    #[serde(default)]
+    pub restore_pages_disk: u64,
+    #[serde(default)]
+    pub restore_pages_pending_disk: u64,
+    #[serde(default)]
+    pub restore_pages_deferred: u64,
+    #[serde(default)]
+    pub restore_pages_dead: u64,
+    #[serde(default)]
+    pub restore_bytes_spilled: u64,
+    #[serde(default)]
+    pub restore_pages_attempted: u64,
+    #[serde(default)]
+    pub restore_scan_ms: f64,
+    #[serde(default)]
+    pub restore_snap_resolve_ms: f64,
+    #[serde(default)]
+    pub restore_alloc_ms: f64,
+    #[serde(default)]
+    pub restore_ram_ms: f64,
+    #[serde(default)]
+    pub restore_disk_ms: f64,
+    #[serde(default)]
+    pub restore_h2d_ms: f64,
     pub disk_pending_jobs: u64,
     pub disk_pending_bytes: u64,
 }

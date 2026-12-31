@@ -30,6 +30,8 @@ mod stream;
 mod telemetry;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_observability;
 mod types;
 
 #[allow(unused_imports)]
@@ -42,14 +44,15 @@ use discovery::{
 };
 use health::{health_handler, metrics_handler, models_handler};
 use openai::chat_completions_handler;
-use types::{anthropic_error_response, openai_error_response};
+use types::{anthropic_error_response, openai_error_response, tag_reject_reason, RejectReason};
 
 #[allow(unused_imports)]
 pub use types::{
     parse_anthropic_thinking, parse_anthropic_thinking_with_default,
     parse_default_reasoning_effort, parse_openai_logprobs_params, parse_reasoning_effort,
     parse_reasoning_effort_with_default, resolve_default_reasoning_effort,
-    validate_unsupported_openai_params, AnthropicCountTokensReq, AnthropicReq, ChatCompletionReq,
+    validate_tools, validate_unsupported_openai_params, AnthropicCountTokensReq, AnthropicReq,
+    ChatCompletionReq,
     DetokenizeReq, StreamOptions, TokenizeReq,
 };
 #[allow(unused_imports)]
@@ -139,16 +142,10 @@ pub(crate) fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Constant-time byte slice comparison (does not short-circuit on mismatching bytes or length).
+/// Constant-time byte slice comparison via `subtle`.
 pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let max_len = a.len().max(b.len());
-    let mut diff = a.len() ^ b.len();
-    for i in 0..max_len {
-        let x = a.get(i).copied().unwrap_or(0);
-        let y = b.get(i).copied().unwrap_or(0);
-        diff |= (x ^ y) as usize;
-    }
-    std::hint::black_box(diff) == 0
+    use subtle::ConstantTimeEq;
+    a.ct_eq(b).into()
 }
 
 fn extract_request_api_key(headers: &HeaderMap) -> Option<&str> {
@@ -181,20 +178,92 @@ async fn auth_middleware(
         return next.run(req).await;
     }
     if req.uri().path().starts_with("/v1/messages") {
-        anthropic_error_response(
-            StatusCode::UNAUTHORIZED,
-            "authentication_error",
-            "Invalid or missing API key",
+        tag_reject_reason(
+            anthropic_error_response(
+                StatusCode::UNAUTHORIZED,
+                "authentication_error",
+                "Invalid or missing API key",
+            ),
+            "invalid_api_key",
         )
     } else {
-        openai_error_response(
-            StatusCode::UNAUTHORIZED,
-            "Invalid or missing API key",
-            "authentication_error",
-            None,
-            Some("invalid_api_key"),
+        tag_reject_reason(
+            openai_error_response(
+                StatusCode::UNAUTHORIZED,
+                "Invalid or missing API key",
+                "authentication_error",
+                None,
+                Some("invalid_api_key"),
+            ),
+            "invalid_api_key",
         )
     }
+}
+
+/// Marker for responses whose request outcome already emitted a request
+/// summary (post-enqueue failures); the rejection middleware must not log a
+/// second pre-enqueue line for them.
+#[derive(Clone, Copy)]
+pub(crate) struct SkipRejectLog;
+
+pub(crate) fn mark_request_summary_emitted(mut resp: Response) -> Response {
+    resp.extensions_mut().insert(SkipRejectLog);
+    resp
+}
+
+fn endpoint_label(path: &str) -> &'static str {
+    match path {
+        "/v1/chat/completions" => "openai_chat",
+        "/v1/messages" => "anthropic_messages",
+        "/v1/messages/count_tokens" => "anthropic_count_tokens",
+        "/v1/models" => "models",
+        "/props" => "props",
+        "/slots" => "slots",
+        "/tokenize" => "tokenize",
+        "/detokenize" => "detokenize",
+        "/health" | "/v1/health" => "health",
+        "/metrics" => "metrics",
+        _ => "unknown",
+    }
+}
+
+fn default_reject_reason(status: u16) -> &'static str {
+    match status {
+        400 | 422 => "invalid_request",
+        401 => "invalid_api_key",
+        403 => "forbidden",
+        404 => "route_not_found",
+        405 => "method_not_allowed",
+        413 => "payload_too_large",
+        415 => "unsupported_media_type",
+        429 => "rate_limited",
+        503 => "service_unavailable",
+        500..=599 => "internal_error",
+        _ => "request_rejected",
+    }
+}
+
+async fn log_rejections_middleware(req: Request, next: Next) -> Response {
+    let endpoint = endpoint_label(req.uri().path());
+    let raw_request_id = req
+        .extensions()
+        .get::<tower_http::request_id::RequestId>()
+        .and_then(|r| r.header_value().to_str().ok())
+        .map(str::to_owned);
+    let request_id = telemetry::correlation_id_for_rejection(raw_request_id.as_deref());
+    let resp = next.run(req).await;
+    let status = resp.status();
+    if (status.is_client_error() || status.is_server_error())
+        && resp.extensions().get::<SkipRejectLog>().is_none()
+    {
+        let reason = resp
+            .extensions()
+            .get::<RejectReason>()
+            .map(|r| r.0)
+            .unwrap_or_else(|| default_reject_reason(status.as_u16()));
+        telemetry::log_request_rejection(&request_id, endpoint, status.as_u16(), reason);
+    }
+    resp
 }
 
 pub(crate) fn joined_token_text(tokens: &[(u32, String)]) -> String {
@@ -293,22 +362,47 @@ pub fn build_router_with_options(state: Arc<AppState>, opts: ServerOptions) -> R
         .route("/v1/health", get(health_handler))
         .route("/metrics", get(metrics_handler));
 
+    let small_body = || DefaultBodyLimit::max(4 * 1024 * 1024);
     let protected = Router::new()
         .route("/v1/models", get(models_handler))
         .route("/v1/chat/completions", post(chat_completions_handler))
         .route("/v1/messages", post(anthropic_messages_handler))
         .route(
             "/v1/messages/count_tokens",
-            post(anthropic_count_tokens_handler),
+            post(anthropic_count_tokens_handler).layer(small_body()),
         )
         .route("/props", get(props_handler))
         .route("/slots", get(slots_handler))
-        .route("/tokenize", post(tokenize_handler))
-        .route("/detokenize", post(detokenize_handler))
+        .route("/tokenize", post(tokenize_handler).layer(small_body()))
+        .route("/detokenize", post(detokenize_handler).layer(small_body()))
         .route_layer(middleware::from_fn_with_state(ctx.clone(), auth_middleware));
+
+    use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
+    use tower_http::set_header::SetResponseHeaderLayer;
+    use tower_http::trace::{
+        DefaultMakeSpan, DefaultOnRequest, DefaultOnResponse, TraceLayer,
+    };
 
     open.merge(protected)
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
+        .layer(SetResponseHeaderLayer::overriding(
+            axum::http::header::X_CONTENT_TYPE_OPTIONS,
+            axum::http::HeaderValue::from_static("nosniff"),
+        ))
+        // TraceLayer request/response events and the request span are
+        // DEBUG only: `record_request_summary` is the single structured
+        // INFO line per request. (Explicit, not left to the
+        // new_for_http() defaults, so a default change cannot reintroduce
+        // duplicate INFO lines at the production `info` filter.)
+        .layer(
+            TraceLayer::new_for_http()
+                .make_span_with(DefaultMakeSpan::new().level(tracing::Level::DEBUG))
+                .on_request(DefaultOnRequest::new().level(tracing::Level::DEBUG))
+                .on_response(DefaultOnResponse::new().level(tracing::Level::DEBUG)),
+        )
+        .layer(middleware::from_fn(log_rejections_middleware))
+        .layer(PropagateRequestIdLayer::x_request_id())
+        .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
         .with_state(ctx)
 }
 
@@ -334,12 +428,14 @@ pub async fn run_http_server_with_options(
             cb(bound_addr);
         } else {
             tracing::info!(
+                ready = true,
                 "Glimmer Forge HTTP/SSE server listening on http://{}",
                 bound_addr
             );
         }
     } else {
         tracing::info!(
+            ready = true,
             "Glimmer Forge HTTP/SSE server listening on http://{}",
             bound_addr
         );

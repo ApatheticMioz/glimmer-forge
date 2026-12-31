@@ -13,6 +13,7 @@
 
 use lru::LruCache;
 use rustc_hash::FxHashMap;
+use std::sync::Arc;
 use xxhash_rust::xxh3::xxh3_128;
 
 #[derive(Debug, Clone)]
@@ -289,15 +290,18 @@ impl RamKvTier {
         self.pages.get(&hash)
     }
 
-    #[allow(dead_code)] // Wave 1B restore migration caller
-    pub fn get_page_checked(&mut self, hash: u64, expected_len: usize) -> Option<Vec<u8>> {
+    /// Verified page payload as a shared `Arc<[u8]>`: one allocation
+    /// (the `Box<[u8]>` in the cache) with no `to_vec()` copy, so the
+    /// caller can hand the same `Arc` straight to an async H2D and drop
+    /// it only after the copy is done.
+    pub fn get_page_checked(&mut self, hash: u64, expected_len: usize) -> Option<Arc<[u8]>> {
         let entry = self.pages.get(&hash)?;
         if entry.bytes.len() != expected_len || xxh3_128(&entry.bytes) != entry.checksum {
             self.drop_page(&hash);
             return None;
         }
         self.record_restore();
-        self.pages.get(&hash).map(|e| e.bytes.to_vec())
+        self.pages.get(&hash).map(|e| Arc::from(e.bytes.as_ref()))
     }
 
     pub fn contains_page(&self, hash: u64) -> bool {

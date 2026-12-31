@@ -2,12 +2,22 @@
 
 use super::types::{
     count_reasoning_tokens, openai_error_response, openai_invalid_request,
-    openai_scheduler_error, parse_openai_logprobs_params, parse_reasoning_effort_with_default,
-    parse_stops, validate_unsupported_openai_params, ChatCompletionReq,
+    openai_rejection_response, openai_scheduler_error, parse_openai_logprobs_params,
+    parse_reasoning_effort_with_default,
+    parse_stops, tag_reject_reason, validate_tools, validate_unsupported_openai_params,
+    ChatCompletionReq,
 };
 use axum::http::StatusCode;
-use super::telemetry::{diag_outcome_from_finish_reason, record_diag_request_summary};
-use super::{joined_token_text, now_unix_secs, record_raw_turn, try_enqueue_request, HttpState};
+use axum::Extension;
+use tower_http::request_id::RequestId;
+use super::telemetry::{
+    correlation_id_from_request, diag_outcome_from_finish_reason, record_request_summary,
+    sanitize_log_text, summary_request_id, RequestLogMeta,
+};
+use super::{
+    joined_token_text, mark_request_summary_emitted, now_unix_secs, record_raw_turn,
+    try_enqueue_request, HttpState,
+};
 use tokio::sync::mpsc::error::TrySendError;
 use crate::chat::{
     atem_grammar_enabled, build_atem_tool_grammar, parse_assistant_tokens_ex,
@@ -74,17 +84,21 @@ pub(crate) fn atem_tool_grammar_lark(tools: &[Value]) -> Result<String, String> 
 /// Explicit 503 for a grammar-dependent request when no grammar engine
 /// is configured, rather than silently degrading to unguarded generation.
 pub(crate) fn grammar_engine_unavailable(param: &str) -> Response {
-    openai_error_response(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "grammar engine unavailable",
-        "server_error",
-        Some(param),
-        Some("grammar_engine_unavailable"),
+    tag_reject_reason(
+        openai_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "grammar engine unavailable",
+            "server_error",
+            Some(param),
+            Some("grammar_engine_unavailable"),
+        ),
+        "grammar_engine_unavailable",
     )
 }
 
 pub(crate) async fn chat_completions_handler(
     State(st): State<Arc<HttpState>>,
+    Extension(request_id_ext): Extension<RequestId>,
     payload: Result<Json<ChatCompletionReq>, JsonRejection>,
 ) -> Response {
     let t_http_recv = std::time::Instant::now();
@@ -92,7 +106,9 @@ pub(crate) async fn chat_completions_handler(
         Ok(j) => j,
         Err(rej) => {
             let msg = rej.body_text();
-            let param = if msg.contains("top_logprobs") {
+            let param = if msg.contains("tools") {
+                Some("tools")
+            } else if msg.contains("top_logprobs") {
                 Some("top_logprobs")
             } else if msg.contains("logprobs") {
                 Some("logprobs")
@@ -103,9 +119,13 @@ pub(crate) async fn chat_completions_handler(
             } else {
                 None
             };
-            return openai_invalid_request(&msg, param);
+            return openai_rejection_response(&rej, param);
         }
     };
+
+    if let Err(msg) = validate_tools(req.tools.as_deref()) {
+        return tag_reject_reason(openai_invalid_request(&msg, Some("tools")), "invalid_tools");
+    }
 
     if let Err((msg, param)) = validate_unsupported_openai_params(
         req.presence_penalty,
@@ -113,7 +133,10 @@ pub(crate) async fn chat_completions_handler(
         req.logit_bias.as_ref(),
         req.tool_choice.as_ref(),
     ) {
-        return openai_invalid_request(&msg, Some(param));
+        return tag_reject_reason(
+            openai_invalid_request(&msg, Some(param)),
+            "unsupported_parameter",
+        );
     }
 
     let model_id = if req.model.is_empty() {
@@ -180,7 +203,12 @@ pub(crate) async fn chat_completions_handler(
 
     let strength = match parse_reasoning_effort_with_default(effort_str, st.default_reasoning_strength) {
         Ok(s) => s,
-        Err(msg) => return openai_invalid_request(&msg, Some("reasoning_effort")),
+        Err(msg) => {
+            return tag_reject_reason(
+                openai_invalid_request(&msg, Some("reasoning_effort")),
+                "invalid_reasoning_effort",
+            )
+        }
     };
     let eff_thinking = enable_thinking && strength > 0;
 
@@ -189,7 +217,12 @@ pub(crate) async fn chat_completions_handler(
         Some(rf) => {
             let rf_type = match response_format_type(rf) {
                 Ok(t) => t,
-                Err(msg) => return openai_invalid_request(&msg, Some("response_format")),
+                Err(msg) => {
+                    return tag_reject_reason(
+                        openai_invalid_request(&msg, Some("response_format")),
+                        "invalid_response_format",
+                    )
+                }
             };
             match rf_type {
                 "text" => (false, None),
@@ -197,7 +230,12 @@ pub(crate) async fn chat_completions_handler(
                     let m = match st.grammar.as_ref() {
                         Some(ge) => match ge.compile_json_object() {
                             Ok(m) => Some(m),
-                            Err(e) => return openai_invalid_request(&e.to_string(), Some("response_format")),
+                            Err(e) => {
+                                return tag_reject_reason(
+                                    openai_invalid_request(&e.to_string(), Some("response_format")),
+                                    "invalid_response_format",
+                                )
+                            }
                         },
                         None => return grammar_engine_unavailable("response_format"),
                     };
@@ -205,7 +243,10 @@ pub(crate) async fn chat_completions_handler(
                 }
                 "json_schema" => {
                     if let Err(msg) = validate_json_schema_meta(rf) {
-                        return openai_invalid_request(&msg, Some("response_format"));
+                        return tag_reject_reason(
+                            openai_invalid_request(&msg, Some("response_format")),
+                            "invalid_response_format",
+                        );
                     }
                     let schema = match rf
                         .get("json_schema")
@@ -214,28 +255,39 @@ pub(crate) async fn chat_completions_handler(
                     {
                         Some(s) if s.is_object() => s,
                         _ => {
-                            return openai_invalid_request(
-                                "'response_format.json_schema.schema' must be a JSON object",
-                                Some("response_format"),
+                            return tag_reject_reason(
+                                openai_invalid_request(
+                                    "'response_format.json_schema.schema' must be a JSON object",
+                                    Some("response_format"),
+                                ),
+                                "invalid_response_format",
                             );
                         }
                     };
                     let m = match st.grammar.as_ref() {
                         Some(ge) => match ge.compile_json_schema(schema) {
                             Ok(m) => Some(m),
-                            Err(e) => return openai_invalid_request(&e.to_string(), Some("response_format")),
+                            Err(e) => {
+                                return tag_reject_reason(
+                                    openai_invalid_request(&e.to_string(), Some("response_format")),
+                                    "invalid_response_format",
+                                )
+                            }
                         },
                         None => return grammar_engine_unavailable("response_format"),
                     };
                     (true, m)
                 }
                 other => {
-                    return openai_invalid_request(
-                        &format!(
-                            "unsupported response_format.type '{}': expected 'text', 'json_object', or 'json_schema'",
-                            other
+                    return tag_reject_reason(
+                        openai_invalid_request(
+                            &format!(
+                                "unsupported response_format.type '{}': expected 'text', 'json_object', or 'json_schema'",
+                                other
+                            ),
+                            Some("response_format"),
                         ),
-                        Some("response_format"),
+                        "invalid_response_format",
                     );
                 }
             }
@@ -255,13 +307,21 @@ pub(crate) async fn chat_completions_handler(
                 Ok(lark) => match ge.compile_lark(lark) {
                     Ok(m) => Some(m),
                     Err(e) => {
-                        return openai_invalid_request(
-                            &format!("ATEM grammar compilation failed: {}", e),
-                            Some("tools"),
+                        return tag_reject_reason(
+                            openai_invalid_request(
+                                &format!("ATEM grammar compilation failed: {}", e),
+                                Some("tools"),
+                            ),
+                            "invalid_tools",
                         );
                     }
                 },
-                Err(msg) => return openai_invalid_request(&msg, Some("tools")),
+                Err(msg) => {
+                    return tag_reject_reason(
+                        openai_invalid_request(&msg, Some("tools")),
+                        "invalid_tools",
+                    )
+                }
             }
         } else {
             None
@@ -281,7 +341,12 @@ pub(crate) async fn chat_completions_handler(
             st.video_cfg.as_ref(),
         ) {
             Ok(parts) => parts,
-            Err(msg) => return openai_invalid_request(&msg, Some("messages")),
+            Err(msg) => {
+                return tag_reject_reason(
+                    openai_invalid_request(&msg, Some("messages")),
+                    "invalid_messages",
+                )
+            }
         }
     };
     let max_tokens = req.max_completion_tokens.or(req.max_tokens).unwrap_or(8192);
@@ -298,7 +363,12 @@ pub(crate) async fn chat_completions_handler(
     let logprobs_top_n =
         match parse_openai_logprobs_params(req.logprobs.as_ref(), req.top_logprobs.as_ref()) {
             Ok(v) => v,
-            Err((msg, param)) => return openai_invalid_request(&msg, Some(param)),
+            Err((msg, param)) => {
+                return tag_reject_reason(
+                    openai_invalid_request(&msg, Some(param)),
+                    "invalid_logprobs",
+                )
+            }
         };
     let want_logprobs = logprobs_top_n.is_some();
 
@@ -325,33 +395,41 @@ pub(crate) async fn chat_completions_handler(
     ) {
         Ok(id) => id,
         Err(TrySendError::Full(_)) => {
-            return openai_error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "server overloaded",
-                "server_error",
-                None,
-                Some("server_overloaded"),
+            return tag_reject_reason(
+                openai_error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "server overloaded",
+                    "server_error",
+                    None,
+                    Some("server_overloaded"),
+                ),
+                "server_overloaded",
             );
         }
         Err(TrySendError::Closed(_)) => {
-            return openai_error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "server overloaded",
-                "server_error",
-                None,
-                Some("server_overloaded"),
+            return tag_reject_reason(
+                openai_error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "server overloaded",
+                    "server_error",
+                    None,
+                    Some("server_overloaded"),
+                ),
+                "server_overloaded",
             );
         }
     };
 
     let cid = format!("chatcmpl-{}", req_id);
     let created = now_unix_secs();
+    let correlation_id = correlation_id_from_request(&request_id_ext, req_id);
 
     if stream_mode {
         return super::stream::openai_sse(
             &st,
             rx,
             req_id,
+            correlation_id,
             cid,
             created,
             model_id,
@@ -399,7 +477,7 @@ pub(crate) async fn chat_completions_handler(
                 finish_reason = fr;
                 logprobs_out = lps;
                 st.telemetry.observe_request_phase_timings(&timings);
-                record_diag_request_summary(
+                record_request_summary(
                     &st.diagnostics,
                     req_id,
                     "openai_chat",
@@ -409,12 +487,24 @@ pub(crate) async fn chat_completions_handler(
                     cached_tokens,
                     completion_tokens,
                     Some(&timings),
+                    RequestLogMeta {
+                        correlation_id: Some(&correlation_id),
+                        model: &model_id,
+                        finish_reason: Some(&finish_reason),
+                        error: None,
+                        status: None,
+                    },
                 );
                 saw_done = true;
                 break;
             }
             StreamEvent::Error(e) => {
-                record_diag_request_summary(
+                let status = if super::types::is_context_length_error(&e) {
+                    400
+                } else {
+                    500
+                };
+                record_request_summary(
                     &st.diagnostics,
                     req_id,
                     "openai_chat",
@@ -424,14 +514,30 @@ pub(crate) async fn chat_completions_handler(
                     cached_tokens,
                     tokens.len(),
                     None,
+                    RequestLogMeta {
+                        correlation_id: Some(&correlation_id),
+                        model: &model_id,
+                        finish_reason: Some("error"),
+                        error: Some(&e),
+                        status: Some(status),
+                    },
                 );
-                tracing::error!("HTTP request error: {}", e);
-                return openai_scheduler_error(&e);
+                tracing::error!(
+                    request_id = %summary_request_id(&st.diagnostics, req_id),
+                    correlation_id = %correlation_id,
+                    req_id = req_id,
+                    endpoint = "openai_chat",
+                    status = status,
+                    error = %sanitize_log_text(&e, 240),
+                    "HTTP request error"
+                );
+                return mark_request_summary_emitted(openai_scheduler_error(&e));
             }
         }
     }
     if !saw_done {
-        record_diag_request_summary(
+        let err = "inference stream closed unexpectedly";
+        record_request_summary(
             &st.diagnostics,
             req_id,
             "openai_chat",
@@ -441,8 +547,15 @@ pub(crate) async fn chat_completions_handler(
             cached_tokens,
             tokens.len(),
             None,
+            RequestLogMeta {
+                correlation_id: Some(&correlation_id),
+                model: &model_id,
+                finish_reason: Some("error"),
+                error: Some(err),
+                status: Some(500),
+            },
         );
-        return openai_scheduler_error("inference stream closed unexpectedly");
+        return mark_request_summary_emitted(openai_scheduler_error(err));
     }
 
     let raw = joined_token_text(&tokens);

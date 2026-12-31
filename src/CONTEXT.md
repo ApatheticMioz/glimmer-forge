@@ -24,12 +24,17 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   (tool-block rendering), `raw_turn_cache`,
   `schema`, `atem_tags` (`quick-xml` tag parsing), `atem_parser`,
   `atem_grammar` (opt-in `llguidance` Lark grammar via `GLIMMER_ATEM_GRAMMAR=1`),
-  `stream`, `json_guard` (`llguidance`/`toktrie` structured output enforcement:
+  `stream` (emits only reasoning/content deltas and suppresses ATEM tool blocks;
+  the server emits complete tool calls at turn end from the full token parse),
+  `json_guard` (`llguidance`/`toktrie` structured output enforcement:
   cached `mask()` allowed-token mask, checked `try_advance_token`, and
   `rollback` for speculative-tree traversal; `JSON_WHITESPACE` bounds
   inter-token whitespace to 64 chars as the default `x-guidance`, and a
   user-supplied `x-guidance` overrides it),
-  plus `tests*` test suites. Crate-backed plumbing across `src/`:
+  plus `tests*` test suites. `atem_tags::parse_invoke_header` enforces the
+  declared tool-name set in both the normal and malformed-opener paths after
+  `normalize_duplicated_tool_name`; when tools are declared, undeclared or
+  malformed names are dropped instead of emitted. Crate-backed plumbing across `src/`:
   `llguidance`/`toktrie` (JSON Schema & Lark grammars), `quick-xml` (ATEM XML),
   `data-url` (image/video data URIs), `lru` (CUDA-graph caches in
   `engine/graph.rs` and `dflash/draft.rs`, `VisCache` in
@@ -45,7 +50,10 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   typed errors), `openai`, `anthropic`, `stream` (SSE adapters), `health`
   (Prometheus `/metrics`, `/health`, `/v1/models`), `discovery` (`/props`,
   `/slots`, `/tokenize`, `/detokenize`, `/v1/messages/count_tokens`),
-  `telemetry` (lock-free `PromHistogram`, `PromTelemetry`, `SlotSnapshot`),
+  `telemetry` (lock-free `PromHistogram`, `PromTelemetry`, `SlotSnapshot`;
+  phase histograms observe only phases the scheduler actually reached, so
+  cancelled/errored requests never fabricate zeroed queue/prefill/decode/TTFT
+  samples),
   plus `tests`; the router, `auth_middleware`, `run_http_server_with_options`,
   `ServerOptions`, and `AppState` live in `mod.rs`. `openai` validates
   `response_format` strictly (`json_object` and Draft 2020-12 `json_schema`
@@ -73,7 +81,11 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   normalizing standalone on the non-QE path, plus `masked_topk_row` full-vocab
   fallback over `logits_raw` under a `json_guard` mask when no top-64
   candidate is allowed),
-  `graph`, `bench_ops`, `bench_layers` (per-layer launch helpers for the
+  `graph` (forward entry points, CUDA graph capture/replay, and the shared
+  `plan_cache_room` cap policy used by the target decode and DFlash draft
+  caches: shrink under VRAM pressure, recover with hysteresis, INFO-level
+  cap/capture/drop logs, and `forge_*graph_cache_*` Prometheus counters/gauges),
+  `bench_ops`, `bench_layers` (per-layer launch helpers for the
   all-52-layer profiler), `bench_roofline` (all-52-layer per-op profiler + RTX
   3090 roofline accounting).
 - `scheduler/` (via `src/scheduler/mod.rs`, which holds `spawn_scheduler`
@@ -89,12 +101,15 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   (mixed-step decode dispatch and HiDraft pending flush), `decode_plain`,
   `json_rows` (JSON-mode candidate filtering for single rows and draft trees so
   JSON requests speculate cleanly without silent prompt-tail schema injection,
-  with full-vocab fallback when no top-64 candidate is allowed), and
+  with full-vocab fallback when no top-64 candidate is allowed; each fallback
+  increments `forge_json_guard_fallbacks_total` and logs at INFO), and
   `logprobs` (pre-mask full-vocab `row_lse` logprobs; `LogitRow.emitted_logit`
   carries the exact logit for a fallback token outside the top-`k` row).
 - `dflash/` (via `src/dflash/mod.rs`, which holds `DFlash2Drafter` and the
   `DF_*`/`HD_*` constants): `weights` (GGUF loading, tensor validation,
-  weight packing), `draft` (tap injection and `draft_block*`), `graph`
+  weight packing), `draft` (tap injection and `draft_block*`; its graph cache
+  uses the same `plan_cache_room` policy and Prometheus metrics as
+  `engine/graph.rs`), `graph`
   (CUDA graph capture/replay enqueue), and `hidraft` (HiDraft page
   scoring/staging).
 - `weights/` (via `src/weights/mod.rs`, which holds `TargetWeights`,
@@ -103,7 +118,10 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   (`Q4TC_QE` repacking), `q4k_qe` (zero-growth `Q4kQeMatrix` non-uniform
   Q4_K-QE packer via `pack_q4k_qe_host` / `pack_q4k_qe_stacked`, with xs32
   sub-block scales for the DFlash drafter; the legacy `StdQ4K` drafter
-  fallback is removed), and `lora` (`LoraSpec`, `LoraSlice`, `LoraGroup`,
+  fallback is removed), `projection` (`ResidualProjection`: unit
+  `direction.<layer>` vectors projected out of each layer's output by the
+  fused QE post-FFN norm, dose in [0, 1], enabled via
+  `GlimmerEngine::set_projection`), and `lora` (`LoraSpec`, `LoraSlice`, `LoraGroup`,
   `LayerLora`, `TargetLora` loading & validation; slices sharing an input
   are stacked at load into one `a_stacked` per group, `glimmer_lora_init()`
   runs eagerly in `TargetLora::load`; `alpha == 0.0` falls back to `rank`
@@ -129,7 +147,9 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
 - `selftest/` (via `src/selftest/mod.rs`, which holds `run_selftest` and the
   shared helpers): `gemm_q4tc` (Q4TC/Q4TC_QE GEMM parity, sections 1A-1D),
   `gemm_iq` (MixedIq GEMM/fused activation parity, 1E-1F), `lora`
-  (activation->matmul parity 2-3 and LoRA epilogue kernels, 4), and
+  (activation->matmul parity 2-3 and LoRA epilogue kernels, 4),
+  `projection` (fused and standalone residual projection vs an FP16-exact
+  CPU reference, isolated `SEED_PROJECTION` stream), and
   `attn_logprobs`.
 - `diagnostics/` (via `src/diagnostics/mod.rs`): off-by-default structured JSONL
   diagnostics (schema v1, `--diagnostics off|summary|trace`) with
@@ -143,7 +163,14 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   `resolve_snap_budget_bytes`): `blocks`
   (refcounted 128-token global Q4_1 pages and 16-token sub-page radix blocks,
   with `PendingDisk` commit-after-write state while a tracked disk write is in
-  flight, plus `blocks_tests`),
+  flight, leaf-only `evict_one_leaf` LRU selection and leaf-only
+  `prune_spilled_block` that never cascade-delete durable RAM/Disk descendants
+  (a parent with structural children is kept until they are gone), startup
+  chain validation that requires full-page ancestors while
+  allowing a valid aligned sub-page leaf (`RADIX_SUB_ALIGN..=KV_GLOBAL_PAGE`,
+  including sub-page root `block_idx == 0` and tail leaves) and synchronously
+  prunes only orphans/cycles/orphan snaps, never valid partial records, so
+  initial metrics are post-prune, plus `blocks_tests`),
   `snaps` (decoupled byte-budgeted LRU `SnapCache`: `SNAP_BUDGET_BYTES` /
   `GLIMMER_SNAPSHOT_CACHE_MIB` for SWA+DFlash separate from
   `GLIMMER_HIDRAFT_SNAP_MIB` HiDraft LRU-strip; `SnapCache` evictions spill SWA-only payloads to `disk_tier` when enabled, `SNAP_MIN_TOKENS = 512`, `keep`
@@ -161,7 +188,27 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   `PendingDisk` promotion to `Disk` only on writer commit ack, dropped
   hashes reconciled out of `disk_persisted`/`disk_snaps` via
   `reconcile_disk_drops`, with `disk_dropped()` counting drops, plus
-  `disk_tier_tests`), and
+  `disk_tier_tests`),
+  `disk_index` / `disk_index_format` (persistent disk-KV namespace index:
+  versioned, checksummed, fingerprint-scoped snapshot written atomically plus
+  a checksummed append-only journal for add/remove/touch mutations, compacted
+  when it exceeds `JOURNAL_COMPACT_BYTES` or `JOURNAL_COMPACT_RECORDS` (the
+  byte threshold is reachable before the record threshold); warm starts load
+  snapshot + journal and reconcile only by canonical lowercase record names,
+  trusting indexed entries only when stored size and file mtime match and
+  re-probing only changed files; corruption, truncation, or
+  version/fingerprint mismatch falls back to the single-read header scan;
+  truncated/invalid v2 records are skipped as invalid without blocking
+  readiness, while any per-entry stat/open/read/purge error (or read_dir
+  failure) makes the scan non-authoritative: valid entries are still returned
+  in memory but the snapshot is never overwritten and the journal is never
+  reset; missing files are dropped from the index; legacy/short files are
+  purged only on successful unlink; journal write/compaction/header-reset
+  failures are counted, logged as errors, and left recoverable rather than
+  silently stopping future journaling; `namespace_lock` holds an OS exclusive
+  lock on `.kv_index.lock` for the namespace lifetime so a second open
+  (including another process) fails clearly; plus `disk_index_tests` /
+  `disk_index_warm_tests`), and
   `restore` (`find_best_match`, CoW restore, `insert_prefix*`, DFlash
   upgrade, true snap-independent `structural_prefix_len`, restore-time
   `RamKvTier` pinning via `pin_page` / `unpin_page` with pins released on
@@ -178,6 +225,7 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
 
 ## Invariants
 
+- **Radix eviction/prune is leaf-only:** `evict_one_leaf` and `prune_spilled_block` remove only a true leaf (no structural children in any tier, including RAM/Disk) and never cascade-delete durable descendants; forward/drop failures keep non-leaf parents. Startup chain validation remains the only orphan cleanup.
 - **Cross-state index consistency:** any change that expands which block states can own an entry in `disk_snaps` or `disk_persisted` must audit every read, eviction, prune, and drop site (`evict_one_leaf`, `prune_spilled_block`, `reconcile_disk_drops`) in the same pass.
 - **Custom code boundary:** hand-rolled code belongs strictly to CUDA kernels,
   paged KV/radix/`SnapCache`, and the speculative scheduler; non-kernel

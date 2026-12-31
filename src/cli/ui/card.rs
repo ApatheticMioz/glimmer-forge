@@ -304,10 +304,12 @@ pub fn render_ready_card_width(card: &StartupCard, caps: &TermCaps, width: usize
 }
 
 pub fn print_ready_card(card: &StartupCard) {
+    // `startup_clear` already ends a displayed progress line with a
+    // newline; do not add a second leading one (double blank line).
     startup_clear();
     let c = caps();
     let width = terminal_width();
-    eprintln!("\n{}\n", render_ready_card_width(card, &c, width));
+    eprintln!("{}\n", render_ready_card_width(card, &c, width));
 }
 
 #[cfg(test)]
@@ -627,6 +629,27 @@ mod tests {
         card.snap_mib = 0;
         let off_line = strip_ansi(render_ready_card(&card, false, true).lines().nth(5).unwrap());
         assert!(off_line.contains("snap off · ram off · disk off"), "{off_line}");
+    }
+
+    #[test]
+    fn ready_card_color_paints_chevrons_not_monochrome() {
+        let card = realistic_card();
+        // Colored unicode: first row carries per-char ANSI paint and the
+        // block chevron, stripping back to the plain unicode row.
+        let uni_color = render_ready_card(&card, true, true);
+        let first = uni_color.lines().next().unwrap();
+        assert!(first.contains(WHITE_GOLD) && first.contains(GOLD) && first.contains(RESET), "{first:?}");
+        assert_eq!(strip_ansi(first), render_ready_card(&card, false, true).lines().next().unwrap());
+        assert!(strip_ansi(first).contains("█▓▒░ ·"), "{first:?}");
+        // Colored ASCII: same paint, ASCII chevron glyphs.
+        let ascii_color = render_ready_card(&card, true, false);
+        let first_ascii = ascii_color.lines().next().unwrap();
+        assert!(first_ascii.contains(WHITE_GOLD), "{first_ascii:?}");
+        assert!(strip_ansi(first_ascii).contains("#=+: ."), "{first_ascii:?}");
+        assert!(!strip_ansi(first_ascii).contains('█'));
+        // Plain: zero ANSI, ASCII glyphs.
+        let plain = render_ready_card(&card, false, false);
+        assert!(!plain.contains('\x1b'), "{plain:?}");
     }
 
     #[test]

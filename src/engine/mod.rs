@@ -7,7 +7,7 @@ use crate::cuda::{vram_info, Event, GraphExec, Stream};
 use crate::ffi::*;
 use crate::gguf::GgufFile;
 use crate::iq::{BlockKind, MixedIqWeights, MixedMatrix};
-use crate::weights::{LoraGroup, Q4TcMatrix, TargetLora, TargetWeights, WeightMat};
+use crate::weights::{LoraGroup, Q4TcMatrix, ResidualProjection, TargetLora, TargetWeights, WeightMat};
 use anyhow::{bail, Result};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -27,6 +27,9 @@ mod scratch;
 pub use kv_pool::{PagedKvPool, SwaKvType};
 pub use scratch::ScratchArena;
 pub(crate) use forward_q4tc::Q4tcLayerCtx;
+pub(crate) use graph::{
+    plan_cache_room, DRAFT_GRAPH_CACHE_METRICS, GRAPH_CACHE_METRICS, GRAPH_MIN_FREE_BYTES,
+};
 #[cfg(test)]
 pub(crate) use kv_groups::detect_kv_group_size;
 
@@ -197,6 +200,7 @@ impl ModelBackend {
 pub struct GlimmerEngine {
     pub backend: ModelBackend,
     pub lora: Option<TargetLora>,
+    pub projection: Option<ResidualProjection>,
     pub kv: PagedKvPool,
     pub scratch: ScratchArena,
     pub stream: Stream,
@@ -274,6 +278,7 @@ impl GlimmerEngine {
         Ok(Self {
             backend,
             lora,
+            projection: None,
             kv,
             scratch,
             stream,
@@ -287,6 +292,46 @@ impl GlimmerEngine {
             pf_used: [false, false],
             pf_ev: [None, None],
         })
+    }
+
+    /// Whether a residual projection may run on this backend: only the
+    /// Profile 1 QE path (first-layer `qkvg` and `output` both QE). Pure
+    /// predicate over the three facts `set_projection` checks, so the
+    /// non-QE rejection is unit-testable without a GPU-resident backend.
+    fn projection_supported(is_mixed: bool, qkvg_qe: bool, output_qe: bool) -> bool {
+        !is_mixed && qkvg_qe && output_qe
+    }
+
+    /// Enable a residual projection. Call before the first forward: captured
+    /// CUDA graphs bake in the kernel choice, so enabling it clears any
+    /// graphs captured without it. Only the QE path has it.
+    pub fn set_projection(&mut self, projection: ResidualProjection) -> Result<()> {
+        let supported = match &self.backend {
+            ModelBackend::Q4Tc(w) => Self::projection_supported(
+                false,
+                matches!(w.layers[0].qkvg, WeightMat::Qe(_)),
+                matches!(w.output, WeightMat::Qe(_)),
+            ),
+            ModelBackend::MixedIq(_) => false,
+        };
+        if !supported {
+            bail!("--control-vector-project needs Profile 1 weights on the QE path (incompatible with Profile 2 and GLIMMER_QE=0)");
+        }
+        self.graphs.clear();
+        self.projection = Some(projection);
+        Ok(())
+    }
+
+    /// Unit direction and dose for the output of layer `il`; null when the
+    /// layer is not projected (no projection, or no direction for `il`).
+    /// The null is paired with dose 0.0, which the project kernel wrapper
+    /// treats as the plain kernel.
+    #[inline]
+    fn projection_for(&self, il: usize) -> (*const f32, f32) {
+        self.projection
+            .as_ref()
+            .and_then(|p| p.directions[il].as_ref().map(|d| (d.as_ptr(), p.dose)))
+            .unwrap_or((std::ptr::null(), 0.0))
     }
 
     /// Apply one stacked [`LoraGroup`]: one A projection over the whole
@@ -314,7 +359,7 @@ impl GlimmerEngine {
                     out_offset: s.out_offset as i32,
                     eff_scale: s.eff_scale,
                 };
-                total_n_tiles += s.out_dim.div_ceil(32) as i32;
+                total_n_tiles += s.out_dim.div_ceil(64) as i32;
             }
             let desc = LoraGroupDesc {
                 n_slices: group.slices.len() as i32,
@@ -785,6 +830,18 @@ mod tests {
     fn resolve_min_free_vram_mib_cli_value_needs_no_env_read() {
         assert_eq!(resolve_min_free_vram_mib(Some(42)).unwrap(), 42);
         assert_eq!(resolve_min_free_vram_mib(Some(0)).unwrap(), 0);
+    }
+
+    #[test]
+    fn projection_requires_profile1_qe_path() {
+        // Only Profile 1 (non-MixedIq) with both `qkvg` and `output` QE.
+        assert!(GlimmerEngine::projection_supported(false, true, true));
+        // Profile 2 (MixedIq) is rejected even if its weights look QE.
+        assert!(!GlimmerEngine::projection_supported(true, true, true));
+        // GLIMMER_QE=0 legacy layouts are rejected on either weight.
+        assert!(!GlimmerEngine::projection_supported(false, false, true));
+        assert!(!GlimmerEngine::projection_supported(false, true, false));
+        assert!(!GlimmerEngine::projection_supported(false, false, false));
     }
 
     #[test]

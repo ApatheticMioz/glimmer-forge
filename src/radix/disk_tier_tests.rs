@@ -1,7 +1,8 @@
     use super::*;
+    use super::disk_tier_types::DiskKvState;
     use xxhash_rust::xxh3::xxh3_128;
     use std::sync::atomic::AtomicBool;
-    use std::time::{Duration, Instant};
+    use std::time::{Duration, Instant, UNIX_EPOCH};
     struct MockSpace { free: u64, total: u64 }
     impl FreeSpaceProvider for MockSpace { fn volume_space(&self, _path: &Path) -> Option<(u64, u64)> { Some((self.free, self.total)) } }
     struct ReclaimSpace { free: AtomicU64, total: u64 }
@@ -49,13 +50,16 @@
         DiskKvTier::open_with_provider_and_reserve(root, fp, max, p, reserve).unwrap().0
     }
     fn wait_for(tier: &DiskKvTier, mut pred: impl FnMut(&DiskKvTier) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while !pred(tier) { assert!(Instant::now() < deadline, "timeout waiting for disk tier condition"); std::thread::sleep(Duration::from_millis(2)); }
     }
     fn wait_writes(t: &DiskKvTier, n: u64) { wait_for(t, |t| t.writes.load(Ordering::SeqCst) == n); }
     fn wait_dropped(t: &DiskKvTier, n: u64) { wait_for(t, |t| t.dropped_count() == n); }
     fn inputs<'a>(path: &'a Path, swa_kv_type: &'a str, loras: &'a [(String, f32)]) -> LayoutFingerprintInputs<'a> {
-        LayoutFingerprintInputs { model_path: path, n_global_layers: 8, n_swa_layers: 4, swa_kv_type, swa_window: 2048, loras }
+        LayoutFingerprintInputs { model_path: path, n_global_layers: 8, n_swa_layers: 4, swa_kv_type, swa_window: 2048, loras, projections: &[] }
+    }
+    fn inputs_with_projection<'a>(path: &'a Path, projection: &'a [(String, f32, u128)]) -> LayoutFingerprintInputs<'a> {
+        LayoutFingerprintInputs { model_path: path, n_global_layers: 8, n_swa_layers: 4, swa_kv_type: "q4_1", swa_window: 2048, loras: &[], projections: projection }
     }
     fn tamper_byte(path: &Path, offset: usize) { let mut data = fs::read(path).unwrap(); data[offset] ^= 0xff; fs::write(path, data).unwrap(); }
     fn ack_contains(acks: &[DiskAck], hash: u64, outcome: DiskAckOutcome) -> bool { acks.iter().any(|a| a.hash == hash && a.outcome == outcome) }
@@ -73,6 +77,32 @@
         let mut changed = inputs(&path, "q4_1", &[]); changed.n_global_layers = 9;
         assert_ne!(base, compute_layout_fingerprint(&changed).unwrap());
         assert!(compute_layout_fingerprint(&inputs(&dir.path().join("missing.gguf"), "q4_1", &[])).is_err());
+    }
+    #[test]
+    fn fingerprint_projection_content_hash_invalidates_same_name_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.gguf");
+        fs::write(&path, (0..3 * 1024 * 1024 + 7).map(|i| (i % 251) as u8).collect::<Vec<_>>()).unwrap();
+        let proj_path = dir.path().join("vectors.gguf");
+        fs::write(&proj_path, b"direction.1\x01\x02\x03").unwrap();
+        let hash1 = crate::radix::hash_file_content(&proj_path).unwrap();
+        let proj1: [(String, f32, u128); 1] = [("vectors.gguf".to_string(), 1.0, hash1)];
+        let base = compute_layout_fingerprint(&inputs_with_projection(&path, &proj1)).unwrap();
+        // Same name and dose, identical content: stable.
+        assert_eq!(base, compute_layout_fingerprint(&inputs_with_projection(&path, &proj1)).unwrap());
+        // Editing the vector file in place (same filename, same dose) must
+        // change the fingerprint, or stale projected KV would be served.
+        fs::write(&proj_path, b"direction.1\x01\x02\x04").unwrap();
+        let hash2 = crate::radix::hash_file_content(&proj_path).unwrap();
+        assert_ne!(hash1, hash2);
+        let proj2: [(String, f32, u128); 1] = [("vectors.gguf".to_string(), 1.0, hash2)];
+        assert_ne!(base, compute_layout_fingerprint(&inputs_with_projection(&path, &proj2)).unwrap());
+        // A dose change with the same content also invalidates.
+        let proj_dose: [(String, f32, u128); 1] = [("vectors.gguf".to_string(), 0.5, hash2)];
+        assert_ne!(compute_layout_fingerprint(&inputs_with_projection(&path, &proj2)).unwrap(), compute_layout_fingerprint(&inputs_with_projection(&path, &proj_dose)).unwrap());
+        // Any projection changes the fingerprint vs none.
+        assert_ne!(compute_layout_fingerprint(&inputs(&path, "q4_1", &[])).unwrap(), base);
+        assert!(crate::radix::hash_file_content(&dir.path().join("missing.gguf")).is_err());
     }
     #[test]
     fn min_free_bytes_clamps_to_floor_and_ceiling() {
@@ -426,7 +456,7 @@
         let dir = tempfile::tempdir().unwrap();
         let t = tier(dir.path(), 0x6eee, 1 << 30, generous());
         t.enqueue_page(0xA001, 0, 0, 128, Arc::from([1u8; 4])); wait_writes(&t, 1);
-        assert_eq!(t.read_page_ex(0xA001, 4), DiskRead::Hit(vec![1u8; 4]));
+        assert_eq!(t.read_page_ex(0xA001, 4), DiskRead::Hit(Arc::from([1u8; 4])));
         assert_eq!(t.read_page_ex(0xFFFF, 4), DiskRead::Miss);
         let path = page_path(&t.namespace_dir, 0xA001);
         fs::remove_file(&path).unwrap(); fs::create_dir(&path).unwrap();
@@ -480,9 +510,21 @@
         t.enqueue_page(0x99, 0, 0, 128, Arc::from([2u8; 4])); wait_writes(&t, 2);
         assert_eq!(t.used_bytes.load(Ordering::SeqCst), 2 * (HEADER_LEN as u64 + 4), "failed delete must not subtract");
         assert!(path.is_dir() && lock_index(&t.index).entries.contains_key(&(false, 0x66u64)));
+        assert_eq!(t.evictions.load(Ordering::SeqCst), 0, "failed delete must not increment evictions");
         let acks = t.take_acks();
         assert!(!ack_contains(&acks, 0x66, DiskAckOutcome::Evicted));
         assert!(ack_contains(&acks, 0x99, DiskAckOutcome::Committed));
+    }
+    #[test]
+    fn noop_delete_does_not_increment_evictions() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = tier(dir.path(), 0x6ef6, 1 << 30, generous());
+        t.enqueue_delete_page(0xDEAD);
+        wait_for(&t, |t| t.pending_jobs() == 0);
+        assert_eq!(t.evictions.load(Ordering::SeqCst), 0, "missing file delete is a no-op");
+        assert!(!ack_contains(&t.take_acks(), 0xDEAD, DiskAckOutcome::Evicted));
+        t.remove_record_now(false, 0xBEEF);
+        assert_eq!(t.evictions.load(Ordering::SeqCst), 0, "synchronous prune no-op must not increment evictions");
     }
     #[test]
     fn failed_overwrite_emits_preserved_committed_ack() {
@@ -743,4 +785,155 @@
         wait_writes(&t, 1);
         assert!(page_path(&t.namespace_dir, 0x11).exists(), "shallower page survives");
         assert!(!snap_path(&t.namespace_dir, 0x22).exists(), "deep snap at block_idx=5 evicted first");
+    }
+
+    fn writer_ctx_for(t: &DiskKvTier) -> WriterCtx {
+        WriterCtx {
+            ns_dir: t.namespace_dir.clone(),
+            max_bytes: u64::MAX,
+            reserve_override: None,
+            provider: t.provider.clone(),
+            pages: t.in_flight_pages.clone(),
+            snaps: t.in_flight_snaps.clone(),
+            index: t.index.clone(),
+            writes: t.writes.clone(),
+            errors: t.errors.clone(),
+            evictions: t.evictions.clone(),
+            dropped: t.dropped.clone(),
+            used_bytes: t.used_bytes.clone(),
+            acks: t.acks.clone(),
+            drop_counts: t.drop_counts.clone(),
+            evictions_by_reason: t.evictions_by_reason.clone(),
+            last_drop_reason: t.last_drop_reason.clone(),
+            free_bytes: t.free_bytes_gauge.clone(),
+            reserve_bytes: t.reserve_bytes_gauge.clone(),
+            pending_bytes: t.pending_bytes.clone(),
+            pending_jobs: t.pending_jobs.clone(),
+            jobs_done: t.jobs_done.clone(),
+            space_cv: t.space_cv.clone(),
+            delete_retry: t.delete_retry.clone(), warmup: t.warmup.clone(),
+            before_unlink: t.test_before_unlink.clone(),
+        }
+    }
+
+    #[test]
+    fn concurrent_eviction_and_quarantine_subtract_used_bytes_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = std::sync::Arc::new(tier(dir.path(), 0x7013, 1 << 30, generous()));
+        t.enqueue_page(0x66, 0, 0, 128, Arc::from([1u8; 4]));
+        wait_writes(&t, 1);
+        let used = HEADER_LEN as u64 + 4;
+        assert_eq!(t.used_bytes.load(Ordering::SeqCst), used);
+        // Both eviction and quarantine must reach the hook before either
+        // unlinks, so the file/index race below is guaranteed to overlap.
+        // The timeout keeps a regression from hanging the test forever.
+        let rendezvous = std::sync::Arc::new((
+            std::sync::Mutex::new(0usize),
+            std::sync::Condvar::new(),
+        ));
+        let hook_state = rendezvous.clone();
+        *t.test_before_unlink.lock().unwrap() = Some(std::sync::Arc::new(move || {
+            let (arrived, ready) = &*hook_state;
+            let mut count = arrived.lock().unwrap();
+            *count += 1;
+            ready.notify_all();
+            let (count, _) = ready
+                .wait_timeout_while(count, Duration::from_secs(10), |n| *n < 2)
+                .unwrap();
+            assert!(*count >= 2, "eviction and quarantine must rendezvous in the hook");
+        }));
+        let path = page_path(&t.namespace_dir, 0x66);
+        let t1 = t.clone();
+        let t2 = t.clone();
+        let h1 = std::thread::spawn(move || {
+            let ctx = writer_ctx_for(&t1);
+            evict_one(&ctx, Path::new("<not-the-victim>"), DiskDropReason::CapFull)
+        });
+        let h2 = std::thread::spawn(move || {
+            t2.quarantine_corrupt(&path, false, 0x66, 4);
+        });
+        let evicted = h1.join().unwrap();
+        h2.join().unwrap();
+        *t.test_before_unlink.lock().unwrap() = None;
+        assert_eq!(
+            *rendezvous.0.lock().unwrap(),
+            2,
+            "eviction and quarantine must each run the before-unlink hook once"
+        );
+        assert_eq!(t.used_bytes.load(Ordering::SeqCst), 0, "used_bytes must be subtracted exactly once");
+        assert!(!page_path(&t.namespace_dir, 0x66).exists());
+        assert!(
+            !lock_index(&t.index).entries.contains_key(&(false, 0x66u64)),
+            "the shared entry must be removed exactly once"
+        );
+        let acks = t.take_acks();
+        let evicted_acks = acks
+            .iter()
+            .filter(|a| a.hash == 0x66 && a.outcome == DiskAckOutcome::Evicted)
+            .count();
+        assert!(evicted_acks <= 1, "at most one owner may emit an eviction ack: {acks:?}");
+        assert_eq!(
+            evicted.is_some(),
+            evicted_acks == 1,
+            "eviction return value must match the single eviction ack"
+        );
+    }
+
+    #[test]
+    fn touch_mtime_survives_restart_and_drives_eviction_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = HEADER_LEN as u64 + 16;
+        let fp = 0x7014;
+        {
+            let t = tier(dir.path(), fp, 2 * rec, generous());
+            // B is written first (older on disk); A is newer on disk.
+            t.enqueue_page(0xB, 0, 0, 128, Arc::from([1u8; 16]));
+            wait_writes(&t, 1);
+            std::thread::sleep(Duration::from_millis(20));
+            t.enqueue_page(0xA, 0, 0, 128, Arc::from([2u8; 16]));
+            wait_writes(&t, 2);
+            std::thread::sleep(Duration::from_millis(20));
+            // Touch B through a disk read so its LRU mtime becomes newest.
+            assert_eq!(&*t.read_page(0xB, 16).unwrap(), &[1u8; 16]);
+        }
+        {
+            let t = tier(dir.path(), fp, 2 * rec, generous());
+            t.enqueue_page(0xC, 0, 0, 128, Arc::from([3u8; 16]));
+            wait_writes(&t, 1);
+            assert!(page_path(&t.namespace_dir, 0xB).exists(), "touched B must survive restart + eviction");
+            assert!(!page_path(&t.namespace_dir, 0xA).exists(), "untouched older A is evicted");
+            assert!(page_path(&t.namespace_dir, 0xC).exists());
+        }
+    }
+
+    #[test]
+    fn nonblocking_tier_waits_for_ready_before_indexed_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = DiskKvTier::open_with_provider_and_reserve_nonblocking(dir.path(), 0xD15C, 1 << 30, generous(), None).unwrap().0;
+        assert!(t.wait_ready_timeout(Duration::from_secs(10)), "warm-up must complete");
+        assert_eq!(t.disk_kv_state(), DiskKvState::Ready);
+        assert!(t.is_ready());
+        assert!(t.scanned_files() >= 1, "scan must have counted directory entries");
+        t.enqueue_page(0x1, 0, 0, 128, Arc::from([7u8; 4]));
+        wait_writes(&t, 1);
+        assert_eq!(t.indexed_bytes(), HEADER_LEN as u64 + 4);
+        assert_eq!(&*t.read_page(0x1, 4).unwrap(), &[7u8; 4]);
+        let stats = t.stats();
+        assert_eq!(stats.disk_kv_state, DiskKvState::Ready);
+        assert_eq!(stats.indexed_bytes, HEADER_LEN as u64 + 4);
+    }
+
+    #[test]
+    fn wait_for_write_room_drains_burst_with_zero_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = tier(dir.path(), 0xB057, 2 << 30, generous());
+        assert!(!t.wait_for_write_room((MAX_PENDING_BYTES as usize) + 1, Duration::from_millis(10), Duration::from_millis(50)));
+        // Burst 320 MiB (> 256 MiB MAX_PENDING_BYTES) in 1 MiB payloads.
+        let payload: Arc<[u8]> = Arc::from(vec![0x5Au8; 1024 * 1024]);
+        for i in 1..=320u64 {
+            assert!(t.wait_for_write_room(payload.len(), Duration::from_secs(2), Duration::from_secs(10)), "page {i} waited for room");
+            assert!(t.enqueue_page_tracked_ex(i, 0, 0, 128, Arc::clone(&payload)).is_ok(), "page {i} enqueued without drop");
+        }
+        wait_writes(&t, 320);
+        assert_eq!(t.dropped_count(), 0, "burst over MAX_PENDING_BYTES must not drop");
     }

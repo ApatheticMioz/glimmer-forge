@@ -1,125 +1,20 @@
 //! SSE streaming adapters for OpenAI and Anthropic handlers.
 
-use super::telemetry::{diag_outcome_from_finish_reason, record_diag_request_summary};
+use super::telemetry::{
+    diag_outcome_from_finish_reason, record_request_summary, sanitize_log_text, RequestLogMeta,
+    SseCancelGuard,
+};
 use super::types::{is_context_length_error, openai_error_json};
 use super::{joined_token_text, record_raw_turn, HttpState};
-use crate::diagnostics::DiagnosticsSink;
 use crate::chat::{parse_assistant_tokens_ex, MuseStreamParser, StreamDelta};
 use crate::scheduler::StreamEvent;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
 use serde_json::{json, Value};
-use std::cell::Cell;
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc;
-
-/// Drop guard for SSE streams: if the spawned task exits without a
-/// terminal `Done`/`Error` (client disconnect via `sse_tx.closed()`, a
-/// failed `sse_tx.send`, or any early `return`), this records an
-/// `outcome = "cancelled"` diagnostics summary instead of vanishing.
-/// Terminal branches disarm it before breaking, so completed/errored
-/// streams emit exactly one summary.
-struct SseCancelGuard {
-    diagnostics: Option<Arc<DiagnosticsSink>>,
-    req_id: u64,
-    endpoint: &'static str,
-    started_at: Instant,
-    armed: Cell<bool>,
-    prompt_tokens: Cell<usize>,
-    cached_tokens: Cell<usize>,
-    completion_tokens: Cell<usize>,
-    ttft_ms: Cell<Option<f64>>,
-    last_tok_at: Cell<Option<Instant>>,
-}
-
-impl SseCancelGuard {
-    fn new(
-        diagnostics: Option<Arc<DiagnosticsSink>>,
-        req_id: u64,
-        endpoint: &'static str,
-        started_at: Instant,
-    ) -> Self {
-        Self {
-            diagnostics,
-            req_id,
-            endpoint,
-            started_at,
-            armed: Cell::new(true),
-            prompt_tokens: Cell::new(0),
-            cached_tokens: Cell::new(0),
-            completion_tokens: Cell::new(0),
-            ttft_ms: Cell::new(None),
-            last_tok_at: Cell::new(None),
-        }
-    }
-
-    fn disarm(&self) {
-        self.armed.set(false);
-    }
-
-    fn note_prompt(&self, total: usize, cache: usize) {
-        self.prompt_tokens.set(total);
-        self.cached_tokens.set(cache);
-    }
-
-    fn note_token(&self, now: Instant) {
-        let prev = self.completion_tokens.get();
-        if prev == 0 && self.ttft_ms.get().is_none() {
-            let ms = now.saturating_duration_since(self.started_at).as_secs_f64() * 1000.0;
-            self.ttft_ms.set(Some(ms));
-        }
-        self.last_tok_at.set(Some(now));
-        self.completion_tokens.set(prev + 1);
-    }
-
-    fn snapshot(&self) -> (usize, usize, usize, crate::scheduler::RequestTimings) {
-        let wall_ms = self.started_at.elapsed().as_secs_f64() * 1000.0;
-        let ttft_ms = self.ttft_ms.get();
-        let completion_tokens = self.completion_tokens.get();
-        let decode_ms = match (ttft_ms, self.last_tok_at.get()) {
-            (Some(ttft), Some(last)) if completion_tokens > 1 => {
-                (last.saturating_duration_since(self.started_at).as_secs_f64() * 1000.0 - ttft)
-                    .max(0.0)
-            }
-            _ => 0.0,
-        };
-        let timings = crate::scheduler::RequestTimings {
-            ttft_ms,
-            decode_ms,
-            total_ms: wall_ms,
-            restore_tier: "none",
-            restore_reason: "none",
-            ..crate::scheduler::RequestTimings::default()
-        };
-        (
-            self.prompt_tokens.get(),
-            self.cached_tokens.get(),
-            completion_tokens,
-            timings,
-        )
-    }
-}
-
-impl Drop for SseCancelGuard {
-    fn drop(&mut self) {
-        if self.armed.get() {
-            let (prompt_tokens, cached_tokens, completion_tokens, timings) = self.snapshot();
-            record_diag_request_summary(
-                &self.diagnostics,
-                self.req_id,
-                self.endpoint,
-                true,
-                "cancelled",
-                prompt_tokens,
-                cached_tokens,
-                completion_tokens,
-                Some(&timings),
-            );
-        }
-    }
-}
 
 pub(crate) fn format_prompt_progress_chunk(
     cid: &str,
@@ -198,6 +93,7 @@ pub(crate) fn openai_sse(
     st: &Arc<HttpState>,
     mut rx: mpsc::UnboundedReceiver<StreamEvent>,
     req_id: u64,
+    request_id: String,
     cid: String,
     created: u64,
     model_id: String,
@@ -220,7 +116,8 @@ pub(crate) fn openai_sse(
             MuseStreamParser::new_with_control_ids(start_thinking, has_tools, ctrl_ids);
         let mut pending_lps: Vec<crate::scheduler::TokenLogprob> = Vec::new();
         let mut last_tok_at: Option<Instant> = None;
-        let cancel_guard = SseCancelGuard::new(st_bg.diagnostics.clone(), req_id, "openai_chat", t_http_recv);
+        let cancel_guard = SseCancelGuard::new(st_bg.diagnostics.clone(), req_id, "openai_chat", t_http_recv)
+            .with_context(request_id.clone(), &model_id);
 
         let send_delta =
             |key: &str, val: &str, lps: Option<Vec<crate::scheduler::TokenLogprob>>| -> bool {
@@ -257,9 +154,34 @@ pub(crate) fn openai_sse(
                     None => {
                         cancel_guard.disarm();
                         let (pt, ct, gt, t) = cancel_guard.snapshot();
-                        record_diag_request_summary(&st_bg.diagnostics, req_id, "openai_chat", true, "error", pt, ct, gt, Some(&t));
-                        tracing::error!("SSE request stream closed without a terminal event (req {})", req_id);
-                        let err = openai_error_json("request stream closed unexpectedly", "server_error", None, None);
+                        let err_text = "request stream closed unexpectedly";
+                        record_request_summary(
+                            &st_bg.diagnostics,
+                            req_id,
+                            "openai_chat",
+                            true,
+                            "error",
+                            pt,
+                            ct,
+                            gt,
+                            Some(&t),
+                            RequestLogMeta {
+                                correlation_id: Some(&request_id),
+                                model: &model_id,
+                                finish_reason: Some("error"),
+                                error: Some(err_text),
+                                status: Some(500),
+                            },
+                        );
+                        tracing::error!(
+                            request_id = %super::telemetry::summary_request_id(&st_bg.diagnostics, req_id),
+                            correlation_id = %request_id,
+                            req_id = req_id,
+                            endpoint = "openai_chat",
+                            "SSE request stream closed without a terminal event (req {})",
+                            req_id
+                        );
+                        let err = openai_error_json(err_text, "server_error", None, None);
                         let _ = sse_tx.send(Ok(Event::default().data(err.to_string())));
                         let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
                         break;
@@ -333,7 +255,7 @@ pub(crate) fn openai_sse(
                 } => {
                     cancel_guard.disarm();
                     st_bg.telemetry.observe_request_phase_timings(&timings);
-                    record_diag_request_summary(
+                    record_request_summary(
                         &st_bg.diagnostics,
                         req_id,
                         "openai_chat",
@@ -343,6 +265,13 @@ pub(crate) fn openai_sse(
                         cached_tokens,
                         completion_tokens,
                         Some(&timings),
+                        RequestLogMeta {
+                            correlation_id: Some(&request_id),
+                            model: &model_id,
+                            finish_reason: Some(&finish_reason),
+                            error: None,
+                            status: None,
+                        },
                     );
 
                     for d in parser.finish() {
@@ -386,6 +315,10 @@ pub(crate) fn openai_sse(
                     }
                     let mut fin = finish_reason;
                     if !parsed.tool_calls.is_empty() {
+                        // Tool calls are emitted complete after the turn ends:
+                        // the streaming parser does not decode parameters or
+                        // validate declared names incrementally, and tool-call
+                        // chunks must carry complete args with final ids.
                         fin = "tool_calls".to_string();
                         for (i, tc) in parsed.tool_calls.iter().enumerate() {
                             let lp_val = if want_logprobs {
@@ -492,8 +425,32 @@ pub(crate) fn openai_sse(
                 StreamEvent::Error(e) => {
                     cancel_guard.disarm();
                     let (pt, ct, gt, t) = cancel_guard.snapshot();
-                    record_diag_request_summary(&st_bg.diagnostics, req_id, "openai_chat", true, "error", pt, ct, gt, Some(&t));
-                    tracing::error!("SSE request error: {}", e);
+                    record_request_summary(
+                        &st_bg.diagnostics,
+                        req_id,
+                        "openai_chat",
+                        true,
+                        "error",
+                        pt,
+                        ct,
+                        gt,
+                        Some(&t),
+                        RequestLogMeta {
+                            correlation_id: Some(&request_id),
+                            model: &model_id,
+                            finish_reason: Some("error"),
+                            error: Some(&e),
+                            status: None,
+                        },
+                    );
+                    tracing::error!(
+                        request_id = %super::telemetry::summary_request_id(&st_bg.diagnostics, req_id),
+                        correlation_id = %request_id,
+                        req_id = req_id,
+                        endpoint = "openai_chat",
+                        error = %sanitize_log_text(&e, 240),
+                        "SSE request error"
+                    );
                     let err = if is_context_length_error(&e) {
                         openai_error_json(
                             &e,
@@ -521,6 +478,7 @@ pub(crate) fn anthropic_sse(
     st: &Arc<HttpState>,
     mut rx: mpsc::UnboundedReceiver<StreamEvent>,
     req_id: u64,
+    request_id: String,
     msg_id: String,
     model_id: String,
     anth_thinking: bool,
@@ -532,7 +490,8 @@ pub(crate) fn anthropic_sse(
     let st_bg = st.clone();
     let ctrl_ids = st.app.control_ids;
     tokio::spawn(async move {
-        let cancel_guard = SseCancelGuard::new(st_bg.diagnostics.clone(), req_id, "anthropic_messages", t_http_recv);
+        let cancel_guard = SseCancelGuard::new(st_bg.diagnostics.clone(), req_id, "anthropic_messages", t_http_recv)
+            .with_context(request_id.clone(), &model_id);
         let start_ev = json!({
             "type": "message_start",
             "message": {
@@ -653,9 +612,34 @@ pub(crate) fn anthropic_sse(
                     None => {
                         cancel_guard.disarm();
                         let (pt, ct, gt, t) = cancel_guard.snapshot();
-                        record_diag_request_summary(&st_bg.diagnostics, req_id, "anthropic_messages", true, "error", pt, ct, gt, Some(&t));
-                        tracing::error!("Anthropic SSE stream closed without a terminal event (req {})", req_id);
-                        let err = json!({"type":"error","error":{"type":"api_error","message":"request stream closed unexpectedly"}});
+                        let err_text = "request stream closed unexpectedly";
+                        record_request_summary(
+                            &st_bg.diagnostics,
+                            req_id,
+                            "anthropic_messages",
+                            true,
+                            "error",
+                            pt,
+                            ct,
+                            gt,
+                            Some(&t),
+                            RequestLogMeta {
+                                correlation_id: Some(&request_id),
+                                model: &model_id,
+                                finish_reason: Some("error"),
+                                error: Some(err_text),
+                                status: Some(500),
+                            },
+                        );
+                        tracing::error!(
+                            request_id = %super::telemetry::summary_request_id(&st_bg.diagnostics, req_id),
+                            correlation_id = %request_id,
+                            req_id = req_id,
+                            endpoint = "anthropic_messages",
+                            "Anthropic SSE stream closed without a terminal event (req {})",
+                            req_id
+                        );
+                        let err = json!({"type":"error","error":{"type":"api_error","message":err_text}});
                         let _ = sse_tx.send(Ok(Event::default().event("error").data(err.to_string())));
                         break;
                     }
@@ -699,7 +683,7 @@ pub(crate) fn anthropic_sse(
                 } => {
                     cancel_guard.disarm();
                     st_bg.telemetry.observe_request_phase_timings(&timings);
-                    record_diag_request_summary(
+                    record_request_summary(
                         &st_bg.diagnostics,
                         req_id,
                         "anthropic_messages",
@@ -709,6 +693,13 @@ pub(crate) fn anthropic_sse(
                         cached_tokens,
                         completion_tokens,
                         Some(&timings),
+                        RequestLogMeta {
+                            correlation_id: Some(&request_id),
+                            model: &model_id,
+                            finish_reason: Some(&finish_reason),
+                            error: None,
+                            status: None,
+                        },
                     );
 
                     if !emit_deltas(
@@ -752,6 +743,10 @@ pub(crate) fn anthropic_sse(
                         "end_turn"
                     };
                     if !parsed.tool_calls.is_empty() {
+                        // Complete tool_use blocks are emitted after the turn:
+                        // the streaming parser suppresses ATEM blocks and
+                        // does not decode schema-aware parameters or validate
+                        // declared names incrementally.
                         stop_reason = "tool_use";
                         for tc in parsed.tool_calls {
                             let bstart = json!({"type":"content_block_start","index":block_idx,"content_block":{"type":"tool_use","id":tc.id,"name":tc.name,"input":{}}});
@@ -790,7 +785,32 @@ pub(crate) fn anthropic_sse(
                 StreamEvent::Error(e) => {
                     cancel_guard.disarm();
                     let (pt, ct, gt, t) = cancel_guard.snapshot();
-                    record_diag_request_summary(&st_bg.diagnostics, req_id, "anthropic_messages", true, "error", pt, ct, gt, Some(&t));
+                    record_request_summary(
+                        &st_bg.diagnostics,
+                        req_id,
+                        "anthropic_messages",
+                        true,
+                        "error",
+                        pt,
+                        ct,
+                        gt,
+                        Some(&t),
+                        RequestLogMeta {
+                            correlation_id: Some(&request_id),
+                            model: &model_id,
+                            finish_reason: Some("error"),
+                            error: Some(&e),
+                            status: None,
+                        },
+                    );
+                    tracing::error!(
+                        request_id = %super::telemetry::summary_request_id(&st_bg.diagnostics, req_id),
+                        correlation_id = %request_id,
+                        req_id = req_id,
+                        endpoint = "anthropic_messages",
+                        error = %sanitize_log_text(&e, 240),
+                        "SSE request error"
+                    );
                     let etype = if is_context_length_error(&e) {
                         "invalid_request_error"
                     } else {
@@ -812,7 +832,7 @@ pub(crate) fn anthropic_sse(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::diagnostics::{DiagnosticsConfig, DiagnosticsMode};
+    use crate::diagnostics::{DiagnosticsConfig, DiagnosticsMode, DiagnosticsSink};
     use std::time::Duration;
 
     fn read_single_diag_rec(path: &std::path::Path) -> Value {

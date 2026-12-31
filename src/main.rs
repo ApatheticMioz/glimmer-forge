@@ -17,6 +17,8 @@ mod selftest;
 mod server;
 mod spec;
 mod spec_grow;
+#[cfg(test)]
+mod test_capture;
 mod tokenizer;
 mod video;
 mod vision;
@@ -29,7 +31,7 @@ use engine::{resolve_min_free_vram_mib, GlimmerEngine, ModelBackend, SwaKvType};
 use gguf::GgufFile;
 use std::path::PathBuf;
 use tokenizer::Tokenizer;
-use weights::{LoraSpec, TargetLora};
+use weights::{LoraSpec, ResidualProjection, TargetLora};
 
 #[derive(Parser)]
 #[command(name = "glimmer-forge", about = "Glimmer Forge — High-throughput native Rust + CUDA inference engine for Muse Glimmer 1.5 30B")]
@@ -57,6 +59,16 @@ struct Cli {
     /// Per-adapter `<path>:<scale>` (repeatable).
     #[arg(long, help_heading = "LoRA")]
     lora_scaled: Vec<String>,
+
+    /// Control-vector GGUF (`direction.<layer>` tensors) projected out of each
+    /// layer's output: `x <- x - dose * (x . r) * r` (Profile 1, QE path).
+    #[arg(long, value_name = "GGUF", env = "GLIMMER_CONTROL_VECTOR_PROJECT", help_heading = "Control vector")]
+    control_vector_project: Option<PathBuf>,
+
+    /// Dose for `--control-vector-project`; finite and in [0, 1]. `1`
+    /// removes the direction entirely, `0` is a no-op.
+    #[arg(long, value_name = "DOSE", default_value_t = 1.0, help_heading = "Control vector")]
+    control_vector_project_dose: f32,
 
     /// Unified global KV capacity in tokens.
     #[arg(long, default_value_t = 131072, help_heading = "Core")]
@@ -280,12 +292,12 @@ fn run() -> Result<()> {
     cuda::init_blocking_sync();
     let startup_t0 = std::time::Instant::now();
     let vram_before: Option<(usize, usize)> = cuda::vram_info().ok();
-    tracing::debug!("Opening GGUF: {}", model_path.display());
+    tracing::info!("Opening GGUF: {}", model_path.display());
     let (cfg, tok, backend) = {
         let gguf = GgufFile::open(&model_path, true)?;
         let cfg = ModelConfig::from_gguf(&gguf)?;
         let tok = Tokenizer::from_gguf(&gguf)?;
-        tracing::debug!(
+        tracing::info!(
             "Config: {}L d={} ff={} H={}/{} D={} vocab={} SWA={} softcap={}",
             cfg.n_layer,
             cfg.n_embd,
@@ -325,18 +337,25 @@ fn run() -> Result<()> {
                 SwaKvType::Q8_0 => "q8_0",
                 SwaKvType::Q4_1 => "q4_1",
             };
-            let lora_fingerprints: Vec<(String, f32)> = lora_specs
-                .iter()
-                .map(|spec| {
-                    (
-                        spec.path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| spec.path.to_string_lossy().into_owned()),
-                        spec.scale,
-                    )
-                })
-                .collect();
+            let file_name = |p: &std::path::Path| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.to_string_lossy().into_owned())
+            };
+            let lora_fingerprints: Vec<(String, f32)> =
+                lora_specs.iter().map(|spec| (file_name(&spec.path), spec.scale)).collect();
+            // A projection changes the cached KV just like an adapter does,
+            // and its identity is the whole-file content hash (not the
+            // file name): editing the vector file in place must not reuse
+            // KV projected with the old directions.
+            let projection_fingerprints: Vec<(String, f32, u128)> =
+                cli.control_vector_project.as_ref().map(|p| -> Result<Vec<(String, f32, u128)>> {
+                    Ok(vec![(
+                        file_name(p),
+                        cli.control_vector_project_dose,
+                        crate::radix::hash_file_content(p)?,
+                    )])
+                }).transpose()?.unwrap_or_default();
             Some(crate::radix::compute_layout_fingerprint(
                 &crate::radix::LayoutFingerprintInputs {
                     model_path: &model_path,
@@ -345,6 +364,7 @@ fn run() -> Result<()> {
                     swa_kv_type: swa_kv_type_str,
                     swa_window: cfg.swa_window,
                     loras: &lora_fingerprints,
+                    projections: &projection_fingerprints,
                 },
             )?)
         }
@@ -360,6 +380,9 @@ fn run() -> Result<()> {
         cli.swa_kv_type,
         min_free_vram_mib,
     )?;
+    if let Some(path) = &cli.control_vector_project {
+        eng.set_projection(ResidualProjection::load(path, cli.control_vector_project_dose, &cfg)?)?;
+    }
     // Clone the paths the Serve runner needs before `cli.cmd` is moved by the match.
     let serve_draft = cli.draft.clone();
     let serve_mmproj = cli.mmproj.clone();

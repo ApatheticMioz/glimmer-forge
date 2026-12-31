@@ -385,12 +385,21 @@ pub fn run_serve(
                     "kv_disk_fingerprint required when --kv-cache-dir is set (computed in main)"
                 )
             })?;
-            let (tier, blocks, snaps) = DiskKvTier::open_with_reserve(
+            // Non-blocking: bind the namespace lock and free/reserve
+            // gauges now, scan/reconcile on a background warm-up thread
+            // so the HTTP listener binds immediately. Discovered
+            // blocks/snaps are empty until the index attaches; cold
+            // prefill works normally while lookups miss.
+            let (tier, blocks, snaps) = DiskKvTier::open_with_reserve_nonblocking(
                 dir,
                 fp,
                 args.kv_cache_disk_gib.saturating_mul(1024 * 1024 * 1024),
                 args.kv_disk_min_free_bytes(),
             )?;
+            tracing::info!(
+                disk_kv_state = %tier.disk_kv_state().as_str(),
+                "disk KV tier opened; warm-up running in background"
+            );
             Some((tier, blocks, snaps))
         } else {
             None

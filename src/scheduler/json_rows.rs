@@ -1,5 +1,6 @@
 //! JSON-mode candidate filtering, for one sampled row and for the rows of a draft tree.
 
+use super::state::ServerMetrics;
 use crate::chat::FastJsonGuard;
 use crate::spec::DraftTree;
 use anyhow::Result;
@@ -21,6 +22,7 @@ pub(super) fn allowed_candidates(
     vals: &[f32],
     guard: &mut FastJsonGuard,
     mut fallback_fn: Option<&mut FallbackFn<'_>>,
+    metrics: Option<&ServerMetrics>,
 ) -> Result<(Vec<i32>, Vec<f32>, bool)> {
     let kept: (Vec<i32>, Vec<f32>) = ids
         .iter()
@@ -35,11 +37,27 @@ pub(super) fn allowed_candidates(
             Some(f) => {
                 let (fb_ids, fb_vals) = f(mask)?;
                 if !fb_ids.is_empty() {
+                    if let Some(m) = metrics {
+                        m.note_json_guard_fallback(1);
+                    }
+                    tracing::info!(
+                        fallback = "full_vocab",
+                        candidates = fb_ids.len(),
+                        "json guard full-vocab fallback triggered"
+                    );
                     return Ok((fb_ids, fb_vals, true));
                 }
             }
             None => {
                 if let Some(fb) = mask.first_bit_set() {
+                    if let Some(m) = metrics {
+                        m.note_json_guard_fallback(1);
+                    }
+                    tracing::info!(
+                        fallback = "first_allowed",
+                        token_id = fb,
+                        "json guard fallback triggered"
+                    );
                     return Ok((vec![fb as i32], vec![0.0], true));
                 }
             }
@@ -57,7 +75,7 @@ pub(super) struct GuardedTreeRows {
     dead: Vec<bool>,
     /// Nodes whose row was filled by `fallback_fn` / the first allowed token
     /// because the GPU top-k row had no allowed candidate.
-    used_fallback: Vec<bool>,
+    pub(super) used_fallback: Vec<bool>,
 }
 
 impl GuardedTreeRows {
@@ -69,6 +87,7 @@ impl GuardedTreeRows {
         k: usize,
         guard: &FastJsonGuard,
         mut fallback_fn: Option<&mut TreeFallbackFn<'_>>,
+        metrics: Option<&ServerMetrics>,
     ) -> Result<Self> {
         let n = tree.tokens.len();
         let mut rows = Self {
@@ -78,7 +97,7 @@ impl GuardedTreeRows {
             used_fallback: vec![false; n],
         };
         let mut g = guard.clone();
-        Self::visit(tree, &mut rows, k, 0, &mut g, &mut fallback_fn)?;
+        Self::visit(tree, &mut rows, k, 0, &mut g, &mut fallback_fn, metrics)?;
         Ok(rows)
     }
 
@@ -93,6 +112,7 @@ impl GuardedTreeRows {
         node: usize,
         g: &mut FastJsonGuard,
         fallback_fn: &mut Option<&mut TreeFallbackFn<'_>>,
+        metrics: Option<&ServerMetrics>,
     ) -> Result<()> {
         // Generation stops at the token that completes the grammar: the row after it is never emitted.
         if g.finished {
@@ -115,6 +135,15 @@ impl GuardedTreeRows {
                     None => mask.first_bit_set().map(|fb| (vec![fb as i32], vec![0.0])),
                 };
                 if let Some((fb_ids, fb_vals)) = fb {
+                    if let Some(m) = metrics {
+                        m.note_json_guard_fallback(1);
+                    }
+                    tracing::info!(
+                        fallback = if fallback_fn.is_some() { "full_vocab" } else { "first_allowed" },
+                        node = node,
+                        candidates = fb_ids.len(),
+                        "json guard tree fallback triggered"
+                    );
                     let copy = fb_ids.len().min(fb_vals.len()).min(k);
                     row_ids[..copy].copy_from_slice(&fb_ids[..copy]);
                     row_vals[..copy].copy_from_slice(&fb_vals[..copy]);
@@ -138,7 +167,7 @@ impl GuardedTreeRows {
             if !g.try_advance_token(tree.tokens[child]) {
                 continue;
             }
-            Self::visit(tree, rows, k, child, g, fallback_fn)?;
+            Self::visit(tree, rows, k, child, g, fallback_fn, metrics)?;
             if !g.rollback(1) {
                 *g = before;
             }
@@ -230,7 +259,7 @@ mod tests {
             b'x' as i32, b' ' as i32, 1, 2,
         ];
         let vals: Vec<f32> = (0..7).flat_map(|_| [3.0f32, 2.5, 0.5, 0.1]).collect();
-        let rows = GuardedTreeRows::new(&tree, &ids, &vals, K, &opened_schema(&engine), None).unwrap();
+        let rows = GuardedTreeRows::new(&tree, &ids, &vals, K, &opened_schema(&engine), None, None).unwrap();
         assert!(rows.used_fallback.iter().all(|&used| !used));
         for (temperature, seeds) in [(0.0f32, 1u64), (1.0, 400)] {
             for seed in 0..seeds {
@@ -245,7 +274,7 @@ mod tests {
                         break;
                     }
                     let row = i * K..(i + 1) * K;
-                    let (a_ids, a_vals, used) = allowed_candidates(&ids[row.clone()], &vals[row], &mut g, None).unwrap();
+                    let (a_ids, a_vals, used) = allowed_candidates(&ids[row.clone()], &vals[row], &mut g, None, None).unwrap();
                     assert!(!used, "row {i} should keep a top-k candidate");
                     let dist = target_dist(&a_ids, &a_vals, &params);
                     let want = if temperature <= 1e-5 {
@@ -282,8 +311,8 @@ mod tests {
         let params = SampleParams { temperature: 1.0, top_p: 0.95, top_k: 64, min_p: 0.0, seed: 1 };
         let rows = drafts
             .each_ref()
-            .map(|tree| GuardedTreeRows::new(tree, &ids, &vals, K, &opened_schema(&engine), None).unwrap());
-        let (a_ids, a_vals, _used) = allowed_candidates(&ids[..K], &vals[..K], &mut opened_schema(&engine), None).unwrap();
+            .map(|tree| GuardedTreeRows::new(tree, &ids, &vals, K, &opened_schema(&engine), None, None).unwrap());
+        let (a_ids, a_vals, _used) = allowed_candidates(&ids[..K], &vals[..K], &mut opened_schema(&engine), None, None).unwrap();
         assert!(!a_ids.contains(&(b'x' as i32)));
         let want = target_dist(&a_ids, &a_vals, &params);
         let mut planner = HybridDraftPlanner::new(3);
@@ -339,7 +368,7 @@ mod tests {
         want_first: u32,
     ) {
         let mut fb = full_vocab_fallback(table, K);
-        let (ids, vals, used) = allowed_candidates(row_ids, row_vals, &mut guard_after(engine, prefix), Some(&mut fb)).unwrap();
+        let (ids, vals, used) = allowed_candidates(row_ids, row_vals, &mut guard_after(engine, prefix), Some(&mut fb), None).unwrap();
         assert!(used);
         assert_eq!(ids[0], want_first as i32, "highest-logit allowed token must win");
         let mut fb2 = full_vocab_fallback(table, K);
@@ -351,6 +380,7 @@ mod tests {
             K,
             &guard_after(engine, prefix),
             Some(&mut |_node, mask| fb2(mask)),
+            None,
         )
         .unwrap();
         assert!(rows.used_fallback[0]);
@@ -408,7 +438,7 @@ mod tests {
             calls.push(node);
             Ok((vec![b'a' as i32], vec![9.0]))
         };
-        let rows = GuardedTreeRows::new(&tree, &ids, &vals, K, &opened_json_object(), Some(&mut fallback)).unwrap();
+        let rows = GuardedTreeRows::new(&tree, &ids, &vals, K, &opened_json_object(), Some(&mut fallback), None).unwrap();
         assert_eq!(calls, vec![1]);
         assert_eq!(rows.used_fallback, vec![false, true, false]);
         assert_eq!(rows.dead, vec![false; 3]);
@@ -427,7 +457,7 @@ mod tests {
         let ids = [b'x' as i32, b'"' as i32, b'1' as i32, 97, 10, 1, 2, 3];
         let vals = [3.0f32, 2.5, 0.5, 0.1, 3.0, 2.5, 0.5, 0.1];
         let mut fallback = |_node: usize, _mask: &SimpleVob| -> Result<(Vec<i32>, Vec<f32>)> { Ok((Vec::new(), Vec::new())) };
-        let rows = GuardedTreeRows::new(&tree, &ids, &vals, K, &opened_schema(&engine), Some(&mut fallback)).unwrap();
+        let rows = GuardedTreeRows::new(&tree, &ids, &vals, K, &opened_schema(&engine), Some(&mut fallback), None).unwrap();
         assert!(rows.used_fallback[1]);
         assert!(rows.dead[1]);
         assert!(!rows.dead[0]);
@@ -436,7 +466,7 @@ mod tests {
         let mut g = opened_schema(&engine);
         assert!(g.try_advance_token(b'"' as u32));
         let mut empty = |_mask: &SimpleVob| -> Result<(Vec<i32>, Vec<f32>)> { Ok((Vec::new(), Vec::new())) };
-        let err = allowed_candidates(&ids[K..], &vals[K..], &mut g, Some(&mut empty)).unwrap_err();
+        let err = allowed_candidates(&ids[K..], &vals[K..], &mut g, Some(&mut empty), None).unwrap_err();
         assert!(err.to_string().contains(NO_CANDIDATE));
     }
 }

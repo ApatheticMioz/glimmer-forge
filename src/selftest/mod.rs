@@ -1,5 +1,6 @@
 //! Full kernel exactness self-test entry point and shared helpers.
 
+mod attn_isolation;
 mod attn_logprobs;
 mod dflash_conv;
 mod gemm_iq;
@@ -7,6 +8,7 @@ mod gemm_q4tc;
 mod global_i8;
 mod lm_head_chunk;
 mod lora;
+mod projection;
 mod swa_q4;
 
 use crate::cuda::{cuda_check, cudaDeviceSynchronize, Event};
@@ -114,6 +116,50 @@ fn make_synth_q4k(rows: usize, cols: usize, rng: &mut dyn FnMut() -> u32) -> (Ve
 }
 
 
+/// Deterministic LCG RNG stream for one selftest section.
+///
+/// Every section MUST own an independent stream with a distinct seed. Do not
+/// share a stream between sections: adding or removing a probe in one section
+/// changes its draw count and silently changes every later section's synthetic
+/// weights/activations. That coupling previously pushed the IQ Q4_K M=2
+/// fixture from rel_l2 ~0.0017 to 0.00963 (above its 0.008 IQ8 quantization
+/// bound) when Q4TC gained M=24/32/40 probes.
+fn seeded_rng(seed: u64) -> impl FnMut() -> u32 {
+    let mut rng = seed;
+    move || {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (rng >> 32) as u32
+    }
+}
+
+// Independent per-section seeds. SEED_Q4TC is the original selftest seed;
+// SEED_IQ is the exact shared-stream state at IQ entry before the Q4TC
+// M=24/32/40 probes were added, restoring the original IQ fixture stream.
+const SEED_Q4TC: u64 = 0x1234_5678_9abc_def0;
+const SEED_IQ: u64 = 0xaf54_9c1e_202b_60f0;
+const SEED_DFLASH_CONV: u64 = 0xd1f1_a5c0_0000_0001;
+const SEED_LORA: u64 = 0x10a0_0000_0000_0002;
+const SEED_GLOBAL_I8: u64 = 0x910b_a100_0000_0003;
+const SEED_ATTN_LOGPROBS: u64 = 0xa770_0000_0000_0004;
+const SEED_SWA_Q4: u64 = 0x5aa4_0000_0000_0005;
+const SEED_QE_GLU_SPLIT_LORA: u64 = 0x9e00_0000_0000_0006;
+const SEED_ATTN_ISOLATION: u64 = 0xa770_0000_0000_0007;
+const SEED_PROJECTION: u64 = 0x9e11_0000_0000_0008;
+
+#[cfg(test)]
+const SECTION_SEEDS: [u64; 10] = [
+    SEED_Q4TC,
+    SEED_IQ,
+    SEED_DFLASH_CONV,
+    SEED_LORA,
+    SEED_GLOBAL_I8,
+    SEED_ATTN_LOGPROBS,
+    SEED_SWA_Q4,
+    SEED_QE_GLU_SPLIT_LORA,
+    SEED_ATTN_ISOLATION,
+    SEED_PROJECTION,
+];
+
 pub fn run_selftest(eng: &mut GlimmerEngine) -> Result<()> {
     let t0 = std::time::Instant::now();
     crate::cli::ui::print_section_header("Glimmer Forge Selftest");
@@ -123,24 +169,36 @@ pub fn run_selftest(eng: &mut GlimmerEngine) -> Result<()> {
         HD_MAX_SCORE_PAGES
     );
 
-    let mut rng: u64 = 0x123456789abcdef0;
-    let mut next_u32 = || -> u32 {
-        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        (rng >> 32) as u32
-    };
-
     // Kernel unit parity first: Q4TC, IQ, DFlash conv / Q4K_QE, activation
-    // LoRA, global-i8, attention-logprobs, and SWA Q4 sections must all run
-    // (and fail loudly on their own) before the end-to-end M=72 lm_head
-    // chunk section, so a Check B divergence can never mask a unit-kernel
-    // bug -- and vice versa.
-    gemm_q4tc::run_q4tc_section(eng, &mut next_u32)?;
-    gemm_iq::run_iq_section(eng, &mut next_u32)?;
-    dflash_conv::run_dflash_conv_section(eng, &mut next_u32)?;
-    lora::run_activation_lora_section(eng, &mut next_u32)?;
-    global_i8::run_global_i8_section(eng, &mut next_u32)?;
-    attn_logprobs::run_attn_logprobs_section(eng, &mut next_u32)?;
-    swa_q4::run_swa_q4_section(eng, &mut next_u32)?;
+    // LoRA, global-i8, attention-logprobs, SWA Q4, attn-isolation, and
+    // residual-projection sections must all run (and fail loudly on their
+    // own) before the end-to-end M=72 lm_head chunk section, so a Check B
+    // divergence can never mask a unit-kernel bug -- and vice versa. Each
+    // section gets its own seeded stream so adding probes to one section
+    // cannot perturb another section's fixtures.
+    let mut rng_q4tc = seeded_rng(SEED_Q4TC);
+    gemm_q4tc::run_q4tc_section(eng, &mut rng_q4tc)?;
+    let mut rng_iq = seeded_rng(SEED_IQ);
+    gemm_iq::run_iq_section(eng, &mut rng_iq)?;
+    let mut rng_dflash = seeded_rng(SEED_DFLASH_CONV);
+    dflash_conv::run_dflash_conv_section(eng, &mut rng_dflash)?;
+    let mut rng_lora = seeded_rng(SEED_LORA);
+    lora::run_activation_lora_section(eng, &mut rng_lora)?;
+    // Restored split-GLU (glu == 2) + LoRA parity (QE packing/matmul home
+    // in gemm_q4tc) on its own isolated stream, so it cannot perturb the
+    // LORA section's fixtures.
+    let mut rng_qe_glu_split_lora = seeded_rng(SEED_QE_GLU_SPLIT_LORA);
+    gemm_q4tc::run_qe_glu_split_lora_section(eng, &mut rng_qe_glu_split_lora)?;
+    let mut rng_global_i8 = seeded_rng(SEED_GLOBAL_I8);
+    global_i8::run_global_i8_section(eng, &mut rng_global_i8)?;
+    let mut rng_attn = seeded_rng(SEED_ATTN_LOGPROBS);
+    attn_logprobs::run_attn_logprobs_section(eng, &mut rng_attn)?;
+    let mut rng_swa = seeded_rng(SEED_SWA_Q4);
+    swa_q4::run_swa_q4_section(eng, &mut rng_swa)?;
+    let mut rng_isolation = seeded_rng(SEED_ATTN_ISOLATION);
+    attn_isolation::run_attn_isolation_section(eng, &mut rng_isolation)?;
+    let mut rng_projection = seeded_rng(SEED_PROJECTION);
+    projection::run_projection_section(eng, &mut rng_projection)?;
     lm_head_chunk::run_lm_head_chunk_parity_section(eng)?;
 
     // 5. Test real model decode WITH and WITHOUT CUDA graph on "The capital of France is"!
@@ -221,4 +279,43 @@ pub fn run_selftest(eng: &mut GlimmerEngine) -> Result<()> {
     let _ = (KV_GLOBAL_PAGE, MAX_TOPK, Event::new(false));
     crate::cli::ui::print_selftest_summary(t0.elapsed().as_secs_f64(), true);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn section_seeds_are_distinct() {
+        for (i, &a) in SECTION_SEEDS.iter().enumerate() {
+            for (j, &b) in SECTION_SEEDS.iter().enumerate().skip(i + 1) {
+                assert_ne!(
+                    a, b,
+                    "selftest section seeds must be distinct: index {} and {} share {:#x}",
+                    i, j, a
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn section_rng_streams_are_independent() {
+        // Drawing from one section's stream must never advance another
+        // section's stream.
+        let mut q4tc = seeded_rng(SEED_Q4TC);
+        let mut iq = seeded_rng(SEED_IQ);
+        let iq_first = iq();
+        for _ in 0..1024 {
+            let _ = q4tc();
+        }
+        let mut iq_fresh = seeded_rng(SEED_IQ);
+        assert_eq!(iq_first, iq_fresh());
+        assert_eq!(iq(), iq_fresh());
+        // Same seed reproduces the same stream.
+        let mut a = seeded_rng(SEED_Q4TC);
+        let mut b = seeded_rng(SEED_Q4TC);
+        for _ in 0..16 {
+            assert_eq!(a(), b());
+        }
+    }
 }

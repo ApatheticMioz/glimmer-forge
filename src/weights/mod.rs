@@ -1,8 +1,10 @@
 //! Q4TC weight loading and packing: Q4_K/Q4TC tensors, QEngine repacking,
-//! and LoRA adapters. Public types live here; packing and LoRA live in
-//! `q4tc`, `qe_repack`, and `lora`.
+//! and LoRA adapters, and residual projections. Public types live here;
+//! packing and LoRA live in `q4tc`, `qe_repack`, and `lora`, and residual
+//! projections live in `projection`.
 
 mod lora;
+mod projection;
 mod q4k_qe;
 mod q4tc;
 mod qe_repack;
@@ -12,6 +14,8 @@ pub use lora::{
     compute_lora_eff_scale, map_lora_module_name, LayerLora, LoraGroup, LoraModuleMapping,
     LoraSlice, LoraSpec, LoraTarget, TargetLora,
 };
+#[allow(unused_imports)]
+pub use projection::ResidualProjection;
 #[allow(unused_imports)]
 pub use q4k_qe::{pack_q4k_qe_host, pack_q4k_qe_stacked, Q4kQeMatrix};
 #[allow(unused_imports)]

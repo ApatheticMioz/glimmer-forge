@@ -347,12 +347,29 @@ fn parse_duplicated_tool_names_normalized_only_when_declared() {
     let p = parse_assistant_output_ex(raw, true, Some(&tools), 5);
     assert_eq!(
         p.tool_calls.iter().map(|tc| tc.name.as_str()).collect::<Vec<_>>(),
-        vec!["bash", "read_file", "ns.bash"]
+        vec!["bash", "read_file"],
+        "undeclared namespaced name must be rejected: {:?}",
+        p.tool_calls
     );
     let a0: Value = serde_json::from_str(&p.tool_calls[0].arguments).unwrap();
     assert_eq!(a0["command"], "git status");
     let (_, c) = run_stream_chunked(raw, true, true, 3);
     assert!(!c.contains("<atem:"));
+
+    let ns_tools = vec![json!({
+        "type": "namespace",
+        "name": "ns",
+        "tools": [{"type": "function", "function": {"name": "bash", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}}]
+    })];
+    let raw_ns = r#"<atem:function_calls>
+    <atem:invoke name="ns.bash">
+    <atem:parameter name="command">ls</atem:parameter>
+    </atem:invoke></atem:function_calls><|eot|>"#;
+    let p_ns = parse_assistant_output_ex(raw_ns, false, Some(&ns_tools), 10);
+    assert_eq!(
+        p_ns.tool_calls.iter().map(|tc| tc.name.as_str()).collect::<Vec<_>>(),
+        vec!["ns.bash"]
+    );
 
     let dup_tools = vec![json!({"name": "bash.bash", "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}}})];
     let raw_dup = r#"<atem:function_calls>

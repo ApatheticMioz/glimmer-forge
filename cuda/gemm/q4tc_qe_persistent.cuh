@@ -3,8 +3,8 @@
 
 // Shared QEngine-style Persistent cp.async.cg + mbarrier Kernel (sm_86)
 //   - Used by both prefill (q4tc_qe_prefill.cu) and decode (q4tc_qe_decode_persistent.cu)
-//   - Supports ROWS in {64, 128, 256} and TOK in {16, 32, 64, 128}
-//   - Guards WB/16 < 256 (ROWS=64) and XB/16 < 256 (TOK=16,32) in ptr init & issue
+//   - Supports ROWS in {128, 256} and TOK in {16, 32, 40, 48, 64, 128}
+//   - Guards partial-tile loads (WB/16, XB/16 < 256; min ROWS=128, TOK<64) in ptr init & issue
 //   - Activation layout: uint4 [g][nt][4 k4][32 lanes] = two k32 B fragments per LDS.128
 //   - 4-slot SMEM record ring for per-group scale/offset + activation sums (safe up to NS=11)
 //   - Prefill audit (M=512/1024/2048, 82 SMs): 128x128 (MR=2, NT=8) and

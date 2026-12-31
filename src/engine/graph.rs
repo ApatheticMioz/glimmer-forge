@@ -7,6 +7,7 @@ use anyhow::{bail, Result};
 use lru::LruCache;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use super::kv_groups::{detect_kv_group_size, with_group_table};
@@ -16,7 +17,115 @@ use super::MAX_TOPK;
 
 type GraphKey = (usize, usize, bool, i32, bool);
 
-const GRAPH_MIN_FREE_BYTES: usize = 512 * 1024 * 1024;
+pub(crate) const GRAPH_MIN_FREE_BYTES: usize = 512 * 1024 * 1024;
+/// Extra free VRAM above the floor required before a shrunken cache cap
+/// grows again. Prevents cap oscillation around the shrink threshold.
+pub(crate) const CACHE_CAP_GROW_HYSTERESIS_BYTES: usize = 256 * 1024 * 1024;
+const CACHE_CAP_HIGH_VRAM_BYTES: usize = 1500 * 1024 * 1024;
+const CACHE_CAP_LOW_VRAM_FLOOR: usize = 16;
+const CACHE_CAP_HIGH_VRAM_FLOOR: usize = 64;
+pub(crate) const DEFAULT_MAX_GRAPHS: usize = 128;
+
+pub(crate) struct GraphCacheMetrics {
+    pub captures_total: AtomicU64,
+    pub drops_total: AtomicU64,
+    pub cap: AtomicU64,
+    pub size: AtomicU64,
+}
+
+impl GraphCacheMetrics {
+    const fn new() -> Self {
+        Self {
+            captures_total: AtomicU64::new(0),
+            drops_total: AtomicU64::new(0),
+            cap: AtomicU64::new(0),
+            size: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn set_cap(&self, cap: usize) {
+        self.cap.store(cap as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_capture(&self, cap: usize, size: usize) {
+        self.captures_total.fetch_add(1, Ordering::Relaxed);
+        self.cap.store(cap as u64, Ordering::Relaxed);
+        self.size.store(size as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_drop(&self, dropped: usize, size: usize) {
+        if dropped > 0 {
+            self.drops_total.fetch_add(dropped as u64, Ordering::Relaxed);
+        }
+        self.size.store(size as u64, Ordering::Relaxed);
+    }
+}
+
+pub(crate) static GRAPH_CACHE_METRICS: GraphCacheMetrics = GraphCacheMetrics::new();
+pub(crate) static DRAFT_GRAPH_CACHE_METRICS: GraphCacheMetrics = GraphCacheMetrics::new();
+/// One clean INFO warmup line per cache; routine captures are DEBUG.
+static GRAPH_CACHE_WARMUP_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Pure cap/drop decision shared by the target decode graph cache and the
+/// DFlash draft graph cache.
+///
+/// The cap shrinks when free VRAM falls below `min_free_bytes`, and recovers
+/// toward `max_cap` in steps once free VRAM clears `min_free_bytes` by
+/// `CACHE_CAP_GROW_HYSTERESIS_BYTES` (hysteresis prevents thrash around the
+/// shrink threshold). When the cache is full, low VRAM halves it; otherwise
+/// only one LRU slot is released for the new graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CacheRoomPlan {
+    pub cap: usize,
+    pub limited: bool,
+    pub grew: bool,
+    pub drop_to: Option<usize>,
+}
+
+pub(crate) fn plan_cache_room(
+    cap: usize,
+    max_cap: usize,
+    live: usize,
+    free_bytes: usize,
+    min_free_bytes: usize,
+) -> CacheRoomPlan {
+    let max_cap = max_cap.max(1);
+    let mut next_cap = cap.clamp(1, max_cap);
+    let floor = if free_bytes >= CACHE_CAP_HIGH_VRAM_BYTES {
+        CACHE_CAP_HIGH_VRAM_FLOOR
+    } else {
+        CACHE_CAP_LOW_VRAM_FLOOR
+    }
+    .min(max_cap);
+    let target_floor = live.max(floor);
+    let mut limited = false;
+    if free_bytes < min_free_bytes && target_floor < next_cap {
+        next_cap = target_floor.clamp(1, max_cap);
+        limited = true;
+    }
+    let mut grew = false;
+    let grow_at = min_free_bytes.saturating_add(CACHE_CAP_GROW_HYSTERESIS_BYTES);
+    if free_bytes >= grow_at && next_cap < max_cap {
+        let step = (max_cap / 4).max(1);
+        next_cap = next_cap.saturating_add(step).min(max_cap);
+        grew = true;
+    }
+    let drop_to = if live >= next_cap {
+        if free_bytes < min_free_bytes {
+            Some(next_cap / 2)
+        } else {
+            Some(next_cap.saturating_sub(1))
+        }
+    } else {
+        None
+    };
+    CacheRoomPlan {
+        cap: next_cap,
+        limited,
+        grew,
+        drop_to,
+    }
+}
 
 struct GraphLruState {
     /// Order-only sidecar: LRU (front) -> MRU (back), `()` values. Capacity
@@ -30,19 +139,21 @@ struct GraphLruState {
 
 impl GraphLruState {
     fn new() -> Self {
+        let cap = max_graphs();
+        GRAPH_CACHE_METRICS.set_cap(cap);
         Self {
             order: LruCache::unbounded(),
-            cap: max_graphs(),
+            cap,
             min_free: GRAPH_MIN_FREE_BYTES,
         }
     }
 }
 
-/// Most decode graphs kept at once (`GLIMMER_MAX_GRAPHS`, default 64).
+/// Most decode graphs kept at once (`GLIMMER_MAX_GRAPHS`, default 128).
 pub(super) fn max_graphs() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
-        std::env::var("GLIMMER_MAX_GRAPHS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64).max(2)
+        std::env::var("GLIMMER_MAX_GRAPHS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(DEFAULT_MAX_GRAPHS).max(2)
     })
 }
 
@@ -52,20 +163,18 @@ fn graph_lru_map() -> &'static Mutex<HashMap<usize, GraphLruState>> {
 }
 
 impl GlimmerEngine {
-    pub(crate) fn set_graph_min_free(&self, bytes: usize) {
-        let mut map = graph_lru_map().lock().unwrap();
-        let st = map.entry(self.stream.raw as usize).or_insert_with(GraphLruState::new);
-        st.min_free = bytes;
-    }
-
-    fn touch_graph_lru(&self, key: GraphKey) {
+    fn touch_graph_lru(&self, key: GraphKey) -> usize {
         let mut map = graph_lru_map().lock().unwrap();
         let st = map.entry(self.stream.raw as usize).or_insert_with(GraphLruState::new);
         st.order.put(key, ());
+        st.cap
     }
 
     /// Drop the least recently used decode graphs until `keep` remain.
-    pub(crate) fn drop_lru_graphs(&mut self, keep: usize) -> Result<()> {
+    /// Only VRAM-pressure drops (the cache was halved under low free
+    /// VRAM) are WARN; routine full-cache LRU eviction at the cap is
+    /// DEBUG, so steady-state churn does not spam warnings.
+    pub(crate) fn drop_lru_graphs(&mut self, keep: usize, vram_pressure: bool) -> Result<()> {
         let n = self.graphs.len();
         if n <= keep {
             return Ok(());
@@ -101,47 +210,67 @@ impl GlimmerEngine {
             }
         }
         let after = vram_info()?.0;
-        tracing::debug!("graph cache: dropped {} of {} graphs, free VRAM {} -> {} MiB", n - keep, n, before >> 20, after >> 20);
+        let dropped = n - keep;
+        if vram_pressure {
+            tracing::warn!("graph cache: dropped {} of {} graphs, free VRAM {} -> {} MiB", dropped, n, before >> 20, after >> 20);
+        } else {
+            tracing::debug!("graph cache: dropped {} of {} graphs, free VRAM {} -> {} MiB", dropped, n, before >> 20, after >> 20);
+        }
+        GRAPH_CACHE_METRICS.record_drop(dropped, self.graphs.len());
         Ok(())
     }
 
     /// Drop every cached decode graph and its LRU tracking (e.g. before
-    /// uploading parked vision weights). `cap` / `min_free` policy is
-    /// preserved, so a `set_graph_min_free` reservation survives the trim.
+    /// uploading parked vision weights). The LRU entry's `cap` / `min_free`
+    /// policy state is preserved across the trim.
     pub fn clear_graphs(&mut self) {
         let _ = self.stream.sync();
+        let cleared = self.graphs.len();
         self.graphs.clear();
         let mut map = graph_lru_map().lock().unwrap();
         if let Some(st) = map.get_mut(&(self.stream.raw as usize)) {
             st.order.clear();
         }
+        if cleared > 0 {
+            tracing::info!("graph cache: cleared {} graphs", cleared);
+            GRAPH_CACHE_METRICS.record_drop(cleared, 0);
+        }
     }
 
-    /// Make room for one more graph. The driver keeps the memory of dropped graphs for new ones
-    /// instead of freeing it, so once free VRAM reaches `GRAPH_MIN_FREE_BYTES` the cache stops growing.
+    /// Make room for one more graph. Shrinks the cap under VRAM pressure,
+    /// recovers it with hysteresis when VRAM frees up, and drops LRU graphs
+    /// when full. The driver keeps the memory of dropped graphs for new ones
+    /// instead of freeing it, so the cap bounds live graphs.
     fn graph_room(&mut self) -> Result<()> {
         let free = vram_info()?.0;
-        let floor = if free >= 1500 * 1024 * 1024 { 32 } else { 16 };
-        let n = self.graphs.len().max(floor);
-        let drop_to = {
+        let live = self.graphs.len();
+        let (old_cap, plan, vram_pressure) = {
             let mut map = graph_lru_map().lock().unwrap();
             let st = map.entry(self.stream.raw as usize).or_insert_with(GraphLruState::new);
-            if free < st.min_free && n < st.cap {
-                tracing::debug!("graph cache: limited to {} graphs, free VRAM {} MiB", n, free >> 20);
-                st.cap = n;
-            }
-            if self.graphs.len() >= st.cap {
-                if free < GRAPH_MIN_FREE_BYTES {
-                    Some(st.cap / 2)
-                } else {
-                    Some(st.cap.saturating_sub(1))
-                }
-            } else {
-                None
-            }
+            let old_cap = st.cap;
+            let plan = plan_cache_room(st.cap, max_graphs(), live, free, st.min_free);
+            // `plan_cache_room` halves the cache when free VRAM is below
+            // the floor; that halving is the VRAM-pressure signal.
+            let vram_pressure = free < st.min_free;
+            st.cap = plan.cap;
+            (old_cap, plan, vram_pressure)
         };
-        if let Some(keep) = drop_to {
-            self.drop_lru_graphs(keep)?;
+        if plan.cap != old_cap {
+            GRAPH_CACHE_METRICS.set_cap(plan.cap);
+            if plan.limited {
+                tracing::warn!(
+                    "graph cache: cap limited {} -> {} at {} graphs, free VRAM {} MiB",
+                    old_cap, plan.cap, live, free >> 20
+                );
+            } else if plan.grew {
+                tracing::info!(
+                    "graph cache: cap recovered {} -> {} at {} graphs, free VRAM {} MiB",
+                    old_cap, plan.cap, live, free >> 20
+                );
+            }
+        }
+        if let Some(keep) = plan.drop_to {
+            self.drop_lru_graphs(keep, vram_pressure)?;
         }
         Ok(())
     }
@@ -507,7 +636,7 @@ impl GlimmerEngine {
             let is_canonical_m = matches!(m, 1 | 2 | 3 | 4 | 6 | 8 | 12 | 16 | 20 | 24 | 28 | 32 | 40 | 48 | 56 | 64 | 80 | 96 | 112 | 128);
             if self.graphs.contains_key(&key) {
                 self.graphs.get(&key).unwrap().launch(self.stream.raw)?;
-                self.touch_graph_lru(key);
+                let _ = self.touch_graph_lru(key);
             } else if is_canonical_m {
                 self.graph_room()?;
                 let captured = GraphExec::capture(self.stream.raw, || {
@@ -519,14 +648,27 @@ impl GlimmerEngine {
                     Ok(g) => {
                         g.launch(self.stream.raw)?;
                         self.graphs.insert(key, g);
-                        self.touch_graph_lru(key);
-                        if self.graphs.len().is_multiple_of(8) {
-                            tracing::debug!("graph cache: {} graphs, free VRAM {} MiB", self.graphs.len(), vram_info()?.0 >> 20);
+                        let cap = self.touch_graph_lru(key);
+                        GRAPH_CACHE_METRICS.record_capture(cap, self.graphs.len());
+                        let free_mib = vram_info().map(|(f, _)| f >> 20).unwrap_or(0);
+                        if !GRAPH_CACHE_WARMUP_LOGGED.swap(true, Ordering::Relaxed) {
+                            tracing::info!(
+                                "graph cache: warmup captured m={} kv={} graphs={} cap={} free VRAM {} MiB",
+                                m, kv_bucket, self.graphs.len(), cap, free_mib
+                            );
+                        } else {
+                            tracing::debug!(
+                                "graph cache: captured m={} kv={} graphs={} cap={} free VRAM {} MiB",
+                                m, kv_bucket, self.graphs.len(), cap, free_mib
+                            );
                         }
                     }
                     Err(e) => {
                         tracing::warn!("graph capture failed ({}), dropping cached graphs and running this step without one", e);
-                        self.drop_lru_graphs(0)?;
+                        // Capture-failure clear, not a VRAM-pressure LRU
+                        // eviction: keep the drop at DEBUG (the failure
+                        // itself is already WARN above).
+                        self.drop_lru_graphs(0, false)?;
                         self.enqueue_forward_with_taps(
                             m, max_kv_len, logit_rows, capture_taps, is_causal_prefill, page_off_prefill, stage_pos0, kv_group_size, vis_ptr, need_lse,
                         )?;
@@ -744,78 +886,5 @@ impl GlimmerEngine {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::GlimmerEngine;
-    use crate::ffi::TokenMeta;
-
-    fn row(pos: i32, kv_pos: i32, kv_len: i32, page_off: i32, swa_slot: i32) -> TokenMeta {
-        TokenMeta {
-            pos,
-            kv_pos,
-            kv_len,
-            page_off,
-            swa_slot,
-            tree_base_kv: -1,
-            tree_mask: 0,
-        }
-    }
-
-    /// Single-sequence causal prefix (the `lm_head_chunk` / prefill shape).
-    fn causal_chunk(start: i32, n: usize) -> Vec<TokenMeta> {
-        (0..n as i32)
-            .map(|i| row(start + i, start + i, start + i + 1, 0, 0))
-            .collect()
-    }
-
-    #[test]
-    fn detect_causal_prefill_accepts_single_sequence_prefix() {
-        assert_eq!(GlimmerEngine::detect_causal_prefill(&causal_chunk(0, 72)), (true, 0, 0));
-        // Continuation chunk away from position 0: stage_pos0 must be kv_pos.
-        assert_eq!(GlimmerEngine::detect_causal_prefill(&causal_chunk(100, 32)), (true, 0, 100));
-    }
-
-    #[test]
-    fn detect_causal_prefill_rejects_below_16_and_tree() {
-        assert_eq!(GlimmerEngine::detect_causal_prefill(&causal_chunk(0, 15)), (false, 0, 0));
-        let mut meta = causal_chunk(0, 32);
-        meta[7].tree_base_kv = 0;
-        assert_eq!(GlimmerEngine::detect_causal_prefill(&meta), (false, 0, 0));
-    }
-
-    #[test]
-    fn detect_causal_prefill_rejects_decode_plain_shape_at_m72() {
-        // `decode_plain`: one token per sequence, `pos == kv_pos == j`
-        // (consecutive — the trap), `kv_len == kv_pos + 1`, but a distinct
-        // `page_off` (flat page-table offset) and `swa_slot` per sequence.
-        let meta: Vec<TokenMeta> = (0..72i32)
-            .map(|j| row(j, j, j + 1, j, j))
-            .collect();
-        assert_eq!(GlimmerEngine::detect_causal_prefill(&meta), (false, 0, 0));
-    }
-
-    #[test]
-    fn detect_causal_prefill_rejects_shared_slot_with_pos_gap() {
-        // Shared page_off/swa_slot and consecutive kv_pos, but `pos` jumps:
-        // not one contiguous chunk (RoPE positions would be wrong).
-        let mut meta = causal_chunk(0, 32);
-        meta[16].pos = 100;
-        assert_eq!(GlimmerEngine::detect_causal_prefill(&meta), (false, 0, 0));
-    }
-
-    #[test]
-    fn detect_causal_prefill_rejects_shared_slot_with_history_kv_len() {
-        // Shared page_off/swa_slot and consecutive pos/kv_pos, but rows
-        // attend history beyond the causal prefix (`kv_len != kv_pos + 1`).
-        let mut meta = causal_chunk(0, 32);
-        meta[16].kv_len = 100;
-        assert_eq!(GlimmerEngine::detect_causal_prefill(&meta), (false, 0, 0));
-    }
-
-    #[test]
-    fn detect_causal_prefill_rejects_kv_pos_gap() {
-        let mut meta = causal_chunk(0, 32);
-        meta[16].kv_pos = 17;
-        meta[16].kv_len = 18;
-        assert_eq!(GlimmerEngine::detect_causal_prefill(&meta), (false, 0, 0));
-    }
-}
+#[path = "graph_tests.rs"]
+mod tests;

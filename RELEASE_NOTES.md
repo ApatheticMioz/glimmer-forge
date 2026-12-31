@@ -1,3 +1,43 @@
+# Glimmer Forge v0.3.11 Release Notes
+
+Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
+
+## Highlights
+
+- **[Issue #25](https://github.com/ApatheticMioz/glimmer-forge/issues/25) - Cold/warm disk KV startup on 50k Windows NTFS files:**
+  - Non-blocking background parallel disk scan and durable snapshot + journal index, with live `/health` `disk_kv_state` (`warming` / `ready` / `degraded`) and nonzero `/metrics` disk gauges at startup.
+  - Cold 50k NTFS HTTP ready in 23.6s and scan in 25.4s, down from 25m 22s; warm index load in 1.1s.
+- **[Issue #30](https://github.com/ApatheticMioz/glimmer-forge/issues/30) - Near-full spilled restore latency:**
+  - Batched page allocation (`alloc_pages(kv, total_needed)` via `alloc_pages_batch`), parallel disk reads, pipelined pinned H2D ring (`PinnedRing`), zero-copy `Arc<[u8]>` RAM/disk reads, batched `touch_many`, and per-page transient retry without rollback.
+  - Per-tier restore page counts and subphase timings (`restore_*_ms` in the diagnostics export) plus a `forge_request_restore_time_seconds` Prometheus histogram.
+  - 271k-token cold-restart disk restore (2,122 pages, 1.13 GB) completes in 1.86s (~607 MB/s, 99.992% hit rate).
+- **[Issue #22](https://github.com/ApatheticMioz/glimmer-forge/issues/22) - Burst disk spill backpressure and A4500 20 GiB stability:**
+  - Progress-guarded `Condvar` backpressure (`wait_for_write_room`), deferred snap/disk retry queues, `Resident` ancestor retention, transient Windows read retry, and targeted `restore_miss_cache` invalidation.
+  - Burst `QueueFull` drops fall from 7,614 to 0 in the 271k A4500-budgeted stress at 19.39 GiB peak VRAM.
+- **[PR #29](https://github.com/ApatheticMioz/glimmer-forge/pull/29) ([@ChriZzn](https://github.com/ChriZzn)) - `eff_grp` divisibility for `kv_group_size=12`:**
+  - Fix for Llama 3 / Qwen 3 / Gemma 3 style grouped-query layouts, plus an `attn_isolation` GPU selftest (`B=2, 3` SWA + Global NoPE) and live `B=1..8` cross-slot isolation verification.
+- **[PR #27](https://github.com/ApatheticMioz/glimmer-forge/pull/27) ([@matheusbgodoi](https://github.com/matheusbgodoi)) - Per-layer control-vector projection:**
+  - `--control-vector-project` / `--control-vector-project-dose` with `post_norm.cu` `half2` rounding fix, isolated `SEED_PROJECTION` selftest, and whole-file `xxh3_128` disk-KV fingerprint.
+  - Zero measurable overhead verified: within -1.2% to +2.1% across M=1..2048 at 51 active layers.
+- **[Issue #21](https://github.com/ApatheticMioz/glimmer-forge/issues/21) and scheduler / telemetry / UI polish:**
+  - Admission prefix-match lookahead removes head-of-line blocking; CUDA graph cache cap raised to 128 with VRAM-pressure-only warnings and quiet `DEBUG` capture logs.
+  - Standard occupancy `vllm:kv_cache_usage_perc` plus `forge_kv_cache_active_perc`, `forge_swa_dflash_budget_bytes`, and `forge_hidraft_snap_budget_bytes` gauges.
+  - Windows VT terminal art and consistent 2dp request rows (`#short_id`, `act/q`, `kv%`); cold-miss `no_snap_match` demoted to `DEBUG`.
+  - Restored P3 split-GLU+LoRA parity and rank 8-64 LoRA selftest; hardened release CI workflow.
+- **CUDA kernel revert:**
+  - Reverted the `bcb004f` Q4TC NS and IQ `xq4` changes after P1 / P2 regressions (P2 M=1 -14.9%, P2 lm_head M>=128 +35%).
+
+**Release assets:** Local v0.3.11 prep only. No v0.3.11 binary or archive hash is pinned yet. The split-archive layout is unchanged from v0.3.10, and `results/MANIFEST.json` retains the last pinned v0.3.10 build hashes and says so in `locked_binary.archive_note`.
+
+## Verification (v0.3.11)
+
+- `python -I scripts/check_hygiene.py`: `hygiene: OK`.
+- `python -m json.tool results/MANIFEST.json`: parses as JSON.
+- `Cargo.toml` and the `glimmer-forge` `Cargo.lock` entry both report version `0.3.11`.
+- No placeholder marker remains in `results/MANIFEST.json`.
+
+---
+
 # Glimmer Forge v0.3.10 Release Notes
 
 Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
@@ -17,16 +57,24 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
 - **[Issue #24](https://github.com/ApatheticMioz/glimmer-forge/issues/24) - `alpha=0.0` fallback and `output.weight` `lm_head` LoRA (`f860a37`):**
   - `adapter.lora.alpha == 0.0` now falls back to `rank` with an explicit startup `WARN` log (`eff_scale == user_scale`), matching `llama.cpp` behavior while still surfacing missing explicit alpha values.
   - Added `output.weight.lora_{a,b}` support via `map_lora_module_name()`, `TargetLora::lm_head`, and `enqueue_lm_head_slice()`, reusing `lora.x_buf` on the fused QE `output_norm` path (or normalizing standalone on the non-QE path) with zero overhead when no `lm_head` adapter is loaded.
+- **[Issue #25](https://github.com/ApatheticMioz/glimmer-forge/issues/25) - Persistent disk KV index and startup observability:**
+  - Added a versioned, checksummed, fingerprint-scoped disk KV namespace index (`disk_index`, `disk_index_format`, `disk_index_scan`) with an append-only journal for add/remove/touch mutations, compacted on byte or record thresholds, so warm starts skip opening indexed records and reconcile only changed files.
+  - Corruption, truncation, or version/fingerprint mismatch falls back to the single-read header scan; non-authoritative scans never overwrite the snapshot or reset the journal; an OS exclusive `.kv_index.lock` (`namespace_lock`) fails a second open clearly; startup chain validation accepts valid aligned sub-page leaves and prunes only orphans, cycles, and orphan snaps.
+  - Startup now logs namespace/index summary and `ready` state, and publishes disk metrics before the HTTP listener reports ready; CI caching and OSS HTTP layers were updated alongside.
+- **Kernel and selftest updates (`feat/kernel-next`):**
+  - Fused stacked-LoRA fast path (`lora_group_fused_ab_kernel<TM>`) now supports `TM=1/4/8/16` with `GLIMMER_LORA_FAST_MAX_M` (default 16), validates the fast-path descriptor, and has a direct LoRA fast-path oracle plus persistent M probes in selftest; `M >= 32` remains on the cuBLAS tensor-core path.
+  - Deepened `Q4TC_QE` decode pipelines, deduplicated `IQ_QE` xq4 loads, and centralized persistent `Q4TC_QE` shape registration in `QE_PERSISTENT_SHAPES` (`256x40 NS=8` / `128x40 NS=11`); selftest covers `TM=16` and `Q4TC` `M=24`.
+  - Removed print-only cross-M parity tests from the CLI test suite and dropped their CI/release skip entries.
 - **Terminal UX v2 (`04a9acb`, `198ad83`, `src/cli/ui/`):**
   - Replaced plain startup logs on interactive terminals with the Option B ember Ready Card (dedicated unclipped `vision` row directly under `drafter`, dynamic `8-192+ GiB` stacked VRAM bar sized to remaining row width, Win32/Unix width detection clamped `68..=104`, and `COLUMNS` override).
   - Added a TTY-gated live `%` startup progress bar (`loading` target layers `0-72%`, `kv pool` / `scratch` `73-78%`, `drafter` layers `79-88%`, `vision` layers `89-95%`, `starting` scheduler/bind `97-99%`) scoped by `STARTUP_ACTIVE` so runtime vision swaps never overwrite the terminal, and cleared cleanly before the Ready Card and on error exits.
   - Added single-line per-request completion summaries (`HH:MM:SS  req  200  in ... (85% hit) -> out ...  ttft ...  decode ... tok/s  ...s`, amber `cancel` on disconnects, red status on errors) with automatic fallback to plain `tracing::info!` / ASCII when piped, `NO_COLOR`, or `RUST_LOG` is set.
 - **Performance, usability, and docs:**
-  - Native `TOK=40` persistent `Q4TC_QE` tiles (`256x40 NS=8` / `128x40 NS=8`), `gqa16_combine_gate_to_qe_split_kernel` restricted to `m_pad 32..=64`, `N=8` `spec_grow` fairness, and pinned draft H2D staging (`multiproj N=8` wall `103.39 s`, peak2s `811.0 tok/s`, steady `586.5 tok/s`, `100.0 MiB` WDDM shared).
+  - Native `TOK=40` persistent `Q4TC_QE` tiles (`256x40 NS=8` / `128x40 NS=11`), `gqa16_combine_gate_to_qe_split_kernel` restricted to `m_pad 32..=64`, `N=8` `spec_grow` fairness, and pinned draft H2D staging (`multiproj N=8` wall `103.39 s`, peak2s `811.0 tok/s`, steady `586.5 tok/s`, `100.0 MiB` WDDM shared).
   - Exposed `--snapshot-cache-mib` directly on `serve`, hid unimplemented `--diagnostics-console-interval-s`, and fixed `graph.rs` soft-cap eviction to drop 1 LRU graph instead of thrashing 16 of 32 when free VRAM hovers near parked-vision headroom.
   - Detailed credits live in [`CONTRIBUTORS.md`](CONTRIBUTORS.md) and the 10-row contributor cap was removed from `scripts/check_hygiene.py` (keeping only the 180-char single-line row cap).
 
-**Release assets (`289d5ae` / `cb7e3a5`, Actions run `52850164672`, CI `52850164456`):** slim `glimmer-forge-v0.3.10-win-x64-sm86.zip` (`11,977,919 B`, SHA-256 `466b7f6bb46146614acf7f697fbae7c8c767a4cc7ab792b86e397e04653d17df`; inner `glimmer-forge.exe` `28,405,760 B`, SHA-256 `97261E01A19CF4A13D672B1885D80C055C183FD327448A88C502A8DE3C1C7571`), optional `cuda131-runtime-dlls-win-x64.zip` (`403,887,915 B`, SHA-256 `3dd338d8beca1ab87cbe659363442623f2e56b436f0cfdee7677a18478672d33`), and `SHA256SUMS.txt` (`206 B`, SHA-256 `2242ceb83970fbf4474493e071c76f50ce68f15f80799468d146d42418405b04`). Release build reported `439 passed, 6 skipped`.
+**Release assets (`289d5ae` / `cb7e3a5`, Actions run `52850164672`, CI `52850164456` CUDA jobs PASS with hygiene closed by `cb7e3a5` / green CI `52851652379`):** slim `glimmer-forge-v0.3.10-win-x64-sm86.zip` (`11,977,919 B`, SHA-256 `466b7f6bb46146614acf7f697fbae7c8c767a4cc7ab792b86e397e04653d17df`; inner `glimmer-forge.exe` `28,405,760 B`, SHA-256 `97261E01A19CF4A13D672B1885D80C055C183FD327448A88C502A8DE3C1C7571`), optional `cuda131-runtime-dlls-win-x64.zip` (`403,887,915 B`, SHA-256 `3dd338d8beca1ab87cbe659363442623f2e56b436f0cfdee7677a18478672d33`), and `SHA256SUMS.txt` (`206 B`, SHA-256 `2242ceb83970fbf4474493e071c76f50ce68f15f80799468d146d42418405b04`). Release build reported `439 passed, 6 skipped`.
 
 ## Verification (v0.3.10)
 
@@ -34,7 +82,7 @@ Verified on RTX 3090 (`262.5 W`, Windows 11).
 
 - `python -I scripts/check_hygiene.py`: `hygiene: OK`.
 - `cargo clippy --all-targets -- -D warnings` (`GLIMMER_CHECK_ONLY=1`): 0 warnings.
-- `cargo test --profile dev-release --target-dir target\staging`: `445/445` passed locally (including LoRA [#24](https://github.com/ApatheticMioz/glimmer-forge/issues/24) and terminal UI suites; previous pre-[#24](https://github.com/ApatheticMioz/glimmer-forge/issues/24) `--release --locked` run passed `414/414`); Windows CUDA CI reported `439 passed, 6 skipped` (release run `52850164672`, CI `52850164456`).
+- `cargo test --profile dev-release --target-dir target\staging`: `445/445` passed locally (including LoRA [#24](https://github.com/ApatheticMioz/glimmer-forge/issues/24) and terminal UI suites; previous pre-[#24](https://github.com/ApatheticMioz/glimmer-forge/issues/24) `--release --locked` run passed `414/414`); Windows CUDA CI reported `439 passed, 6 skipped` (release run `52850164672`, CI `52850164456` CUDA jobs; green CI on `4c93d3e` is `52851652379`).
 - `cuda-arch-compile` `sm_89` (Ada) and `sm_120` (Blackwell): clean compile.
 - P1 `selftest`: PASS (`max_logit_diff = 0.00000`, `16/16` exact graph parity).
 - Live [#23](https://github.com/ApatheticMioz/glimmer-forge/issues/23) 3-request smoke (`--diagnostics summary`, `--kv-ram-mib 1024 --kv-cache-disk-gib 4`): `REQ1` (long `max_tokens: 3500`), `REQ2` (warm follow-up), and `REQ3` (early cancel) recorded `3/3` lines in `diag.jsonl`; `vllm:request_prefill_time_seconds_sum != vllm:time_to_first_token_seconds_sum`; `diagnostics export --sanitize` exited 0 with `records_written=3`.
@@ -318,7 +366,7 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
   - [PR #14](https://github.com/ApatheticMioz/glimmer-forge/pull/14) core wins ([@ChriZzn](https://github.com/ChriZzn)): exact top-8K screen merge, host-planned `kv_groups`, vectorized planner, and `256x64` GEMM tiles.
   - Zero-spill `fast12`/`fast8`/`fast4x2` long-context decode plus `13.4×` FP16-TC HiDraft page scorer: `lc480k` **`28.26 / 28.87 ms/step`** and `lc900k` **`34.28 / 37.25 ms/step`** (beating `QEngine v2.7.1` at `32.65 / 32.63` and `38.51 / 38.83 ms/step`).
   - `M=64 -> 128` safety unlock with `M96/M128` `selftest` parity, DFlash `bidir_attn` wave-fill (`-1.24 ms/step`), and `M=32` `N=8` scheduler improvements.
-  - Native `TOK=48` persistent `Q4TC_QE` tiles, `NS=5` `256x64`, and exact 202K `lm_head` for `out_rows > 16`: `club_t06` **`233.5 tok/s`**, `multiproj N=8` **`113.1 s` wall / `989.2` e2e combined / `100 MiB` WDDM shared**.
+  - Native `TOK=48` persistent `Q4TC_QE` tiles, `NS=7` `256x64`, and exact 202K `lm_head` for `out_rows > 16`: `club_t06` **`233.5 tok/s`**, `multiproj N=8` **`113.1 s` wall / `989.2` e2e combined / `100 MiB` WDDM shared**.
 - **Build, Hygiene & CI:**
   - MSRV raised to `1.87`, enabled `redundant_clone` and `needless_pass_by_value` clippy lints, added CI path filters and `dev-release` CUDA tests (retaining the 5 CPU-runner skips from `0480beb`), and extended `scripts/verify_release_assets.py` to scan delay-load PE imports.
 
