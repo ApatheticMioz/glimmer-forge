@@ -7,7 +7,7 @@
 //! (`O(|blocks|)`) for every spilled leaf.
 
 use super::super::disk_tier::EnqueueSkip;
-use super::{hash_span, BlockLoc, RadixKvManager};
+use super::{hash_span, BlockLoc, RadixKvManager, DISK_BACKPRESSURE_MAX_WAIT, DISK_BACKPRESSURE_SLICE};
 use crate::cuda::{cudaStreamSynchronize, cuda_check};
 use crate::engine::{PagedKvPool, KV_GLOBAL_LAYER_BYTES, KV_GLOBAL_PAGE};
 use anyhow::{bail, Result};
@@ -138,9 +138,12 @@ impl RadixKvManager {
             }
         }
         if !spilled {
-            let res = self.disk_tier.as_ref().map(|disk| disk.enqueue_page_tracked_ex(h, parent_hash, block_idx as u32, block_len.min(u16::MAX as usize) as u16, Arc::from(bytes.as_slice())));
+            let res = self.disk_tier.as_ref().map(|disk| {
+                disk.wait_for_write_room(bytes.len(), DISK_BACKPRESSURE_SLICE, DISK_BACKPRESSURE_MAX_WAIT);
+                disk.enqueue_page_tracked_ex(h, parent_hash, block_idx as u32, block_len.min(u16::MAX as usize) as u16, Arc::from(bytes.as_slice()))
+            });
             match res {
-                Some(Ok(gen)) => { if let Some(blk) = self.blocks.get_mut(&h) { blk.loc = BlockLoc::PendingDisk { hash: h, gen }; } self.ensure_ancestors_on_disk(Some(kv), &[parent_hash]); }
+                Some(Ok(gen)) => { self.pending_disk_pages.insert(h, gen); if let Some(blk) = self.blocks.get_mut(&h) { blk.loc = BlockLoc::PendingDisk { hash: h, gen }; } self.ensure_ancestors_on_disk(Some(kv), &[parent_hash]); }
                 Some(Err(EnqueueSkip::Duplicate)) => { self.disk_persisted.insert(h); if let Some(blk) = self.blocks.get_mut(&h) { blk.loc = BlockLoc::Disk(h); } }
                 // Transient queue-full: park the payload and free the page
                 // instead of returning false and spuriously OOM-ing `alloc_pages`.
@@ -165,8 +168,11 @@ impl RadixKvManager {
             // enqueue never discards it.
             if self.disk_snaps.contains(&h) || self.pending_disk_snaps.contains_key(&h) {
                 self.swa_snaps.remove(&h);
-            } else if let Some(swa) = self.swa_snaps.get_mut(&h).map(|s| Arc::from(s.swa_bytes.as_slice())) {
-                if let Some(disk) = self.disk_tier.as_ref() { if let Some(gen) = disk.enqueue_snap_tracked_at(h, block_idx as u32, swa) { self.pending_disk_snaps.insert(h, gen); self.swa_snaps.remove(&h); } }
+            } else if let Some(swa) = self.swa_snaps.get_mut(&h).map(|s| Arc::<[u8]>::from(s.swa_bytes.as_slice())) {
+                if let Some(disk) = self.disk_tier.as_ref() {
+                    disk.wait_for_write_room(swa.len(), DISK_BACKPRESSURE_SLICE, DISK_BACKPRESSURE_MAX_WAIT);
+                    if let Some(gen) = disk.enqueue_snap_tracked_at(h, block_idx as u32, swa) { self.pending_disk_snaps.insert(h, gen); self.swa_snaps.remove(&h); }
+                }
             }
         }
 

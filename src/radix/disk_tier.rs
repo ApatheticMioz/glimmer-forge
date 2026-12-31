@@ -25,7 +25,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 use xxhash_rust::xxh3::Xxh3;
@@ -354,7 +354,8 @@ struct WriterCtx {
     evictions_by_reason: Arc<[AtomicU64; DiskDropReason::COUNT * 2]>,
     last_drop_reason: Arc<Mutex<Option<DiskDropReason>>>,
     free_bytes: Arc<AtomicU64>, reserve_bytes: Arc<AtomicU64>, pending_bytes: Arc<AtomicU64>,
-    pending_jobs: Arc<AtomicU64>, delete_retry: Arc<Mutex<VecDeque<DeleteOp>>>,
+    pending_jobs: Arc<AtomicU64>, jobs_done: Arc<AtomicU64>, space_cv: Arc<(Mutex<()>, Condvar)>,
+    delete_retry: Arc<Mutex<VecDeque<DeleteOp>>>,
     warmup: Arc<WarmupShared>,
     #[cfg(test)]
     before_unlink: Arc<Mutex<Option<BeforeUnlinkHook>>>,
@@ -389,10 +390,13 @@ impl WriterCtx {
         self.evictions.fetch_add(1, Ordering::SeqCst);
         self.evictions_by_reason[reason.as_index() * 2 + kind_index(entry.is_snap)].fetch_add(1, Ordering::SeqCst);
     }
+    fn notify_space(&self) { let _g = self.space_cv.0.lock().unwrap_or_else(|e| e.into_inner()); self.space_cv.1.notify_all(); }
     fn finish_write_job(&self, job: &WriteJob) {
         if job.is_snap() { remove_in_flight_gen(&self.snaps, job.hash(), job.gen()); } else { remove_in_flight_gen(&self.pages, job.hash(), job.gen()); }
         atomic_sub_saturating(&self.pending_jobs, 1);
         release_pending(&self.pending_bytes, job.payload().len());
+        self.jobs_done.fetch_add(1, Ordering::SeqCst);
+        self.notify_space();
     }
     fn old_len_for(&self, job: &WriteJob) -> u64 {
         // Authoritative `DiskIndex` only: never fall back to `fs::metadata`.
@@ -490,6 +494,8 @@ fn handle_delete(ctx: &WriterCtx, job: &WriteJob) {
                 tracing::error!(path = %path.display(), hash, "delete retry queue full; dropping delete after retry bound");
             }
             atomic_sub_saturating(&ctx.pending_jobs, 1);
+            ctx.jobs_done.fetch_add(1, Ordering::SeqCst);
+            ctx.notify_space();
             return;
         }
     };
@@ -511,6 +517,8 @@ fn handle_delete(ctx: &WriterCtx, job: &WriteJob) {
     // Decrement only after the unlink and accounting complete so observers of
     // pending_jobs() == 0 see the delete fully finished.
     atomic_sub_saturating(&ctx.pending_jobs, 1);
+    ctx.jobs_done.fetch_add(1, Ordering::SeqCst);
+    ctx.notify_space();
 }
 /// Drain deferred deletes whose hash is not currently in flight, preserving
 /// ordering and keeping in-flight hashes queued until their write finishes.
@@ -530,7 +538,10 @@ fn drain_delete_retry(ctx: &WriterCtx) {
     }
 }
 fn drain_pending_compaction(ctx: &WriterCtx) {
-    lock_index(&ctx.index).drain_pending_compaction();
+    if lock_index(&ctx.index).drain_pending_compaction() {
+        ctx.jobs_done.fetch_add(1, Ordering::SeqCst);
+        ctx.notify_space();
+    }
 }
 fn writer_loop(rx: &mut Receiver<WriteJob>, ctx: &WriterCtx) {
     // Defer all index mutation until the background warm-up attaches the
@@ -551,6 +562,7 @@ fn writer_loop(rx: &mut Receiver<WriteJob>, ctx: &WriterCtx) {
     }
     drain_delete_retry(ctx); drain_pending_compaction(ctx);
     if lock_index(&ctx.index).startup_ready() { ctx.warmup.promote_ready(); }
+    ctx.notify_space();
 }
 fn process_writer_job(ctx: &WriterCtx, job: &WriteJob, last_warn: &mut Option<Instant>) {
     if job.is_delete() { handle_delete(ctx, job); return; }
@@ -650,7 +662,9 @@ pub struct DiskKvTier {
     dropped_duplicate: Arc<AtomicU64>,
     last_drop_reason: Arc<Mutex<Option<DiskDropReason>>>,
     free_bytes_gauge: Arc<AtomicU64>, reserve_bytes_gauge: Arc<AtomicU64>,
-    pending_bytes: Arc<AtomicU64>, pending_jobs: Arc<AtomicU64>, next_gen: Arc<AtomicU64>,
+    pending_bytes: Arc<AtomicU64>, pending_jobs: Arc<AtomicU64>,
+    pub(super) jobs_done: Arc<AtomicU64>, pub(super) space_cv: Arc<(Mutex<()>, Condvar)>,
+    next_gen: Arc<AtomicU64>,
     index: Arc<Mutex<DiskIndex>>,
     delete_retry: Arc<Mutex<VecDeque<DeleteOp>>>,
     provider: Arc<dyn FreeSpaceProvider>, reserve_override: Option<u64>,
@@ -786,6 +800,15 @@ impl DiskKvTier {
         self.reserve_bytes_gauge.store(self.reserve_override.unwrap_or_else(|| min_free_bytes(total)), Ordering::SeqCst);
         *lock_opt(&self.last_free_refresh) = Some(Instant::now());
         true
+    }
+    pub(super) fn is_closed(&self) -> bool { self.tx.lock().unwrap_or_else(|e| e.into_inner()).is_none() }
+    pub fn has_write_room(&self, need_bytes: usize) -> bool {
+        self.pending_bytes.load(Ordering::SeqCst).saturating_add(need_bytes as u64) <= MAX_PENDING_BYTES
+            && self.pending_jobs.load(Ordering::SeqCst) < QUEUE_CAPACITY as u64
+    }
+    /// Wait for writer-queue headroom while the writer is alive, non-warming, and progressing.
+    pub fn wait_for_write_room(&self, need_bytes: usize, slice: Duration, max_total: Duration) -> bool {
+        disk_tier_types::wait_for_write_room_impl(self, need_bytes, slice, max_total)
     }
     fn dispatch(&self, job: WriteJob) -> Result<(), DiskDropReason> {
         let tx = {
@@ -954,6 +977,7 @@ impl Drop for DiskKvTier {
     fn drop(&mut self) {
         unregister_live(&self.warmup);
         if let Ok(mut tx) = self.tx.lock() { tx.take(); } // writer drains queued jobs, then recv() errors out
+        { let _g = self.space_cv.0.lock().unwrap_or_else(|e| e.into_inner()); self.space_cv.1.notify_all(); }
         if let Ok(mut writer) = self.writer.lock() {
             if let Some(handle) = writer.take() { let _ = handle.join(); }
         }

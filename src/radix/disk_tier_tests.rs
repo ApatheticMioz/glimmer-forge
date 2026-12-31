@@ -809,6 +809,8 @@
             reserve_bytes: t.reserve_bytes_gauge.clone(),
             pending_bytes: t.pending_bytes.clone(),
             pending_jobs: t.pending_jobs.clone(),
+            jobs_done: t.jobs_done.clone(),
+            space_cv: t.space_cv.clone(),
             delete_retry: t.delete_retry.clone(), warmup: t.warmup.clone(),
             before_unlink: t.test_before_unlink.clone(),
         }
@@ -919,4 +921,19 @@
         let stats = t.stats();
         assert_eq!(stats.disk_kv_state, DiskKvState::Ready);
         assert_eq!(stats.indexed_bytes, HEADER_LEN as u64 + 4);
+    }
+
+    #[test]
+    fn wait_for_write_room_drains_burst_with_zero_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = tier(dir.path(), 0xB057, 2 << 30, generous());
+        assert!(!t.wait_for_write_room((MAX_PENDING_BYTES as usize) + 1, Duration::from_millis(10), Duration::from_millis(50)));
+        // Burst 320 MiB (> 256 MiB MAX_PENDING_BYTES) in 1 MiB payloads.
+        let payload: Arc<[u8]> = Arc::from(vec![0x5Au8; 1024 * 1024]);
+        for i in 1..=320u64 {
+            assert!(t.wait_for_write_room(payload.len(), Duration::from_millis(100), Duration::from_secs(10)), "page {i} waited for room");
+            assert!(t.enqueue_page_tracked_ex(i, 0, 0, 128, Arc::clone(&payload)).is_ok(), "page {i} enqueued without drop");
+        }
+        wait_writes(&t, 320);
+        assert_eq!(t.dropped_count(), 0, "burst over MAX_PENDING_BYTES must not drop");
     }

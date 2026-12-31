@@ -181,6 +181,8 @@ pub(super) fn build_tier(ns_dir: PathBuf, provider: Arc<dyn super::FreeSpaceProv
         }
         let pending_bytes = Arc::new(AtomicU64::new(0));
         let pending_jobs = Arc::new(AtomicU64::new(0));
+        let jobs_done = Arc::new(AtomicU64::new(0));
+        let space_cv = Arc::new((Mutex::new(()), Condvar::new()));
         let delete_retry: Arc<Mutex<std::collections::VecDeque<super::DeleteOp>>> = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
         #[cfg(test)]
         let test_before_unlink: Arc<Mutex<Option<super::BeforeUnlinkHook>>> = Arc::new(Mutex::new(None));
@@ -195,6 +197,7 @@ pub(super) fn build_tier(ns_dir: PathBuf, provider: Arc<dyn super::FreeSpaceProv
             last_drop_reason: last_drop_reason.clone(),
             free_bytes: warmup.free_bytes.clone(), reserve_bytes: warmup.reserve_bytes.clone(),
             pending_bytes: pending_bytes.clone(), pending_jobs: pending_jobs.clone(),
+            jobs_done: jobs_done.clone(), space_cv: space_cv.clone(),
             delete_retry: delete_retry.clone(), warmup: warmup.clone(),
             #[cfg(test)]
             before_unlink: test_before_unlink.clone(),
@@ -205,7 +208,7 @@ pub(super) fn build_tier(ns_dir: PathBuf, provider: Arc<dyn super::FreeSpaceProv
             writes, restores, errors, evictions, dropped, used_bytes, acks, drop_counts,
             evictions_by_reason, dropped_duplicate, last_drop_reason,
             free_bytes_gauge: warmup.free_bytes.clone(), reserve_bytes_gauge: warmup.reserve_bytes.clone(),
-            pending_bytes, pending_jobs, next_gen, index, delete_retry, provider, reserve_override: reserve,
+            pending_bytes, pending_jobs, jobs_done, space_cv, next_gen, index, delete_retry, provider, reserve_override: reserve,
             last_free_refresh: Mutex::new(None),
             tx: Mutex::new(Some(tx)), writer: Mutex::new(Some(handle)),
             warmup, warmup_thread: None,
@@ -218,6 +221,42 @@ pub(super) fn build_tier(ns_dir: PathBuf, provider: Arc<dyn super::FreeSpaceProv
 /// resulting index atomically (under the index mutex) and publish the
 /// discovered blocks/snaps. A panic or lock failure degrades the tier
 /// instead of stranding the writer.
+pub(super) fn wait_for_write_room_impl(
+    tier: &super::DiskKvTier,
+    need_bytes: usize,
+    slice: std::time::Duration,
+    max_total: std::time::Duration,
+) -> bool {
+    if tier.has_write_room(need_bytes) { return true; }
+    if need_bytes as u64 > super::MAX_PENDING_BYTES
+        || tier.disk_kv_state() == DiskKvState::Warming
+    {
+        return false;
+    }
+    let start = std::time::Instant::now();
+    let mut last_done = tier.jobs_done.load(Ordering::SeqCst);
+    let mut last_prog_at = start;
+    loop {
+        if tier.is_closed() { return false; }
+        let rem = max_total.saturating_sub(start.elapsed());
+        if rem.is_zero() { return tier.has_write_room(need_bytes); }
+        let slice_rem = slice.saturating_sub(last_prog_at.elapsed());
+        if slice_rem.is_zero() { return tier.has_write_room(need_bytes); }
+        let guard = tier.space_cv.0.lock().unwrap_or_else(|e| e.into_inner());
+        if tier.has_write_room(need_bytes) { return true; }
+        let _ = tier.space_cv.1.wait_timeout(guard, slice_rem.min(rem))
+            .unwrap_or_else(|e| e.into_inner());
+        if tier.has_write_room(need_bytes) { return true; }
+        let now_done = tier.jobs_done.load(Ordering::SeqCst);
+        if now_done != last_done {
+            last_done = now_done;
+            last_prog_at = std::time::Instant::now();
+        } else if last_prog_at.elapsed() >= slice {
+            return false;
+        }
+    }
+}
+
 pub(super) fn spawn_warmup(
     ns_dir: PathBuf,
     fingerprint: u128,

@@ -28,6 +28,8 @@ pub const DEFERRED_DISK_MAX_PAGES: usize = 64;
 pub const DEFERRED_DISK_MAX_BYTES: usize = 32 * 1024 * 1024;
 pub const DEFERRED_SNAP_MAX_JOBS: usize = 64;
 pub const DEFERRED_SNAP_MAX_BYTES: usize = 512 * 1024 * 1024;
+pub(super) const DISK_BACKPRESSURE_SLICE: Duration = Duration::from_millis(250);
+pub(super) const DISK_BACKPRESSURE_MAX_WAIT: Duration = Duration::from_secs(10);
 const PRUNE_EVENTS_CAP: usize = 256;
 const PRUNE_WARN_INTERVAL: Duration = Duration::from_secs(2);
 const PRUNE_WARN_FIRST: u32 = 5;
@@ -345,6 +347,7 @@ impl RadixKvManager {
     fn enqueue_snap_tracked_or_defer(&mut self, h: u64, block_idx: u32, bytes: Vec<u8>) -> bool {
         if self.disk_snaps.contains(&h) || self.pending_disk_snaps.contains_key(&h) { return true; }
         let Some(disk) = self.disk_tier.as_ref() else { return false };
+        disk.wait_for_write_room(bytes.len(), DISK_BACKPRESSURE_SLICE, DISK_BACKPRESSURE_MAX_WAIT);
         match disk.enqueue_snap_tracked_at_ex(h, block_idx, Arc::from(bytes.as_slice())) {
             Ok(gen) => { self.pending_disk_snaps.insert(h, gen); self.restore_miss_cache.clear(); true }
             Err(EnqueueSkip::Duplicate) => true,
@@ -365,6 +368,7 @@ impl RadixKvManager {
             if self.disk_snaps.contains(&h) || self.pending_disk_snaps.contains_key(&h) { self.pop_deferred_disk_snap_front(); continue; }
             let payload: Arc<[u8]> = Arc::from(&front.bytes[..]);
             let Some(disk) = self.disk_tier.as_ref() else { break };
+            if !disk.has_write_room(payload.len()) { break; }
             match disk.enqueue_snap_tracked_at_ex(h, block_idx, payload) {
                 Ok(gen) => { self.pop_deferred_disk_snap_front(); self.pending_disk_snaps.insert(h, gen); self.restore_miss_cache.clear(); }
                 Err(EnqueueSkip::Duplicate) => { self.pop_deferred_disk_snap_front(); self.disk_snaps.insert(h); self.restore_miss_cache.clear(); }
@@ -384,10 +388,11 @@ impl RadixKvManager {
         while let Some(front) = self.deferred_disk_pages.front() {
             let (hash, parent_hash, block_idx, block_len) = (front.hash, front.parent_hash, front.block_idx, front.block_len);
             let payload: Arc<[u8]> = Arc::from(&front.bytes[..]);
-            let stale = !matches!(self.blocks.get(&hash).map(|b| b.loc), Some(BlockLoc::Ram(h)) | Some(BlockLoc::DeferredDisk(h)) if h == hash) || self.disk_persisted.contains(&hash) || self.pending_disk_pages.contains_key(&hash);
+            let stale = !matches!(self.blocks.get(&hash).map(|b| b.loc), Some(BlockLoc::Resident(_)) | Some(BlockLoc::Ram(_)) | Some(BlockLoc::DeferredDisk(_))) || self.disk_persisted.contains(&hash) || self.pending_disk_pages.contains_key(&hash);
             if stale { self.pop_deferred_front(); continue; }
             let res = {
                 let Some(disk) = self.disk_tier.as_ref() else { break };
+                if !disk.has_write_room(payload.len()) { break; }
                 disk.enqueue_page_tracked_ex(hash, parent_hash, block_idx, block_len, payload)
             };
             match res {
@@ -581,13 +586,24 @@ impl RadixKvManager {
                 BlockLoc::Resident(_) => staged.get(&d.hash).cloned(),
                 BlockLoc::DeferredDisk(_) | BlockLoc::Dead => None,
             };
-            if let (Some(disk), Some(payload)) = (self.disk_tier.as_ref(), bytes) {
-                if let Some(gen) = disk.enqueue_page_tracked(d.hash, d.parent_hash, d.block_idx as u32, d.block_len.min(u16::MAX as usize) as u16, payload) { self.pending_disk_pages.insert(d.hash, gen); }
+            if let Some(payload) = bytes {
+                let res = self.disk_tier.as_ref().map(|disk| {
+                    disk.wait_for_write_room(payload.len(), DISK_BACKPRESSURE_SLICE, DISK_BACKPRESSURE_MAX_WAIT);
+                    disk.enqueue_page_tracked_ex(d.hash, d.parent_hash, d.block_idx as u32, d.block_len.min(u16::MAX as usize) as u16, Arc::clone(&payload))
+                });
+                match res {
+                    Some(Ok(gen)) => { self.pending_disk_pages.insert(d.hash, gen); }
+                    Some(Err(EnqueueSkip::Duplicate)) => { self.disk_persisted.insert(d.hash); }
+                    Some(Err(EnqueueSkip::Transient(_))) => {
+                        self.defer_disk_page(d.hash, d.parent_hash, d.block_idx as u32, d.block_len.min(u16::MAX as usize) as u16, payload.to_vec());
+                    }
+                    _ => {}
+                }
             }
             if !self.disk_snaps.contains(&d.hash) && !self.pending_disk_snaps.contains_key(&d.hash) {
-                let swa_opt: Option<Arc<[u8]>> = self.swa_snaps.get_mut(&d.hash).map(|s| Arc::from(s.swa_bytes.as_slice())).or_else(|| self.ram_tier.get_snap(d.hash).map(|s| Arc::from(s.swa_bytes.as_ref())));
-                if let (Some(disk), Some(swa)) = (self.disk_tier.as_ref(), swa_opt) {
-                    if let Some(gen) = disk.enqueue_snap_tracked_at(d.hash, d.block_idx as u32, swa) { self.pending_disk_snaps.insert(d.hash, gen); self.restore_miss_cache.clear(); }
+                let swa_opt: Option<Vec<u8>> = self.swa_snaps.get_mut(&d.hash).map(|s| s.swa_bytes.clone()).or_else(|| self.ram_tier.get_snap(d.hash).map(|s| s.swa_bytes.to_vec()));
+                if let Some(swa) = swa_opt {
+                    self.enqueue_snap_tracked_or_defer(d.hash, d.block_idx as u32, swa);
                 }
             }
         }
@@ -629,7 +645,9 @@ impl RadixKvManager {
             if self.deferred_disk_pages.iter().any(|d| d.hash == h) { continue; }
             if self.disk_tier.is_none() { self.prune_spilled_block_with_reason(h, "no_disk_tier"); continue; }
             let bytes_arc: Arc<[u8]> = Arc::from(entry.bytes);
-            let res = self.disk_tier.as_ref().expect("checked above")
+            let disk = self.disk_tier.as_ref().expect("checked above");
+            disk.wait_for_write_room(bytes_arc.len(), DISK_BACKPRESSURE_SLICE, DISK_BACKPRESSURE_MAX_WAIT);
+            let res = disk
                 .enqueue_page_tracked_ex(h, entry.parent_hash, entry.block_idx, entry.block_len, Arc::clone(&bytes_arc));
             match res {
                 Ok(gen) => {
