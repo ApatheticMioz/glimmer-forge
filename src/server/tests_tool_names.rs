@@ -78,7 +78,7 @@ fn spawn_scripted_responder(
                 draft_n_accepted: 0,
                 finish_reason: "stop".to_string(),
                 logprobs: None,
-                timings: crate::scheduler::RequestTimings::default(),
+                timings: Box::new(crate::scheduler::RequestTimings::default()),
             });
         }
     });

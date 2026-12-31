@@ -47,11 +47,11 @@ fn capture_info() -> (Buf, DefaultGuard) {
 
 fn timings() -> RequestTimings {
     RequestTimings {
-        queue_wait_ms: 150.0,
+        queue_wait_ms: Some(150.0),
         prep_ms: 20.0,
         restore_ms: 80.0,
-        prefill_ms: 300.0,
-        decode_ms: 500.0,
+        prefill_ms: Some(300.0),
+        decode_ms: Some(500.0),
         total_ms: 1050.0,
         ttft_ms: Some(550.0),
         restore_tier: "vram",
@@ -315,7 +315,7 @@ async fn streaming_tokens_emit_one_summary_not_per_token() {
                 draft_n_accepted: 0,
                 finish_reason: "stop".to_string(),
                 logprobs: None,
-                timings: timings(),
+                timings: Box::new(timings()),
             });
         }
     });
