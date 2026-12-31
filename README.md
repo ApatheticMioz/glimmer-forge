@@ -11,7 +11,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License: MIT"></a>
   <a href="#build-from-source"><img src="https://img.shields.io/badge/CUDA-12%2F13%20sm__86-76B900.svg" alt="CUDA 12/13 sm_86"></a>
   <a href="#profiles"><img src="https://img.shields.io/badge/KV-1M%20%2F%202M-orange.svg" alt="1M / 2M KV"></a>
-  <a href="#verification"><img src="https://img.shields.io/badge/tests-445%2F445-success.svg" alt="445/445 tests"></a>
+  <a href="#verification"><img src="https://img.shields.io/badge/tests-601%2F601-success.svg" alt="601/601 tests"></a>
 </p>
 
 <p align="center">
@@ -105,7 +105,7 @@ Profile 2 (`ISTA IQ3_XXS`, 2M KV) refreshed for `v0.3.9` on an RTX 3090 at `262.
 
 | Profile | ZE tok/s | Code Edit tok/s | EXACT_MATCH |
 |---|---|---|---|
-| P1 UD-Q4_K_XL | **261.2–305.3** | **938.6–1,108.8** | true |
+| P1 UD-Q4_K_XL | **261.2-305.3** | **938.6-1,108.8** | true |
 | P2 2M ISTA IQ3_XXS | **199.2** | **596.6** | true |
 | P3 Unbound + Spellbreak F16 LoRA:1.0 | **261.0** (`v0.3.0`; `175.7` in `v0.2.5`) | **845.3** | true |
 
@@ -459,9 +459,9 @@ cargo test --release
 |---|---|
 | `python -I` [`scripts/check_hygiene.py`](scripts/check_hygiene.py) | OK |
 | `GLIMMER_CHECK_ONLY=1 cargo clippy --all-targets -- -D warnings` | 0 warnings |
-| `cargo test --profile dev-release --target-dir target\staging` (`v0.3.10`) | 445/445 passed (`0` clippy warnings, including `doc_recipe_tests`, LoRA [#24](https://github.com/ApatheticMioz/glimmer-forge/issues/24), and terminal UI suites) |
-| `cargo test --profile dev-release --locked --bin glimmer-forge` Windows CUDA CI (`v0.3.10`) | 439 passed, 6 skipped (release run `52850164672`; `445/445` passed locally; `sm_89` and `sm_120` clean compile) |
-| `selftest` (P1 and P2) & live GPU verification (`v0.3.10`) | P1 `selftest` PASS (`max_logit_diff = 0.00000`, `16/16` exact graph parity), `production_gate.py` `6/6` PASS on P1, and live [#23](https://github.com/ApatheticMioz/glimmer-forge/issues/23) `3/3` JSONL diagnostics smoke PASS (`v0.3.9` P2 `selftest` `366/366` and `sm_89`/`sm_120` compile retained) |
+| `cargo test --profile dev-release --target-dir target\staging` (`v0.3.11`) | 601/601 passed x 3 consecutive runs (`0` flakes, `0` clippy warnings) |
+| `cargo test --profile dev-release --locked --bin glimmer-forge` Windows CUDA CI (`v0.3.11`) | 594 passed, 7 GPU-only skipped (release run `53022008773`, CI `53022008640`; `sm_89` and `sm_120` clean compile) |
+| `selftest` (P1/P2/P3) & live GPU verification (`v0.3.11`) | P1/P2/P3 `selftest` `504/504` PASS (`16/16` exact graph parity), `production_gate.py` `6/6` PASS (`100.0 MiB` WDDM flat), 50k NTFS startup (`30/30`), A4500 20 GiB offload & 271k restore (`25/25`, `0` drops), `B=1..8` isolation (`16/16`), live OpenCode + Castor (`12/12` turns, `2.54M` tokens) |
 
 Release history (full changelog and SHA-256 hashes in [RELEASE_NOTES.md](RELEASE_NOTES.md) and [results/MANIFEST.json](results/MANIFEST.json)):
 
