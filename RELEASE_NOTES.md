@@ -1,3 +1,43 @@
+# Glimmer Forge v0.3.11 Release Notes
+
+Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
+
+## Highlights
+
+- **[Issue #25](https://github.com/ApatheticMioz/glimmer-forge/issues/25) - Cold/warm disk KV startup on 50k Windows NTFS files:**
+  - Non-blocking background parallel disk scan and durable snapshot + journal index, with live `/health` `disk_kv_state` (`warming` / `ready` / `degraded`) and nonzero `/metrics` disk gauges at startup.
+  - Cold 50k NTFS HTTP ready in 23.6s and scan in 25.4s, down from 25m 22s; warm index load in 1.1s.
+- **[Issue #30](https://github.com/ApatheticMioz/glimmer-forge/issues/30) - Near-full spilled restore latency:**
+  - Batched page allocation (`alloc_pages(kv, total_needed)` via `alloc_pages_batch`), parallel disk reads, pipelined pinned H2D ring (`PinnedRing`), zero-copy `Arc<[u8]>` RAM/disk reads, batched `touch_many`, and per-page transient retry without rollback.
+  - Per-tier restore page counts and subphase timings (`restore_*_ms` in the diagnostics export) plus a `forge_request_restore_time_seconds` Prometheus histogram.
+  - 271k-token cold-restart disk restore (2,122 pages, 1.13 GB) completes in 1.86s (~607 MB/s, 99.992% hit rate).
+- **[Issue #22](https://github.com/ApatheticMioz/glimmer-forge/issues/22) - Burst disk spill backpressure and A4500 20 GiB stability:**
+  - Progress-guarded `Condvar` backpressure (`wait_for_write_room`), deferred snap/disk retry queues, `Resident` ancestor retention, transient Windows read retry, and targeted `restore_miss_cache` invalidation.
+  - Burst `QueueFull` drops fall from 7,614 to 0 in the 271k A4500-budgeted stress at 19.39 GiB peak VRAM.
+- **[PR #29](https://github.com/ApatheticMioz/glimmer-forge/pull/29) ([@ChriZzn](https://github.com/ChriZzn)) - `eff_grp` divisibility for `kv_group_size=12`:**
+  - Fix for Llama 3 / Qwen 3 / Gemma 3 style grouped-query layouts, plus an `attn_isolation` GPU selftest (`B=2, 3` SWA + Global NoPE) and live `B=1..8` cross-slot isolation verification.
+- **[PR #27](https://github.com/ApatheticMioz/glimmer-forge/pull/27) ([@matheusbgodoi](https://github.com/matheusbgodoi)) - Per-layer control-vector projection:**
+  - `--control-vector-project` / `--control-vector-project-dose` with `post_norm.cu` `half2` rounding fix, isolated `SEED_PROJECTION` selftest, and whole-file `xxh3_128` disk-KV fingerprint.
+  - Zero measurable overhead verified: within -1.2% to +2.1% across M=1..2048 at 51 active layers.
+- **[Issue #21](https://github.com/ApatheticMioz/glimmer-forge/issues/21) and scheduler / telemetry / UI polish:**
+  - Admission prefix-match lookahead removes head-of-line blocking; CUDA graph cache cap raised to 128 with VRAM-pressure-only warnings and quiet `DEBUG` capture logs.
+  - Standard occupancy `vllm:kv_cache_usage_perc` plus `forge_kv_cache_active_perc`, `forge_swa_dflash_budget_bytes`, and `forge_hidraft_snap_budget_bytes` gauges.
+  - Windows VT terminal art and consistent 2dp request rows (`#short_id`, `act/q`, `kv%`); cold-miss `no_snap_match` demoted to `DEBUG`.
+  - Restored P3 split-GLU+LoRA parity and rank 8-64 LoRA selftest; hardened release CI workflow.
+- **CUDA kernel revert:**
+  - Reverted the `bcb004f` Q4TC NS and IQ `xq4` changes after P1 / P2 regressions (P2 M=1 -14.9%, P2 lm_head M>=128 +35%).
+
+**Release assets:** Local v0.3.11 prep only. No v0.3.11 binary or archive hash is pinned yet. The split-archive layout is unchanged from v0.3.10, and `results/MANIFEST.json` retains the last pinned v0.3.10 build hashes and says so in `locked_binary.archive_note`.
+
+## Verification (v0.3.11)
+
+- `python -I scripts/check_hygiene.py`: `hygiene: OK`.
+- `python -m json.tool results/MANIFEST.json`: parses as JSON.
+- `Cargo.toml` and the `glimmer-forge` `Cargo.lock` entry both report version `0.3.11`.
+- No placeholder marker remains in `results/MANIFEST.json`.
+
+---
+
 # Glimmer Forge v0.3.10 Release Notes
 
 Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).

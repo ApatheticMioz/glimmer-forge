@@ -2,12 +2,12 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg">
-    <img alt="Glimmer Forge v0.3.10" src="docs/assets/banner-dark.svg" width="100%">
+    <img alt="Glimmer Forge v0.3.11" src="docs/assets/banner-dark.svg" width="100%">
   </picture>
 </p>
 
 <p align="center">
-  <a href="https://github.com/ApatheticMioz/glimmer-forge/releases/latest"><img src="https://img.shields.io/badge/release-v0.3.10-blue.svg" alt="Release v0.3.10"></a>
+  <a href="https://github.com/ApatheticMioz/glimmer-forge/releases/latest"><img src="https://img.shields.io/badge/release-v0.3.11-blue.svg" alt="Release v0.3.11"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License: MIT"></a>
   <a href="#build-from-source"><img src="https://img.shields.io/badge/CUDA-12%2F13%20sm__86-76B900.svg" alt="CUDA 12/13 sm_86"></a>
   <a href="#profiles"><img src="https://img.shields.io/badge/KV-1M%20%2F%202M-orange.svg" alt="1M / 2M KV"></a>
@@ -199,13 +199,13 @@ Author-reported figures for other custom RTX 3090 engines, measured under each p
 
 Prebuilt Windows releases are built from source on GitHub Actions (`windows-2022`, CUDA 13.1, `sm_86`) and signed with GitHub build-provenance attestations via `actions/attest-build-provenance@v4`. Releases ship as two split archives plus `SHA256SUMS.txt`:
 
-- `glimmer-forge-v0.3.10-win-x64-sm86.zip` (`~11.6 MB`): `glimmer-forge.exe` + `LICENSE`, `NOTICE`, `README.md` (sufficient on its own if CUDA Toolkit 13.1 is installed).
+- `glimmer-forge-v0.3.11-win-x64-sm86.zip` (`~11.6 MB`): `glimmer-forge.exe` + `LICENSE`, `NOTICE`, `README.md` (sufficient on its own if CUDA Toolkit 13.1 is installed).
 - `cuda131-runtime-dlls-win-x64.zip` (`~404 MB`, optional): `cublas64_13.dll`, `cublasLt64_13.dll`, and `cudart64_13.dll` for machines without a local CUDA 13.1 SDK install (download once and reuse across Forge releases).
 
-1. Download `glimmer-forge-v0.3.10-win-x64-sm86.zip` (and `cuda131-runtime-dlls-win-x64.zip` if you do not have CUDA Toolkit 13.1 installed) plus `SHA256SUMS.txt` from [releases](https://github.com/ApatheticMioz/glimmer-forge/releases/latest) and verify provenance:
+1. Download `glimmer-forge-v0.3.11-win-x64-sm86.zip` (and `cuda131-runtime-dlls-win-x64.zip` if you do not have CUDA Toolkit 13.1 installed) plus `SHA256SUMS.txt` from [releases](https://github.com/ApatheticMioz/glimmer-forge/releases/latest) and verify provenance:
 
 ```bash
-gh attestation verify glimmer-forge-v0.3.10-win-x64-sm86.zip --repo ApatheticMioz/glimmer-forge
+gh attestation verify glimmer-forge-v0.3.11-win-x64-sm86.zip --repo ApatheticMioz/glimmer-forge
 # Optional, if you downloaded the CUDA 13.1 runtime pack:
 gh attestation verify cuda131-runtime-dlls-win-x64.zip --repo ApatheticMioz/glimmer-forge
 ```
@@ -467,11 +467,11 @@ Release history (full changelog and SHA-256 hashes in [RELEASE_NOTES.md](RELEASE
 
 | Version | Commit | Highlights |
 |---|---|---|
+| [v0.3.11](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.3.11) | `6d980d8` | Disk-KV startup, batched restore, burst backpressure; `eff_grp` fix ([#29](https://github.com/ApatheticMioz/glimmer-forge/pull/29)); projection ([#27](https://github.com/ApatheticMioz/glimmer-forge/pull/27)) |
 | [v0.3.10](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.3.10) | `289d5ae` | [#22](https://github.com/ApatheticMioz/glimmer-forge/issues/22) radix; [#23](https://github.com/ApatheticMioz/glimmer-forge/issues/23) diag; [#24](https://github.com/ApatheticMioz/glimmer-forge/issues/24) LoRA; UI v2 |
 | [v0.3.9](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.3.9) | `3c37494` | `sm_120`/`sm_89` PTX hardening & `--min-free-vram-mib` ([#21](https://github.com/ApatheticMioz/glimmer-forge/issues/21)); native `Q4K-QE` drafter; 13-kind `IQ-QE` engine; tool `<\|eot\|>` fix |
-| [v0.3.8](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.3.8) | `8ed0a7d` | Disk-tier reserve eviction, commit-after-write, restore pinning, format v2 & `--kv-cache-disk-min-free-gib` ([#20](https://github.com/ApatheticMioz/glimmer-forge/issues/20)); multi-agent hardening |
 
-Earlier releases (`v0.1.0–v0.3.7`), full historical results, binary lineage, and compiler audits are in [RELEASE_NOTES.md](RELEASE_NOTES.md) and [results/MANIFEST.json](results/MANIFEST.json).
+Earlier releases (`v0.1.0-v0.3.8`), full historical results, binary lineage, and compiler audits are in [RELEASE_NOTES.md](RELEASE_NOTES.md) and [results/MANIFEST.json](results/MANIFEST.json).
 
 ---
 
@@ -489,9 +489,10 @@ Full PR, issue, and hardware-test history lives in [CONTRIBUTORS.md](CONTRIBUTOR
 
 | Contributor | Focus |
 |---|---|
-| [@ChriZzn](https://github.com/ChriZzn) | KV admission, graph/vision caches, DFlash guard, JSON decoding, Linux 3090/3090 Ti testing |
-| [@mkjplayer](https://github.com/mkjplayer) | Native Linux 3090 and Blackwell `sm_120` testing, CUDA hardening, `--min-free-vram-mib` |
-| [@paciox](https://github.com/paciox) | RTX A4500 20 GB traces, `SnapCache` tiering, disk-KV backpressure, diagnostics spec |
+| [@ChriZzn](https://github.com/ChriZzn) | KV admission, caches, `eff_grp` fix ([#29](https://github.com/ApatheticMioz/glimmer-forge/pull/29)), Linux 3090/3090 Ti testing |
+| [@mkjplayer](https://github.com/mkjplayer) | Linux 3090 / Blackwell `sm_120` testing and CUDA hardening ([#21](https://github.com/ApatheticMioz/glimmer-forge/issues/21)) |
+| [@paciox](https://github.com/paciox) | RTX A4500 20 GB traces, `SnapCache` tiering, disk-KV startup/restore/backpressure, diagnostics spec |
+| [@matheusbgodoi](https://github.com/matheusbgodoi) | Per-layer control-vector projection ([#27](https://github.com/ApatheticMioz/glimmer-forge/pull/27)) |
 | [@Johnniedarkoo](https://github.com/Johnniedarkoo) | Turn checkpointing and `prompt_progress.processed` alignment |
 | [@marvinhinz](https://github.com/marvinhinz) | Multibyte UTF-8 streaming and `Q4TC_QE` `warpsplit` / parity |
 | [@plantpalboy](https://github.com/plantpalboy) | Uniform `Q4_K` load validation and Windows CUDA auto-detection |

@@ -1,17 +1,17 @@
 {
   "engine": "Glimmer Forge (glimmer-forge)",
-  "version": "0.3.10",
+  "version": "0.3.11",
   "repository": "https://github.com/ApatheticMioz/glimmer-forge",
   "hardware": "NVIDIA GeForce RTX 3090 24 GB (sm_86, 262.5 W / 350 W), Windows 11, CUDA 13.1, MSVC 19.44",
-  "release_source_commit": "289d5ae (v0.3.10 tag) / cb7e3a5 (ci: skip GPU-only stage_resident_ancestors test on CPU runners)",
-  "release_run": "52850164672",
-  "ci_run": "52850164456 (cuda-tests + cuda-arch-compile sm_89/sm_120 PASS; hygiene failed there, fixed in cb7e3a5; green CI 52851652379)",
-  "release_archive_note": "v0.3.10 Windows release ships split archives built and provenance-attested by GitHub Actions (.github/workflows/release.yml, run 52850164672): slim glimmer-forge-v0.3.10-win-x64-sm86.zip (11,977,919 B, glimmer-forge.exe + docs), optional cuda131-runtime-dlls-win-x64.zip (403,887,915 B, cublas64_13.dll, cublasLt64_13.dll, cudart64_13.dll), and SHA256SUMS.txt (206 B).",
+  "release_source_commit": "v0.3.11 prep on top of 6d980d8 (HEAD) / c8fb39e..HEAD (cb5ea66, 565e35c, 4ee8936, 6af9d2c, 83fd8e1, 23d6b43, 6d980d8)",
+  "release_run": "local prep only; no v0.3.11 release build run yet",
+  "ci_run": "local prep only; no v0.3.11 CI run yet",
+  "release_archive_note": "v0.3.11 local prep only (no v0.3.11 release build yet): split-archive layout is unchanged from v0.3.10 (slim glimmer-forge-v0.3.11-win-x64-sm86.zip with glimmer-forge.exe + docs, optional cuda131-runtime-dlls-win-x64.zip with cublas64_13.dll, cublasLt64_13.dll, cudart64_13.dll, and SHA256SUMS.txt). Binary and archive hashes in locked_binary are the last pinned v0.3.10 build (run 52850164672) and must be replaced with v0.3.11 release build hashes before tagging.",
   "locked_binary": {
     "filename": "glimmer-forge.exe",
     "sha256": "97261E01A19CF4A13D672B1885D80C055C183FD327448A88C502A8DE3C1C7571",
     "size_bytes": 28405760,
-    "archive": "glimmer-forge-v0.3.10-win-x64-sm86.zip",
+    "archive": "glimmer-forge-v0.3.11-win-x64-sm86.zip",
     "archive_sha256": "466b7f6bb46146614acf7f697fbae7c8c767a4cc7ab792b86e397e04653d17df",
     "archive_bytes": 11977919,
     "cuda_runtime_archive": "cuda131-runtime-dlls-win-x64.zip",
@@ -19,10 +19,10 @@
     "cuda_runtime_archive_bytes": 403887915,
     "sha256sums_bytes": 206,
     "sha256sums_sha256": "2242ceb83970fbf4474493e071c76f50ce68f15f80799468d146d42418405b04",
-    "archive_note": "Split slim binary zip + optional CUDA 13.1 runtime DLL pack, built and provenance-attested on GitHub Actions (run 52850164672); v0.3.9 binary hashes (68C717B3) are superseded and retained in git history.",
+    "archive_note": "v0.3.11 local prep: archive name bumped, but binary and archive hashes below are the last pinned v0.3.10 build (run 52850164672), not a v0.3.11 build. Replace sha256, size_bytes, archive_sha256, archive_bytes, and sha256sums fields with the v0.3.11 release build hashes before tagging.",
     "compiler_warnings": 0,
-    "unit_tests": "445/445 passed locally (dev-release; includes #24 LoRA and terminal UI suites); 439 passed, 6 skipped on Windows CUDA CI (release run 52850164672)",
-    "selftest": "v0.3.10 P1 selftest PASS (max_logit_diff = 0.00000, 16/16 exact graph parity); production_gate 6/6 PASS on P1; live #23 diagnostics 3/3 smoke PASS"
+    "unit_tests": "unit test count for the v0.3.11 build is not pinned in this local prep (last pinned: 445/445 locally, 439 passed / 6 skipped on Windows CUDA CI for v0.3.10, run 52850164672)",
+    "selftest": "v0.3.11 local prep: 50k NTFS cold HTTP ready 23.6s / scan 25.4s, warm 1.1s; 271k-token disk restore 1.86s (2,122 pages, 1.13 GB, 99.992% hit); burst QueueFull drops 7,614 -> 0 at 19.39 GiB peak VRAM. P1 selftest result for the v0.3.11 build is not pinned in this local prep."
   },
   "v0310_verification_262w": {
     "commit": "289d5ae (v0.3.10 tag) / cb7e3a5 (ci: skip GPU-only stage_resident_ancestors test on CPU runners)",
@@ -34,6 +34,16 @@
     "production_gate": "P1 6/6 PASS",
     "diag_smoke": "live #23 summary 3/3 records + export --sanitize records_written=3",
     "n8_multiproj": "wall 103.39 s, peak2s 811.0 tok/s, steady 586.5 tok/s, e2e_gen 402.6 tok/s, WDDM 100.0 MiB"
+  },
+  "v0311_local_prep_262w": {
+    "commit": "v0.3.11 prep on top of 6d980d8 (HEAD) / c8fb39e..HEAD (cb5ea66, 565e35c, 4ee8936, 6af9d2c, 83fd8e1, 23d6b43, 6d980d8)",
+    "disk_kv_50k": "cold 50k Windows NTFS HTTP ready 23.6s and scan 25.4s, down from 25m 22s; warm index load 1.1s; background parallel scan, snapshot + journal index, live disk_kv_state warming/ready/degraded",
+    "restore_271k": "271k-token cold-restart disk restore (2,122 pages, 1.13 GB) in 1.86s, about 607 MB/s, 99.992% hit rate; batched allocation, parallel disk reads, PinnedRing H2D, zero-copy Arc byte-slice reads, batched touch_many, per-page transient retry",
+    "burst_backpressure": "burst QueueFull drops 7,614 -> 0 in 271k A4500-budgeted stress at 19.39 GiB peak VRAM; progress-guarded Condvar wait_for_write_room, deferred snap/disk retry queues, Resident ancestor retention",
+    "eff_grp": "kv_group_size=12 divisibility fix with attn_isolation selftest (B=2, 3 SWA + Global NoPE) and live B=1..8 cross-slot isolation verification",
+    "projection": "per-layer control-vector projection via --control-vector-project / --control-vector-project-dose; post_norm.cu half2 fix, SEED_PROJECTION selftest, whole-file xxh3_128 disk-KV fingerprint; overhead within -1.2% to +2.1% across M=1..2048 at 51 active layers",
+    "scheduler_telemetry": "admission prefix-match lookahead, CUDA graph cache cap 128, vllm:kv_cache_usage_perc and forge_kv_cache_active_perc, forge_swa_dflash_budget_bytes and forge_hidraft_snap_budget_bytes, Windows VT terminal art, 2dp request rows, cold-miss no_snap_match at DEBUG, P3 split-GLU+LoRA parity and rank 8-64 LoRA selftest",
+    "release_build": "no v0.3.11 release build in this local prep; locked_binary hashes are the last pinned v0.3.10 build and must be replaced before tagging"
   },
   "v039_verification_262w": {
     "commit": "3c37494 (v0.3.9 tag)",
@@ -100,7 +110,7 @@
     "production_gate": "P1 6/6, P2 6/6, P3 6/6 (soak RSS delta +144 MiB via 384 MiB SnapCache, 0 errors, 0 leaks)",
     "qengine_v271_h2h": "Narrative 3-0 sweep (164.3/177.1/169.6 vs 161.8/153.4/141.1), 480K/900K warm TTFT 74.4/328.7 vs 92.3/352.5 ms, N=8 peak 2s 767.9 vs 764.7 tok/s, multi-turn cache hit 99.22%/99.93%, WDDM process_shared 98.0 MiB flat (P1) vs 6724-7748 MiB (68.6-79.1x less), post-N=8 WorkingSet 1034.8 vs 7743.5 MiB (7.48x less), free VRAM @900K 1486-1510 vs 301 MiB (5.0x); QEngine v2.7.1 leads Code 208.3-218.7 vs 150.7-169.5, 480K decode 82.7/85.2 vs 74.5/74.6, 900K decode 64.5/74.2 vs 54.5/53.8, N=8 steady 742.1 vs 473.0 tok/s"
   },
-  "build_lineage_note": "v0.1.0 RC1 (1EE2ED85) -> RC2 (0844328F) -> RC3 (191B0409) -> RC4 (9906E753) -> v0.1.0 (8F783026) -> v0.1.1 (8CC25386) -> v0.2.0 (A16BE733) -> v0.2.1 (CEB07D2B) -> v0.2.2 (FA18842A) -> v0.2.3 (710E686A) -> v0.2.4 (C2D631C7) -> v0.2.5 (948aa35, CI-attested) -> v0.3.0 (d06ed3e, CI-attested) -> v0.3.1 (e81ef94, CI-attested bug-fix patch) -> v0.3.2 (d16e70e, CI-attested release) -> v0.3.3 (5bf8724, CI-attested release) -> v0.3.4 (e371377, CI-attested release) -> v0.3.5 (8bd2afd, CI-attested release) -> v0.3.6 (eea5cff / 5f918bd, CI-attested release) -> v0.3.7 (4d17874 / 274af34, CI-attested release) -> v0.3.8 (56c55be / 8ed0a7d) -> v0.3.9 (3c37494) -> v0.3.10 (289d5ae / cb7e3a5).",
+  "build_lineage_note": "v0.1.0 RC1 (1EE2ED85) -> RC2 (0844328F) -> RC3 (191B0409) -> RC4 (9906E753) -> v0.1.0 (8F783026) -> v0.1.1 (8CC25386) -> v0.2.0 (A16BE733) -> v0.2.1 (CEB07D2B) -> v0.2.2 (FA18842A) -> v0.2.3 (710E686A) -> v0.2.4 (C2D631C7) -> v0.2.5 (948aa35, CI-attested) -> v0.3.0 (d06ed3e, CI-attested) -> v0.3.1 (e81ef94, CI-attested bug-fix patch) -> v0.3.2 (d16e70e, CI-attested release) -> v0.3.3 (5bf8724, CI-attested release) -> v0.3.4 (e371377, CI-attested release) -> v0.3.5 (8bd2afd, CI-attested release) -> v0.3.6 (eea5cff / 5f918bd, CI-attested release) -> v0.3.7 (4d17874 / 274af34, CI-attested release) -> v0.3.8 (56c55be / 8ed0a7d) -> v0.3.9 (3c37494) -> v0.3.10 (289d5ae / cb7e3a5) -> v0.3.11 (6d980d8, local prep).",
   "evidence_files": [
     {
       "file": "multiagent_v033.json",
