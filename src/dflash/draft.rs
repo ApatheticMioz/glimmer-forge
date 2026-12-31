@@ -13,11 +13,14 @@ use anyhow::{bail, Result};
 use lru::LruCache;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use super::graph::{prof_draft_ops_enabled, prof_enabled};
 
 const DRAFT_GRAPH_CAP: usize = 32;
+/// One clean INFO warmup line; routine captures are DEBUG.
+static DRAFT_GRAPH_CACHE_WARMUP_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// Order-only sidecar for `draft_graphs`: LRU (front) -> MRU (back), `()`
 /// values. Capacity is deliberately `usize::MAX`: `put` must never evict
@@ -523,7 +526,7 @@ impl DFlash2Drafter {
                 if plan.cap != old_cap {
                     crate::engine::DRAFT_GRAPH_CACHE_METRICS.set_cap(plan.cap);
                     if plan.limited {
-                        tracing::info!(
+                        tracing::warn!(
                             "draft graph cache: cap limited {} -> {} at {} graphs, free VRAM {} MiB",
                             old_cap, plan.cap, live, free >> 20
                         );
@@ -563,7 +566,15 @@ impl DFlash2Drafter {
                         }
                         let dropped_n = n.saturating_sub(keep);
                         crate::engine::DRAFT_GRAPH_CACHE_METRICS.record_drop(dropped_n, graphs.len());
-                        tracing::info!("draft graph cache: dropped {} of {} graphs", dropped_n, n);
+                        // `plan_cache_room` halves the cache only when free
+                        // VRAM is below the floor: that VRAM-pressure drop
+                        // is WARN; routine full-cache LRU eviction at the
+                        // cap stays DEBUG.
+                        if free < crate::engine::GRAPH_MIN_FREE_BYTES {
+                            tracing::warn!("draft graph cache: dropped {} of {} graphs", dropped_n, n);
+                        } else {
+                            tracing::debug!("draft graph cache: dropped {} of {} graphs", dropped_n, n);
+                        }
                     }
                 }
                 match GraphExec::capture(stream, || {
@@ -574,10 +585,17 @@ impl DFlash2Drafter {
                         graphs.insert(key, g);
                         state.order.put(key, ());
                         crate::engine::DRAFT_GRAPH_CACHE_METRICS.record_capture(state.cap, graphs.len());
-                        tracing::info!(
-                            "draft graph cache: captured B={} block={} graphs={} cap={} free VRAM {} MiB",
-                            batch_size, block_len, graphs.len(), state.cap, free >> 20
-                        );
+                        if !DRAFT_GRAPH_CACHE_WARMUP_LOGGED.swap(true, Ordering::Relaxed) {
+                            tracing::info!(
+                                "draft graph cache: warmup captured B={} block={} graphs={} cap={} free VRAM {} MiB",
+                                batch_size, block_len, graphs.len(), state.cap, free >> 20
+                            );
+                        } else {
+                            tracing::debug!(
+                                "draft graph cache: captured B={} block={} graphs={} cap={} free VRAM {} MiB",
+                                batch_size, block_len, graphs.len(), state.cap, free >> 20
+                            );
+                        }
                         newly_captured = true;
                     }
                     Err(e) => {

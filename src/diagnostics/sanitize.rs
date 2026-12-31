@@ -307,6 +307,16 @@ pub fn sanitize_request_summary(record: &mut RequestSummaryRecord) -> bool {
         && finite_non_negative(record.decode_tps)
         && finite_non_negative(record.wall_output_tps)
         && record.ttft_ms.is_none_or(finite_non_negative)
+        // Issue #30 subphase timings: allowlisted numeric fields that
+        // must stay finite/non-negative. The `restore_pages_*` counts
+        // and `restore_bytes_spilled` are unsigned integers, so they
+        // are non-negative by type and need no further check.
+        && finite_non_negative(record.restore_scan_ms)
+        && finite_non_negative(record.restore_snap_resolve_ms)
+        && finite_non_negative(record.restore_alloc_ms)
+        && finite_non_negative(record.restore_ram_ms)
+        && finite_non_negative(record.restore_disk_ms)
+        && finite_non_negative(record.restore_h2d_ms)
 }
 
 #[allow(dead_code)]

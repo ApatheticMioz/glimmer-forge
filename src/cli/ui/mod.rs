@@ -14,7 +14,11 @@ pub mod progress;
 #[allow(unused_imports)]
 pub use card::{format_mib_compact, print_ready_card, render_ready_card, render_ready_card_width, ReadyCard, StartupCard};
 #[allow(unused_imports)]
-pub use progress::{log_request_summary, render_request_line, startup_begin, startup_clear, startup_progress, RequestLog};
+pub use progress::{
+    log_rejection_line, log_request_summary, render_rejection_line, render_request_line, set_ui_snapshot,
+    set_ui_snapshot_from_frac, short_request_id, startup_begin, startup_clear, startup_progress, ui_snapshot,
+    RequestLog, SlotKvSnapshot,
+};
 
 use std::io::IsTerminal;
 #[cfg(not(windows))]
@@ -55,18 +59,24 @@ pub(crate) fn detect_caps(
     force_color: bool,
     term: Option<&str>,
     rust_log_set: bool,
-    vt_ok: bool,
+    stderr_vt: bool,
+    stdout_vt: bool,
 ) -> TermCaps {
-    let color = |tty: bool| !no_color && term != Some("dumb") && (force_color || (tty && vt_ok));
+    let color = |tty: bool, vt: bool| !no_color && term != Some("dumb") && (force_color || (tty && vt));
     TermCaps {
         stderr_tty,
         stdout_tty,
-        stderr_color: color(stderr_tty),
-        stdout_color: color(stdout_tty),
+        stderr_color: color(stderr_tty, stderr_vt),
+        stdout_color: color(stdout_tty, stdout_vt),
         // Ready Card and tracing logs both go to stderr, so drive unicode
         // from stderr_tty rather than stdout_tty (piping stdout must not
-        // degrade the stderr Ready Card).
-        unicode: stderr_tty && vt_ok && term != Some("dumb"),
+        // degrade the stderr Ready Card). Block/chevron glyphs do not
+        // need VT sequences: they only need a UTF-8 console code page
+        // (set to 65001 on Windows by `enable_virtual_terminal`), so
+        // unicode must not be gated on the VT `SetConsoleMode` result.
+        // Gating it on VT turned every Windows Terminal launch whose
+        // `SetConsoleMode` call raced/failed into plain `#=+:.` art.
+        unicode: stderr_tty && term != Some("dumb"),
         rust_log_set,
     }
 }
@@ -74,6 +84,7 @@ pub(crate) fn detect_caps(
 pub fn caps() -> TermCaps {
     let stderr_tty = std::io::stderr().is_terminal();
     let stdout_tty = std::io::stdout().is_terminal();
+    let (stderr_vt, stdout_vt) = enable_virtual_terminal(stderr_tty, stdout_tty);
     detect_caps(
         stderr_tty,
         stdout_tty,
@@ -81,7 +92,8 @@ pub fn caps() -> TermCaps {
         matches!(std::env::var("FORCE_COLOR"), Ok(v) if !v.is_empty() && v != "0"),
         std::env::var("TERM").ok().as_deref(),
         std::env::var_os("RUST_LOG").is_some_and(|v| !v.is_empty()),
-        enable_virtual_terminal(stderr_tty, stdout_tty),
+        stderr_vt,
+        stdout_vt,
     )
 }
 
@@ -137,27 +149,67 @@ struct ConsoleScreenBufferInfo {
     dw_maximum_window_size: Coord,
 }
 
+const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
+const STD_OUTPUT_HANDLE: i32 = -11;
+const STD_ERROR_HANDLE: i32 = -12;
+const CP_UTF8: u32 = 65001;
+
+/// Pure per-handle VT outcome: VT counts when `GetConsoleMode` succeeded
+/// and either the mode already carried the VT bit (terminal pre-enabled
+/// it, e.g. Windows Terminal) or the `SetConsoleMode` OR-in succeeded.
+pub(crate) fn vt_handle_outcome(get_ok: bool, before_mode: u32, set_ok: bool) -> bool {
+    get_ok && (before_mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING != 0 || set_ok)
+}
+
+/// Whether the host terminal declares VT support via its environment
+/// (Windows Terminal / VS Code / ConEmu / ANSICON). Such terminals
+/// process VT sequences by default, so a failed `SetConsoleMode` on a
+/// pseudo-console handle must not downgrade the UI to ASCII/monochrome.
+pub(crate) fn vt_supported_from_env(get: impl Fn(&str) -> Option<String>) -> bool {
+    get("WT_SESSION").is_some_and(|v| !v.is_empty())
+        || get("WT_PROFILE_ID").is_some_and(|v| !v.is_empty())
+        || matches!(
+            get("TERM_PROGRAM").as_deref(),
+            Some("Windows-Terminal" | "vscode" | "iTerm.app" | "WezTerm")
+        )
+        || get("ConEmuANSI").is_some_and(|v| v.eq_ignore_ascii_case("ON"))
+        || get("ANSICON").is_some_and(|v| !v.is_empty())
+}
+
 #[cfg(windows)]
-fn enable_virtual_terminal(stderr_tty: bool, stdout_tty: bool) -> bool {
+fn enable_virtual_terminal(stderr_tty: bool, stdout_tty: bool) -> (bool, bool) {
     if !stderr_tty && !stdout_tty {
-        return false;
+        return (false, false);
     }
+    let env_vt = vt_supported_from_env(|k| std::env::var(k).ok());
     unsafe {
-        let _ = SetConsoleOutputCP(65001);
-        let mut any = false;
-        let handles = [(stderr_tty, -12), (stdout_tty, -11)];
-        handles
-            .into_iter()
-            .filter(|(tty, _)| *tty)
-            .for_each(|(_, handle_id)| {
+        let _ = SetConsoleOutputCP(CP_UTF8);
+        let attempt = |tty: bool, handle_id: i32| -> bool {
+            if !tty {
+                return false;
+            }
+            if env_vt {
+                // Still try to enable it explicitly; the env flag alone
+                // is enough if the Set call is rejected by the host.
                 let handle = GetStdHandle(handle_id);
                 if !handle.is_null() {
                     let mut mode = 0u32;
-                    let ok = GetConsoleMode(handle, &mut mode) != 0;
-                    any |= ok && SetConsoleMode(handle, mode | 0x0004) != 0;
+                    if GetConsoleMode(handle, &mut mode) != 0 {
+                        let _ = SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+                    }
                 }
-            });
-        any
+                return true;
+            }
+            let handle = GetStdHandle(handle_id);
+            if handle.is_null() {
+                return false;
+            }
+            let mut mode = 0u32;
+            let get_ok = GetConsoleMode(handle, &mut mode) != 0;
+            let set_ok = get_ok && SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0;
+            vt_handle_outcome(get_ok, mode, set_ok)
+        };
+        (attempt(stderr_tty, STD_ERROR_HANDLE), attempt(stdout_tty, STD_OUTPUT_HANDLE))
     }
 }
 
@@ -183,8 +235,8 @@ fn console_width_windows() -> Option<usize> {
 }
 
 #[cfg(not(windows))]
-fn enable_virtual_terminal(_stderr_tty: bool, _stdout_tty: bool) -> bool {
-    true
+fn enable_virtual_terminal(_stderr_tty: bool, _stdout_tty: bool) -> (bool, bool) {
+    (true, true)
 }
 
 #[cfg(not(windows))]
@@ -300,27 +352,41 @@ pub(crate) fn short_target(target: &str) -> &str {
             "diagnostics" => return "diag",
             "cli" => return "cli",
             "tokenizer" => return "tok",
+            "req" => return "req",
             _ => {}
         }
     }
-    let first = target.split("::").next().unwrap_or("");
-    let end = first
+    // Fallback: the last segment (the emitting module), truncated to 6.
+    // Truncating the *first* segment turned every
+    // `glimmer_forge::...` target into the useless `glimme`.
+    let last = target.rsplit("::").next().unwrap_or("");
+    let end = last
         .char_indices()
         .nth(6)
-        .map_or(first.len(), |(idx, _)| idx);
-    &first[..end]
+        .map_or(last.len(), |(idx, _)| idx);
+    &last[..end]
 }
 
 #[derive(Default)]
 struct FieldPrinter {
     message: String,
     fields: Vec<String>,
+    /// Set when the event carries `ui_rendered = true`: a human UI line
+    /// for it was already printed by `progress::log_rejection_line`, so
+    /// this subscriber must not duplicate it on stderr. Other
+    /// subscribers (e.g. a test/capture subscriber) still receive the
+    /// event; only this `CompactFormat` rendering is suppressed.
+    ui_rendered: bool,
 }
 
 impl tracing::field::Visit for FieldPrinter {
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
         match field.name() {
             "message" => self.message = format!("{value:?}").trim_matches('"').to_string(),
+            "ui_rendered" => {
+                self.ui_rendered = format!("{value:?}") == "true";
+                self.fields.push(format!("{}={value:?}", field.name()));
+            }
             _ => self.fields.push(format!("{}={value:?}", field.name())),
         }
     }
@@ -351,8 +417,18 @@ where
         mut writer: fmt::format::Writer<'_>,
         event: &Event<'_>,
     ) -> std::fmt::Result {
+        // A live startup-progress line sits on the cursor row with no
+        // trailing newline; clear it before this log so the event never
+        // appends to the progress line (`...97% scheduler19:24:34 INFO`).
+        progress::startup_terminate_line();
         let mut printer = FieldPrinter::default();
         event.record(&mut printer);
+        // The human UI line was already printed; suppress only this
+        // CompactFormat duplicate. Other layers/subscribers format the
+        // same event independently, so they still receive it.
+        if printer.ui_rendered {
+            return Ok(());
+        }
         let level = *event.metadata().level();
         let level_padded = format!("{level:<5}");
         let target = format!("{:<6}", short_target(event.metadata().target()));
@@ -452,19 +528,48 @@ mod tests {
 
     #[test]
     fn term_caps_precedence() {
-        assert!(!detect_caps(true, true, true, true, Some("xterm"), false, true).stderr_color);
-        let c = detect_caps(false, false, false, true, Some("xterm"), false, true);
+        assert!(!detect_caps(true, true, true, true, Some("xterm"), false, true, true).stderr_color);
+        let c = detect_caps(false, false, false, true, Some("xterm"), false, true, true);
         assert!(c.stderr_color && c.stdout_color && !c.unicode);
-        let c = detect_caps(true, true, false, true, Some("dumb"), false, true);
+        let c = detect_caps(true, true, false, true, Some("dumb"), false, true, true);
         assert!(!c.stderr_color && !c.stdout_color && !c.unicode);
         // stderr TTY with piped stdout MUST keep unicode + stderr_color true!
-        let c = detect_caps(true, false, false, false, Some("xterm-256color"), true, true);
+        let c = detect_caps(true, false, false, false, Some("xterm-256color"), true, true, false);
         assert!(c.stderr_color && !c.stdout_color && c.unicode && c.rust_log_set);
         // piped stderr with stdout TTY MUST keep unicode false!
-        let c = detect_caps(false, true, false, false, Some("xterm-256color"), false, true);
+        let c = detect_caps(false, true, false, false, Some("xterm-256color"), false, false, true);
         assert!(!c.stderr_color && c.stdout_color && !c.unicode);
-        let c = detect_caps(true, true, false, false, Some("xterm"), false, false);
-        assert!(!c.stderr_color && !c.stdout_color && !c.unicode);
+        let c = detect_caps(true, true, false, false, Some("xterm"), false, false, false);
+        assert!(!c.stderr_color && !c.stdout_color && c.unicode);
+        // VT failure degrades color only: unicode glyphs need a UTF-8
+        // code page, not VT sequences, so the card keeps its art.
+        let c = detect_caps(true, false, false, false, Some("xterm"), false, false, false);
+        assert!(!c.stderr_color && c.unicode);
+        // Per-stream VT: stderr VT failure must not take stdout color down.
+        let c = detect_caps(true, true, false, false, Some("xterm"), false, false, true);
+        assert!(!c.stderr_color && c.stdout_color);
+    }
+
+    #[test]
+    fn vt_env_and_handle_outcome() {
+        let from = |vars: &[(&str, &str)]| {
+            let map: std::collections::HashMap<&str, &str> = vars.iter().copied().collect();
+            vt_supported_from_env(|k| map.get(k).map(|v| v.to_string()))
+        };
+        assert!(from(&[("WT_SESSION", "abc")]));
+        assert!(from(&[("WT_PROFILE_ID", "abc")]));
+        assert!(from(&[("TERM_PROGRAM", "Windows-Terminal")]));
+        assert!(from(&[("TERM_PROGRAM", "vscode")]));
+        assert!(from(&[("ConEmuANSI", "ON")]));
+        assert!(from(&[("ANSICON", "1")]));
+        assert!(!from(&[]));
+        assert!(!from(&[("TERM_PROGRAM", "other")]));
+        assert!(!from(&[("ConEmuANSI", "OFF")]));
+        assert!(!from(&[("WT_SESSION", "")]));
+        assert!(vt_handle_outcome(true, ENABLE_VIRTUAL_TERMINAL_PROCESSING, false));
+        assert!(vt_handle_outcome(true, 0, true));
+        assert!(!vt_handle_outcome(true, 0, false));
+        assert!(!vt_handle_outcome(false, ENABLE_VIRTUAL_TERMINAL_PROCESSING, true));
     }
 
     #[cfg(windows)]
@@ -516,11 +621,15 @@ mod tests {
             ("cli::serve", "cli"),
             ("tokenizer", "tok"),
             ("glimmer_forge::engine::mod", "engine"),
+            ("glimmer_forge::req", "req"),
+            ("glimmer_forge::unknown", "unknow"),
+            ("glimmer_forge::some_long_module", "some_l"),
         ] {
             assert_eq!(short_target(input), want, "{input}");
         }
         assert!(short_target("unknown_module::x").len() <= 6);
         assert!(short_target("").is_empty());
+        assert_ne!(short_target("glimmer_forge::req"), "glimme");
     }
 
     #[test]
@@ -573,5 +682,42 @@ mod tests {
         let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
         assert!(!text.contains('\x1b'), "no-color emitted ANSI: {text:?}");
         assert!(text.contains("radix prefix restore prompt_len=12000 restored_tokens=0 reject_reason=\"no_snap_match\""), "got: {text:?}");
+    }
+
+    #[test]
+    fn compact_format_suppresses_only_ui_rendered_events() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf::default();
+        let make = {
+            let buf = buf.clone();
+            move || buf.clone()
+        };
+        let sub = tracing_subscriber::fmt()
+            .with_writer(make)
+            .event_format(CompactFormat { color: false })
+            .finish();
+        tracing::subscriber::with_default(sub, || {
+            tracing::info!(ui_rendered = true, "request rejected");
+            tracing::info!(ui_rendered = false, "request rejected");
+            tracing::info!("plain event");
+        });
+        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        // Only the ui_rendered=true event is suppressed by this format;
+        // the others render normally. Other subscribers still saw all
+        // three because suppression happens only in format_event.
+        assert_eq!(text.matches("request rejected").count(), 1, "got: {text:?}");
+        assert!(text.contains("ui_rendered=false"), "got: {text:?}");
+        assert!(text.contains("plain event"), "got: {text:?}");
     }
 }

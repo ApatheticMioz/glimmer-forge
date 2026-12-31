@@ -1,6 +1,6 @@
 //! Live startup progress (TTY-only) and per-request summary lines.
 
-use super::{caps, clamp_terminal_width, clean, local_hhmmss_now, terminal_width, AMBER, DIM_GRAY, MUTED, RED, RESET, SAGE, TermCaps};
+use super::{caps, clamp_terminal_width, clean, local_hhmmss_now, terminal_width, truncate_visible, AMBER, DIM_GRAY, MUTED, RED, RESET, SAGE, TermCaps};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -8,6 +8,71 @@ use std::time::{Duration, Instant};
 
 static START: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 static STARTUP_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// True only while a progress line is actually on the cursor row (no
+/// trailing newline). Log/UI emitters must clear it first or their
+/// output appends to the progress line.
+static PROGRESS_VISIBLE: AtomicBool = AtomicBool::new(false);
+
+/// Last-known slot/KV occupancy published by the scheduler loop and
+/// rendered on request-completion lines. All fields are `None` until
+/// the scheduler publishes its first snapshot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SlotKvSnapshot {
+    pub active_slots: Option<usize>,
+    pub max_slots: Option<usize>,
+    pub waiting: Option<usize>,
+    pub kv_pct: Option<u32>,
+}
+
+impl SlotKvSnapshot {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.active_slots.is_none() && self.max_slots.is_none() && self.waiting.is_none() && self.kv_pct.is_none()
+    }
+}
+
+static UI_SNAPSHOT: OnceLock<Mutex<SlotKvSnapshot>> = OnceLock::new();
+
+fn ui_snapshot_lock() -> &'static Mutex<SlotKvSnapshot> {
+    UI_SNAPSHOT.get_or_init(|| Mutex::new(SlotKvSnapshot::default()))
+}
+
+pub fn set_ui_snapshot(active_slots: Option<usize>, max_slots: Option<usize>, waiting: Option<usize>, kv_pct: Option<u32>) {
+    *ui_snapshot_lock().lock().unwrap_or_else(|e| e.into_inner()) = SlotKvSnapshot {
+        active_slots,
+        max_slots,
+        waiting,
+        kv_pct: kv_pct.map(|v| v.min(100)),
+    };
+}
+
+pub fn set_ui_snapshot_from_frac(active_slots: usize, max_slots: usize, waiting: usize, kv_frac: f64) {
+    let kv_pct = if kv_frac.is_finite() {
+        Some((kv_frac.clamp(0.0, 1.0) * 100.0).round() as u32)
+    } else {
+        None
+    };
+    set_ui_snapshot(Some(active_slots), Some(max_slots), Some(waiting), kv_pct);
+}
+
+pub fn ui_snapshot() -> SlotKvSnapshot {
+    *ui_snapshot_lock().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) fn progress_visible() -> bool {
+    PROGRESS_VISIBLE.load(Ordering::Acquire)
+}
+
+/// Byte sequence that erases the progress line. The final clear also
+/// moves to a fresh row (card / error / next log), while the
+/// log-interception clear reuses the row for the incoming log line.
+pub(crate) fn clear_line_sequence(final_clear: bool) -> &'static [u8] {
+    if final_clear {
+        b"\r\x1b[2K\n"
+    } else {
+        b"\r\x1b[2K"
+    }
+}
 
 fn start_lock() -> &'static Mutex<Option<Instant>> {
     START.get_or_init(|| Mutex::new(None))
@@ -22,6 +87,7 @@ fn lock_start() -> std::sync::MutexGuard<'static, Option<Instant>> {
 /// vision encoding) run while disarmed and emit zero progress bytes.
 pub fn startup_begin() {
     *lock_start() = Some(Instant::now());
+    PROGRESS_VISIBLE.store(false, Ordering::Release);
     STARTUP_ACTIVE.store(true, Ordering::Release);
 }
 
@@ -129,14 +195,33 @@ pub fn startup_progress(phase: &str, pct: u8, detail: &str) {
         terminal_width(),
     );
     let mut err = std::io::stderr();
-    let _ = err.write_all(format!("\r\x1b[2K{line}").as_bytes());
+    if err.write_all(format!("\r\x1b[2K{line}").as_bytes()).is_ok() {
+        let _ = err.flush();
+        PROGRESS_VISIBLE.store(true, Ordering::Release);
+    }
+}
+
+/// Erase a displayed progress line without disarming future progress
+/// emissions. Used by log/UI emitters so their first byte lands on a
+/// clean row instead of appending to the progress line. No-op when no
+/// progress line is visible.
+pub(crate) fn startup_terminate_line() {
+    if !PROGRESS_VISIBLE.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let mut err = std::io::stderr();
+    let _ = err.write_all(clear_line_sequence(false));
     let _ = err.flush();
 }
 
 /// Clear the current startup-progress line and disarm future progress
-/// emissions (idempotent). No-op on stderr when piped or `RUST_LOG` is set.
+/// emissions (idempotent). When a line is visible it is erased and the
+/// cursor moves to a fresh row; otherwise this writes nothing.
 pub fn startup_clear() {
     if !STARTUP_ACTIVE.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    if !PROGRESS_VISIBLE.swap(false, Ordering::AcqRel) {
         return;
     }
     let c = caps();
@@ -144,7 +229,7 @@ pub fn startup_clear() {
         return;
     }
     let mut err = std::io::stderr();
-    let _ = err.write_all(b"\r\x1b[2K");
+    let _ = err.write_all(clear_line_sequence(true));
     let _ = err.flush();
 }
 
@@ -159,6 +244,75 @@ pub struct RequestLog {
     pub wall_ms: f64,
     pub finish_reason: &'static str,
     pub cancelled: bool,
+    /// Scheduler request sequence number; `0` means unknown.
+    pub req_id: u64,
+    /// Slot/KV occupancy at completion; all-`None` means unknown.
+    pub context: SlotKvSnapshot,
+}
+
+/// Short request id: `#` plus the last six hex chars (zero-padded),
+/// or `#------` when the sequence number is unknown (`0`).
+pub fn short_request_id(req_id: u64) -> String {
+    if req_id == 0 {
+        "#------".to_string()
+    } else {
+        format!("#{:06x}", req_id & 0xFF_FFFF)
+    }
+}
+
+/// Short id for opaque correlation ids: `#` plus the last six chars
+/// (zero-padded numerics like `req_reject_000001` read as `#000001`).
+pub(crate) fn short_text_id(id: &str) -> String {
+    let tail: String = id.chars().rev().take(6).collect::<String>().chars().rev().collect();
+    if tail.is_empty() {
+        "#------".to_string()
+    } else {
+        format!("#{tail}")
+    }
+}
+
+/// One shared duration format for every request line: seconds with
+/// exactly two decimals, fixed width 7 (`  0.07s`, `  1.61s`,
+/// `123.40s`), or `     --` when the phase was not measured. TTFT
+/// and wall time use this so their units/decimals never drift.
+pub(crate) fn fmt_duration_2dp(ms: Option<f64>) -> String {
+    match ms.filter(|v| v.is_finite() && *v > 0.0) {
+        Some(ms) => format!("{:>6.2}s", clean(ms) / 1000.0),
+        None => "     --".to_string(),
+    }
+}
+
+/// Decode speed, fixed width 10 (` 737 tok/s` or `      --  `).
+pub(crate) fn fmt_speed(decode_tps: Option<f64>, completion_tokens: usize) -> String {
+    match decode_tps.map(clean).filter(|&v| v > 0.0) {
+        Some(tps) if completion_tokens > 0 => format!("{tps:>4.0} tok/s"),
+        _ => "      --  ".to_string(),
+    }
+}
+
+/// Slot/KV context segment, fixed width 23 when values fit two/three
+/// digits (`act= 2/ 8 q=  0 kv= 42%`); `waiting` is width 3 so values
+/// >= 100 never shift the segment. Unknown fields render as `--`.
+pub(crate) fn fmt_context(context: SlotKvSnapshot) -> String {
+    let num2 = |v: Option<usize>| match v {
+        Some(n) => format!("{n:>2}"),
+        None => "--".to_string(),
+    };
+    let num3 = |v: Option<usize>| match v {
+        Some(n) => format!("{n:>3}"),
+        None => " --".to_string(),
+    };
+    let kv = match context.kv_pct {
+        Some(p) => format!("{p:>3}"),
+        None => " --".to_string(),
+    };
+    format!(
+        "act={}/{} q={} kv={}%",
+        num2(context.active_slots),
+        num2(context.max_slots),
+        num3(context.waiting),
+        kv
+    )
 }
 
 struct OptOneDec(Option<f64>);
@@ -205,20 +359,20 @@ pub fn render_request_line(req: &RequestLog, caps: &TermCaps, hhmmss: &str) -> S
     } else {
         hit_raw
     };
-    let ttft_str = match req.ttft_ms.filter(|v| v.is_finite() && *v > 0.0) {
-        Some(ms) if ms < 999.5 => format!("{ms:>4.0}ms"),
-        Some(ms) => format!("{:>5.1}s", ms / 1000.0),
-        None => "    --".to_string(),
-    };
-    let speed_str = match req.decode_tps.map(clean).filter(|&v| v > 0.0) {
-        Some(tps) if req.completion_tokens > 0 => format!("{tps:>4.0} tok/s"),
-        _ => "      --  ".to_string(),
-    };
-    let wall_s = clean(req.wall_ms) / 1000.0;
-    let wall_str = if wall_s < 99.995 {
-        format!("{wall_s:>5.2}s")
+    let short_id = short_request_id(req.req_id);
+    let short_id_str = if color {
+        format!("{MUTED}{short_id}{RESET}")
     } else {
-        format!("{wall_s:>5.1}s")
+        short_id
+    };
+    let ttft_str = fmt_duration_2dp(req.ttft_ms);
+    let speed_str = fmt_speed(req.decode_tps, req.completion_tokens);
+    let wall_str = fmt_duration_2dp(Some(req.wall_ms));
+    let context_raw = fmt_context(req.context);
+    let context_str = if color {
+        format!("{MUTED}{context_raw}{RESET}")
+    } else {
+        context_raw
     };
     let suffix = if req.cancelled {
         if color {
@@ -250,15 +404,56 @@ pub fn render_request_line(req: &RequestLog, caps: &TermCaps, hhmmss: &str) -> S
     } else {
         "out".to_string()
     };
+    let wall_lbl = if color {
+        format!("{MUTED}wall{RESET}")
+    } else {
+        "wall".to_string()
+    };
     let arrow_str = if color {
         format!("{MUTED}{arrow}{RESET}")
     } else {
         arrow.to_string()
     };
     format!(
-        "{ts}  {status}  {:>6} {in_lbl} {hit} {arrow_str} {:>5} {out_lbl}  {ttft_lbl} {ttft_str}  {speed_str}  {wall_str}{suffix}",
+        "{ts}  {status}  {short_id_str}  {:>6} {in_lbl} {hit} {arrow_str} {:>5} {out_lbl}  {ttft_lbl} {ttft_str}  {speed_str}  {wall_lbl} {wall_str}  {context_str}{suffix}",
         req.prompt_tokens, req.completion_tokens
     )
+}
+
+/// Render one concise, aligned rejection line for a pre-enqueue
+/// rejection (single row; never the wrapped multi-field log body).
+pub fn render_rejection_line(status: u16, reason: &str, endpoint: &str, request_id: &str, caps: &TermCaps, hhmmss: &str) -> String {
+    let color = caps.stderr_color;
+    let ts = if color { format!("{MUTED}{hhmmss}{RESET}") } else { hhmmss.to_string() };
+    let status_raw = format!("{status:>3}");
+    let status = if color { format!("{RED}{status_raw}{RESET}") } else { status_raw };
+    let rejected = if color { format!("{AMBER}rejected{RESET}") } else { "rejected".to_string() };
+    // Both columns are exactly 22 wide: truncate (with `...`) before
+    // padding so long labels such as `unsupported_media_type` or
+    // `anthropic_count_tokens` never push the trailing id column.
+    let reason = truncate_visible(reason, 22);
+    let endpoint = truncate_visible(endpoint, 22);
+    format!(
+        "{ts}  {status}  {rejected}  {reason:<22} {endpoint:<22} #{}",
+        short_text_id(request_id).trim_start_matches('#')
+    )
+}
+
+/// Print a rejection through the terminal UI when on a TTY (unless
+/// `RUST_LOG` is set). Returns true when the UI line was printed, but
+/// the caller must STILL emit the structured tracing event: the
+/// `CompactFormat` subscriber suppresses only its own stderr duplicate
+/// of events marked `ui_rendered = true`, while capture/diagnostics
+/// subscribers still receive the event. Swallowing the event here
+/// would hide rejections from `tests_observability` on a TTY.
+pub fn log_rejection_line(status: u16, reason: &str, endpoint: &str, request_id: &str) -> bool {
+    let c = caps();
+    if !c.stderr_tty || c.rust_log_set {
+        return false;
+    }
+    startup_terminate_line();
+    eprintln!("{}", render_rejection_line(status, reason, endpoint, request_id, &c, &local_hhmmss_now()));
+    true
 }
 
 /// Log a request summary: a human line on a TTY (unless `RUST_LOG` is
@@ -266,17 +461,29 @@ pub fn render_request_line(req: &RequestLog, caps: &TermCaps, hhmmss: &str) -> S
 pub fn log_request_summary(req: &RequestLog) {
     let c = caps();
     if c.stderr_tty && !c.rust_log_set {
-        eprintln!("{}", render_request_line(req, &c, &local_hhmmss_now()));
+        let merged = if req.context.is_empty() {
+            RequestLog { context: ui_snapshot(), ..*req }
+        } else {
+            *req
+        };
+        startup_terminate_line();
+        eprintln!("{}", render_request_line(&merged, &c, &local_hhmmss_now()));
     } else {
         tracing::info!(
             target: "glimmer_forge::req",
             status = req.status,
+            req_id = req.req_id,
+            short_id = %short_request_id(req.req_id),
             in_tok = req.prompt_tokens,
             cached = req.cached_tokens,
             out_tok = req.completion_tokens,
             ttft_ms = %OptOneDec(req.ttft_ms),
             decode_tps = %OptOneDec(req.decode_tps),
             wall_ms = %format_args!("{:.1}", clean(req.wall_ms)),
+            active_slots = %req.context.active_slots.map_or_else(|| "--".to_string(), |v| v.to_string()),
+            max_slots = %req.context.max_slots.map_or_else(|| "--".to_string(), |v| v.to_string()),
+            waiting_slots = %req.context.waiting.map_or_else(|| "--".to_string(), |v| v.to_string()),
+            kv_pct = %req.context.kv_pct.map_or_else(|| "--".to_string(), |v| v.to_string()),
             reason = req.finish_reason,
             "request"
         );
@@ -321,6 +528,8 @@ mod tests {
             wall_ms: 270.0,
             finish_reason: "stop",
             cancelled: false,
+            req_id: 0x1a2b3c4d,
+            context: SlotKvSnapshot { active_slots: Some(2), max_slots: Some(8), waiting: Some(0), kv_pct: Some(42) },
         }
     }
 
@@ -411,7 +620,7 @@ mod tests {
         let line = render_request_line(&req(), &caps_for(false, true), "00:10:42");
         assert_eq!(
             line,
-            "00:10:42  200     414 in ( 85% hit) →   160 out  ttft   55ms   737 tok/s   0.27s"
+            "00:10:42  200  #2b3c4d     414 in ( 85% hit) →   160 out  ttft   0.06s   737 tok/s  wall   0.27s  act= 2/ 8 q=  0 kv= 42%"
         );
     }
 
@@ -447,14 +656,14 @@ mod tests {
         slow.ttft_ms = Some(1800.0);
         slow.wall_ms = 123_400.0;
         let slow_line = render_request_line(&slow, &caps_for(false, true), "00:10:42");
-        assert!(slow_line.contains("ttft   1.8s"), "{slow_line}");
-        assert!(slow_line.contains("123.4s"), "{slow_line}");
+        assert!(slow_line.contains("1.80s"), "{slow_line}");
+        assert!(slow_line.contains("wall 123.40s"), "{slow_line}");
 
         let mut zero = req();
         zero.completion_tokens = 0;
         zero.ttft_ms = None;
         let zero_line = render_request_line(&zero, &caps_for(false, true), "00:10:42");
-        assert!(zero_line.contains("ttft     --"), "{zero_line}");
+        assert!(zero_line.contains("ttft      --"), "{zero_line}");
         assert!(zero_line.contains("      --  "), "{zero_line}");
         assert!(zero_line.contains("    0 out"), "{zero_line}");
 
@@ -512,6 +721,8 @@ mod tests {
             wall_ms: 912.3456,
             finish_reason: "stop",
             cancelled: false,
+            req_id: 42,
+            context: SlotKvSnapshot { active_slots: Some(1), max_slots: Some(8), waiting: Some(0), kv_pct: Some(7) },
         });
         log_request_summary(&RequestLog {
             status: 200,
@@ -523,6 +734,8 @@ mod tests {
             wall_ms: 12.34,
             finish_reason: "cancel",
             cancelled: true,
+            req_id: 43,
+            context: SlotKvSnapshot::default(),
         });
         let text = buf.text();
         assert!(text.contains("ttft_ms=52.3"), "{text}");
@@ -546,6 +759,102 @@ mod tests {
     fn log_request_summary_does_not_panic() {
         // Piped in tests: takes the tracing path (no subscriber => no-op).
         log_request_summary(&req());
+    }
+
+    #[test]
+    fn duration_2dp_short_id_and_context_are_fixed_width() {
+        assert_eq!(fmt_duration_2dp(Some(70.0)), "  0.07s");
+        assert_eq!(fmt_duration_2dp(Some(1000.0)), "  1.00s");
+        assert_eq!(fmt_duration_2dp(Some(1610.0)), "  1.61s");
+        assert_eq!(fmt_duration_2dp(Some(123_400.0)), "123.40s");
+        assert_eq!(fmt_duration_2dp(None), "     --");
+        assert_eq!(fmt_duration_2dp(Some(0.0)), "     --");
+        assert_eq!(fmt_duration_2dp(Some(-5.0)), "     --");
+        assert_eq!(fmt_duration_2dp(Some(f64::NAN)), "     --");
+        assert_eq!(short_request_id(0), "#------");
+        assert_eq!(short_request_id(1), "#000001");
+        assert_eq!(short_request_id(0x1a2b3c4d), "#2b3c4d");
+        // Low 24 bits only: last six hex digits.
+        assert_eq!(short_request_id(0xabcd_ef12_3456), "#123456");
+        let ctx = SlotKvSnapshot { active_slots: Some(2), max_slots: Some(8), waiting: Some(0), kv_pct: Some(42) };
+        assert_eq!(fmt_context(ctx), "act= 2/ 8 q=  0 kv= 42%");
+        assert_eq!(fmt_context(ctx).chars().count(), 23);
+        assert_eq!(fmt_context(SlotKvSnapshot::default()), "act=--/-- q= -- kv= --%");
+        assert_eq!(fmt_context(SlotKvSnapshot::default()).chars().count(), 23);
+        assert_eq!(
+            fmt_context(SlotKvSnapshot { active_slots: Some(2), max_slots: None, waiting: None, kv_pct: None }),
+            "act= 2/-- q= -- kv= --%"
+        );
+        // Waiting >= 100 fits the width-3 `q=` column without shifting.
+        assert_eq!(
+            fmt_context(SlotKvSnapshot { active_slots: Some(2), max_slots: Some(8), waiting: Some(100), kv_pct: Some(42) }),
+            "act= 2/ 8 q=100 kv= 42%"
+        );
+        assert_eq!(
+            fmt_context(SlotKvSnapshot { active_slots: Some(2), max_slots: Some(8), waiting: Some(123), kv_pct: Some(42) }).chars().count(),
+            23
+        );
+        assert_eq!(fmt_speed(Some(737.0), 160), " 737 tok/s");
+        assert_eq!(fmt_speed(None, 160), "      --  ");
+        assert_eq!(fmt_speed(Some(737.0), 0), "      --  ");
+    }
+
+    #[test]
+    fn rejection_line_is_single_aligned_row() {
+        let plain = render_rejection_line(404, "route_not_found", "unknown", "obs-rej-404", &caps_for(false, true), "19:24:34");
+        assert!(!plain.contains('\n'), "{plain:?}");
+        assert!(plain.starts_with("19:24:34  404  rejected"), "{plain}");
+        assert!(plain.contains("route_not_found"), "{plain}");
+        assert!(plain.contains("unknown"), "{plain}");
+        assert!(plain.ends_with("#ej-404"), "{plain}");
+        let other = render_rejection_line(401, "invalid_api_key", "openai_chat", "req_reject_000001", &caps_for(false, true), "19:24:35");
+        assert!(other.ends_with("#000001"), "{other}");
+        // Short id column aligns across reasons/endpoints.
+        assert_eq!(plain.find('#'), other.find('#'));
+        // Labels exactly 22 wide fit the columns untouched and do not
+        // shift the trailing id; labels over 22 truncate to the 22-wide
+        // columns (with `...`) instead of shifting it either.
+        let exact = render_rejection_line(415, "unsupported_media_type", "anthropic_count_tokens", "req_reject_000002", &caps_for(false, true), "19:24:36");
+        assert_eq!(exact.find('#'), plain.find('#'), "exact-width labels must not shift #: {exact}");
+        assert!(exact.contains("unsupported_media_type"), "{exact}");
+        assert!(exact.contains("anthropic_count_tokens"), "{exact}");
+        assert!(exact.ends_with("#000002"), "{exact}");
+        let long = render_rejection_line(415, "unsupported_media_type_extra", "anthropic_count_tokens_extra", "req_reject_000003", &caps_for(false, true), "19:24:37");
+        assert_eq!(long.find('#'), plain.find('#'), "long labels must not shift #: {long}");
+        assert!(long.contains("unsupported_media_t..."), "{long}");
+        assert!(long.contains("anthropic_count_tok..."), "{long}");
+        assert!(!long.contains("unsupported_media_type_extra"), "{long}");
+        assert!(!long.contains("anthropic_count_tokens_extra"), "{long}");
+        assert!(long.ends_with("#000003"), "{long}");
+        let colored = render_rejection_line(404, "route_not_found", "unknown", "obs-rej-404", &caps_for(true, true), "19:24:34");
+        assert_eq!(strip_ansi(&colored), plain);
+    }
+
+    #[test]
+    fn progress_clear_sequences_and_visible_flag() {
+        assert_eq!(clear_line_sequence(false), b"\r\x1b[2K");
+        assert_eq!(clear_line_sequence(true), b"\r\x1b[2K\n");
+        startup_begin();
+        assert!(STARTUP_ACTIVE.load(Ordering::Acquire));
+        // Piped in tests: no bytes, so no visible line to terminate.
+        startup_progress("loading", 50, "weights");
+        assert!(!progress_visible());
+        startup_terminate_line();
+        assert!(!progress_visible());
+        startup_clear();
+        assert!(!STARTUP_ACTIVE.load(Ordering::Acquire));
+        assert!(!progress_visible());
+    }
+
+    #[test]
+    fn ui_snapshot_roundtrip_and_frac_clamp() {
+        set_ui_snapshot(Some(2), Some(8), Some(0), Some(42));
+        assert_eq!(ui_snapshot(), SlotKvSnapshot { active_slots: Some(2), max_slots: Some(8), waiting: Some(0), kv_pct: Some(42) });
+        set_ui_snapshot_from_frac(3, 8, 1, 0.425);
+        assert_eq!(ui_snapshot().kv_pct, Some(43)); // 42.5 rounds to 43
+        set_ui_snapshot_from_frac(0, 8, 0, 1.7);
+        assert_eq!(ui_snapshot().kv_pct, Some(100));
+        set_ui_snapshot(None, None, None, None);
     }
 
     #[test]
@@ -577,12 +886,12 @@ mod tests {
             auth_enabled: false,
         };
         let reqs = [
-            ("14:32:05", RequestLog { status: 200, prompt_tokens: 414, cached_tokens: 0, completion_tokens: 160, ttft_ms: Some(56.0), decode_tps: Some(662.0), wall_ms: 300.0, finish_reason: "stop", cancelled: false }),
-            ("14:32:09", RequestLog { status: 200, prompt_tokens: 1842, cached_tokens: 1437, completion_tokens: 412, ttft_ms: Some(390.0), decode_tps: Some(174.0), wall_ms: 2760.0, finish_reason: "stop", cancelled: false }),
-            ("14:32:14", RequestLog { status: 200, prompt_tokens: 4096, cached_tokens: 4096, completion_tokens: 88, ttft_ms: Some(42.0), decode_tps: Some(737.0), wall_ms: 160.0, finish_reason: "stop", cancelled: false }),
-            ("14:32:21", RequestLog { status: 200, prompt_tokens: 12480, cached_tokens: 1500, completion_tokens: 520, ttft_ms: Some(1400.0), decode_tps: Some(148.0), wall_ms: 4910.0, finish_reason: "stop", cancelled: false }),
-            ("14:32:28", RequestLog { status: 200, prompt_tokens: 820, cached_tokens: 410, completion_tokens: 29, ttft_ms: Some(128.0), decode_tps: Some(161.0), wall_ms: 310.0, finish_reason: "cancel", cancelled: true }),
-            ("14:32:31", RequestLog { status: 200, prompt_tokens: 820, cached_tokens: 0, completion_tokens: 0, ttft_ms: None, decode_tps: None, wall_ms: 40.0, finish_reason: "cancel", cancelled: true }),
+            ("14:32:05", RequestLog { status: 200, prompt_tokens: 414, cached_tokens: 0, completion_tokens: 160, ttft_ms: Some(56.0), decode_tps: Some(662.0), wall_ms: 300.0, finish_reason: "stop", cancelled: false, req_id: 0x1a2b3c01, context: SlotKvSnapshot { active_slots: Some(1), max_slots: Some(8), waiting: Some(0), kv_pct: Some(12) } }),
+            ("14:32:09", RequestLog { status: 200, prompt_tokens: 1842, cached_tokens: 1437, completion_tokens: 412, ttft_ms: Some(390.0), decode_tps: Some(174.0), wall_ms: 2760.0, finish_reason: "stop", cancelled: false, req_id: 0x1a2b3c02, context: SlotKvSnapshot { active_slots: Some(2), max_slots: Some(8), waiting: Some(1), kv_pct: Some(42) } }),
+            ("14:32:14", RequestLog { status: 200, prompt_tokens: 4096, cached_tokens: 4096, completion_tokens: 88, ttft_ms: Some(42.0), decode_tps: Some(737.0), wall_ms: 160.0, finish_reason: "stop", cancelled: false, req_id: 0x1a2b3c03, context: SlotKvSnapshot { active_slots: Some(1), max_slots: Some(8), waiting: Some(0), kv_pct: Some(38) } }),
+            ("14:32:21", RequestLog { status: 200, prompt_tokens: 12480, cached_tokens: 1500, completion_tokens: 520, ttft_ms: Some(1400.0), decode_tps: Some(148.0), wall_ms: 4910.0, finish_reason: "stop", cancelled: false, req_id: 0x1a2b3c04, context: SlotKvSnapshot { active_slots: Some(3), max_slots: Some(8), waiting: Some(0), kv_pct: Some(61) } }),
+            ("14:32:28", RequestLog { status: 200, prompt_tokens: 820, cached_tokens: 410, completion_tokens: 29, ttft_ms: Some(128.0), decode_tps: Some(161.0), wall_ms: 310.0, finish_reason: "cancel", cancelled: true, req_id: 0x1a2b3c05, context: SlotKvSnapshot { active_slots: Some(1), max_slots: Some(8), waiting: Some(0), kv_pct: Some(19) } }),
+            ("14:32:31", RequestLog { status: 200, prompt_tokens: 820, cached_tokens: 0, completion_tokens: 0, ttft_ms: None, decode_tps: None, wall_ms: 40.0, finish_reason: "cancel", cancelled: true, req_id: 0x1a2b3c06, context: SlotKvSnapshot { active_slots: Some(1), max_slots: Some(8), waiting: Some(0), kv_pct: Some(19) } }),
         ];
         println!("@@SECTION:PREFLIGHT@@");
         println!("{MUTED}14:31:57{RESET} {MUTED}INFO {RESET} {MUTED}cli   {RESET} preflight OK  cuda=12.4  gpu=RTX 3090  vram=24.0 GiB");

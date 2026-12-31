@@ -66,8 +66,43 @@ const REQUEST_SUMMARY: &[&str] = &[
     "restore_retries",
     "restore_reason",
     "restore_missing_page_idx",
+    // Issue #30 per-tier / subphase restore fields.
+    "restore_pages_resident",
+    "restore_pages_ram",
+    "restore_pages_disk",
+    "restore_pages_pending_disk",
+    "restore_pages_deferred",
+    "restore_pages_dead",
+    "restore_bytes_spilled",
+    "restore_pages_attempted",
+    "restore_scan_ms",
+    "restore_snap_resolve_ms",
+    "restore_alloc_ms",
+    "restore_ram_ms",
+    "restore_disk_ms",
+    "restore_h2d_ms",
     "disk_pending_jobs",
     "disk_pending_bytes",
+];
+
+/// Issue #30 fields present only in records written after the
+/// threading change. `validate_shape` / `build_clean_record` accept
+/// their absence (v1 records) but type-check them when present.
+const REQUEST_SUMMARY_OPTIONAL: &[&str] = &[
+    "restore_pages_resident",
+    "restore_pages_ram",
+    "restore_pages_disk",
+    "restore_pages_pending_disk",
+    "restore_pages_deferred",
+    "restore_pages_dead",
+    "restore_bytes_spilled",
+    "restore_pages_attempted",
+    "restore_scan_ms",
+    "restore_snap_resolve_ms",
+    "restore_alloc_ms",
+    "restore_ram_ms",
+    "restore_disk_ms",
+    "restore_h2d_ms",
 ];
 
 const RESTORE_ANOMALY: &[&str] = &[
@@ -174,6 +209,16 @@ fn has_opt_f64(obj: &Map<String, Value>, key: &str) -> bool {
     }
 }
 
+/// Optional (Issue #30) `u64` field: absent is OK, present must be `u64`.
+fn has_u64_if_present(obj: &Map<String, Value>, key: &str) -> bool {
+    obj.get(key).is_none_or(|value| value.as_u64().is_some())
+}
+
+/// Optional (Issue #30) finite `f64` field: absent is OK, present must be finite.
+fn has_f64_if_present(obj: &Map<String, Value>, key: &str) -> bool {
+    obj.get(key).is_none_or(|value| value.as_f64().is_some_and(|v| v.is_finite()))
+}
+
 fn validate_shape(obj: &Map<String, Value>, event_type: &str) -> bool {
     if !has_u64(obj, "ts_unix_ms") {
         return false;
@@ -208,6 +253,20 @@ fn validate_shape(obj: &Map<String, Value>, event_type: &str) -> bool {
                 && has_u64(obj, "restore_retries")
                 && has_string(obj, "restore_reason")
                 && has_opt_u64(obj, "restore_missing_page_idx")
+                && has_u64_if_present(obj, "restore_pages_resident")
+                && has_u64_if_present(obj, "restore_pages_ram")
+                && has_u64_if_present(obj, "restore_pages_disk")
+                && has_u64_if_present(obj, "restore_pages_pending_disk")
+                && has_u64_if_present(obj, "restore_pages_deferred")
+                && has_u64_if_present(obj, "restore_pages_dead")
+                && has_u64_if_present(obj, "restore_bytes_spilled")
+                && has_u64_if_present(obj, "restore_pages_attempted")
+                && has_f64_if_present(obj, "restore_scan_ms")
+                && has_f64_if_present(obj, "restore_snap_resolve_ms")
+                && has_f64_if_present(obj, "restore_alloc_ms")
+                && has_f64_if_present(obj, "restore_ram_ms")
+                && has_f64_if_present(obj, "restore_disk_ms")
+                && has_f64_if_present(obj, "restore_h2d_ms")
                 && has_u64(obj, "disk_pending_jobs")
                 && has_u64(obj, "disk_pending_bytes")
         }
@@ -323,7 +382,13 @@ fn build_clean_record(
         .count() as u64;
     let mut clean = Map::new();
     for key in allow {
-        let value = obj.get(*key)?;
+        let Some(value) = obj.get(*key) else {
+            // Issue #30 fields may be absent in pre-change v1 records.
+            if REQUEST_SUMMARY_OPTIONAL.contains(key) {
+                continue;
+            }
+            return None;
+        };
         let clean_value = if sanitize {
             match (*key, value) {
                 ("req_alias", Value::String(raw)) => Value::String(aliases.request_alias(raw)),

@@ -7,7 +7,7 @@ use anyhow::{bail, Result};
 use lru::LruCache;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use super::kv_groups::{detect_kv_group_size, with_group_table};
@@ -63,6 +63,8 @@ impl GraphCacheMetrics {
 
 pub(crate) static GRAPH_CACHE_METRICS: GraphCacheMetrics = GraphCacheMetrics::new();
 pub(crate) static DRAFT_GRAPH_CACHE_METRICS: GraphCacheMetrics = GraphCacheMetrics::new();
+/// One clean INFO warmup line per cache; routine captures are DEBUG.
+static GRAPH_CACHE_WARMUP_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// Pure cap/drop decision shared by the target decode graph cache and the
 /// DFlash draft graph cache.
@@ -169,7 +171,10 @@ impl GlimmerEngine {
     }
 
     /// Drop the least recently used decode graphs until `keep` remain.
-    pub(crate) fn drop_lru_graphs(&mut self, keep: usize) -> Result<()> {
+    /// Only VRAM-pressure drops (the cache was halved under low free
+    /// VRAM) are WARN; routine full-cache LRU eviction at the cap is
+    /// DEBUG, so steady-state churn does not spam warnings.
+    pub(crate) fn drop_lru_graphs(&mut self, keep: usize, vram_pressure: bool) -> Result<()> {
         let n = self.graphs.len();
         if n <= keep {
             return Ok(());
@@ -206,7 +211,11 @@ impl GlimmerEngine {
         }
         let after = vram_info()?.0;
         let dropped = n - keep;
-        tracing::info!("graph cache: dropped {} of {} graphs, free VRAM {} -> {} MiB", dropped, n, before >> 20, after >> 20);
+        if vram_pressure {
+            tracing::warn!("graph cache: dropped {} of {} graphs, free VRAM {} -> {} MiB", dropped, n, before >> 20, after >> 20);
+        } else {
+            tracing::debug!("graph cache: dropped {} of {} graphs, free VRAM {} -> {} MiB", dropped, n, before >> 20, after >> 20);
+        }
         GRAPH_CACHE_METRICS.record_drop(dropped, self.graphs.len());
         Ok(())
     }
@@ -235,18 +244,21 @@ impl GlimmerEngine {
     fn graph_room(&mut self) -> Result<()> {
         let free = vram_info()?.0;
         let live = self.graphs.len();
-        let (old_cap, plan) = {
+        let (old_cap, plan, vram_pressure) = {
             let mut map = graph_lru_map().lock().unwrap();
             let st = map.entry(self.stream.raw as usize).or_insert_with(GraphLruState::new);
             let old_cap = st.cap;
             let plan = plan_cache_room(st.cap, max_graphs(), live, free, st.min_free);
+            // `plan_cache_room` halves the cache when free VRAM is below
+            // the floor; that halving is the VRAM-pressure signal.
+            let vram_pressure = free < st.min_free;
             st.cap = plan.cap;
-            (old_cap, plan)
+            (old_cap, plan, vram_pressure)
         };
         if plan.cap != old_cap {
             GRAPH_CACHE_METRICS.set_cap(plan.cap);
             if plan.limited {
-                tracing::info!(
+                tracing::warn!(
                     "graph cache: cap limited {} -> {} at {} graphs, free VRAM {} MiB",
                     old_cap, plan.cap, live, free >> 20
                 );
@@ -258,7 +270,7 @@ impl GlimmerEngine {
             }
         }
         if let Some(keep) = plan.drop_to {
-            self.drop_lru_graphs(keep)?;
+            self.drop_lru_graphs(keep, vram_pressure)?;
         }
         Ok(())
     }
@@ -639,14 +651,24 @@ impl GlimmerEngine {
                         let cap = self.touch_graph_lru(key);
                         GRAPH_CACHE_METRICS.record_capture(cap, self.graphs.len());
                         let free_mib = vram_info().map(|(f, _)| f >> 20).unwrap_or(0);
-                        tracing::info!(
-                            "graph cache: captured m={} kv={} graphs={} cap={} free VRAM {} MiB",
-                            m, kv_bucket, self.graphs.len(), cap, free_mib
-                        );
+                        if !GRAPH_CACHE_WARMUP_LOGGED.swap(true, Ordering::Relaxed) {
+                            tracing::info!(
+                                "graph cache: warmup captured m={} kv={} graphs={} cap={} free VRAM {} MiB",
+                                m, kv_bucket, self.graphs.len(), cap, free_mib
+                            );
+                        } else {
+                            tracing::debug!(
+                                "graph cache: captured m={} kv={} graphs={} cap={} free VRAM {} MiB",
+                                m, kv_bucket, self.graphs.len(), cap, free_mib
+                            );
+                        }
                     }
                     Err(e) => {
                         tracing::warn!("graph capture failed ({}), dropping cached graphs and running this step without one", e);
-                        self.drop_lru_graphs(0)?;
+                        // Capture-failure clear, not a VRAM-pressure LRU
+                        // eviction: keep the drop at DEBUG (the failure
+                        // itself is already WARN above).
+                        self.drop_lru_graphs(0, false)?;
                         self.enqueue_forward_with_taps(
                             m, max_kv_len, logit_rows, capture_taps, is_causal_prefill, page_off_prefill, stage_pos0, kv_group_size, vis_ptr, need_lse,
                         )?;

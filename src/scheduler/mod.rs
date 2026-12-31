@@ -208,6 +208,12 @@ fn sync_telemetry(
     let occupied = rkv.occupied_pages(&eng.kv) as u64;
     let active_pg = rkv.active_pages() as u64;
     telemetry.set_kv_pages_with_active(occupied, active_pg, pool, KV_GLOBAL_PAGE as u64);
+    crate::cli::ui::set_ui_snapshot_from_frac(
+        active.len(),
+        metrics.max_slots,
+        metrics.waiting_seqs.load(std::sync::atomic::Ordering::Relaxed) as usize,
+        if pool > 0 { occupied as f64 / pool as f64 } else { 0.0 },
+    );
     if active.is_empty() && !*slots_had_active {
         return;
     }
@@ -352,6 +358,7 @@ pub fn spawn_scheduler(
             let mut vis_cache = admission::VisCache::default();
             let mut slots_had_active = false;
             telemetry.set_kv_pages_with_active(0, 0, eng.kv.max_global_pages as u64, KV_GLOBAL_PAGE as u64);
+            crate::cli::ui::set_ui_snapshot_from_frac(0, eng.kv.max_swa_slots, 0, 0.0);
 
             let eos = eng.cfg().eos_token_id;
             let eot = eng.cfg().eot_token_id;

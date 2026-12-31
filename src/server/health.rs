@@ -266,6 +266,13 @@ pub(crate) fn render_prometheus(st: &HttpState, vram_free: usize, vram_total: us
         &model_lbl,
         &tel.request_decode_time_seconds,
     );
+    write_histogram(
+        &mut out,
+        "forge_request_restore_time_seconds",
+        "Histogram of time spent restoring a radix prefix for request.",
+        &model_lbl,
+        &tel.forge_request_restore_time_seconds,
+    );
 
     // Forge-specific operational metrics.
     write_sample(
