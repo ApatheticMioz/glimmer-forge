@@ -24,12 +24,17 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   (tool-block rendering), `raw_turn_cache`,
   `schema`, `atem_tags` (`quick-xml` tag parsing), `atem_parser`,
   `atem_grammar` (opt-in `llguidance` Lark grammar via `GLIMMER_ATEM_GRAMMAR=1`),
-  `stream`, `json_guard` (`llguidance`/`toktrie` structured output enforcement:
+  `stream` (emits only reasoning/content deltas and suppresses ATEM tool blocks;
+  the server emits complete tool calls at turn end from the full token parse),
+  `json_guard` (`llguidance`/`toktrie` structured output enforcement:
   cached `mask()` allowed-token mask, checked `try_advance_token`, and
   `rollback` for speculative-tree traversal; `JSON_WHITESPACE` bounds
   inter-token whitespace to 64 chars as the default `x-guidance`, and a
   user-supplied `x-guidance` overrides it),
-  plus `tests*` test suites. Crate-backed plumbing across `src/`:
+  plus `tests*` test suites. `atem_tags::parse_invoke_header` enforces the
+  declared tool-name set in both the normal and malformed-opener paths after
+  `normalize_duplicated_tool_name`; when tools are declared, undeclared or
+  malformed names are dropped instead of emitted. Crate-backed plumbing across `src/`:
   `llguidance`/`toktrie` (JSON Schema & Lark grammars), `quick-xml` (ATEM XML),
   `data-url` (image/video data URIs), `lru` (CUDA-graph caches in
   `engine/graph.rs` and `dflash/draft.rs`, `VisCache` in

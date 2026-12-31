@@ -1,4 +1,11 @@
 //! Chunk-safe `MuseStreamParser` state machine for streaming ATEM.
+//!
+//! This parser emits only reasoning/content text deltas. ATEM tool-call
+//! blocks (inline in reasoning/commentary and in tool-recipient segments) are
+//! suppressed until the turn ends; tool calls are parsed from the complete
+//! token list by `parse_assistant_tokens_ex` because parameter decoding and
+//! declared-tool-name validation are schema-aware and cannot be finalized
+//! from a partial buffer without duplicating that parser state.
 
 use super::atem_parser::recipient_from_header_text;
 use super::control::MuseControlIds;

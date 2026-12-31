@@ -386,6 +386,10 @@ pub(crate) fn openai_sse(
                     }
                     let mut fin = finish_reason;
                     if !parsed.tool_calls.is_empty() {
+                        // Tool calls are emitted complete after the turn ends:
+                        // the streaming parser does not decode parameters or
+                        // validate declared names incrementally, and tool-call
+                        // chunks must carry complete args with final ids.
                         fin = "tool_calls".to_string();
                         for (i, tc) in parsed.tool_calls.iter().enumerate() {
                             let lp_val = if want_logprobs {
@@ -752,6 +756,10 @@ pub(crate) fn anthropic_sse(
                         "end_turn"
                     };
                     if !parsed.tool_calls.is_empty() {
+                        // Complete tool_use blocks are emitted after the turn:
+                        // the streaming parser suppresses ATEM blocks and
+                        // does not decode schema-aware parameters or validate
+                        // declared names incrementally.
                         stop_reason = "tool_use";
                         for tc in parsed.tool_calls {
                             let bstart = json!({"type":"content_block_start","index":block_idx,"content_block":{"type":"tool_use","id":tc.id,"name":tc.name,"input":{}}});

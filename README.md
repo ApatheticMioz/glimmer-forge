@@ -120,8 +120,6 @@ Same-box measurements (`262.5 W` cap, Win11, 32 GB RAM, `--release --locked`) co
 | `club-3090` Narrative (`greedy / T=0.6 / Meta T=1.0`) | **166.4 / 211.7 / 185.5 tok/s** | 161.8 / 153.4 / 141.1 tok/s | **Forge sweeps 3-0** (`TTFT 44.3-49.1 ms` vs `68.6-83.7 ms`) |
 | `club-3090` Code (`greedy / T=0.6 / Meta T=1.0`) | 165.1 / 170.4 / 163.1 tok/s | **218.6 / 208.3 / 218.7 tok/s**\* | \*QEngine `QE_THINK_TAIL=auto` force-closes reasoning; Forge TTFT `30.6-50.9 ms` |
 | Multi-turn Band B (`12K-20K`) Warm TTFT / Prev-Hit | **1,168.7 ms** / 99.94% | 1,209.9 ms / 100.00% | **Forge `-3.4%` TTFT**; Band A `402.5 ms` / `99.30%` prev-hit |
-| `480K` Cold / Warm Decode (`tok/s`) | 75.0 / 73.8 tok/s (`f9d8c5c`)\*\* | **82.7 / 85.2 tok/s** | \*\*`v0.3.2` `step_ms`: `28.26/28.87` vs QEngine `32.65/32.63`; QEngine leads warm TTFT (`92.3` vs `596.7 ms`) |
-| `900K` Cold / Warm Decode (`tok/s`) | **66.5** / 59.9 tok/s (`f9d8c5c`)\*\* | 64.5 / **74.2 tok/s** | \*\*`v0.3.2` `step_ms`: `34.28/37.25` vs QEngine `38.51/38.83`; QEngine leads warm TTFT (`352.5` vs `898.6 ms`) |
 | `N=8` Multi-Project (`8192`) Wall / E2E Combined | **103.39 s** / 988.8 tok/s (`8/8` stop) | 109.95 s / **1,012.7 tok/s** | **Forge `-6.6 s` wall**, **peak 2s `811.0` vs `764.7`**, TTFT p50 **`14.0` vs `16.1 s`**; QEngine leads steady (`742.1` vs `586.5`) |
 | Controlled `B=8` (`pt=9138`) `T=0 / T=1` | **801.6 / 747.1 tok/s** (`v0.3.2`) | 768.0 / 730.9 tok/s | **Forge leads both `T=0` (`+4.4%`) and `T=1` (`+2.2%`)** (`v0.3.2` receipt) |
 | Free VRAM (`club / 480K / 900K / N=8`) | **1,892 / 1,948 / 1,863 / 1,931 MiB** | 325 / 293 / 285 / 320 MiB | **Forge `5.8x to 6.6x` more free VRAM** |
@@ -129,7 +127,12 @@ Same-box measurements (`262.5 W` cap, Win11, 32 GB RAM, `--release --locked`) co
 | Host RAM WorkingSet (post-`N=8`) | **2.45 GiB** (`2,508 MiB`) | 6.07-8.65 GiB (`6,219-8,858 MiB`) | **Forge `2.5x to 3.5x` less WorkingSet** (`v0.3.10` receipt) |
 | Weight Format & Extras | **GGUF, 2M IQ3_XXS, F16 LoRA, ViT-G/14, MP4** | HF INT4 safetensors | Single binary, OpenAI + Anthropic, JSONL diagnostics, Prometheus `/metrics` |
 
-`480K` / `900K` rows reflect the `2026-12-30` `f9d8c5c` receipts (retained without re-run during the `v0.3.10` verification pass); earlier `v0.3.2` `step_ms` and `v0.3.0` H2H receipts remain archived in [RELEASE_NOTES.md](RELEASE_NOTES.md) and [results/](results/).
+Historical `480K` / `900K` decode receipts from `f9d8c5c` (`2026-12-30`, retained without re-run during the `v0.3.10` verification pass) are kept separate from Table 2 so they are not presented as `v0.3.10` measurements. Rows labeled `v0.3.2` keep that release's receipts; earlier `step_ms` and `v0.3.0` H2H receipts remain archived in [RELEASE_NOTES.md](RELEASE_NOTES.md) and [results/](results/).
+
+| Historical long-context workload (`f9d8c5c`, not re-run on `v0.3.10`) | `glimmer-forge` `f9d8c5c` (P1) | `QEngine v2.7.1` (`6c62e6d`) | Notes |
+|---|---:|---:|---|
+| `480K` Cold / Warm Decode (`tok/s`) | 75.0 / 73.8 tok/s | **82.7 / 85.2 tok/s** | `v0.3.2` `step_ms`: `28.26/28.87` vs QEngine `32.65/32.63`; QEngine leads warm TTFT (`92.3` vs `596.7 ms`) |
+| `900K` Cold / Warm Decode (`tok/s`) | **66.5** / 59.9 tok/s | 64.5 / **74.2 tok/s** | `v0.3.2` `step_ms`: `34.28/37.25` vs QEngine `38.51/38.83`; QEngine leads warm TTFT (`352.5` vs `898.6 ms`) |
 
 ### Concurrent Coding Agents (Castor)
 
@@ -240,6 +243,8 @@ The OpenAI and Anthropic streaming APIs, ATEM tool-call parsing, and the 16-toke
 | POST /v1/messages | Anthropic Messages API (SSE or non-streaming, thinking, tool_use / tool_result, base64 image, cache_read_input_tokens) |
 | POST /v1/messages/count_tokens | Anthropic token counting endpoint |
 
+ATEM tool calls are validated against the declared `tools` list. Undeclared names are rejected (no tool call is emitted), duplicated names such as `bash.bash` or `read_file.read_file` canonicalize to the declared name, and namespace-qualified names (`ns.bash`) are accepted only when declared through a namespace tool entry. Requests without `tools` keep free-form parsing. Streaming emits complete tool calls when the turn ends rather than incremental `delta.tool_calls` chunks.
+
 ### Prompt Progress Streaming (`return_progress`)
 
 Passing `"return_progress": true` on a streaming `POST /v1/chat/completions` request emits SSE chunks matching the `llama.cpp` `prompt_progress` shape during Radix lookup and chunked prefill:
@@ -315,7 +320,7 @@ flowchart LR
 
 | Path | Responsibility |
 |---|---|
-| [`src/chat/`](src/chat/) | Compiled Muse ATEM chat template renderer, incremental chunking, `quick-xml` tag parsing ([`atem_tags.rs`](src/chat/atem_tags.rs)), streaming tool-call parser, `llguidance` structured outputs ([`json_guard.rs`](src/chat/json_guard.rs)), opt-in ATEM Lark grammar ([`atem_grammar.rs`](src/chat/atem_grammar.rs)) |
+| [`src/chat/`](src/chat/) | Compiled Muse ATEM chat template renderer, incremental chunking, `quick-xml` tag parsing ([`atem_tags.rs`](src/chat/atem_tags.rs)), declared-tool-name-enforcing ATEM parser, stream-safe parser that suppresses tool blocks while streaming (complete tool calls emitted at turn end), `llguidance` structured outputs ([`json_guard.rs`](src/chat/json_guard.rs)), opt-in ATEM Lark grammar ([`atem_grammar.rs`](src/chat/atem_grammar.rs)) |
 | [`src/server/`](src/server/) | Axum HTTP/SSE router ([`openai.rs`](src/server/openai.rs), [`anthropic.rs`](src/server/anthropic.rs), [`stream.rs`](src/server/stream.rs), [`health.rs`](src/server/health.rs), [`types.rs`](src/server/types.rs)) |
 | [`src/engine/`](src/engine/) | Forward passes, KV pool, graph capture, LM head, roofline / bench layers ([`bench_roofline.rs`](src/engine/bench_roofline.rs), [`lm_head.rs`](src/engine/lm_head.rs), [`kv_pool.rs`](src/engine/kv_pool.rs)) |
 | [`src/ffi/`](src/ffi/) | CUDA FFI bindings ([`attn.rs`](src/ffi/attn.rs), [`gemm.rs`](src/ffi/gemm.rs), [`iq.rs`](src/ffi/iq.rs), [`dflash.rs`](src/ffi/dflash.rs), [`kernels.rs`](src/ffi/kernels.rs), [`vision.rs`](src/ffi/vision.rs)) |
