@@ -115,11 +115,11 @@ pub(crate) fn record_diag_request_summary(
 ) {
     let (queue_wait_ms, prep_ms, restore_ms, prefill_ms, decode_ms, total_ms) = match timings {
         Some(t) => (
-            t.queue_wait_ms,
+            t.queue_wait_ms.unwrap_or(0.0),
             t.prep_ms,
             t.restore_ms,
-            t.prefill_ms,
-            t.decode_ms,
+            t.prefill_ms.unwrap_or(0.0),
+            t.decode_ms.unwrap_or(0.0),
             t.total_ms,
         ),
         None => (0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
@@ -218,7 +218,6 @@ pub struct PromTelemetry {
     pub kv_pool_pages: AtomicU64,
     pub kv_used_pages: AtomicU64,
     pub kv_page_tokens: AtomicU64,
-    pub preemptions_total: AtomicU64,
     pub ttft_seconds: PromHistogram,
     pub itl_seconds: PromHistogram,
     pub request_queue_time_seconds: PromHistogram,
@@ -239,7 +238,6 @@ impl PromTelemetry {
             kv_pool_pages: AtomicU64::new(0),
             kv_used_pages: AtomicU64::new(0),
             kv_page_tokens: AtomicU64::new(128),
-            preemptions_total: AtomicU64::new(0),
             ttft_seconds: PromHistogram::new(VLLM_TTFT_BUCKETS),
             itl_seconds: PromHistogram::new(VLLM_ITL_BUCKETS),
             request_queue_time_seconds: PromHistogram::new(VLLM_REQ_TIME_BUCKETS),
@@ -251,22 +249,31 @@ impl PromTelemetry {
 
     /// Observe phase histograms from scheduler-owned `RequestTimings`.
     ///
-    /// `request_queue_time_seconds` uses `queue_wait_ms` (which excludes
-    /// restore/alloc), `request_prefill_time_seconds` uses `prefill_ms`
-    /// (never TTFT), and `request_decode_time_seconds` uses `decode_ms`
-    /// (which excludes post-decode D2H). TTFT is observed only when the
-    /// scheduler actually produced a first token (`ttft_ms` is `Some`), so
-    /// `max_tokens == 0` or an early cancel never fabricates a `0.0` TTFT.
+    /// Each phase is observed only when its timing is `Some`, i.e. the phase
+    /// was actually reached: `request_queue_time_seconds` uses `queue_wait_ms`
+    /// (which excludes restore/alloc), `request_prefill_time_seconds` uses
+    /// `prefill_ms` (never TTFT), `request_decode_time_seconds` uses
+    /// `decode_ms` (which excludes post-decode D2H), and TTFT is observed only
+    /// when the scheduler actually produced a first token. A cancel before
+    /// first token therefore skips prefill/decode/TTFT instead of recording
+    /// fabricated zero samples, while a cancel after prefill/decode keeps the
+    /// real measured phases.
     pub fn observe_request_phase_timings(&self, timings: &RequestTimings) {
-        self.request_queue_time_seconds
-            .observe_seconds(timings.queue_wait_ms / 1000.0);
-        self.request_prefill_time_seconds
-            .observe_seconds(timings.prefill_ms / 1000.0);
+        if let Some(queue_wait_ms) = timings.queue_wait_ms {
+            self.request_queue_time_seconds
+                .observe_seconds(queue_wait_ms / 1000.0);
+        }
+        if let Some(prefill_ms) = timings.prefill_ms {
+            self.request_prefill_time_seconds
+                .observe_seconds(prefill_ms / 1000.0);
+        }
         if let Some(ttft_ms) = timings.ttft_ms {
             self.ttft_seconds.observe_seconds(ttft_ms / 1000.0);
         }
-        self.request_decode_time_seconds
-            .observe_seconds(timings.decode_ms / 1000.0);
+        if let Some(decode_ms) = timings.decode_ms {
+            self.request_decode_time_seconds
+                .observe_seconds(decode_ms / 1000.0);
+        }
     }
 
     pub fn kv_cache_usage_frac(&self) -> f64 {
@@ -349,6 +356,7 @@ mod tests {
             radix_evictions_total: AtomicU64::new(0), snap_evictions_total: AtomicU64::new(0),
             hidraft_strips_total: AtomicU64::new(0), radix_miss_no_snap_total: AtomicU64::new(0),
             queue_wait_ms_total: AtomicU64::new(0), queue_wait_ms_last: AtomicU64::new(0),
+            json_guard_fallbacks_total: AtomicU64::new(0),
             swa_snaps_count: AtomicU64::new(0), swa_dflash_bytes: AtomicU64::new(0),
             hidraft_snap_bytes: AtomicU64::new(0), vis_cache_bytes: AtomicU64::new(0),
             dflash_strips_total: AtomicU64::new(0), kv_ram_spills_total: AtomicU64::new(0),
@@ -366,14 +374,14 @@ mod tests {
     }
 
     #[test]
-    fn phase_timings_are_independent_and_skip_missing_ttft() {
+    fn phase_timings_are_independent_and_skip_unreached_phases() {
         let tel = PromTelemetry::new();
         let t = RequestTimings {
-            queue_wait_ms: 150.0,
+            queue_wait_ms: Some(150.0),
             prep_ms: 20.0,
             restore_ms: 80.0,
-            prefill_ms: 300.0,
-            decode_ms: 500.0,
+            prefill_ms: Some(300.0),
+            decode_ms: Some(500.0),
             total_ms: 1050.0,
             ttft_ms: Some(550.0),
             ..RequestTimings::default()
@@ -388,17 +396,32 @@ mod tests {
         assert!((ttft_sum - 0.550).abs() < 1e-4, "ttft_sum={ttft_sum}");
         assert!((q_sum - 0.150).abs() < 1e-4, "q_sum={q_sum}");
         assert!((dec_sum - 0.500).abs() < 1e-4, "dec_sum={dec_sum}");
-        // Cancel / max_tokens == 0: ttft_ms is None -> must NOT observe TTFT.
-        let cancelled = RequestTimings {
-            queue_wait_ms: 50.0,
-            prefill_ms: 0.0,
-            decode_ms: 0.0,
-            ttft_ms: None,
+        // Cancel before first token: queue was reached, but prefill/decode/TTFT
+        // were not completed/observed -> no fabricated zero samples.
+        let cancelled_pre_ttft = RequestTimings {
+            queue_wait_ms: Some(50.0),
+            total_ms: 70.0,
             ..RequestTimings::default()
         };
-        tel.observe_request_phase_timings(&cancelled);
+        tel.observe_request_phase_timings(&cancelled_pre_ttft);
         assert_eq!(tel.ttft_seconds.snapshot().2, 1, "missing ttft_ms must not increment count");
+        assert_eq!(tel.request_prefill_time_seconds.snapshot().2, 1);
+        assert_eq!(tel.request_decode_time_seconds.snapshot().2, 1);
+        assert_eq!(tel.request_queue_time_seconds.snapshot().2, 2);
+        // Cancel after prefill + first token: the measured prefill and TTFT are
+        // kept, but decode had no interval -> no zero decode sample.
+        let cancelled_after_first = RequestTimings {
+            queue_wait_ms: Some(25.0),
+            prefill_ms: Some(80.0),
+            ttft_ms: Some(105.0),
+            total_ms: 130.0,
+            ..RequestTimings::default()
+        };
+        tel.observe_request_phase_timings(&cancelled_after_first);
+        assert_eq!(tel.request_queue_time_seconds.snapshot().2, 3);
         assert_eq!(tel.request_prefill_time_seconds.snapshot().2, 2);
+        assert_eq!(tel.ttft_seconds.snapshot().2, 2);
+        assert_eq!(tel.request_decode_time_seconds.snapshot().2, 1);
     }
 
     #[test]
@@ -484,9 +507,9 @@ mod tests {
         ];
         for (req_id, tier, reason, outcome, total_ms) in cases {
             let t = RequestTimings {
-                queue_wait_ms: 5.0,
-                prefill_ms: 40.0,
-                decode_ms: 35.0,
+                queue_wait_ms: Some(5.0),
+                prefill_ms: Some(40.0),
+                decode_ms: Some(35.0),
                 total_ms,
                 ttft_ms: Some(50.0),
                 restore_tier: tier,

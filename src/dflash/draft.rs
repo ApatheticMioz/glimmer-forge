@@ -22,12 +22,28 @@ const DRAFT_GRAPH_CAP: usize = 32;
 /// Order-only sidecar for `draft_graphs`: LRU (front) -> MRU (back), `()`
 /// values. Capacity is deliberately `usize::MAX`: `put` must never evict
 /// tracking while `draft_graphs` still holds the graph. Eviction is
-/// explicit (halve to `DRAFT_GRAPH_CAP / 2` when full), so the two maps
-/// never diverge.
+/// explicit, so the two maps never diverge.
 type DraftGraphLru = LruCache<(usize, usize), ()>;
 
-fn draft_graph_lru_map() -> &'static Mutex<HashMap<usize, DraftGraphLru>> {
-    static MAP: OnceLock<Mutex<HashMap<usize, DraftGraphLru>>> = OnceLock::new();
+/// Dynamic cap state for the draft graph cache: shares the target decode
+/// graph cache's VRAM-pressure shrink, hysteresis recovery, and drop policy.
+struct DraftGraphState {
+    order: DraftGraphLru,
+    cap: usize,
+}
+
+impl DraftGraphState {
+    fn new() -> Self {
+        crate::engine::DRAFT_GRAPH_CACHE_METRICS.set_cap(DRAFT_GRAPH_CAP);
+        Self {
+            order: LruCache::unbounded(),
+            cap: DRAFT_GRAPH_CAP,
+        }
+    }
+}
+
+fn draft_graph_lru_map() -> &'static Mutex<HashMap<usize, DraftGraphState>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, DraftGraphState>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -485,42 +501,70 @@ impl DFlash2Drafter {
         } else {
             let mut graphs = self.draft_graphs.lock().unwrap();
             let mut lru_map = draft_graph_lru_map().lock().unwrap();
-            let lru = lru_map
+            let state = lru_map
                 .entry(self.tokens_dev.ptr as usize)
-                .or_insert_with(LruCache::unbounded);
+                .or_insert_with(DraftGraphState::new);
             let key = (batch_size, block_len);
             if let Some(g) = graphs.get(&key) {
                 g.launch(stream)?;
-                lru.put(key, ());
+                state.order.put(key, ());
             } else {
-                if graphs.len() >= DRAFT_GRAPH_CAP {
-                    eng.stream.sync()?;
-                    let n = graphs.len();
-                    let keep = DRAFT_GRAPH_CAP / 2;
-                    // Drain LRU-first via `pop_lru`, dropping stale
-                    // entries for graphs no longer cached. Untracked
-                    // graphs go last, ascending, matching the prior
-                    // `tick == 0` tie-break. Survivors are re-`put`.
-                    let mut order: Vec<(usize, usize)> = Vec::with_capacity(lru.len());
-                    while let Some((key, ())) = lru.pop_lru() {
-                        order.push(key);
+                let free = crate::cuda::vram_info()?.0;
+                let live = graphs.len();
+                let old_cap = state.cap;
+                let plan = crate::engine::plan_cache_room(
+                    state.cap,
+                    DRAFT_GRAPH_CAP,
+                    live,
+                    free,
+                    crate::engine::GRAPH_MIN_FREE_BYTES,
+                );
+                state.cap = plan.cap;
+                if plan.cap != old_cap {
+                    crate::engine::DRAFT_GRAPH_CACHE_METRICS.set_cap(plan.cap);
+                    if plan.limited {
+                        tracing::info!(
+                            "draft graph cache: cap limited {} -> {} at {} graphs, free VRAM {} MiB",
+                            old_cap, plan.cap, live, free >> 20
+                        );
+                    } else if plan.grew {
+                        tracing::info!(
+                            "draft graph cache: cap recovered {} -> {} at {} graphs, free VRAM {} MiB",
+                            old_cap, plan.cap, live, free >> 20
+                        );
                     }
-                    order.retain(|k| graphs.contains_key(k));
-                    let mut untracked: Vec<(usize, usize)> = graphs
-                        .keys()
-                        .copied()
-                        .filter(|k| !order.contains(k))
-                        .collect();
-                    untracked.sort_unstable();
-                    order.extend(untracked);
-                    let (dropped, kept) = order.split_at(n.saturating_sub(keep));
-                    for k in dropped {
-                        graphs.remove(k);
+                }
+                if let Some(keep) = plan.drop_to {
+                    if graphs.len() > keep {
+                        eng.stream.sync()?;
+                        let n = graphs.len();
+                        // Drain LRU-first via `pop_lru`, dropping stale
+                        // entries for graphs no longer cached. Untracked
+                        // graphs go last, ascending, matching the prior
+                        // `tick == 0` tie-break. Survivors are re-`put`.
+                        let mut order: Vec<(usize, usize)> = Vec::with_capacity(state.order.len());
+                        while let Some((key, ())) = state.order.pop_lru() {
+                            order.push(key);
+                        }
+                        order.retain(|k| graphs.contains_key(k));
+                        let mut untracked: Vec<(usize, usize)> = graphs
+                            .keys()
+                            .copied()
+                            .filter(|k| !order.contains(k))
+                            .collect();
+                        untracked.sort_unstable();
+                        order.extend(untracked);
+                        let (dropped, kept) = order.split_at(n.saturating_sub(keep));
+                        for k in dropped {
+                            graphs.remove(k);
+                        }
+                        for k in kept {
+                            state.order.put(*k, ());
+                        }
+                        let dropped_n = n.saturating_sub(keep);
+                        crate::engine::DRAFT_GRAPH_CACHE_METRICS.record_drop(dropped_n, graphs.len());
+                        tracing::info!("draft graph cache: dropped {} of {} graphs", dropped_n, n);
                     }
-                    for k in kept {
-                        lru.put(*k, ());
-                    }
-                    tracing::debug!("draft graph cache: dropped {} of {} graphs", n.saturating_sub(keep), n);
                 }
                 match GraphExec::capture(stream, || {
                     self.enqueue_draft_block_batch(eng, batch_size, block_len, stream)
@@ -528,14 +572,24 @@ impl DFlash2Drafter {
                     Ok(g) => {
                         g.launch(stream)?;
                         graphs.insert(key, g);
-                        lru.put(key, ());
+                        state.order.put(key, ());
+                        crate::engine::DRAFT_GRAPH_CACHE_METRICS.record_capture(state.cap, graphs.len());
+                        tracing::info!(
+                            "draft graph cache: captured B={} block={} graphs={} cap={} free VRAM {} MiB",
+                            batch_size, block_len, graphs.len(), state.cap, free >> 20
+                        );
                         newly_captured = true;
                     }
                     Err(e) => {
                         tracing::warn!("draft graph capture failed ({}), dropping cached graphs and running this step without one", e);
                         eng.stream.sync()?;
+                        let cleared = graphs.len();
                         graphs.clear();
-                        lru.clear();
+                        state.order.clear();
+                        if cleared > 0 {
+                            crate::engine::DRAFT_GRAPH_CACHE_METRICS.record_drop(cleared, 0);
+                            tracing::info!("draft graph cache: cleared {} graphs after capture failure", cleared);
+                        }
                         self.enqueue_draft_block_batch(eng, batch_size, block_len, stream)?;
                     }
                 }

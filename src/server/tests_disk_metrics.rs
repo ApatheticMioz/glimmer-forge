@@ -67,3 +67,27 @@ async fn disk_metrics_are_nonzero_before_first_request() {
     assert!(free > 0, "forge_kv_disk_free_bytes must be nonzero: {body}");
     handle.abort();
 }
+
+#[tokio::test]
+async fn graph_cache_metrics_are_exposed() {
+    let (state, _rx) = make_test_state();
+    let (addr, handle) = spawn_server(state, ServerOptions::default()).await;
+    let (status, _, body) = http_req(addr, "GET", "/metrics", &[], None).await;
+    assert_eq!(status, 200);
+    for name in [
+        "forge_graph_cache_captures_total",
+        "forge_graph_cache_drops_total",
+        "forge_graph_cache_cap",
+        "forge_graph_cache_size",
+        "forge_draft_graph_cache_captures_total",
+        "forge_draft_graph_cache_drops_total",
+        "forge_draft_graph_cache_cap",
+        "forge_draft_graph_cache_size",
+    ] {
+        assert!(
+            body.lines().any(|line| line.starts_with(&format!("{name} "))),
+            "missing metric {name}: {body}"
+        );
+    }
+    handle.abort();
+}

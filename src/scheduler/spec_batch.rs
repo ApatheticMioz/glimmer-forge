@@ -498,7 +498,7 @@ pub(super) fn step_batched_spec_wave(
         let mut guarded = None;
         if seq.json_guard.enabled {
             let mut fallback = |node: usize, mask: &llguidance::toktrie::SimpleVob| eng.masked_topk_row(off + node, mask, MAX_TOPK);
-            match GuardedTreeRows::new(&trees[k], ti_seq, tv_seq, MAX_TOPK, &seq.json_guard, Some(&mut fallback)) {
+            match GuardedTreeRows::new(&trees[k], ti_seq, tv_seq, MAX_TOPK, &seq.json_guard, Some(&mut fallback), Some(metrics)) {
                 Ok(g) => guarded = Some(g),
                 Err(e) => {
                     let _ = seq.tx.send(StreamEvent::Error(format!("grammar error: {}", e)));
@@ -664,7 +664,7 @@ pub(super) fn step_batched_spec_wave(
         // Sample before advancing `history`/`pos`/`decode_steps` so an
         // errored seq leaves no phantom advance; `seq.pos + 1` keeps the
         // RNG seed position identical to the post-increment value.
-        let (nxt, emitted_logit) = match sample_with_guard(row_ids, row_vals, &seq.params, seq.pos + 1, &mut seq.json_guard, &mut *eng, plain_offs[k]) {
+        let (nxt, emitted_logit) = match sample_with_guard(row_ids, row_vals, &seq.params, seq.pos + 1, &mut seq.json_guard, &mut *eng, plain_offs[k], metrics) {
             Ok(pair) => pair,
             Err(e) => {
                 let _ = seq.tx.send(StreamEvent::Error(format!("grammar error: {}", e)));
@@ -750,7 +750,7 @@ pub(super) fn step_batched_spec_wave(
             let row_ids = &ti[last_row * MAX_TOPK..(last_row + 1) * MAX_TOPK];
             let row_vals = &tv[last_row * MAX_TOPK..(last_row + 1) * MAX_TOPK];
             let lse_val = if seq.logprobs_top_n.is_some() { Some(eng.last_topk_lse[last_row]) } else { None };
-            if let Err(e) = finish_prefill_seq(eng, Some(df), rkv, seq, row_ids, row_vals, lse_val, last_row, tok, eos, eot, eom) {
+            if let Err(e) = finish_prefill_seq(eng, Some(df), rkv, seq, row_ids, row_vals, lse_val, last_row, tok, eos, eot, eom, metrics) {
                 let _ = seq.tx.send(StreamEvent::Error(format!("grammar error: {}", e)));
                 seq.errored = true;
                 seq.stopped_by_emit = true;

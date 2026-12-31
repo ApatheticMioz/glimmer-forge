@@ -341,7 +341,7 @@ pub(super) fn step_single_spec(
         flush_hidraft_pending(eng, df, seq, false)?;
         let guarded = if seq.json_guard.enabled {
             let mut fallback = |node: usize, mask: &llguidance::toktrie::SimpleVob| eng.masked_topk_row(node, mask, MAX_TOPK);
-            Some(GuardedTreeRows::new(&tree, ti, tv, MAX_TOPK, &seq.json_guard, Some(&mut fallback))?)
+            Some(GuardedTreeRows::new(&tree, ti, tv, MAX_TOPK, &seq.json_guard, Some(&mut fallback), Some(metrics))?)
         } else {
             None
         };
@@ -527,7 +527,7 @@ pub(super) fn step_single_spec(
         seq.history.push(seq.anchor);
         seq.pos += 1;
         seq.decode_steps += 1;
-        let (nxt, emitted_logit) = sample_with_guard(&ti, &tv, &seq.params, seq.pos, &mut seq.json_guard, &mut *eng, 0)?;
+        let (nxt, emitted_logit) = sample_with_guard(&ti, &tv, &seq.params, seq.pos, &mut seq.json_guard, &mut *eng, 0, metrics)?;
         seq.anchor = nxt;
         metrics.gen_tokens_total.fetch_add(1, Ordering::Relaxed);
         let lr = if need_lse {

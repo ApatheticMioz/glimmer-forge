@@ -450,14 +450,10 @@ pub(super) fn finish_seq(
     }
     // Snapshot phase timings BEFORE any finish cleanup (HiDraft flush,
     // final-stop tap forward, `insert_prefix` D2H): decode time must be
-    // measured to the last token, never to snapshot capture. `t_last_tok`
-    // is set here only when the token writers left it unset; decode
-    // workers that emit tokens should refresh it (see `ActiveSeq`).
+    // measured to the last token, never to snapshot capture. Unreached
+    // phases stay `None` rather than fabricating a boundary here.
     let t_finish = Instant::now();
     seq.t_finish = Some(t_finish);
-    if seq.t_last_tok.is_none() && seq.t_first_tok.is_some() {
-        seq.t_last_tok = Some(t_finish);
-    }
     let timings = build_request_timings(&seq, t_finish, metrics);
     // Flush pending HiDraft BEFORE any `hidraft_staged_len` check below
     // (`needs_final_stop_tap_flush` and the insert gate). The flush itself
@@ -529,7 +525,7 @@ pub(super) fn finish_seq(
     }
 
     let ttft_ms = timings.ttft_ms.unwrap_or(0.0);
-    let gen_ms = timings.decode_ms;
+    let gen_ms = timings.decode_ms.unwrap_or(0.0);
     let draft_n_accepted = seq.gen_tokens.len().saturating_sub(seq.decode_steps.max(1));
     // A "stop" reported for a closed client channel is a disconnect.
     let finish_reason = if reason == "stop" && seq.tx.is_closed() {
@@ -555,7 +551,7 @@ pub(super) fn finish_seq(
             draft_n_accepted,
             finish_reason: finish_reason.to_string(),
             logprobs,
-            timings,
+            timings: Box::new(timings),
         });
     }
     metrics.active_seqs.store(active.len() as u64, Ordering::Relaxed);

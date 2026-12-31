@@ -37,7 +37,7 @@ fn make_metrics(model_name: &str) -> Arc<ServerMetrics> {
         spec_steps_total: AtomicU64::new(10), spec_accepted_total: AtomicU64::new(25),
         radix_evictions_total: AtomicU64::new(3), snap_evictions_total: AtomicU64::new(4),
         hidraft_strips_total: AtomicU64::new(5), radix_miss_no_snap_total: AtomicU64::new(6),
-        queue_wait_ms_total: AtomicU64::new(20), queue_wait_ms_last: AtomicU64::new(7),
+        queue_wait_ms_total: AtomicU64::new(20), queue_wait_ms_last: AtomicU64::new(7), json_guard_fallbacks_total: AtomicU64::new(0),
         swa_snaps_count: AtomicU64::new(8),
         swa_dflash_bytes: AtomicU64::new(1024),
         hidraft_snap_bytes: AtomicU64::new(2048),
@@ -459,7 +459,7 @@ async fn prometheus_metrics_and_no_metrics_json() {
     state.sched.metrics.kv_disk_drops_by_reason[3].store(5, Ordering::Relaxed);
     let telemetry = Arc::new(PromTelemetry::default());
     telemetry.set_kv_pages(256, 1024, 128);
-    telemetry.preemptions_total.store(2, Ordering::Relaxed);
+    state.sched.metrics.json_guard_fallbacks_total.store(3, Ordering::Relaxed);
     telemetry.ttft_seconds.observe_seconds(0.05);
     telemetry.ttft_seconds.observe_seconds(0.5);
     telemetry.itl_seconds.observe_seconds(0.015);
@@ -500,7 +500,6 @@ async fn prometheus_metrics_and_no_metrics_json() {
         "vllm:prefix_cache_hits_total{model_name=\"muse-test\"} 40",
         "vllm:prompt_tokens_total{model_name=\"muse-test\"} 100",
         "vllm:generation_tokens_total{model_name=\"muse-test\"} 50",
-        "vllm:num_preemptions_total{model_name=\"muse-test\"} 2",
         "vllm:time_to_first_token_seconds_bucket{model_name=\"muse-test\",le=\"0.06\"} 1",
         "vllm:time_to_first_token_seconds_bucket{model_name=\"muse-test\",le=\"0.5\"} 2",
         "vllm:time_to_first_token_seconds_bucket{model_name=\"muse-test\",le=\"+Inf\"} 2",
@@ -535,6 +534,7 @@ async fn prometheus_metrics_and_no_metrics_json() {
         "forge_vram_used_bytes",
         "forge_vram_free_bytes",
         "forge_queue_wait_ms_last 7",
+        "forge_json_guard_fallbacks_total 3",
     ] {
         assert!(body.contains(expected), "missing metric line: {}", expected);
     }
@@ -662,7 +662,7 @@ async fn openai_and_anthropic_schema_errors_and_responses() {
                 draft_n_accepted: 0,
                 finish_reason: "stop".to_string(),
                 logprobs: None,
-                timings: crate::scheduler::RequestTimings::default(),
+                timings: Box::new(crate::scheduler::RequestTimings::default()),
             });
         }
     });

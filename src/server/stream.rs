@@ -79,11 +79,11 @@ impl SseCancelGuard {
         let ttft_ms = self.ttft_ms.get();
         let completion_tokens = self.completion_tokens.get();
         let decode_ms = match (ttft_ms, self.last_tok_at.get()) {
-            (Some(ttft), Some(last)) if completion_tokens > 1 => {
+            (Some(ttft), Some(last)) if completion_tokens > 1 => Some(
                 (last.saturating_duration_since(self.started_at).as_secs_f64() * 1000.0 - ttft)
-                    .max(0.0)
-            }
-            _ => 0.0,
+                    .max(0.0),
+            ),
+            _ => None,
         };
         let timings = crate::scheduler::RequestTimings {
             ttft_ms,

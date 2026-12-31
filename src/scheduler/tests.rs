@@ -314,6 +314,7 @@ fn zero_metrics() -> ServerMetrics {
         radix_evictions_total: AtomicU64::new(0), snap_evictions_total: AtomicU64::new(0),
         hidraft_strips_total: AtomicU64::new(0), radix_miss_no_snap_total: AtomicU64::new(0),
         queue_wait_ms_total: AtomicU64::new(0), queue_wait_ms_last: AtomicU64::new(0),
+        json_guard_fallbacks_total: AtomicU64::new(0),
         swa_snaps_count: AtomicU64::new(0), swa_dflash_bytes: AtomicU64::new(0),
         hidraft_snap_bytes: AtomicU64::new(0), vis_cache_bytes: AtomicU64::new(0),
         dflash_strips_total: AtomicU64::new(0), kv_ram_spills_total: AtomicU64::new(0),
@@ -346,14 +347,122 @@ fn queue_wait_excludes_restore_and_alloc_time() {
     seq.prefill_start = prefill_start;
     seq.t_restore_start = Some(admission_start);
     seq.t_restore_done = None;
+    seq.t_prefill_done = Some(prefill_start + Duration::from_millis(10));
     seq.t_first_tok = Some(prefill_start + Duration::from_millis(10));
+    seq.t_last_tok = Some(prefill_start + Duration::from_millis(30));
     let timings = build_request_timings(
         &seq,
-        prefill_start + Duration::from_millis(10),
+        prefill_start + Duration::from_millis(30),
         &zero_metrics(),
     );
-    assert!((timings.queue_wait_ms - 12.0).abs() < 1e-6, "queue_wait_ms={}", timings.queue_wait_ms);
-    assert!((timings.prefill_ms - 10.0).abs() < 1e-6, "prefill_ms={}", timings.prefill_ms);
+    assert!((timings.queue_wait_ms.unwrap() - 12.0).abs() < 1e-6, "queue_wait_ms={:?}", timings.queue_wait_ms);
+    assert!((timings.prefill_ms.unwrap() - 10.0).abs() < 1e-6, "prefill_ms={:?}", timings.prefill_ms);
+    assert!((timings.decode_ms.unwrap() - 20.0).abs() < 1e-6, "decode_ms={:?}", timings.decode_ms);
+}
+
+#[test]
+fn build_request_timings_records_only_reached_phases() {
+    let base = Instant::now();
+    let metrics = zero_metrics();
+    // Cancelled while prefilling (before first token): only queue and wall.
+    let mut seq = test_seq(vec![1; 8], 0).0;
+    seq.t_http_recv = base;
+    seq.t_prep_done = Some(base + Duration::from_millis(2));
+    seq.t_queue_enter = base + Duration::from_millis(4);
+    seq.t_admit = base + Duration::from_millis(9);
+    seq.prefill_start = base + Duration::from_millis(12);
+    let t = build_request_timings(&seq, base + Duration::from_millis(40), &metrics);
+    assert!((t.queue_wait_ms.unwrap() - 5.0).abs() < 1e-6);
+    assert!(t.prefill_ms.is_none(), "unfinished prefill must not fabricate a sample");
+    assert!(t.decode_ms.is_none());
+    assert!(t.ttft_ms.is_none());
+    assert!((t.total_ms - 40.0).abs() < 1e-6);
+
+    // Prefill completed and first token emitted, cancelled before decode.
+    seq.t_prefill_done = Some(base + Duration::from_millis(30));
+    seq.t_first_tok = Some(base + Duration::from_millis(30));
+    seq.t_last_tok = Some(base + Duration::from_millis(30));
+    let t = build_request_timings(&seq, base + Duration::from_millis(35), &metrics);
+    assert!((t.prefill_ms.unwrap() - 18.0).abs() < 1e-6);
+    assert!(t.ttft_ms.is_some());
+    assert!(t.decode_ms.is_none(), "no decode interval before cancel");
+
+    // Decode measured before cancel: all reached phases are present.
+    seq.t_last_tok = Some(base + Duration::from_millis(55));
+    let t = build_request_timings(&seq, base + Duration::from_millis(60), &metrics);
+    assert!((t.decode_ms.unwrap() - 25.0).abs() < 1e-6);
+}
+
+#[test]
+fn json_guard_fallback_increments_counter_for_rows_and_trees() {
+    use super::json_rows::{allowed_candidates, GuardedTreeRows};
+    use crate::chat::GrammarEngine;
+    use crate::spec::DraftTree;
+    use llguidance::toktrie::SimpleVob;
+    use std::sync::atomic::Ordering;
+    let engine = GrammarEngine::single_byte().unwrap();
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {"a": {"type": "integer"}},
+        "required": ["a"],
+        "additionalProperties": false
+    });
+    let opened = || {
+        let mut g = FastJsonGuard::from_matcher(engine.compile_json_schema(schema.clone()).unwrap());
+        assert!(g.try_advance_token(b'{' as u32));
+        g
+    };
+    let metrics = zero_metrics();
+    let ids = [b'x' as i32, b'1' as i32];
+    let vals = [2.0f32, 1.0];
+    let mut row_fallback = |mask: &SimpleVob| -> anyhow::Result<(Vec<i32>, Vec<f32>)> {
+        Ok((vec![mask.first_bit_set().unwrap() as i32], vec![0.5]))
+    };
+    let (_, _, used) = allowed_candidates(
+        &ids,
+        &vals,
+        &mut opened(),
+        Some(&mut row_fallback),
+        Some(&metrics),
+    )
+    .unwrap();
+    assert!(used);
+    assert_eq!(metrics.json_guard_fallbacks_total.load(Ordering::Relaxed), 1);
+
+    let tree = DraftTree::from_linear(b'{' as u32, &[]);
+    let mut tree_fallback = |_node: usize, mask: &SimpleVob| -> anyhow::Result<(Vec<i32>, Vec<f32>)> {
+        Ok((vec![mask.first_bit_set().unwrap() as i32], vec![0.5]))
+    };
+    let rows = GuardedTreeRows::new(
+        &tree,
+        &ids,
+        &vals,
+        2,
+        &opened(),
+        Some(&mut tree_fallback),
+        Some(&metrics),
+    )
+    .unwrap();
+    assert!(rows.used_fallback[0]);
+    assert_eq!(metrics.json_guard_fallbacks_total.load(Ordering::Relaxed), 2);
+
+    // A row with an allowed top-k candidate must not count as fallback.
+    let mut g = opened();
+    let mut allowed_fallback = |_mask: &SimpleVob| -> anyhow::Result<(Vec<i32>, Vec<f32>)> {
+        anyhow::bail!("fallback must not run")
+    };
+    let allowed_ids = [b'"' as i32];
+    let allowed_vals = [1.0f32];
+    let (_, _, used) = allowed_candidates(
+        &allowed_ids,
+        &allowed_vals,
+        &mut g,
+        Some(&mut allowed_fallback),
+        Some(&metrics),
+    )
+    .unwrap();
+    assert!(!used);
+    assert_eq!(metrics.json_guard_fallbacks_total.load(Ordering::Relaxed), 2);
 }
 
 #[test]

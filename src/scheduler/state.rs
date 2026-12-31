@@ -70,7 +70,7 @@ pub enum StreamEvent {
         finish_reason: String,
         logprobs: Option<Vec<TokenLogprob>>,
         /// Independent phase timings, snapshotted before finish cleanup.
-        timings: RequestTimings,
+        timings: Box<RequestTimings>,
     },
     Error(String),
 }
@@ -92,17 +92,19 @@ pub const DISK_DROP_KIND_NAMES: [&str; 2] = ["page", "snap"];
 
 /// Independent phase timings for one request, snapshotted in
 /// `finish_seq` before the final-stop tap flush / `insert_prefix` so
-/// cleanup never pollutes decode time. `ttft_ms` is `None` when no
-/// token was ever emitted. Restore fields mirror `RestoreReport`;
+/// cleanup never pollutes decode time. `queue_wait_ms`, `prefill_ms`,
+/// `decode_ms`, and `ttft_ms` are `Some` only when that phase was actually
+/// reached/measured, so cancelled or errored requests never fabricate zeroed
+/// samples for phases they did not reach. Restore fields mirror `RestoreReport`;
 /// the `&'static str` defaults (`""`) are always overwritten by
 /// `build_request_timings` from the admitted sequence.
 #[derive(Debug, Clone, Default)]
 pub struct RequestTimings {
-    pub queue_wait_ms: f64,
+    pub queue_wait_ms: Option<f64>,
     pub prep_ms: f64,
     pub restore_ms: f64,
-    pub prefill_ms: f64,
-    pub decode_ms: f64,
+    pub prefill_ms: Option<f64>,
+    pub decode_ms: Option<f64>,
     pub total_ms: f64,
     pub ttft_ms: Option<f64>,
     pub spec_proposed: u64,
@@ -134,6 +136,7 @@ pub struct ServerMetrics {
     pub radix_miss_no_snap_total: AtomicU64,
     pub queue_wait_ms_total: AtomicU64,
     pub queue_wait_ms_last: AtomicU64,
+    pub json_guard_fallbacks_total: AtomicU64,
     pub swa_snaps_count: AtomicU64,
     pub swa_dflash_bytes: AtomicU64,
     pub hidraft_snap_bytes: AtomicU64,
@@ -167,6 +170,12 @@ pub struct ServerMetrics {
 }
 
 impl ServerMetrics {
+    pub fn note_json_guard_fallback(&self, count: u64) {
+        if count > 0 {
+            self.json_guard_fallbacks_total.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
     pub(super) fn sync_cache_stats(&self, rkv: &crate::radix::RadixKvManager, vis_cache_bytes: usize) {
         self.radix_evictions_total.store(rkv.evictions, Ordering::Relaxed);
         self.snap_evictions_total.store(rkv.swa_snaps.snap_evictions, Ordering::Relaxed);
@@ -263,21 +272,24 @@ pub(super) fn build_request_timings(
         end.unwrap_or(fallback).saturating_duration_since(start).as_secs_f64() * 1000.0
     };
     let first = seq.t_first_tok;
-    let last = seq.t_last_tok.unwrap_or(t_finish);
+    let prefill_start = seq.t_restore_done.unwrap_or(seq.prefill_start);
+    let prefill_ms = seq.t_prefill_done.map(|end| span(prefill_start, Some(end), end));
+    let decode_ms = match (first, seq.t_last_tok) {
+        (Some(first), Some(last)) if last > first => {
+            Some(last.saturating_duration_since(first).as_secs_f64() * 1000.0)
+        }
+        _ => None,
+    };
     let draft_n_accepted = seq.gen_tokens.len().saturating_sub(seq.decode_steps.max(1)) as u64;
     RequestTimings {
-        queue_wait_ms: span(seq.t_queue_enter, Some(seq.t_admit), seq.t_queue_enter),
+        queue_wait_ms: Some(span(seq.t_queue_enter, Some(seq.t_admit), seq.t_queue_enter)),
         prep_ms: span(seq.t_http_recv, seq.t_prep_done, seq.t_queue_enter),
         restore_ms: match (seq.t_restore_start, seq.t_restore_done) {
             (Some(start), Some(end)) => span(start, Some(end), start),
             _ => 0.0,
         },
-        prefill_ms: span(
-            seq.t_restore_done.unwrap_or(seq.prefill_start),
-            seq.t_prefill_done,
-            first.unwrap_or(t_finish),
-        ),
-        decode_ms: first.map_or(0.0, |t| last.saturating_duration_since(t).as_secs_f64() * 1000.0),
+        prefill_ms,
+        decode_ms,
         total_ms: t_finish.saturating_duration_since(seq.t_http_recv).as_secs_f64() * 1000.0,
         ttft_ms: first.map(|t| t.saturating_duration_since(seq.t_http_recv).as_secs_f64() * 1000.0),
         spec_proposed: seq.spec_proposed,

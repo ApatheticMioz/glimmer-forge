@@ -277,6 +277,7 @@ pub fn spawn_scheduler(
         radix_miss_no_snap_total: AtomicU64::new(0),
         queue_wait_ms_total: AtomicU64::new(0),
         queue_wait_ms_last: AtomicU64::new(0),
+        json_guard_fallbacks_total: AtomicU64::new(0),
         swa_snaps_count: AtomicU64::new(0),
         swa_dflash_bytes: AtomicU64::new(0),
         hidraft_snap_bytes: AtomicU64::new(0),
@@ -462,6 +463,7 @@ pub fn spawn_scheduler(
                             eot,
                             eom,
                             pack_budget,
+                            &m_bg,
                         ) {
                             tracing::error!("packed prefill error: {}", e);
                             let mut rev = packable.clone();
@@ -559,6 +561,7 @@ pub fn spawn_scheduler(
                                 eos,
                                 eot,
                                 eom,
+                                &m_bg,
                             ) {
                                 active[pidx].errored = true;
                                 let _ = active[pidx].tx.send(StreamEvent::Error(format!("prefill error: {}", e)));

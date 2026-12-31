@@ -159,7 +159,7 @@ pub(super) fn step_batched_decode_plain(
             // Sample before advancing `history`/`pos`/`decode_steps` so an
             // errored seq leaves no phantom advance; `seq.pos + 1` keeps
             // the RNG seed position identical to the post-increment value.
-            let (nxt, emitted_logit) = match sample_with_guard(row_ids, row_vals, &seq.params, seq.pos + 1, &mut seq.json_guard, &mut *eng, j) {
+            let (nxt, emitted_logit) = match sample_with_guard(row_ids, row_vals, &seq.params, seq.pos + 1, &mut seq.json_guard, &mut *eng, j, metrics) {
                 Ok(pair) => pair,
                 Err(e) => {
                     let _ = seq.tx.send(StreamEvent::Error(format!("grammar error: {}", e)));

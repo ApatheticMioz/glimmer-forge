@@ -27,6 +27,9 @@ mod scratch;
 pub use kv_pool::{PagedKvPool, SwaKvType};
 pub use scratch::ScratchArena;
 pub(crate) use forward_q4tc::Q4tcLayerCtx;
+pub(crate) use graph::{
+    plan_cache_room, DRAFT_GRAPH_CACHE_METRICS, GRAPH_CACHE_METRICS, GRAPH_MIN_FREE_BYTES,
+};
 #[cfg(test)]
 pub(crate) use kv_groups::detect_kv_group_size;
 
