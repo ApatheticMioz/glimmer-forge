@@ -172,6 +172,24 @@ static inline void attn_pick_ksplit(
     }
 }
 
+// Largest `gqa16_splitkv_shared_kernel` query-block size that divides
+// `kv_group_size`. The shared kernel reads the KV cache pointer
+// (`swa_slot` / `page_off`) from the block's first valid row and serves
+// every row in the block from that one cache, so a block may only be
+// launched when `kv_group_size % eff_grp == 0` whenever `M > kv_group_size`
+// (single-group batches, `M == kv_group_size`, clamp `q_cnt` to `M` and
+// cannot span a second cache). The candidate set excludes Q=16 for SWA: the SWA
+// launch below has no <1, 16> instantiation and would fall through to
+// <1, 2>. Returns 0 when no allowed size divides `kv_group_size`.
+static inline int attn_largest_divisor_eff_grp(int kv_group_size, bool is_swa) {
+    static constexpr int CANDIDATES[4] = {16, 8, 4, 2};
+    for (int cand : CANDIDATES) {
+        if (is_swa && cand == 16) continue;
+        if (kv_group_size > 0 && kv_group_size % cand == 0) return cand;
+    }
+    return 0;
+}
+
 static int launch_paged_attn_core(
     const void* Q,
     const void* kv_pool,
@@ -409,6 +427,54 @@ static int launch_paged_attn_core(
         }
     }
 
+    // Multi-sequence isolation audit (query-block / sequence-boundary
+    // preconditions). Dispatch does not scan `meta` for most branches
+    // below: isolation there is a host-supplied precondition, not a
+    // dispatch-internal check. Production callers set
+    // `is_causal_prefill` and `kv_group_size` via `graph.rs`
+    // `detect_causal_prefill()` / `kv_groups.rs`
+    // `detect_kv_group_size()` (which scan `meta` and only claim a
+    // single sequence / shared cache when every real row agrees on
+    // `page_off`/`swa_slot`); direct FFI callers must uphold the same
+    // precondition. The only device-side `meta` scans are the
+    // `build_plan()` calls in the 48k / persistent global-i8 kernels;
+    // the 3A eff_grp guard below checks divisibility only, not `meta`.
+    //   - ref_mode, M<16 / M==16-short tc, and 3B tc: grid x == one query
+    //     row; each block reads its own TokenMeta (decode_gqa16.cu), so no
+    //     grouping assumption exists.
+    //   - FA8 prefill / prefill_v2: first-row `page_off`/`swa_slot` serves
+    //     the whole 8/16-row tile, so they are reachable only when the
+    //     host-supplied `is_causal_prefill` is set -- dispatch does not
+    //     re-verify single-sequence consecutiveness here; that check is
+    //     `detect_causal_prefill()` in src/engine/graph.rs. kv_group_size
+    //     is unused there.
+    //   - fast12: first-row `page_off` serves the full-tile pass (tail is
+    //     per-row). The dispatch gate only requires `M == 1 ||
+    //     kv_group_size == M` numerically; it does not scan `meta` to
+    //     confirm one shared cache -- that equality means one shared
+    //     cache only under the host `detect_kv_group_size` precondition
+    //     (`kv_groups.rs` returns `M` only for a single-cache batch).
+    //   - 48k / persistent global-i8: device `build_plan()` scans `meta`
+    //     and breaks a group on `page_off` change or its ROW_CAP/A_W cap,
+    //     so no block can span caches. `kv_group_size` is not scanned
+    //     here; it only selects a config / bounds the group count, and
+    //     those caps are sound only when `kv_group_size` comes from
+    //     `detect_kv_group_size` (e.g. 48k's `use_c16` bound and the
+    //     persistent `est_max_gi8_grps` gate); the ROW_CAP=16 / MAX_G=64
+    //     fallback covers any `M <= 64` regardless.
+    //   - 3A-var: groups come from the host-built KvGroupTable (<=8 rows,
+    //     built by scanning sharing in kv_groups.rs), never from
+    //     kv_group_size chunking.
+    //   - 3A single-group (`kv_group_size == M`, M in 2..=12): same host
+    //     precondition as fast12 -- dispatch does not scan `meta` to
+    //     confirm one cache, and clamping `q_cnt` to `M` is safe only
+    //     because the batch is then a single cache.
+    //   - 3A multi-group (below): the ONLY branch whose block size is
+    //     derived from `kv_group_size` without scanning `meta` in
+    //     dispatch. Its blocks take the KV pointer from the first valid
+    //     row (decode_shared_kv.cu), so the eff_grp divisibility guard
+    //     after the eff_grp selection is the isolation invariant for
+    //     this branch.
     // 3A. Unified Register-Q Shared-KV FlashDecoding (BOTH all 39 SWA Q8_0 layers AND all 13 Global Q4_1 layers!)
     //     B1: occupancy-aware target_ctas + SWA min_k_split=96 (fits part_O in 6 MB L2 for M<=16!);
     //     B2: Q_PER_CTA=2 paired-row verify (64 threads)
@@ -418,9 +484,36 @@ static int launch_paged_attn_core(
         if (eff_kv >= 64) {
             int eff_grp;
             if (is_swa && kv_group_size == M && M >= 2 && M <= 12) {
+                // Single-group batch: the only cache in the batch, so a
+                // block larger than M is clamped by `q_cnt` in the kernel
+                // and divisibility is not required here.
                 eff_grp = (M == 2) ? 2 : ((M <= 4 || M == 12) ? 4 : 8);
             } else {
-                eff_grp = (kv_group_size == 12) ? (is_swa ? 8 : 4) : ((is_swa && kv_group_size == 16) ? 8 : kv_group_size);
+                // Multi-group: eff_grp MUST divide kv_group_size (PR #29:
+                // SWA kv_group_size == 12 used 8, so blocks [8, 16) spanned
+                // two swa_slots and read the first slot's ring for both).
+                // 4 divides 12 for both SWA and Global.
+                eff_grp = (kv_group_size == 12) ? 4 : ((is_swa && kv_group_size == 16) ? 8 : kv_group_size);
+            }
+            // Runtime invariant guard: never launch a cross-sequence
+            // shared block. If a future tuning change breaks the
+            // divisibility required above, clamp to the largest valid
+            // supported divisor (loudly) instead of silently corrupting
+            // outputs; abort if no such divisor exists.
+            const bool eff_grp_supported =
+                (eff_grp == 2 || eff_grp == 4 || eff_grp == 8 || (!is_swa && eff_grp == 16));
+            if (kv_group_size > 0 && M > kv_group_size &&
+                (!eff_grp_supported || (kv_group_size % eff_grp) != 0)) {
+                const int fixed = attn_largest_divisor_eff_grp(kv_group_size, is_swa != 0);
+                if (fixed <= 0) {
+                    attn_check_cuda(cudaErrorInvalidValue,
+                        "launch_paged_attn_core: no supported eff_grp divides kv_group_size");
+                }
+                std::fprintf(stderr,
+                    "WARNING: launch_paged_attn_core: eff_grp=%d does not divide "
+                    "kv_group_size=%d (M=%d, is_swa=%d); clamping to %d\n",
+                    eff_grp, kv_group_size, M, is_swa, fixed);
+                eff_grp = fixed;
             }
             const int n_qgrps = (M + eff_grp - 1) / eff_grp;
             // Exact sm_86 register occupancy for gqa16_splitkv_shared_kernel at 128 regs/thread:
