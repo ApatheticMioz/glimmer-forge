@@ -710,3 +710,93 @@ fn stream_split_closing_atem_tags_never_leak_and_preserve_html() {
     assert!(!r2.contains("</atem:"), "truncated close tag leaked: {r2:?}");
 }
 
+fn declared_bash_tools() -> Vec<Value> {
+    vec![
+        json!({"type": "function", "function": {"name": "bash", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}}),
+        json!({"type": "function", "function": {"name": "read_file", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}}),
+    ]
+}
+
+fn tool_turn_tokens(body: &str) -> Vec<(u32, String)> {
+    vec![
+        (MUSE_FALLBACK_START_ID, ctrl_tag("start")),
+        (1000, "assistant to=bash".to_string()),
+        (MUSE_FALLBACK_MESSAGE_ID, ctrl_tag("message")),
+        (1001, body.to_string()),
+        (MUSE_FALLBACK_EOT_ID, ctrl_tag("eot")),
+    ]
+}
+
+#[test]
+fn declared_tool_names_enforced_and_duplicates_canonicalized_in_all_paths() {
+    let tools = declared_bash_tools();
+    let cases: &[(&str, Option<&str>)] = &[
+        ("bash.bash", Some("bash")),
+        ("read_file.read_file", Some("read_file")),
+        ("bash.bash_command", None),
+        ("ns.bash", None),
+    ];
+    for (name, expected) in cases {
+        let body = format!(
+            "{}{}{}{}{}{}{}",
+            calls_open(),
+            invoke_open(name),
+            param_open("command"),
+            "pwd",
+            param_close(),
+            invoke_close(),
+            calls_close()
+        );
+        let raw = format!(
+            "{}{}{}{}",
+            ctrl_tag("eom"),
+            header("bash"),
+            body,
+            ctrl_tag("eot")
+        );
+        let expected_names: Vec<&str> = expected.iter().copied().collect();
+        let p = parse_assistant_output_ex(&raw, true, Some(&tools), 60);
+        let names: Vec<&str> = p.tool_calls.iter().map(|tc| tc.name.as_str()).collect();
+        assert_eq!(names, expected_names, "string path name={name}");
+        let p_tok = parse_assistant_tokens_ex(&tool_turn_tokens(&body), test_ctrl(), true, Some(&tools), 61);
+        let tok_names: Vec<&str> = p_tok.tool_calls.iter().map(|tc| tc.name.as_str()).collect();
+        assert_eq!(tok_names, expected_names, "token path name={name}");
+        for step in [1, 5, 17] {
+            let (r, c) = run_stream_chunked(&raw, true, true, step);
+            assert!(!r.contains("<atem:") && !c.contains("<atem:"), "leaked ATEM for {name} step={step}");
+        }
+    }
+
+    // Malformed opener: declared name still recovers; undeclared name is rejected.
+    let malformed_declared = format!(
+        "{}{}{}<atem:invoke name=\"bash{}{}{}{}{}{}",
+        ctrl_tag("eom"),
+        header("bash"),
+        calls_open(),
+        param_open("command"),
+        "pwd",
+        param_close(),
+        invoke_close(),
+        calls_close(),
+        ctrl_tag("eot")
+    );
+    let p_ok = parse_assistant_output_ex(&malformed_declared, true, Some(&tools), 62);
+    assert_eq!(p_ok.tool_calls.len(), 1);
+    assert_eq!(p_ok.tool_calls[0].name, "bash");
+
+    let malformed_undeclared = format!(
+        "{}{}{}<atem:invoke name=\"bash.bash_command{}{}{}{}{}{}",
+        ctrl_tag("eom"),
+        header("bash"),
+        calls_open(),
+        param_open("command"),
+        "pwd",
+        param_close(),
+        invoke_close(),
+        calls_close(),
+        ctrl_tag("eot")
+    );
+    let p_bad = parse_assistant_output_ex(&malformed_undeclared, true, Some(&tools), 63);
+    assert!(p_bad.tool_calls.is_empty(), "malformed undeclared name slipped: {:?}", p_bad.tool_calls);
+}
+
