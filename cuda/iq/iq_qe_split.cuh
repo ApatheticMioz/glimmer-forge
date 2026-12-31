@@ -149,11 +149,12 @@ gemm_iq_qe_split_warpsplit_kernel(
         float nd_lo = 0.0f, nd_hi = 0.0f;
         if (has_next) load_d(g_next, nd_lo, nd_hi);
         const uint8_t* slab = tile_base + (size_t)g * SLAB_BYTES;
-        auto decode_step = [&](int k32, const uint4 (&bvs)[TN]) {
+        #pragma unroll 8
+        for (int k32 = 0; k32 < 8; ++k32) {
             const IqQeSplitDec dec = iq_qe_split_decode_global<KIND>(slab, k32, r, c, grid_base);
             #pragma unroll
             for (int tn = 0; tn < TN; ++tn) {
-                const uint4 bv = bvs[tn];
+                const uint4 bv = __ldg(xq4 + (((size_t)g * total_nt + tn) * 4 + (k32 >> 1)) * 32 + lane);
                 const uint32_t bv0 = (k32 & 1) ? bv.z : bv.x, bv1 = (k32 & 1) ? bv.w : bv.y;
                 int32_t d0, d1, d2, d3, e0, e1, e2, e3;
                 iq_qe_split_mma_zero(d0, d1, d2, d3, dec.a0, dec.a1, 0u, 0u, bv0, bv1);
@@ -163,15 +164,6 @@ gemm_iq_qe_split_warpsplit_kernel(
                 sq[tn][0] += dec.u_lo1 * e0; sq[tn][1] += dec.u_lo1 * e1;
                 sq[tn][2] += dec.u_hi1 * e2; sq[tn][3] += dec.u_hi1 * e3;
             }
-        };
-        #pragma unroll 2
-        for (int k2 = 0; k2 < 4; ++k2) {
-            uint4 bvs[TN];
-            #pragma unroll
-            for (int tn = 0; tn < TN; ++tn)
-                bvs[tn] = __ldg(xq4 + (((size_t)g * total_nt + tn) * 4 + k2) * 32 + lane);
-            decode_step(2 * k2, bvs);
-            decode_step(2 * k2 + 1, bvs);
         }
         #pragma unroll
         for (int tn = 0; tn < TN; ++tn) {

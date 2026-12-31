@@ -45,31 +45,19 @@ static __device__ __forceinline__ void iq_qe_q8_accum256(const uint8_t* __restri
         const uint8_t* slab = W + ((size_t)tile * n_groups + g) * 4352;
         const uint2* qs = reinterpret_cast<const uint2*>(slab);
         const uint32_t* d_ptr = reinterpret_cast<const uint32_t*>(slab + 4096);
-        #pragma unroll 2
-        for (int k2 = 0; k2 < 4; ++k2) {
-            uint4 bvs[2];
+        #pragma unroll 4
+        for (int k32 = 0; k32 < 8; ++k32) {
+            const uint2 q0 = __ldg(&qs[(k32 * 2 + 0) * 32 + lane]);
+            const uint2 q1 = __ldg(&qs[(k32 * 2 + 1) * 32 + lane]);
+            float d_lo, d_hi; half2_to_floats(__ldg(&d_ptr[k32 * 8 + r]), d_lo, d_hi);
             #pragma unroll
             for (int tn = 0; tn < 2; ++tn) {
-                const int g_nt = nt_base + tn;
-                bvs[tn] = (g_nt < total_nt)
-                    ? __ldg(xq4 + (((size_t)g * total_nt + g_nt) * 4 + k2) * 32 + lane)
-                    : make_uint4(0u, 0u, 0u, 0u);
-            }
-            #pragma unroll
-            for (int sub = 0; sub < 2; ++sub) {
-                const int k32 = 2 * k2 + sub;
-                const uint2 q0 = __ldg(&qs[(k32 * 2 + 0) * 32 + lane]);
-                const uint2 q1 = __ldg(&qs[(k32 * 2 + 1) * 32 + lane]);
-                float d_lo, d_hi; half2_to_floats(__ldg(&d_ptr[k32 * 8 + r]), d_lo, d_hi);
-                #pragma unroll
-                for (int tn = 0; tn < 2; ++tn) {
-                    const int g_nt = nt_base + tn; if (g_nt >= total_nt) break;
-                    const uint4 bv = bvs[tn];
-                    int32_t d0, d1, d2, d3;
-                    mma_m16n8k32_s8(d0, d1, d2, d3, q0.x, q0.y, q1.x, q1.y, (k32 & 1) ? bv.z : bv.x, (k32 & 1) ? bv.w : bv.y);
-                    acc[tn][0] += d_lo * (float)d0; acc[tn][1] += d_lo * (float)d1;
-                    acc[tn][2] += d_hi * (float)d2; acc[tn][3] += d_hi * (float)d3;
-                }
+                const int g_nt = nt_base + tn; if (g_nt >= total_nt) break;
+                const uint4 bv = __ldg(xq4 + (((size_t)g * total_nt + g_nt) * 4 + (k32 >> 1)) * 32 + lane);
+                int32_t d0, d1, d2, d3;
+                mma_m16n8k32_s8(d0, d1, d2, d3, q0.x, q0.y, q1.x, q1.y, (k32 & 1) ? bv.z : bv.x, (k32 & 1) ? bv.w : bv.y);
+                acc[tn][0] += d_lo * (float)d0; acc[tn][1] += d_lo * (float)d1;
+                acc[tn][2] += d_hi * (float)d2; acc[tn][3] += d_hi * (float)d3;
             }
         }
     }
@@ -107,52 +95,40 @@ gemm_iq_qe_q8_q4_warpsplit_kernel(const uint8_t* __restrict__ W, const uint4* __
             hhi = __ldg(reinterpret_cast<const uint4*>(slab + 2048) + r * 2 + 1);
             half2_to_floats(hr.x, dr, dmr); half2_to_floats(hhi.x, dhi, dmhi);
         }
-        #pragma unroll 4
-        for (int k2 = 0; k2 < 4; ++k2) {
-            uint4 bvs[TN];
-            #pragma unroll
-            for (int tn = 0; tn < TN; ++tn) {
-                const int g_nt = nt_base + tn;
-                bvs[tn] = (g_nt < total_nt)
-                    ? __ldg(xq4 + (((size_t)g * total_nt + g_nt) * 4 + k2) * 32 + lane)
-                    : make_uint4(0u, 0u, 0u, 0u);
+        #pragma unroll 8
+        for (int k32 = 0; k32 < 8; ++k32) {
+            uint32_t a0, a1, a2, a3; [[maybe_unused]] float d_lo = 0.0f, d_hi = 0.0f;
+            if constexpr (IS_Q8) {
+                const uint2 q0 = __ldg(reinterpret_cast<const uint2*>(slab) + (k32 * 2 + 0) * 32 + lane);
+                const uint2 q1 = __ldg(reinterpret_cast<const uint2*>(slab) + (k32 * 2 + 1) * 32 + lane);
+                a0 = q0.x; a1 = q0.y; a2 = q1.x; a3 = q1.y;
+                half2_to_floats(__ldg(reinterpret_cast<const uint32_t*>(slab + 4096) + k32 * 8 + r), d_lo, d_hi);
+            } else {
+                const uint4 q_u4 = __ldg(reinterpret_cast<const uint4*>(slab) + (k32 >> 1) * 32 + lane);
+                const uint32_t w01 = (k32 & 1) ? q_u4.z : q_u4.x, w23 = (k32 & 1) ? q_u4.w : q_u4.y;
+                a0 = w01 & 0x0F0F0F0Fu; a1 = (w01 >> 4) & 0x0F0F0F0Fu;
+                a2 = w23 & 0x0F0F0F0Fu; a3 = (w23 >> 4) & 0x0F0F0F0Fu;
             }
             #pragma unroll
-            for (int sub = 0; sub < 2; ++sub) {
-                const int k32 = 2 * k2 + sub;
-                uint32_t a0, a1, a2, a3; [[maybe_unused]] float d_lo = 0.0f, d_hi = 0.0f;
+            for (int tn = 0; tn < TN; ++tn) {
+                const int g_nt = nt_base + tn; if (g_nt >= total_nt) break;
+                const uint4 bv = __ldg(xq4 + (((size_t)g * total_nt + g_nt) * 4 + (k32 >> 1)) * 32 + lane);
+                int32_t d0, d1, d2, d3;
+                mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, (k32 & 1) ? bv.z : bv.x, (k32 & 1) ? bv.w : bv.y);
                 if constexpr (IS_Q8) {
-                    const uint2 q0 = __ldg(reinterpret_cast<const uint2*>(slab) + (k32 * 2 + 0) * 32 + lane);
-                    const uint2 q1 = __ldg(reinterpret_cast<const uint2*>(slab) + (k32 * 2 + 1) * 32 + lane);
-                    a0 = q0.x; a1 = q0.y; a2 = q1.x; a3 = q1.y;
-                    half2_to_floats(__ldg(reinterpret_cast<const uint32_t*>(slab + 4096) + k32 * 8 + r), d_lo, d_hi);
+                    acc[tn][0] += d_lo * (float)d0; acc[tn][1] += d_lo * (float)d1;
+                    acc[tn][2] += d_hi * (float)d2; acc[tn][3] += d_hi * (float)d3;
                 } else {
-                    const uint4 q_u4 = __ldg(reinterpret_cast<const uint4*>(slab) + k2 * 32 + lane);
-                    const uint32_t w01 = sub ? q_u4.z : q_u4.x, w23 = sub ? q_u4.w : q_u4.y;
-                    a0 = w01 & 0x0F0F0F0Fu; a1 = (w01 >> 4) & 0x0F0F0F0Fu;
-                    a2 = w23 & 0x0F0F0F0Fu; a3 = (w23 >> 4) & 0x0F0F0F0Fu;
-                }
-                #pragma unroll
-                for (int tn = 0; tn < TN; ++tn) {
-                    const int g_nt = nt_base + tn; if (g_nt >= total_nt) break;
-                    const uint4 bv = bvs[tn];
-                    int32_t d0, d1, d2, d3;
-                    mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, sub ? bv.z : bv.x, sub ? bv.w : bv.y);
-                    if constexpr (IS_Q8) {
-                        acc[tn][0] += d_lo * (float)d0; acc[tn][1] += d_lo * (float)d1;
-                        acc[tn][2] += d_hi * (float)d2; acc[tn][3] += d_hi * (float)d3;
-                    } else {
-                        uint32_t sc_lo, mn_lo, sc_hi, mn_hi;
-                        iq_qe_q8_q4_extract_sc_m(hr, k32, sc_lo, mn_lo);
-                        iq_qe_q8_q4_extract_sc_m(hhi, k32, sc_hi, mn_hi);
-                        const int t0 = g_nt * 8 + 2 * c, t1 = t0 + 1;
-                        const int32_t xs0 = xs8 ? iq_qe_xs32(__ldg(xs8 + ((size_t)g * m_pad + t0) * 8 + k32)) : 0;
-                        const int32_t xs1 = xs8 ? iq_qe_xs32(__ldg(xs8 + ((size_t)g * m_pad + t1) * 8 + k32)) : 0;
-                        sq_lo[tn][0] += (int32_t)sc_lo * d0; sq_lo[tn][1] += (int32_t)sc_lo * d1;
-                        sm_lo[tn][0] += (int32_t)mn_lo * xs0; sm_lo[tn][1] += (int32_t)mn_lo * xs1;
-                        sq_hi[tn][0] += (int32_t)sc_hi * d2; sq_hi[tn][1] += (int32_t)sc_hi * d3;
-                        sm_hi[tn][0] += (int32_t)mn_hi * xs0; sm_hi[tn][1] += (int32_t)mn_hi * xs1;
-                    }
+                    uint32_t sc_lo, mn_lo, sc_hi, mn_hi;
+                    iq_qe_q8_q4_extract_sc_m(hr, k32, sc_lo, mn_lo);
+                    iq_qe_q8_q4_extract_sc_m(hhi, k32, sc_hi, mn_hi);
+                    const int t0 = g_nt * 8 + 2 * c, t1 = t0 + 1;
+                    const int32_t xs0 = xs8 ? iq_qe_xs32(__ldg(xs8 + ((size_t)g * m_pad + t0) * 8 + k32)) : 0;
+                    const int32_t xs1 = xs8 ? iq_qe_xs32(__ldg(xs8 + ((size_t)g * m_pad + t1) * 8 + k32)) : 0;
+                    sq_lo[tn][0] += (int32_t)sc_lo * d0; sq_lo[tn][1] += (int32_t)sc_lo * d1;
+                    sm_lo[tn][0] += (int32_t)mn_lo * xs0; sm_lo[tn][1] += (int32_t)mn_lo * xs1;
+                    sq_hi[tn][0] += (int32_t)sc_hi * d2; sq_hi[tn][1] += (int32_t)sc_hi * d3;
+                    sm_hi[tn][0] += (int32_t)mn_hi * xs0; sm_hi[tn][1] += (int32_t)mn_hi * xs1;
                 }
             }
         }

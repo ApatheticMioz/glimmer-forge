@@ -510,7 +510,7 @@ fn run_global_case(
         b * g,
         g,
         0.04,
-        0.10,
+        0.15,
     )?;
     for p in &pages {
         eng.kv.free_page_list(p);

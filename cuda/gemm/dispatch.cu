@@ -1,7 +1,6 @@
 #include "common.cuh"
 #include <cstdio>
 #include <cstdlib>
-#include <utility>
 
 // extern "C" GEMM entry points and host dispatch (moved from cuda/glimmer_gemm.cu);
 // state below is the sole definition for the `extern` declarations in common.cuh.
@@ -130,9 +129,11 @@ static bool g_qe_attr = false;
 
 template <int RW, int TW, int MR, int NT, int NS>
 static void qe_register_persistent(const char* name) {
-    static_assert(qe_persistent_shape_registered(RW, TW, MR, NT, NS),
-                  "registered QE persistent shape must be listed in QE_PERSISTENT_SHAPES");
-    constexpr int SMEM_BYTES = qe_persistent_smem_bytes(RW, TW, MR, NT, NS);
+    constexpr int ROWS = RW * MR * 16;
+    constexpr int TOK = TW * NT * 8;
+    constexpr int ST = ROWS * 32 + TOK * 64;
+    constexpr int RB = ROWS * 4 + TOK * 4;
+    constexpr int SMEM_BYTES = NS * ST + 2 * NS * 8 + 4 * RB;
     static_assert(SMEM_BYTES <= 101376, "QE persistent SMEM exceeds sm_86 99 KiB (101,376 B) dynamic SMEM limit");
     q4tc_check_cuda(
         cudaFuncSetAttribute(gemm_q4tcqe_prefill_kernel<RW, TW, MR, NT, NS>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BYTES),
@@ -144,17 +145,6 @@ static void qe_register_persistent(const char* name) {
     );
 }
 
-template <size_t... I>
-static void qe_register_all_persistent(std::index_sequence<I...>) {
-    (qe_register_persistent<
-         QE_PERSISTENT_SHAPES[I].rw,
-         QE_PERSISTENT_SHAPES[I].tw,
-         QE_PERSISTENT_SHAPES[I].mr,
-         QE_PERSISTENT_SHAPES[I].nt,
-         QE_PERSISTENT_SHAPES[I].ns>(QE_PERSISTENT_SHAPES[I].name),
-     ...);
-}
-
 extern "C" void glimmer_q4tcqe_init(cudaStream_t stream) {
     if (g_qe_sms == 0) {
         int dev = 0;
@@ -164,7 +154,17 @@ extern "C" void glimmer_q4tcqe_init(cudaStream_t stream) {
         g_qe_sms = (sms > 0) ? sms : 82;
     }
     if (!g_qe_attr) {
-        qe_register_all_persistent(std::make_index_sequence<QE_PERSISTENT_SHAPE_COUNT>{});
+        qe_register_persistent<4, 2, 2, 8, 7>("cudaFuncSetAttribute(prefill_128x128)");
+        qe_register_persistent<4, 2, 4, 4, 7>("cudaFuncSetAttribute(prefill_256x64)");
+        qe_register_persistent<4, 2, 2, 4, 8>("cudaFuncSetAttribute(decode_128x64)");
+        qe_register_persistent<4, 2, 4, 4, 5>("cudaFuncSetAttribute(decode_256x64_ns5)");
+        qe_register_persistent<4, 2, 4, 3, 5>("cudaFuncSetAttribute(decode_256x48_ns5)");
+        qe_register_persistent<4, 2, 2, 3, 8>("cudaFuncSetAttribute(decode_128x48_ns8)");
+        // TOK=40 (TW=1, NT=5): 256x40 NS=8 = 90,880 B; 128x40 NS=8 = 56,064 B.
+        qe_register_persistent<8, 1, 2, 5, 8>("cudaFuncSetAttribute(decode_256x40_ns8)");
+        qe_register_persistent<8, 1, 1, 5, 8>("cudaFuncSetAttribute(decode_128x40_ns8)");
+        qe_register_persistent<4, 2, 4, 2, 8>("cudaFuncSetAttribute(decode_256x32)");
+        qe_register_persistent<4, 2, 4, 1, 8>("cudaFuncSetAttribute(decode_256x16)");
         g_qe_attr = true;
     }
     if (!g_qe_ticket) {
@@ -244,8 +244,8 @@ static void q4tcqe_matmul_impl(
     const bool rows256 = (rows % 256) == 0;
     if (total_nt == 5 && (rows % 128) == 0) {
         // m_pad == 40 (M = 33..40, the N=8 steady wave): native TOK=40 tiles
-        // instead of the TOK=48 fallback, which wasted 8/48 tile rows.
-        // total_nt <= 4 and total_nt >= 6 are untouched.
+        // instead of the TOK=48 fallback, which wasted 8/48 tile rows and
+        // forced NS=5 on 256x48. total_nt <= 4 and total_nt >= 6 are untouched.
         const int shape = (rows256 && (qe_geom == 256 || wide_gemm)) ? 40 : 340;
         launch_gemm_q4tcqe_decode_persistent(W, OS, GRID, xq, xs, sx, Y, M, rows, cols, m_pad, total_nt, n_tiles, shape, glu, stream);
         return;

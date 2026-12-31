@@ -290,7 +290,8 @@ gemm_iq_qe_other_warpsplit_kernel(
     float d_g_lo = 0.0f, d_g_hi = 0.0f;
     for (int g = wid; g < n_groups; g += 4) {
         const uint8_t* slab = tile_base + (size_t)g * SLAB_BYTES;
-        auto decode_step = [&](int k32, const uint4 (&bvs)[TN]) {
+        #pragma unroll 8
+        for (int k32 = 0; k32 < 8; ++k32) {
             uint32_t a_out[4];
             IqOtherCoeff cf = iq_other_decode_k32<KIND, GRID_MODE>(slab, k32, r, c, grid_addr, a_out);
             if (k32 == 0) { d_g_lo = cf.d_lo; d_g_hi = cf.d_hi; }
@@ -298,7 +299,7 @@ gemm_iq_qe_other_warpsplit_kernel(
             for (int tn = 0; tn < TN; ++tn) {
                 const int g_nt = nt_base + tn;
                 if (g_nt >= total_nt) break;
-                const uint4 bv = bvs[tn];
+                const uint4 bv = __ldg(xq4 + (((size_t)g * total_nt + g_nt) * 4 + (k32 >> 1)) * 32 + lane);
                 const uint32_t bv0 = (k32 & 1) ? bv.z : bv.x, bv1 = (k32 & 1) ? bv.w : bv.y;
                 int32_t d0, d1, d2, d3;
                 if constexpr (KIND == IQ_KIND_Q2K || KIND == IQ_KIND_IQ1_M) {
@@ -330,19 +331,6 @@ gemm_iq_qe_other_warpsplit_kernel(
                     }
                 }
             }
-        };
-        #pragma unroll 4
-        for (int k2 = 0; k2 < 4; ++k2) {
-            uint4 bvs[TN];
-            #pragma unroll
-            for (int tn = 0; tn < TN; ++tn) {
-                const int g_nt = nt_base + tn;
-                bvs[tn] = (g_nt < total_nt)
-                    ? __ldg(xq4 + (((size_t)g * total_nt + g_nt) * 4 + k2) * 32 + lane)
-                    : make_uint4(0u, 0u, 0u, 0u);
-            }
-            decode_step(2 * k2, bvs);
-            decode_step(2 * k2 + 1, bvs);
         }
         if constexpr (KIND != IQ_KIND_Q2_0) {
             #pragma unroll

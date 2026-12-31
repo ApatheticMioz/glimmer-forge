@@ -408,13 +408,13 @@ inline void launch_q4tcqe_persistent_cfg(
         }
         glimmer_q4tcqe_init(stream);
     }
-    static_assert(qe_persistent_shape_registered(RW, TW, MR, NT, NS),
-                  "Q4TC_QE persistent launch shape must be registered in gemm/dispatch.cu");
     constexpr int CTA_TILES = RW * MR;
     constexpr int ROWS = CTA_TILES * 16;
     constexpr int TOK = TW * NT * 8;
     constexpr int NTC = TOK / 8;
-    constexpr int SMEM_BYTES = qe_persistent_smem_bytes(RW, TW, MR, NT, NS);
+    constexpr int ST = ROWS * 32 + TOK * 64;
+    constexpr int RB = ROWS * 4 + TOK * 4;
+    constexpr int SMEM_BYTES = NS * ST + 2 * NS * 8 + 4 * RB;
     const int n_groups = cols / GL_GROUP;
     const int ntb = (total_nt + NTC - 1) / NTC;
     const int max_k = ((n_groups / 2) < 16) ? (n_groups / 2) : 16;
