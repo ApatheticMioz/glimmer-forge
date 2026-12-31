@@ -23,11 +23,8 @@ use crate::scheduler::{
 };
 use crate::tokenizer::Tokenizer;
 use serde_json::{json, Value};
-use std::io::{Read, Write};
-use std::net::TcpStream;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
 fn make_metrics(model_name: &str) -> Arc<ServerMetrics> {
@@ -86,70 +83,6 @@ pub(super) fn make_test_tokenizer() -> Arc<Tokenizer> {
         ("world", false),
         ("<|eot|>", true),
     ]))
-}
-
-pub(super) async fn spawn_server(
-    state: Arc<AppState>,
-    opts: ServerOptions,
-) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
-    let app = build_router_with_options(state, opts);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    (addr, handle)
-}
-
-pub(super) async fn http_req(
-    addr: std::net::SocketAddr,
-    method: &str,
-    path: &str,
-    headers: &[(&str, &str)],
-    body: Option<&str>,
-) -> (u16, String, String) {
-    let body_bytes = body.unwrap_or("").as_bytes().to_vec();
-    let has_body = body.is_some();
-    let mut raw = format!(
-        "{} {} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n",
-        method, path
-    );
-    for (k, v) in headers {
-        raw.push_str(&format!("{}: {}\r\n", k, v));
-    }
-    if has_body {
-        raw.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
-    }
-    raw.push_str("\r\n");
-
-    let resp = tokio::task::spawn_blocking(move || {
-        let mut stream = TcpStream::connect(addr).unwrap();
-        stream.write_all(raw.as_bytes()).unwrap();
-        if !body_bytes.is_empty() {
-            stream.write_all(&body_bytes).unwrap();
-        }
-        stream.flush().unwrap();
-        let mut buf = Vec::new();
-        stream.read_to_end(&mut buf).unwrap();
-        buf
-    })
-    .await
-    .unwrap();
-
-    let text = String::from_utf8_lossy(&resp).into_owned();
-    let (head, body_part) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
-    let mut lines = head.lines();
-    let status_line = lines.next().unwrap_or("");
-    let status: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let content_type = lines
-        .find(|l| l.to_ascii_lowercase().starts_with("content-type:"))
-        .map(|l| l.split_once(':').unwrap().1.trim().to_string())
-        .unwrap_or_default();
-    (status, content_type, body_part.to_string())
 }
 
 #[test]
@@ -812,6 +745,8 @@ async fn bearer_and_x_api_key_auth_middleware() {
     handle.abort();
 }
 
+#[path = "tests_http.rs"] pub(super) mod http;
+pub(super) use http::{drain_request_body, http_req, spawn_server};
 #[path = "tests_disk_metrics.rs"]
 mod disk_metrics;
 #[path = "tests_validation.rs"] mod validation;

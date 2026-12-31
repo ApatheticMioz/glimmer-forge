@@ -501,52 +501,30 @@ mod tests {
 
     #[test]
     fn piped_request_log_formats_clean_one_decimal_fields() {
-        use std::sync::{Arc, Mutex};
-        #[derive(Clone, Default)]
-        struct Buf(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Buf {
-            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(data);
-                Ok(data.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let buf = Buf::default();
-        let make = {
-            let buf = buf.clone();
-            move || buf.clone()
-        };
-        let sub = tracing_subscriber::fmt()
-            .with_writer(make)
-            .with_ansi(false)
-            .finish();
-        tracing::subscriber::with_default(sub, || {
-            log_request_summary(&RequestLog {
-                status: 200,
-                prompt_tokens: 414,
-                cached_tokens: 352,
-                completion_tokens: 160,
-                ttft_ms: Some(52.309599999999996),
-                decode_tps: Some(40.51420630644136),
-                wall_ms: 912.3456,
-                finish_reason: "stop",
-                cancelled: false,
-            });
-            log_request_summary(&RequestLog {
-                status: 200,
-                prompt_tokens: 100,
-                cached_tokens: 0,
-                completion_tokens: 0,
-                ttft_ms: None,
-                decode_tps: None,
-                wall_ms: 12.34,
-                finish_reason: "cancel",
-                cancelled: true,
-            });
+        let (buf, _guard) = crate::test_capture::capture_info();
+        log_request_summary(&RequestLog {
+            status: 200,
+            prompt_tokens: 414,
+            cached_tokens: 352,
+            completion_tokens: 160,
+            ttft_ms: Some(52.309599999999996),
+            decode_tps: Some(40.51420630644136),
+            wall_ms: 912.3456,
+            finish_reason: "stop",
+            cancelled: false,
         });
-        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        log_request_summary(&RequestLog {
+            status: 200,
+            prompt_tokens: 100,
+            cached_tokens: 0,
+            completion_tokens: 0,
+            ttft_ms: None,
+            decode_tps: None,
+            wall_ms: 12.34,
+            finish_reason: "cancel",
+            cancelled: true,
+        });
+        let text = buf.text();
         assert!(text.contains("ttft_ms=52.3"), "{text}");
         assert!(text.contains("decode_tps=40.5"), "{text}");
         assert!(text.contains("wall_ms=912.3"), "{text}");

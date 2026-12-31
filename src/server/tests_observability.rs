@@ -7,43 +7,7 @@ use super::telemetry::{
 use super::tests::{http_req, make_test_state, spawn_server};
 use super::ServerOptions;
 use crate::scheduler::{RequestTimings, StreamEvent};
-use std::io::Write;
-use std::sync::{Arc, Mutex};
-use tracing::subscriber::DefaultGuard;
-
-#[derive(Clone, Default)]
-struct Buf(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Buf {
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(data);
-        Ok(data.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Buf {
-    fn text(&self) -> String {
-        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
-    }
-}
-
-fn capture_info() -> (Buf, DefaultGuard) {
-    let buf = Buf::default();
-    let writer = {
-        let buf = buf.clone();
-        move || buf.clone()
-    };
-    let sub = tracing_subscriber::fmt()
-        .with_writer(writer)
-        .with_ansi(false)
-        .with_max_level(tracing::Level::INFO)
-        .finish();
-    let guard = tracing::subscriber::set_default(sub);
-    (buf, guard)
-}
+use crate::test_capture::capture_info;
 
 fn timings() -> RequestTimings {
     RequestTimings {
@@ -186,7 +150,7 @@ fn summary_line_has_fields_sanitization_and_terminal_outcomes() {
     assert!(!failed.contains("sk-secret"), "{failed}");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn pre_enqueue_rejections_log_once_with_bounded_reasons() {
     let (state, _rx) = make_test_state();
     let (addr, handle) = spawn_server(
@@ -293,7 +257,7 @@ async fn pre_enqueue_rejections_log_once_with_bounded_reasons() {
     handle.abort();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn streaming_tokens_emit_one_summary_not_per_token() {
     let (state, mut req_rx) = make_test_state();
     tokio::spawn(async move {
@@ -352,7 +316,7 @@ async fn streaming_tokens_emit_one_summary_not_per_token() {
     handle.abort();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn http_error_request_emits_one_sanitized_summary_and_rejection_does_not_duplicate() {
     let (state, mut req_rx) = make_test_state();
     let bad_error =

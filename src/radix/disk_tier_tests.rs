@@ -780,7 +780,7 @@
             pending_bytes: t.pending_bytes.clone(),
             pending_jobs: t.pending_jobs.clone(),
             delete_retry: t.delete_retry.clone(),
-            after_unlink: t.test_after_unlink.clone(),
+            before_unlink: t.test_before_unlink.clone(),
         }
     }
 
@@ -792,9 +792,24 @@
         wait_writes(&t, 1);
         let used = HEADER_LEN as u64 + 4;
         assert_eq!(t.used_bytes.load(Ordering::SeqCst), used);
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
-        *t.test_after_unlink.lock().unwrap() =
-            Some(std::sync::Arc::new(move || { barrier.wait(); }));
+        // Both eviction and quarantine must reach the hook before either
+        // unlinks, so the file/index race below is guaranteed to overlap.
+        // The timeout keeps a regression from hanging the test forever.
+        let rendezvous = std::sync::Arc::new((
+            std::sync::Mutex::new(0usize),
+            std::sync::Condvar::new(),
+        ));
+        let hook_state = rendezvous.clone();
+        *t.test_before_unlink.lock().unwrap() = Some(std::sync::Arc::new(move || {
+            let (arrived, ready) = &*hook_state;
+            let mut count = arrived.lock().unwrap();
+            *count += 1;
+            ready.notify_all();
+            let (count, _) = ready
+                .wait_timeout_while(count, Duration::from_secs(10), |n| *n < 2)
+                .unwrap();
+            assert!(*count >= 2, "eviction and quarantine must rendezvous in the hook");
+        }));
         let path = page_path(&t.namespace_dir, 0x66);
         let t1 = t.clone();
         let t2 = t.clone();
@@ -807,13 +822,28 @@
         });
         let evicted = h1.join().unwrap();
         h2.join().unwrap();
-        *t.test_after_unlink.lock().unwrap() = None;
+        *t.test_before_unlink.lock().unwrap() = None;
+        assert_eq!(
+            *rendezvous.0.lock().unwrap(),
+            2,
+            "eviction and quarantine must each run the before-unlink hook once"
+        );
         assert_eq!(t.used_bytes.load(Ordering::SeqCst), 0, "used_bytes must be subtracted exactly once");
         assert!(!page_path(&t.namespace_dir, 0x66).exists());
         assert!(
-            evicted.is_some()
-                || !lock_index(&t.index).entries.contains_key(&(false, 0x66u64)),
-            "eviction or quarantine must own the removal"
+            !lock_index(&t.index).entries.contains_key(&(false, 0x66u64)),
+            "the shared entry must be removed exactly once"
+        );
+        let acks = t.take_acks();
+        let evicted_acks = acks
+            .iter()
+            .filter(|a| a.hash == 0x66 && a.outcome == DiskAckOutcome::Evicted)
+            .count();
+        assert!(evicted_acks <= 1, "at most one owner may emit an eviction ack: {acks:?}");
+        assert_eq!(
+            evicted.is_some(),
+            evicted_acks == 1,
+            "eviction return value must match the single eviction ack"
         );
     }
 

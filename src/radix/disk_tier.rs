@@ -324,10 +324,10 @@ fn take_entry_and_account(
 }
 
 #[cfg(test)]
-pub(super) type AfterUnlinkHook = Arc<dyn Fn() + Send + Sync>;
+pub(super) type BeforeUnlinkHook = Arc<dyn Fn() + Send + Sync>;
 
 #[cfg(test)]
-fn run_after_unlink_hook(hook: &Mutex<Option<AfterUnlinkHook>>) {
+fn run_before_unlink_hook(hook: &Mutex<Option<BeforeUnlinkHook>>) {
     let cb = hook.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some(cb) = cb {
         cb();
@@ -347,7 +347,7 @@ struct WriterCtx {
     free_bytes: Arc<AtomicU64>, reserve_bytes: Arc<AtomicU64>, pending_bytes: Arc<AtomicU64>,
     pending_jobs: Arc<AtomicU64>, delete_retry: Arc<Mutex<VecDeque<DeleteOp>>>,
     #[cfg(test)]
-    after_unlink: Arc<Mutex<Option<AfterUnlinkHook>>>,
+    before_unlink: Arc<Mutex<Option<BeforeUnlinkHook>>>,
 }
 impl WriterCtx {
     fn effective_reserve(&self, total: u64) -> u64 { self.reserve_override.unwrap_or_else(|| min_free_bytes(total)) }
@@ -401,6 +401,8 @@ impl WriterCtx {
 /// then oldest `mtime` ASC, then earliest insertion, then largest hash.
 /// In-flight hash sets are snapshotted once, outside the filter closure.
 fn evict_one(ctx: &WriterCtx, exclude: &Path, reason: DiskDropReason) -> Option<u64> {
+    #[cfg(test)]
+    run_before_unlink_hook(&ctx.before_unlink);
     let pages_in_flight: HashSet<u64> = lock_map(&ctx.pages).keys().copied().collect();
     let snaps_in_flight: HashSet<u64> = lock_map(&ctx.snaps).keys().copied().collect();
     let victim = {
@@ -425,8 +427,6 @@ fn evict_one(ctx: &WriterCtx, exclude: &Path, reason: DiskDropReason) -> Option<
             return None;
         }
     };
-    #[cfg(test)]
-    run_after_unlink_hook(&ctx.after_unlink);
     let removed_entry = take_entry_and_account(
         &ctx.index,
         &ctx.used_bytes,
@@ -454,7 +454,6 @@ fn evict_one(ctx: &WriterCtx, exclude: &Path, reason: DiskDropReason) -> Option<
     }
 }
 fn handle_delete(ctx: &WriterCtx, job: &WriteJob) {
-    atomic_sub_saturating(&ctx.pending_jobs, 1);
     let (is_snap, hash) = (job.is_snap(), job.hash());
     let path = job.final_path(&ctx.ns_dir);
     let removed_file = match fs::remove_file(&path) {
@@ -467,6 +466,7 @@ fn handle_delete(ctx: &WriterCtx, job: &WriteJob) {
                 error = %e,
                 "failed to delete disk KV record; keeping indexed entry"
             );
+            atomic_sub_saturating(&ctx.pending_jobs, 1);
             return;
         }
     };
@@ -485,6 +485,9 @@ fn handle_delete(ctx: &WriterCtx, job: &WriteJob) {
     if removed_file || entry.is_some() {
         ctx.push_ack(0, is_snap, hash, DiskAckOutcome::Evicted);
     }
+    // Decrement only after the unlink and accounting complete so observers of
+    // pending_jobs() == 0 see the delete fully finished.
+    atomic_sub_saturating(&ctx.pending_jobs, 1);
 }
 /// Drain deferred deletes whose hash is not currently in flight, preserving
 /// ordering and keeping in-flight hashes queued until their write finishes.
@@ -623,7 +626,7 @@ pub struct DiskKvTier {
     tx: Mutex<Option<SyncSender<WriteJob>>>,
     writer: Mutex<Option<JoinHandle<()>>>,
     #[cfg(test)]
-    test_after_unlink: Arc<Mutex<Option<AfterUnlinkHook>>>,
+    test_before_unlink: Arc<Mutex<Option<BeforeUnlinkHook>>>,
 }
 // Tracked / ack / delete APIs are consumed by Wave 1B (`blocks.rs` /
 // `restore.rs` migration); allow their temporary dead-code warnings here
@@ -670,7 +673,7 @@ impl DiskKvTier {
         let pending_jobs = Arc::new(AtomicU64::new(0));
         let delete_retry: Arc<Mutex<VecDeque<DeleteOp>>> = Arc::new(Mutex::new(VecDeque::new()));
         #[cfg(test)]
-        let test_after_unlink: Arc<Mutex<Option<AfterUnlinkHook>>> = Arc::new(Mutex::new(None));
+        let test_before_unlink: Arc<Mutex<Option<BeforeUnlinkHook>>> = Arc::new(Mutex::new(None));
         let next_gen = Arc::new(AtomicU64::new(1));
         let index = Arc::new(Mutex::new(index));
         let ctx = WriterCtx {
@@ -684,7 +687,7 @@ impl DiskKvTier {
             pending_bytes: pending_bytes.clone(), pending_jobs: pending_jobs.clone(),
             delete_retry: delete_retry.clone(),
             #[cfg(test)]
-            after_unlink: test_after_unlink.clone(),
+            before_unlink: test_before_unlink.clone(),
         };
         let handle = thread::Builder::new().name("glimmer-kv-disk".to_string())
             .spawn(move || writer_loop(&mut rx, &ctx)).context("spawning glimmer-kv-disk writer thread")?;
@@ -695,7 +698,7 @@ impl DiskKvTier {
             last_free_refresh: Mutex::new(None),
             tx: Mutex::new(Some(tx)), writer: Mutex::new(Some(handle)),
             #[cfg(test)]
-            test_after_unlink }, blocks, snaps))
+            test_before_unlink }, blocks, snaps))
     }
     fn note_drop_metrics_only(&self, reason: DiskDropReason, is_snap: bool) {
         self.dropped.fetch_add(1, Ordering::SeqCst);
@@ -919,6 +922,8 @@ impl DiskKvTier {
         }
     }
     fn quarantine_corrupt(&self, path: &Path, is_snap: bool, hash: u64, _expected_len: usize) {
+        #[cfg(test)]
+        run_before_unlink_hook(&self.test_before_unlink);
         let removed_file = match fs::remove_file(path) {
             Ok(()) => true,
             Err(e) if e.kind() == io::ErrorKind::NotFound => false,
@@ -932,8 +937,6 @@ impl DiskKvTier {
                 return;
             }
         };
-        #[cfg(test)]
-        run_after_unlink_hook(&self.test_after_unlink);
         let removed_entry =
             take_entry_and_account(&self.index, &self.used_bytes, is_snap, hash);
         if removed_file {

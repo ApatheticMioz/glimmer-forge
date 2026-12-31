@@ -252,7 +252,8 @@ async fn json_data_errors_map_to_400_and_other_rejections_are_preserved() {
     let app = axum::Router::new()
         .route("/openai", axum::routing::post(reject_openai))
         .route("/anthropic", axum::routing::post(reject_anthropic))
-        .layer(axum::extract::DefaultBodyLimit::max(16));
+        .layer(axum::extract::DefaultBodyLimit::max(16))
+        .layer(axum::middleware::from_fn(super::drain_request_body));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let small_addr = listener.local_addr().unwrap();
     let small_handle = tokio::spawn(async move {

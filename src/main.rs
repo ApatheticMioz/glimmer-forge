@@ -17,6 +17,8 @@ mod selftest;
 mod server;
 mod spec;
 mod spec_grow;
+#[cfg(test)]
+mod test_capture;
 mod tokenizer;
 mod video;
 mod vision;
