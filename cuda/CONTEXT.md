@@ -126,19 +126,11 @@ unless waived below. Enforced by `python -I scripts/check_hygiene.py`.
 
 WAIVE: cuda/iq/iq_tables.cuh — pure static __device__ lookup tables (block-kind IDs and grid LUTs, no kernel logic); splitting would fragment table data only.
 
-## Verification (Tier 0–3, stop on fail)
+## Verification
 
-Keep `target\staging` warm across iterations.
-
-```powershell
-# Tier 0 (<5s, zero compile)
+```bash
 python -I scripts/check_hygiene.py --cuda-only
-
-# Tier 1 (incremental; note: cuda/glimmer_common.cuh rebuilds all 41 .cu TUs)
-cargo build --profile dev-release --target-dir target\staging
-
-# Tier 2 (targeted GPU smoke, ~1-2 min, GPU free & behavior changed): single-profile selftest/repro
-# Tier 3 (release gate only, end of milestone)
-cargo clippy --release --locked --all-targets --target-dir target\staging -- -D warnings
-cargo test --release --locked --target-dir target\staging
+cargo build --release
 ```
+
+Verify kernel changes with `glimmer-forge selftest` on target hardware.
