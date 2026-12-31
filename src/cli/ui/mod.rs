@@ -149,14 +149,19 @@ struct ConsoleScreenBufferInfo {
     dw_maximum_window_size: Coord,
 }
 
+#[cfg(any(windows, test))]
 const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
+#[cfg(windows)]
 const STD_OUTPUT_HANDLE: i32 = -11;
+#[cfg(windows)]
 const STD_ERROR_HANDLE: i32 = -12;
+#[cfg(windows)]
 const CP_UTF8: u32 = 65001;
 
 /// Pure per-handle VT outcome: VT counts when `GetConsoleMode` succeeded
 /// and either the mode already carried the VT bit (terminal pre-enabled
 /// it, e.g. Windows Terminal) or the `SetConsoleMode` OR-in succeeded.
+#[cfg(any(windows, test))]
 pub(crate) fn vt_handle_outcome(get_ok: bool, before_mode: u32, set_ok: bool) -> bool {
     get_ok && (before_mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING != 0 || set_ok)
 }
@@ -165,6 +170,7 @@ pub(crate) fn vt_handle_outcome(get_ok: bool, before_mode: u32, set_ok: bool) ->
 /// (Windows Terminal / VS Code / ConEmu / ANSICON). Such terminals
 /// process VT sequences by default, so a failed `SetConsoleMode` on a
 /// pseudo-console handle must not downgrade the UI to ASCII/monochrome.
+#[cfg(any(windows, test))]
 pub(crate) fn vt_supported_from_env(get: impl Fn(&str) -> Option<String>) -> bool {
     get("WT_SESSION").is_some_and(|v| !v.is_empty())
         || get("WT_PROFILE_ID").is_some_and(|v| !v.is_empty())

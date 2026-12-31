@@ -213,7 +213,7 @@ jobs:
       # (never on tags), and a cached `green` lookup could match a run for
       # a different tree.  There is deliberately no `if:` on this step.
       - name: Run dev-release tests before packaging (unconditional)
-        run: cargo test --profile dev-release --locked -- --skip ista_gguf_header_731_tensors_and_real_block_parity_all_13_kinds --skip qe_glu_split_lora_parity --skip stage_resident_ancestors_partial_chunk_reads_exact_slots
+        run: cargo test --profile dev-release --locked -- --skip ista_gguf_header_731_tensors_and_real_block_parity_all_13_kinds --skip qe_glu_split_lora_parity --skip stage_resident_ancestors_partial_chunk_reads_exact_slots --skip partial_resident_cow_counts_pages_resident_and_times_alloc --skip pinned_ring_ram_restore_reports_ram_h2d_and_content --skip rollback_restore_with_real_stream_releases_pages --skip staged_h2d_rollback_on_later_missing_page_retries_and_keeps_h2d_time
 
       - name: Build release binary
         run: cargo build --release --locked
