@@ -4,8 +4,10 @@
 use crate::diagnostics::{current_ts_unix_ms, DiagnosticsSink, RequestSummaryRecord};
 use crate::scheduler::RequestTimings;
 use serde::Serialize;
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Instant;
 
 /// Canonical vLLM TTFT histogram buckets (seconds).
 pub const VLLM_TTFT_BUCKETS: &[f64] = &[
@@ -97,12 +99,188 @@ fn ms_u64(ms: f64) -> u64 {
     }
 }
 
-/// Emit one `request_summary` diagnostics record when a sink is wired.
-/// Zero cost when `diagnostics` is `None`: the early return happens before
-/// any aliasing, allocation, or serialization. `timings` is `None` for
-/// `Error` / cancelled paths where the scheduler sent no terminal timing
-/// breakdown; those records carry zeroed phases and `ttft_ms: None`.
-pub(crate) fn record_diag_request_summary(
+/// Opaque fallback request id for logs when diagnostics are disabled.
+pub(crate) fn fallback_request_id(req_id: u64) -> String {
+    format!("req_{:06}", req_id)
+}
+
+/// Opaque request id shared by the summary line, error logs, and the
+/// diagnostics `req_alias` when a sink is present.
+pub(crate) fn summary_request_id(
+    diagnostics: &Option<Arc<DiagnosticsSink>>,
+    req_id: u64,
+) -> String {
+    diagnostics
+        .as_ref()
+        .map(|diag| diag.request_alias(&req_id.to_string()))
+        .unwrap_or_else(|| fallback_request_id(req_id))
+}
+
+/// Accept only short, single-line, opaque correlation ids for logging.
+pub(crate) fn sanitize_correlation_id(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        Some(s.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Correlation id for a request that reached the scheduler: reuse the
+/// server-generated/propagated `x-request-id` when safe, else the scheduler
+/// request id.
+pub(crate) fn correlation_id_from_request(
+    request_id_ext: &tower_http::request_id::RequestId,
+    req_id: u64,
+) -> String {
+    request_id_ext
+        .header_value()
+        .to_str()
+        .ok()
+        .and_then(sanitize_correlation_id)
+        .unwrap_or_else(|| fallback_request_id(req_id))
+}
+
+static PRE_ENQUEUE_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Correlation id for a request rejected before enqueue (no scheduler id yet).
+pub(crate) fn correlation_id_for_rejection(raw: Option<&str>) -> String {
+    raw.and_then(sanitize_correlation_id).unwrap_or_else(|| {
+        format!(
+            "req_reject_{:06}",
+            PRE_ENQUEUE_REQ_SEQ.fetch_add(1, Ordering::Relaxed)
+        )
+    })
+}
+
+fn looks_like_path(token: &str) -> bool {
+    if token.starts_with('/')
+        || token.contains('\\')
+        || token.contains("://")
+        || token.contains(":/")
+    {
+        return true;
+    }
+    let bytes = token.as_bytes();
+    bytes.windows(3).any(|w| {
+        w[0].is_ascii_alphabetic()
+            && w[1] == b':'
+            && matches!(w[2], b'\\' | b'/')
+    })
+}
+
+fn sanitize_log_token(token: &str) -> String {
+    let lower = token.to_ascii_lowercase();
+    if looks_like_path(token) {
+        return "<path>".to_owned();
+    }
+    if crate::diagnostics::sanitize::looks_sensitive(token)
+        || lower.contains("bearer")
+        || lower.contains("authorization")
+        || lower.contains("api_key")
+        || lower.contains("apikey")
+        || lower.contains("sk-")
+        || lower.contains("password")
+        || lower.contains("secret")
+    {
+        return "<redacted>".to_owned();
+    }
+    token.to_owned()
+}
+
+/// Sanitize free-form error/reason text for single-line logs: collapse
+/// whitespace/control chars, redact path and credential-like tokens, and
+/// bound the output length.
+pub(crate) fn sanitize_log_text(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut token = String::new();
+    let flush = |token: &mut String, out: &mut String| {
+        if token.is_empty() {
+            return;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&sanitize_log_token(token));
+        token.clear();
+    };
+    for ch in raw.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            flush(&mut token, &mut out);
+        } else {
+            token.push(ch);
+        }
+    }
+    flush(&mut token, &mut out);
+    if out.chars().count() > max_chars {
+        out.chars()
+            .take(max_chars.saturating_sub(3))
+            .collect::<String>()
+            + "..."
+    } else {
+        out
+    }
+}
+
+fn fmt_ms(ms: f64) -> String {
+    if ms.is_finite() && ms > 0.0 {
+        format!("{:.1}", ms)
+    } else {
+        "0.0".to_owned()
+    }
+}
+
+struct OneDec(Option<f64>);
+
+impl std::fmt::Display for OneDec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0.filter(|v| v.is_finite()) {
+            Some(v) => write!(f, "{:.1}", v.max(0.0)),
+            None => f.write_str("none"),
+        }
+    }
+}
+
+fn finish_reason_code(outcome: &str, explicit: Option<&str>) -> &'static str {
+    match explicit.unwrap_or(outcome) {
+        "length" => "length",
+        "tool_calls" => "tool_calls",
+        "cancelled" | "cancel" => "cancel",
+        "error" => "error",
+        _ => "stop",
+    }
+}
+
+fn restore_outcome(timings: Option<&RequestTimings>) -> &'static str {
+    match timings {
+        None => "unknown",
+        Some(t) if t.restore_tier == "none" => "none",
+        Some(t) if matches!(t.restore_reason, "ok" | "hit" | "partial") => "hit",
+        Some(_) => "miss",
+    }
+}
+
+/// Extra context for the structured per-request INFO summary line.
+#[derive(Clone, Copy)]
+pub(crate) struct RequestLogMeta<'a> {
+    pub correlation_id: Option<&'a str>,
+    pub model: &'a str,
+    pub finish_reason: Option<&'a str>,
+    pub error: Option<&'a str>,
+    pub status: Option<u16>,
+}
+
+/// Emit ONE structured INFO summary line per terminal request (and the
+/// optional diagnostics JSONL record). `timings` is `None` for `Error`
+/// paths where the scheduler sent no terminal timing breakdown.
+pub(crate) fn record_request_summary(
     diagnostics: &Option<Arc<DiagnosticsSink>>,
     req_id: u64,
     endpoint: &'static str,
@@ -112,6 +290,7 @@ pub(crate) fn record_diag_request_summary(
     cached_tokens: usize,
     completion_tokens: usize,
     timings: Option<&RequestTimings>,
+    meta: RequestLogMeta<'_>,
 ) {
     let (queue_wait_ms, prep_ms, restore_ms, prefill_ms, decode_ms, total_ms) = match timings {
         Some(t) => (
@@ -134,25 +313,83 @@ pub(crate) fn record_diag_request_summary(
     } else {
         0.0
     };
-    // Emit live per-request summary unconditionally (even when `--diagnostics` is off).
-    let (status, cancelled, finish_reason) = match outcome {
-        "error" => (500u16, false, "error"),
-        "cancelled" => (200u16, true, "cancel"),
-        "length" => (200u16, false, "length"),
-        "tool_calls" => (200u16, false, "tool_calls"),
-        _ => (200u16, false, "stop"),
-    };
-    crate::cli::ui::log_request_summary(&crate::cli::ui::RequestLog {
-        status,
-        prompt_tokens,
-        cached_tokens,
-        completion_tokens,
-        ttft_ms: timings.and_then(|t| t.ttft_ms),
-        decode_tps: (decode_ms > 0.0 && completion_tokens > 0).then_some(decode_tps),
-        wall_ms: total_ms,
-        finish_reason,
-        cancelled,
+    let status = meta.status.unwrap_or(match outcome {
+        "error" => 500u16,
+        _ => 200u16,
     });
+    let finish_reason = finish_reason_code(outcome, meta.finish_reason);
+    let request_id = summary_request_id(diagnostics, req_id);
+    let correlation_id = meta
+        .correlation_id
+        .and_then(sanitize_correlation_id)
+        .unwrap_or_else(|| request_id.clone());
+    let model = {
+        let s = sanitize_log_text(meta.model, 96);
+        if s.is_empty() {
+            "unknown".to_owned()
+        } else {
+            s
+        }
+    };
+    let error = match meta.error {
+        Some(e) if !e.trim().is_empty() => sanitize_log_text(e, 240),
+        _ => "none".to_owned(),
+    };
+    let log_restore_tier = timings.map_or("unknown", |t| t.restore_tier);
+    let log_restore_reason = timings.map_or("unknown", |t| t.restore_reason);
+    let log_restore_outcome = restore_outcome(timings);
+    let cancelled = outcome == "cancelled";
+    // Emit live per-request summary unconditionally (even when `--diagnostics` is off).
+    let caps = crate::cli::ui::caps();
+    if caps.stderr_tty && !caps.rust_log_set {
+        crate::cli::ui::log_request_summary(&crate::cli::ui::RequestLog {
+            status,
+            prompt_tokens,
+            cached_tokens,
+            completion_tokens,
+            ttft_ms: timings.and_then(|t| t.ttft_ms),
+            decode_tps: (decode_ms > 0.0 && completion_tokens > 0).then_some(decode_tps),
+            wall_ms: total_ms,
+            finish_reason,
+            cancelled,
+        });
+    } else {
+        tracing::info!(
+            target: "glimmer_forge::req",
+            request_id = %request_id,
+            correlation_id = %correlation_id,
+            req_id = req_id,
+            endpoint = %endpoint,
+            model = %model,
+            status = status,
+            outcome = %outcome,
+            finish_reason = %finish_reason,
+            reason = %finish_reason,
+            stream = stream,
+            prompt_tokens = prompt_tokens,
+            cached_tokens = cached_tokens,
+            generated_tokens = completion_tokens,
+            completion_tokens = completion_tokens,
+            in_tok = prompt_tokens,
+            cached = cached_tokens,
+            out_tok = completion_tokens,
+            queue_ms = %fmt_ms(queue_wait_ms),
+            queue_wait_ms = %fmt_ms(queue_wait_ms),
+            prep_ms = %fmt_ms(prep_ms),
+            restore_ms = %fmt_ms(restore_ms),
+            restore_tier = %log_restore_tier,
+            restore_outcome = %log_restore_outcome,
+            restore_reason = %log_restore_reason,
+            prefill_ms = %fmt_ms(prefill_ms),
+            decode_ms = %fmt_ms(decode_ms),
+            ttft_ms = %OneDec(timings.and_then(|t| t.ttft_ms)),
+            total_ms = %fmt_ms(total_ms),
+            wall_ms = %fmt_ms(total_ms),
+            decode_tps = %OneDec((decode_ms > 0.0 && completion_tokens > 0).then_some(decode_tps)),
+            error = %error,
+            "request"
+        );
+    }
     let Some(diag) = diagnostics.as_ref() else {
         return;
     };
@@ -195,6 +432,198 @@ pub(crate) fn record_diag_request_summary(
         disk_pending_bytes: timings.map_or(0, |t| t.disk_pending_bytes),
     };
     let _ = diag.record_request_summary(record);
+}
+
+/// Backwards-compatible wrapper used by focused unit tests and older callers.
+#[cfg(test)]
+pub(crate) fn record_diag_request_summary(
+    diagnostics: &Option<Arc<DiagnosticsSink>>,
+    req_id: u64,
+    endpoint: &'static str,
+    stream: bool,
+    outcome: &str,
+    prompt_tokens: usize,
+    cached_tokens: usize,
+    completion_tokens: usize,
+    timings: Option<&RequestTimings>,
+) {
+    record_request_summary(
+        diagnostics,
+        req_id,
+        endpoint,
+        stream,
+        outcome,
+        prompt_tokens,
+        cached_tokens,
+        completion_tokens,
+        timings,
+        RequestLogMeta {
+            correlation_id: None,
+            model: "",
+            finish_reason: None,
+            error: None,
+            status: None,
+        },
+    );
+}
+
+/// Log a pre-enqueue rejection (validation/auth/body-limit/route) once.
+/// Only bounded reason codes are logged; no request bodies or raw paths.
+pub(crate) fn log_request_rejection(
+    request_id: &str,
+    endpoint: &'static str,
+    status: u16,
+    reason: &'static str,
+) {
+    let id = correlation_id_for_rejection(Some(request_id));
+    if status >= 500 {
+        tracing::warn!(
+            target: "glimmer_forge::req",
+            request_id = %id,
+            correlation_id = %id,
+            endpoint = %endpoint,
+            status = status,
+            outcome = %"rejected",
+            reason = %reason,
+            reason_code = %reason,
+            "request rejected"
+        );
+    } else {
+        tracing::info!(
+            target: "glimmer_forge::req",
+            request_id = %id,
+            correlation_id = %id,
+            endpoint = %endpoint,
+            status = status,
+            outcome = %"rejected",
+            reason = %reason,
+            reason_code = %reason,
+            "request rejected"
+        );
+    }
+}
+
+/// Drop guard for SSE streams: if the spawned task exits without a
+/// terminal `Done`/`Error` (client disconnect via `sse_tx.closed()`, a
+/// failed `sse_tx.send`, or any early `return`), this records an
+/// `outcome = "cancelled"` diagnostics summary instead of vanishing.
+/// Terminal branches disarm it before breaking, so completed/errored
+/// streams emit exactly one summary.
+pub(crate) struct SseCancelGuard {
+    diagnostics: Option<Arc<DiagnosticsSink>>,
+    req_id: u64,
+    request_id: String,
+    model: String,
+    endpoint: &'static str,
+    started_at: Instant,
+    armed: Cell<bool>,
+    prompt_tokens: Cell<usize>,
+    cached_tokens: Cell<usize>,
+    completion_tokens: Cell<usize>,
+    ttft_ms: Cell<Option<f64>>,
+    last_tok_at: Cell<Option<Instant>>,
+}
+
+impl SseCancelGuard {
+    pub(crate) fn new(
+        diagnostics: Option<Arc<DiagnosticsSink>>,
+        req_id: u64,
+        endpoint: &'static str,
+        started_at: Instant,
+    ) -> Self {
+        Self {
+            diagnostics,
+            req_id,
+            request_id: fallback_request_id(req_id),
+            model: String::new(),
+            endpoint,
+            started_at,
+            armed: Cell::new(true),
+            prompt_tokens: Cell::new(0),
+            cached_tokens: Cell::new(0),
+            completion_tokens: Cell::new(0),
+            ttft_ms: Cell::new(None),
+            last_tok_at: Cell::new(None),
+        }
+    }
+
+    pub(crate) fn with_context(mut self, correlation_id: String, model: &str) -> Self {
+        self.request_id = correlation_id;
+        self.model = model.to_owned();
+        self
+    }
+
+    pub(crate) fn disarm(&self) {
+        self.armed.set(false);
+    }
+
+    pub(crate) fn note_prompt(&self, total: usize, cache: usize) {
+        self.prompt_tokens.set(total);
+        self.cached_tokens.set(cache);
+    }
+
+    pub(crate) fn note_token(&self, now: Instant) {
+        let prev = self.completion_tokens.get();
+        if prev == 0 && self.ttft_ms.get().is_none() {
+            let ms = now.saturating_duration_since(self.started_at).as_secs_f64() * 1000.0;
+            self.ttft_ms.set(Some(ms));
+        }
+        self.last_tok_at.set(Some(now));
+        self.completion_tokens.set(prev + 1);
+    }
+
+    pub(crate) fn snapshot(&self) -> (usize, usize, usize, crate::scheduler::RequestTimings) {
+        let wall_ms = self.started_at.elapsed().as_secs_f64() * 1000.0;
+        let ttft_ms = self.ttft_ms.get();
+        let completion_tokens = self.completion_tokens.get();
+        let decode_ms = match (ttft_ms, self.last_tok_at.get()) {
+            (Some(ttft), Some(last)) if completion_tokens > 1 => {
+                (last.saturating_duration_since(self.started_at).as_secs_f64() * 1000.0 - ttft)
+                    .max(0.0)
+            }
+            _ => 0.0,
+        };
+        let timings = crate::scheduler::RequestTimings {
+            ttft_ms,
+            decode_ms,
+            total_ms: wall_ms,
+            restore_tier: "none",
+            restore_reason: "none",
+            ..crate::scheduler::RequestTimings::default()
+        };
+        (
+            self.prompt_tokens.get(),
+            self.cached_tokens.get(),
+            completion_tokens,
+            timings,
+        )
+    }
+}
+
+impl Drop for SseCancelGuard {
+    fn drop(&mut self) {
+        if self.armed.get() {
+            let (prompt_tokens, cached_tokens, completion_tokens, timings) = self.snapshot();
+            record_request_summary(
+                &self.diagnostics,
+                self.req_id,
+                self.endpoint,
+                true,
+                "cancelled",
+                prompt_tokens,
+                cached_tokens,
+                completion_tokens,
+                Some(&timings),
+                RequestLogMeta {
+                    correlation_id: Some(&self.request_id),
+                    model: &self.model,
+                    finish_reason: Some("cancel"),
+                    error: None,
+                    status: Some(200),
+                },
+            );
+        }
+    }
 }
 
 /// Snapshot of a single inference slot for `GET /slots` (llama.cpp shape).

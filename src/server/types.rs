@@ -348,6 +348,17 @@ pub fn parse_openai_logprobs_params(
     })
 }
 
+/// Bounded rejection reason attached to pre-enqueue error responses so the
+/// server observability middleware can log each rejection once without
+/// inspecting bodies or raw paths.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RejectReason(pub &'static str);
+
+pub(crate) fn tag_reject_reason(mut resp: Response, reason: &'static str) -> Response {
+    resp.extensions_mut().insert(RejectReason(reason));
+    resp
+}
+
 pub(crate) fn openai_error_json(
     message: &str,
     err_type: &str,
@@ -375,12 +386,15 @@ pub(crate) fn openai_error_response(
 }
 
 pub(crate) fn openai_invalid_request(message: &str, param: Option<&str>) -> Response {
-    openai_error_response(
-        StatusCode::BAD_REQUEST,
-        message,
-        "invalid_request_error",
-        param,
-        None,
+    tag_reject_reason(
+        openai_error_response(
+            StatusCode::BAD_REQUEST,
+            message,
+            "invalid_request_error",
+            param,
+            None,
+        ),
+        "invalid_request",
     )
 }
 
@@ -401,12 +415,21 @@ pub(crate) fn openai_rejection_response(
     rej: &axum::extract::rejection::JsonRejection,
     param: Option<&str>,
 ) -> Response {
-    openai_error_response(
-        json_rejection_status(rej),
-        &rej.body_text(),
-        "invalid_request_error",
-        param,
-        None,
+    let status = json_rejection_status(rej);
+    let reason = match status {
+        StatusCode::PAYLOAD_TOO_LARGE => "payload_too_large",
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => "unsupported_media_type",
+        _ => "invalid_json",
+    };
+    tag_reject_reason(
+        openai_error_response(
+            status,
+            &rej.body_text(),
+            "invalid_request_error",
+            param,
+            None,
+        ),
+        reason,
     )
 }
 
@@ -448,16 +471,24 @@ pub(crate) fn anthropic_error_response(
 }
 
 pub(crate) fn anthropic_invalid_request(message: &str) -> Response {
-    anthropic_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", message)
+    tag_reject_reason(
+        anthropic_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", message),
+        "invalid_request",
+    )
 }
 
 pub(crate) fn anthropic_rejection_response(
     rej: &axum::extract::rejection::JsonRejection,
 ) -> Response {
-    anthropic_error_response(
-        json_rejection_status(rej),
-        "invalid_request_error",
-        &rej.body_text(),
+    let status = json_rejection_status(rej);
+    let reason = match status {
+        StatusCode::PAYLOAD_TOO_LARGE => "payload_too_large",
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => "unsupported_media_type",
+        _ => "invalid_json",
+    };
+    tag_reject_reason(
+        anthropic_error_response(status, "invalid_request_error", &rej.body_text()),
+        reason,
     )
 }
 

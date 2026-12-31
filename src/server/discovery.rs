@@ -5,7 +5,7 @@
 use super::types::{
     anthropic_error_response, anthropic_invalid_request, anthropic_rejection_response,
     openai_error_response, openai_rejection_response, parse_anthropic_thinking_with_default,
-    validate_tools, AnthropicCountTokensReq, DetokenizeReq, TokenizeReq,
+    tag_reject_reason, validate_tools, AnthropicCountTokensReq, DetokenizeReq, TokenizeReq,
 };
 use super::HttpState;
 use crate::chat::{render_muse_chat_chunks_with_replay, ChatMessage, PromptPart};
@@ -55,12 +55,15 @@ pub(crate) async fn tokenize_handler(
         Err(rej) => return openai_rejection_response(&rej, None),
     };
     let Some(tok) = st.tok.as_ref() else {
-        return openai_error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "tokenizer is not attached to HTTP server state",
-            "server_error",
-            None,
-            None,
+        return tag_reject_reason(
+            openai_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "tokenizer is not attached to HTTP server state",
+                "server_error",
+                None,
+                None,
+            ),
+            "tokenizer_unavailable",
         );
     };
     let add_special = req.add_special.unwrap_or(false);
@@ -96,12 +99,15 @@ pub(crate) async fn detokenize_handler(
         Err(rej) => return openai_rejection_response(&rej, None),
     };
     let Some(tok) = st.tok.as_ref() else {
-        return openai_error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "tokenizer is not attached to HTTP server state",
-            "server_error",
-            None,
-            None,
+        return tag_reject_reason(
+            openai_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "tokenizer is not attached to HTTP server state",
+                "server_error",
+                None,
+                None,
+            ),
+            "tokenizer_unavailable",
         );
     };
     let content = tok.decode(&req.tokens, false);
@@ -117,7 +123,7 @@ pub(crate) async fn anthropic_count_tokens_handler(
         Err(rej) => return anthropic_rejection_response(&rej),
     };
     if let Err(msg) = validate_tools(req.tools.as_deref()) {
-        return anthropic_invalid_request(&msg);
+        return tag_reject_reason(anthropic_invalid_request(&msg), "invalid_tools");
     }
     let (anth_thinking, anth_strength) =
         match parse_anthropic_thinking_with_default(
@@ -126,13 +132,21 @@ pub(crate) async fn anthropic_count_tokens_handler(
             st.default_reasoning_strength,
         ) {
             Ok(v) => v,
-            Err(msg) => return anthropic_invalid_request(&msg),
+            Err(msg) => {
+                return tag_reject_reason(
+                    anthropic_invalid_request(&msg),
+                    "invalid_thinking",
+                )
+            }
         };
     let Some(tok) = st.tok.as_ref() else {
-        return anthropic_error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "api_error",
-            "tokenizer is not attached to HTTP server state",
+        return tag_reject_reason(
+            anthropic_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "api_error",
+                "tokenizer is not attached to HTTP server state",
+            ),
+            "tokenizer_unavailable",
         );
     };
 
@@ -160,7 +174,12 @@ pub(crate) async fn anthropic_count_tokens_handler(
             None,
         ) {
             Ok(parts) => parts,
-            Err(msg) => return anthropic_invalid_request(&msg),
+            Err(msg) => {
+                return tag_reject_reason(
+                    anthropic_invalid_request(&msg),
+                    "invalid_messages",
+                )
+            }
         }
     };
 
@@ -169,8 +188,11 @@ pub(crate) async fn anthropic_count_tokens_handler(
         match part {
             PromptPart::TextChunk(s) => text_chunks.push(s),
             PromptPart::ImageBytes(_) => {
-                return anthropic_invalid_request(
-                    "image token counting is not supported on /v1/messages/count_tokens",
+                return tag_reject_reason(
+                    anthropic_invalid_request(
+                        "image token counting is not supported on /v1/messages/count_tokens",
+                    ),
+                    "invalid_messages",
                 );
             }
         }

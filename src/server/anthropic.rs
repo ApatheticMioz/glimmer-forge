@@ -3,12 +3,20 @@
 use super::openai::atem_tool_grammar_lark;
 use super::types::{
     anthropic_error_response, anthropic_invalid_request, anthropic_rejection_response,
-    anthropic_scheduler_error, parse_anthropic_thinking_with_default, validate_tools,
-    AnthropicReq,
+    anthropic_scheduler_error, parse_anthropic_thinking_with_default, tag_reject_reason,
+    validate_tools, AnthropicReq,
 };
 use axum::http::StatusCode;
-use super::telemetry::{diag_outcome_from_finish_reason, record_diag_request_summary};
-use super::{joined_token_text, record_raw_turn, try_enqueue_request, HttpState};
+use axum::Extension;
+use tower_http::request_id::RequestId;
+use super::telemetry::{
+    correlation_id_from_request, diag_outcome_from_finish_reason, record_request_summary,
+    sanitize_log_text, summary_request_id, RequestLogMeta,
+};
+use super::{
+    joined_token_text, mark_request_summary_emitted, record_raw_turn, try_enqueue_request,
+    HttpState,
+};
 use tokio::sync::mpsc::error::TrySendError;
 use crate::chat::{
     atem_grammar_enabled, parse_assistant_tokens_ex, render_muse_chat_chunks_with_replay,
@@ -26,6 +34,7 @@ use tokio::sync::mpsc;
 
 pub(crate) async fn anthropic_messages_handler(
     State(st): State<Arc<HttpState>>,
+    Extension(request_id_ext): Extension<RequestId>,
     payload: Result<Json<AnthropicReq>, JsonRejection>,
 ) -> Response {
     let t_http_recv = std::time::Instant::now();
@@ -35,7 +44,7 @@ pub(crate) async fn anthropic_messages_handler(
     };
 
     if let Err(msg) = validate_tools(req.tools.as_deref()) {
-        return anthropic_invalid_request(&msg);
+        return tag_reject_reason(anthropic_invalid_request(&msg), "invalid_tools");
     }
 
     let (anth_thinking, anth_strength) =
@@ -45,7 +54,12 @@ pub(crate) async fn anthropic_messages_handler(
             st.default_reasoning_strength,
         ) {
             Ok(v) => v,
-            Err(msg) => return anthropic_invalid_request(&msg),
+            Err(msg) => {
+                return tag_reject_reason(
+                    anthropic_invalid_request(&msg),
+                    "invalid_thinking",
+                )
+            }
         };
 
     let mut msgs = Vec::with_capacity(req.messages.len() + 1);
@@ -81,10 +95,13 @@ pub(crate) async fn anthropic_messages_handler(
     let has_tools = tools_owned.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
     let compiled_grammar = if has_tools && atem_grammar_enabled() {
         if st.grammar.is_none() {
-            return anthropic_error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "api_error",
-                "grammar engine unavailable",
+            return tag_reject_reason(
+                anthropic_error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "api_error",
+                    "grammar engine unavailable",
+                ),
+                "grammar_engine_unavailable",
             );
         }
         if let (Some(ge), Some(tools)) = (st.grammar.as_ref(), tools_owned.as_deref()) {
@@ -92,13 +109,21 @@ pub(crate) async fn anthropic_messages_handler(
                 Ok(lark) => match ge.compile_lark(lark) {
                     Ok(m) => Some(m),
                     Err(e) => {
-                        return anthropic_invalid_request(&format!(
-                            "ATEM grammar compilation failed: {}",
-                            e
-                        ));
+                        return tag_reject_reason(
+                            anthropic_invalid_request(&format!(
+                                "ATEM grammar compilation failed: {}",
+                                e
+                            )),
+                            "invalid_tools",
+                        );
                     }
                 },
-                Err(msg) => return anthropic_invalid_request(&msg),
+                Err(msg) => {
+                    return tag_reject_reason(
+                        anthropic_invalid_request(&msg),
+                        "invalid_tools",
+                    )
+                }
             }
         } else {
             None
@@ -118,7 +143,12 @@ pub(crate) async fn anthropic_messages_handler(
             st.video_cfg.as_ref(),
         ) {
             Ok(parts) => parts,
-            Err(msg) => return anthropic_invalid_request(&msg),
+            Err(msg) => {
+                return tag_reject_reason(
+                    anthropic_invalid_request(&msg),
+                    "invalid_messages",
+                )
+            }
         }
     };
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -144,27 +174,35 @@ pub(crate) async fn anthropic_messages_handler(
     ) {
         Ok(id) => id,
         Err(TrySendError::Full(_)) => {
-            return anthropic_error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "api_error",
-                "server overloaded",
+            return tag_reject_reason(
+                anthropic_error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "api_error",
+                    "server overloaded",
+                ),
+                "server_overloaded",
             );
         }
         Err(TrySendError::Closed(_)) => {
-            return anthropic_error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "api_error",
-                "server overloaded",
+            return tag_reject_reason(
+                anthropic_error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "api_error",
+                    "server overloaded",
+                ),
+                "server_overloaded",
             );
         }
     };
     let msg_id = format!("msg_{}", req_id);
+    let correlation_id = correlation_id_from_request(&request_id_ext, req_id);
 
     if stream_mode {
         return super::stream::anthropic_sse(
             &st,
             rx,
             req_id,
+            correlation_id,
             msg_id,
             model_id,
             anth_thinking,
@@ -203,7 +241,7 @@ pub(crate) async fn anthropic_messages_handler(
                     stop_reason = "max_tokens".to_string();
                 }
                 st.telemetry.observe_request_phase_timings(&timings);
-                record_diag_request_summary(
+                record_request_summary(
                     &st.diagnostics,
                     req_id,
                     "anthropic_messages",
@@ -213,12 +251,24 @@ pub(crate) async fn anthropic_messages_handler(
                     cached_tokens,
                     completion_tokens,
                     Some(&timings),
+                    RequestLogMeta {
+                        correlation_id: Some(&correlation_id),
+                        model: &model_id,
+                        finish_reason: Some(&finish_reason),
+                        error: None,
+                        status: None,
+                    },
                 );
                 saw_done = true;
                 break;
             }
             StreamEvent::Error(e) => {
-                record_diag_request_summary(
+                let status = if super::types::is_context_length_error(&e) {
+                    400
+                } else {
+                    500
+                };
+                record_request_summary(
                     &st.diagnostics,
                     req_id,
                     "anthropic_messages",
@@ -228,13 +278,30 @@ pub(crate) async fn anthropic_messages_handler(
                     cached_tokens,
                     tokens.len(),
                     None,
+                    RequestLogMeta {
+                        correlation_id: Some(&correlation_id),
+                        model: &model_id,
+                        finish_reason: Some("error"),
+                        error: Some(&e),
+                        status: Some(status),
+                    },
                 );
-                return anthropic_scheduler_error(&e);
+                tracing::error!(
+                    request_id = %summary_request_id(&st.diagnostics, req_id),
+                    correlation_id = %correlation_id,
+                    req_id = req_id,
+                    endpoint = "anthropic_messages",
+                    status = status,
+                    error = %sanitize_log_text(&e, 240),
+                    "HTTP request error"
+                );
+                return mark_request_summary_emitted(anthropic_scheduler_error(&e));
             }
         }
     }
     if !saw_done {
-        record_diag_request_summary(
+        let err = "inference stream closed unexpectedly";
+        record_request_summary(
             &st.diagnostics,
             req_id,
             "anthropic_messages",
@@ -244,8 +311,15 @@ pub(crate) async fn anthropic_messages_handler(
             cached_tokens,
             tokens.len(),
             None,
+            RequestLogMeta {
+                correlation_id: Some(&correlation_id),
+                model: &model_id,
+                finish_reason: Some("error"),
+                error: Some(err),
+                status: Some(500),
+            },
         );
-        return anthropic_scheduler_error("inference stream closed unexpectedly");
+        return mark_request_summary_emitted(anthropic_scheduler_error(err));
     }
 
     let raw = joined_token_text(&tokens);

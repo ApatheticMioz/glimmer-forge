@@ -30,6 +30,8 @@ mod stream;
 mod telemetry;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_observability;
 mod types;
 
 #[allow(unused_imports)]
@@ -42,7 +44,7 @@ use discovery::{
 };
 use health::{health_handler, metrics_handler, models_handler};
 use openai::chat_completions_handler;
-use types::{anthropic_error_response, openai_error_response};
+use types::{anthropic_error_response, openai_error_response, tag_reject_reason, RejectReason};
 
 #[allow(unused_imports)]
 pub use types::{
@@ -176,20 +178,92 @@ async fn auth_middleware(
         return next.run(req).await;
     }
     if req.uri().path().starts_with("/v1/messages") {
-        anthropic_error_response(
-            StatusCode::UNAUTHORIZED,
-            "authentication_error",
-            "Invalid or missing API key",
+        tag_reject_reason(
+            anthropic_error_response(
+                StatusCode::UNAUTHORIZED,
+                "authentication_error",
+                "Invalid or missing API key",
+            ),
+            "invalid_api_key",
         )
     } else {
-        openai_error_response(
-            StatusCode::UNAUTHORIZED,
-            "Invalid or missing API key",
-            "authentication_error",
-            None,
-            Some("invalid_api_key"),
+        tag_reject_reason(
+            openai_error_response(
+                StatusCode::UNAUTHORIZED,
+                "Invalid or missing API key",
+                "authentication_error",
+                None,
+                Some("invalid_api_key"),
+            ),
+            "invalid_api_key",
         )
     }
+}
+
+/// Marker for responses whose request outcome already emitted a request
+/// summary (post-enqueue failures); the rejection middleware must not log a
+/// second pre-enqueue line for them.
+#[derive(Clone, Copy)]
+pub(crate) struct SkipRejectLog;
+
+pub(crate) fn mark_request_summary_emitted(mut resp: Response) -> Response {
+    resp.extensions_mut().insert(SkipRejectLog);
+    resp
+}
+
+fn endpoint_label(path: &str) -> &'static str {
+    match path {
+        "/v1/chat/completions" => "openai_chat",
+        "/v1/messages" => "anthropic_messages",
+        "/v1/messages/count_tokens" => "anthropic_count_tokens",
+        "/v1/models" => "models",
+        "/props" => "props",
+        "/slots" => "slots",
+        "/tokenize" => "tokenize",
+        "/detokenize" => "detokenize",
+        "/health" | "/v1/health" => "health",
+        "/metrics" => "metrics",
+        _ => "unknown",
+    }
+}
+
+fn default_reject_reason(status: u16) -> &'static str {
+    match status {
+        400 | 422 => "invalid_request",
+        401 => "invalid_api_key",
+        403 => "forbidden",
+        404 => "route_not_found",
+        405 => "method_not_allowed",
+        413 => "payload_too_large",
+        415 => "unsupported_media_type",
+        429 => "rate_limited",
+        503 => "service_unavailable",
+        500..=599 => "internal_error",
+        _ => "request_rejected",
+    }
+}
+
+async fn log_rejections_middleware(req: Request, next: Next) -> Response {
+    let endpoint = endpoint_label(req.uri().path());
+    let raw_request_id = req
+        .extensions()
+        .get::<tower_http::request_id::RequestId>()
+        .and_then(|r| r.header_value().to_str().ok())
+        .map(str::to_owned);
+    let request_id = telemetry::correlation_id_for_rejection(raw_request_id.as_deref());
+    let resp = next.run(req).await;
+    let status = resp.status();
+    if (status.is_client_error() || status.is_server_error())
+        && resp.extensions().get::<SkipRejectLog>().is_none()
+    {
+        let reason = resp
+            .extensions()
+            .get::<RejectReason>()
+            .map(|r| r.0)
+            .unwrap_or_else(|| default_reject_reason(status.as_u16()));
+        telemetry::log_request_rejection(&request_id, endpoint, status.as_u16(), reason);
+    }
+    resp
 }
 
 pub(crate) fn joined_token_text(tokens: &[(u32, String)]) -> String {
@@ -314,6 +388,7 @@ pub fn build_router_with_options(state: Arc<AppState>, opts: ServerOptions) -> R
             axum::http::HeaderValue::from_static("nosniff"),
         ))
         .layer(TraceLayer::new_for_http())
+        .layer(middleware::from_fn(log_rejections_middleware))
         .layer(PropagateRequestIdLayer::x_request_id())
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
         .with_state(ctx)

@@ -64,7 +64,7 @@ fn make_metrics(model_name: &str) -> Arc<ServerMetrics> {
     })
 }
 
-fn make_test_state() -> (Arc<AppState>, mpsc::Receiver<GenRequest>) {
+pub(super) fn make_test_state() -> (Arc<AppState>, mpsc::Receiver<GenRequest>) {
     let (req_tx, req_rx) = mpsc::channel(64);
     let state = Arc::new(AppState {
         sched: EngineSchedulerHandle {
@@ -80,7 +80,7 @@ fn make_test_state() -> (Arc<AppState>, mpsc::Receiver<GenRequest>) {
     (state, req_rx)
 }
 
-fn make_test_tokenizer() -> Arc<Tokenizer> {
+pub(super) fn make_test_tokenizer() -> Arc<Tokenizer> {
     Arc::new(Tokenizer::from_test_pieces(&[
         ("hello", false),
         ("world", false),
@@ -88,7 +88,7 @@ fn make_test_tokenizer() -> Arc<Tokenizer> {
     ]))
 }
 
-async fn spawn_server(
+pub(super) async fn spawn_server(
     state: Arc<AppState>,
     opts: ServerOptions,
 ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
@@ -101,7 +101,7 @@ async fn spawn_server(
     (addr, handle)
 }
 
-async fn http_req(
+pub(super) async fn http_req(
     addr: std::net::SocketAddr,
     method: &str,
     path: &str,
