@@ -136,8 +136,6 @@ mod imp {
     const LOCK_EX: c_int = 2;
     const LOCK_NB: c_int = 4;
     const LOCK_UN: c_int = 8;
-    const EWOULDBLOCK: i32 = 11;
-    const EAGAIN: i32 = 11;
 
     extern "C" {
         fn flock(fd: c_int, operation: c_int) -> c_int;
@@ -159,8 +157,9 @@ mod imp {
     }
 
     pub(super) fn is_busy(e: &io::Error) -> bool {
-        matches!(e.raw_os_error(), Some(EWOULDBLOCK) | Some(EAGAIN))
-            || e.kind() == io::ErrorKind::WouldBlock
+        // std maps EAGAIN/EWOULDBLOCK to WouldBlock on every Unix target, so
+        // this avoids hard-coding raw errno values that alias per platform.
+        e.kind() == io::ErrorKind::WouldBlock
     }
 }
 
