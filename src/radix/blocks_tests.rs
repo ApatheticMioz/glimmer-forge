@@ -590,14 +590,96 @@ fn startup_chain_prunes_partial_root() {
 #[test]
 fn startup_chain_validates_leaf_block_len() {
     let full = KV_GLOBAL_PAGE as u16;
-    assert!(kept_hashes(vec![discovered_page(0x50, 0, 0, full - 1)]).is_empty());
+    let min = RADIX_SUB_ALIGN as u16;
+    // Invalid leaves: below the sub-page alignment, above a global page, or
+    // unaligned are rejected.
+    assert!(kept_hashes(vec![discovered_page(0x50, 0, 0, min - 1)]).is_empty());
+    assert!(kept_hashes(vec![discovered_page(0x51, 0, 0, full + 1)]).is_empty());
+    assert!(kept_hashes(vec![discovered_page(0x52, 0, 0, full - 1)]).is_empty());
+    // A sub-page root leaf is valid.
+    assert_eq!(kept_hashes(vec![discovered_page(0x60, 0, 0, min)]), vec![0x60]);
+    // A full-page root followed by a sub-page tail leaf is valid.
     assert_eq!(
         kept_hashes(vec![
-            discovered_page(0x52, 0, 0, full),
-            discovered_page(0x53, 0x52, 1, full - 1),
+            discovered_page(0x70, 0, 0, full),
+            discovered_page(0x71, 0x70, 1, full - min),
         ]),
-        vec![0x52]
+        vec![0x70, 0x71]
     );
+    // Invalid leaves under a full root are pruned while the root survives.
+    assert_eq!(
+        kept_hashes(vec![
+            discovered_page(0x80, 0, 0, full),
+            discovered_page(0x81, 0x80, 1, min - 1),
+        ]),
+        vec![0x80]
+    );
+    assert_eq!(
+        kept_hashes(vec![
+            discovered_page(0x82, 0, 0, full),
+            discovered_page(0x83, 0x82, 1, full + 1),
+        ]),
+        vec![0x82]
+    );
+    // Sub-page blocks are valid only as leaves; a full child under a sub-page
+    // root is rejected while the partial root itself survives.
+    assert_eq!(
+        kept_hashes(vec![
+            discovered_page(0x90, 0, 0, min),
+            discovered_page(0x91, 0x90, 1, full),
+        ]),
+        vec![0x90]
+    );
+}
+
+#[test]
+fn startup_chain_keeps_valid_partial_root_and_tail_files_across_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let fp = 0x9100;
+    let full = KV_GLOBAL_PAGE as u16;
+    let min = RADIX_SUB_ALIGN as u16;
+    let ns;
+    {
+        let tier = make_disk_tier(dir.path(), fp, u64::MAX / 2);
+        ns = tier.namespace_dir.clone();
+        assert!(tier.enqueue_page(0x60, 0, 0, min, Arc::from([1u8; 16])));
+        assert!(tier.enqueue_page(0x70, 0, 0, full, Arc::from([2u8; 16])));
+        assert!(tier.enqueue_page(0x71, 0x70, 1, 96, Arc::from([3u8; 16])));
+        wait_until(
+            || tier.writes.load(std::sync::atomic::Ordering::SeqCst) == 3,
+            "partial leaf disk writes",
+        );
+    }
+    let (tier, discovered, _) = DiskKvTier::open_with_provider(
+        dir.path(),
+        fp,
+        1 << 30,
+        Arc::new(TestSpace { free: u64::MAX / 2, total: 1u64 << 40 }),
+    )
+    .unwrap();
+    assert_eq!(discovered.len(), 3);
+    let mgr = RadixKvManager::new_with_tiers(
+        64,
+        0,
+        0,
+        Some((tier, discovered, Vec::new())),
+        std::ptr::null_mut(),
+    )
+    .unwrap();
+    assert_eq!(mgr.blocks.get(&0x60).map(|b| b.block_len), Some(min as usize));
+    assert_eq!(mgr.blocks.get(&0x70).map(|b| b.block_len), Some(full as usize));
+    assert_eq!(mgr.blocks.get(&0x71).map(|b| b.block_len), Some(96));
+    assert_eq!(
+        mgr.disk_tier_ref().unwrap().evictions.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "valid partial leaves must not be pruned or counted as evictions"
+    );
+    for hash in [0x60u64, 0x70, 0x71] {
+        assert!(
+            super::super::disk_index::page_path(&ns, hash).exists(),
+            "valid partial record {hash:#x} must survive restart and startup chain validation"
+        );
+    }
 }
 
 #[test]

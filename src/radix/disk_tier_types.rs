@@ -57,4 +57,5 @@ pub struct DiskTierStats {
     pub used_bytes: u64, pub pending_jobs: u64, pub pending_bytes: u64, pub dropped_duplicate: u64,
     pub free_bytes: u64, pub reserve_bytes: u64, pub drop_counts: DiskDropCounts,
     pub evictions_by_reason: DiskEvictionCounts, pub last_drop_reason: Option<DiskDropReason>,
+    pub index_persistence_errors: u64, pub index_journal_degraded: bool,
 }

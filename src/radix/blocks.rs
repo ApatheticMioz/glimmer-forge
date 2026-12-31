@@ -209,19 +209,24 @@ impl RadixKvManager {
             mgr.disk_tier = Some(tier);
             // Startup chain integrity: keep only blocks with a continuous
             // parent chain to a root (idx 0; else full-page parent, idx+1),
-            // cycle-free. Prune orphans/cycles + orphan snaps with disk deletes.
+            // cycle-free. Ancestors must be full global pages; the leaf
+            // (including a sub-page root at idx 0 or a sub-page tail) may be
+            // any aligned 16..=128-token block. Prune orphans/cycles +
+            // orphan snaps with disk deletes.
             let by_hash: FxHashMap<u64, &DiscoveredBlock> = discovered.iter().map(|d| (d.hash, d)).collect();
             let chain_ok = |start: &DiscoveredBlock| -> bool {
                 let mut seen: FxHashSet<u64> = FxHashSet::default();
                 let mut cur = start;
+                let mut is_leaf = true;
                 loop {
                     if !seen.insert(cur.hash) { return false; }
-                    // Validate the leaf and every ancestor: block_len must
-                    // match a full global page before trusting any link.
-                    if cur.block_len as usize != KV_GLOBAL_PAGE { return false; }
+                    let len = cur.block_len as usize;
+                    if !(RADIX_SUB_ALIGN..=KV_GLOBAL_PAGE).contains(&len) || !len.is_multiple_of(RADIX_SUB_ALIGN) { return false; }
+                    if !is_leaf && len != KV_GLOBAL_PAGE { return false; }
                     if cur.parent_hash == 0 { return cur.block_idx == 0; }
                     let Some(par) = by_hash.get(&cur.parent_hash) else { return false };
                     if cur.block_idx as usize != par.block_idx as usize + 1 { return false; }
+                    is_leaf = false;
                     cur = par;
                 }
             };

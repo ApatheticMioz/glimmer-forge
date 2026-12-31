@@ -261,6 +261,130 @@ fn read_dir_failure_does_not_overwrite_snapshot_or_reset_journal() {
 }
 
 #[test]
+fn partial_scan_returns_valid_entries_in_memory_without_persisting() {
+    let dir = tempfile::tempdir().unwrap();
+    let fp = 0x6666_7777_8888_AAAAu128;
+    let ns;
+    {
+        let (tier, _, _) = open_tier(dir.path(), fp, 1 << 30);
+        ns = tier.namespace_dir.clone();
+        tier.enqueue_page(0xAA, 0, 0, 128, Arc::from([1u8; 16]));
+        tier.enqueue_page(0xAB, 0, 1, 128, Arc::from([2u8; 16]));
+        wait_writes(&tier, 2);
+    }
+    fs::remove_file(ns.join(INDEX_SNAPSHOT_NAME)).unwrap();
+    fs::remove_file(ns.join(INDEX_JOURNAL_NAME)).unwrap();
+    let v1 = page_path(&ns, 0xBB);
+    let mut h = [0u8; 44];
+    h[0..4].copy_from_slice(b"FGKV");
+    h[4..8].copy_from_slice(&1u32.to_le_bytes());
+    let mut v1_bytes = h.to_vec();
+    v1_bytes.extend_from_slice(&[1u8, 2, 3, 4]);
+    fs::write(&v1, v1_bytes).unwrap();
+
+    TEST_FAIL_REMOVE.with(|flag| flag.set(true));
+    let partial = open_namespace_index_detailed(&ns, fp).unwrap();
+    TEST_FAIL_REMOVE.with(|flag| flag.set(false));
+    assert!(!partial.ready, "per-entry error must block persistence");
+    assert_eq!(partial.errors, 1);
+    assert_eq!(partial.accepted, 2);
+    assert_eq!(partial.blocks.len(), 2, "valid entries still returned in memory");
+    assert!(!snapshot_file(dir.path(), fp).exists());
+    assert!(!journal_file(dir.path(), fp).exists());
+    assert!(v1.exists());
+    drop(partial);
+
+    let recovered = open_namespace_index_detailed(&ns, fp).unwrap();
+    assert!(recovered.ready);
+    assert_eq!(recovered.errors, 0);
+    assert_eq!(recovered.purged, 1);
+    assert_eq!(recovered.blocks.len(), 2);
+    assert!(!v1.exists());
+}
+
+#[test]
+fn truncated_v2_record_is_skipped_without_blocking_readiness() {
+    for mode in ["truncated_header", "truncated_payload", "short_prefix"] {
+        let dir = tempfile::tempdir().unwrap();
+        let fp = 0x7777_8888_9999_BBBBu128;
+        let ns = ns_dir(dir.path(), fp);
+        fs::create_dir_all(&ns).unwrap();
+        let path = page_path(&ns, 0x123);
+        let bytes = match mode {
+            "truncated_header" => {
+                let mut b = encode_header(DiskRecordKind::Page, 0x123, 0, 0, 128, &[1u8; 4]).to_vec();
+                b.truncate(HEADER_LEN - 7);
+                b
+            }
+            "truncated_payload" => {
+                let mut b = encode_header(DiskRecordKind::Page, 0x123, 0, 0, 128, &[1u8; 4]).to_vec();
+                b.extend_from_slice(&[1u8; 2]);
+                b
+            }
+            "short_prefix" => b"FGKV".to_vec(),
+            _ => unreachable!(),
+        };
+        fs::write(&path, bytes).unwrap();
+
+        let detailed = open_namespace_index_detailed(&ns, fp).unwrap();
+        assert_eq!(detailed.source, "scan", "mode {mode}");
+        assert!(detailed.ready, "truncated v2 must not block readiness: {mode}");
+        assert_eq!(detailed.errors, 0, "mode {mode}");
+        assert_eq!(detailed.accepted, 0, "mode {mode}");
+        assert!(detailed.blocks.is_empty(), "mode {mode}");
+        assert!(path.exists(), "invalid/truncated record is skipped, not fatal: {mode}");
+    }
+}
+
+#[test]
+fn failed_compaction_journal_reset_is_tracked_and_recovers_journaling() {
+    let dir = tempfile::tempdir().unwrap();
+    let fp = 0x8888_9999_AAAA_CCCCu128;
+    {
+        let (tier, _, _) = open_tier(dir.path(), fp, 1 << 30);
+        tier.enqueue_page(0x123, 0, 0, 128, Arc::from([1u8; 16]));
+        wait_writes(&tier, 1);
+    }
+    let ns = ns_dir(dir.path(), fp);
+    let mut detailed = open_namespace_index_detailed(&ns, fp).unwrap();
+    assert_eq!(detailed.source, "index");
+
+    // Redirect compaction to a namespace whose journal path is a directory,
+    // so the snapshot succeeds but resetting the journal header fails.
+    let broken = dir.path().join("broken_ns");
+    fs::create_dir_all(&broken).unwrap();
+    fs::copy(page_path(&ns, 0x123), page_path(&broken, 0x123)).unwrap();
+    fs::create_dir(broken.join(INDEX_JOURNAL_NAME)).unwrap();
+    detailed.index.ns_dir = Some(broken.clone());
+    detailed.index.journal_records = JOURNAL_COMPACT_RECORDS;
+    detailed.index.touch(false, 0x123);
+
+    assert!(detailed.index.journal.is_none());
+    assert_eq!(detailed.index.persistence_errors(), 1);
+    assert!(detailed.index.journal_degraded());
+    assert!(detailed.index.last_persistence_error().unwrap().contains("resetting compacted journal"));
+
+    // While the reset still fails, appends must not be silently ignored:
+    // each attempt records another persistence error.
+    detailed.index.touch(false, 0x123);
+    assert_eq!(detailed.index.persistence_errors(), 2);
+    assert!(detailed.index.journal.is_none());
+
+    fs::remove_dir(broken.join(INDEX_JOURNAL_NAME)).unwrap();
+    detailed.index.touch(false, 0x123);
+    assert!(detailed.index.journal.is_some(), "journal must reopen once reset succeeds");
+    assert!(!detailed.index.journal_degraded());
+    assert_eq!(detailed.index.journal_records, 1, "recovered append is journaled");
+    assert_eq!(detailed.index.persistence_errors(), 2);
+    drop(detailed);
+
+    let reopened = open_namespace_index_detailed(&broken, fp).unwrap();
+    assert_eq!(reopened.source, "index");
+    assert_eq!(reopened.blocks.len(), 1);
+    assert_eq!(reopened.blocks[0].hash, 0x123);
+}
+
+#[test]
 fn fingerprint_mismatch_falls_back_to_scan_with_expected_source_and_opens() {
     let dir = tempfile::tempdir().unwrap();
     let fp_a = 0xAAAA_0000_0000_0001u128;
@@ -332,6 +456,64 @@ fn second_open_of_same_namespace_fails_until_first_is_dropped() {
     drop(third);
 }
 
+const LOCK_CHILD_ENV: &str = "GLIMMER_TEST_NAMESPACE_LOCK_CHILD";
+const LOCK_CHILD_FP: u128 = 0xCAFE_BABE_1234_5678u128;
+
+#[test]
+fn namespace_lock_child_holds_tier() {
+    let Ok(root) = std::env::var(LOCK_CHILD_ENV) else {
+        return;
+    };
+    let dir = PathBuf::from(root);
+    let (tier, _, _) = open_tier(&dir, LOCK_CHILD_FP, 1 << 30);
+    fs::write(dir.join("child.ready"), b"locked").unwrap();
+    let release = dir.join("child.release");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !release.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(tier);
+}
+
+#[test]
+fn cross_process_namespace_lock_blocks_second_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let ready = dir.path().join("child.ready");
+    let release = dir.path().join("child.release");
+    let exe = std::env::current_exe().expect("test executable path");
+    let mut child = std::process::Command::new(exe)
+        .arg("namespace_lock_child_holds_tier")
+        .arg("--nocapture")
+        .env(LOCK_CHILD_ENV, dir.path())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn namespace lock helper process");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !ready.exists() {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("namespace lock helper exited before acquiring lock: {status}");
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for helper lock");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let err = DiskKvTier::open_with_provider(
+        dir.path(),
+        LOCK_CHILD_FP,
+        1 << 30,
+        Arc::new(GenerousSpace),
+    )
+    .err()
+    .expect("second process must be blocked by the cross-process namespace lock");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("locked"), "error must report cross-process contention: {msg}");
+    fs::write(&release, b"release").unwrap();
+    let status = child.wait().expect("wait for namespace lock helper");
+    assert!(status.success(), "namespace lock helper failed: {status}");
+    let (tier, _, _) = open_tier(dir.path(), LOCK_CHILD_FP, 1 << 30);
+    drop(tier);
+}
+
 #[test]
 fn journal_append_failure_is_surfaced_not_silent() {
     let dir = tempfile::tempdir().unwrap();
@@ -385,13 +567,23 @@ fn journal_compaction_bounds_growth_and_preserves_touch() {
     let mut detailed = open_namespace_index_detailed(&ns, fp).unwrap();
     assert_eq!(detailed.source, "index");
     assert_eq!(detailed.index.journal_records, 0);
-    for _ in 0..(JOURNAL_COMPACT_RECORDS + 3) {
+    let bytes_at_record_limit =
+        JOURNAL_HEADER_LEN as u64 + JOURNAL_COMPACT_RECORDS * JOURNAL_RECORD_LEN as u64;
+    assert!(
+        JOURNAL_COMPACT_BYTES < bytes_at_record_limit,
+        "byte threshold must be reachable before the record threshold"
+    );
+    let trigger =
+        (JOURNAL_COMPACT_BYTES - JOURNAL_HEADER_LEN as u64).div_ceil(JOURNAL_RECORD_LEN as u64);
+    assert!(trigger < JOURNAL_COMPACT_RECORDS);
+    for _ in 0..(trigger + 3) {
         detailed.index.touch(false, 0xABC);
     }
     assert!(
         detailed.index.journal_records < JOURNAL_COMPACT_RECORDS,
         "journal must have compacted"
     );
+    assert_eq!(detailed.index.journal_records, 3, "compaction triggered by byte threshold");
     let expected_len =
         JOURNAL_HEADER_LEN as u64 + 3 * JOURNAL_RECORD_LEN as u64;
     assert_eq!(fs::metadata(journal_file(dir.path(), fp)).unwrap().len(), expected_len);
@@ -416,7 +608,8 @@ fn journal_compaction_bounds_growth_and_preserves_touch() {
 #[test]
 fn can_persist_index_rejects_incomplete_scans() {
     assert!(can_persist_index(true, 0, 0));
-    assert!(can_persist_index(true, 5, 4));
+    assert!(can_persist_index(true, 5, 0));
+    assert!(!can_persist_index(true, 5, 4));
     assert!(!can_persist_index(true, 0, 1));
     assert!(!can_persist_index(true, 2, 2));
     assert!(!can_persist_index(false, 5, 0));

@@ -324,18 +324,13 @@ fn take_entry_and_account(
 }
 
 #[cfg(test)]
-pub(super) static TEST_AFTER_UNLINK: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+pub(super) type AfterUnlinkHook = Arc<dyn Fn() + Send + Sync>;
 
-fn run_after_unlink_hook() {
-    #[cfg(test)]
-    {
-        let cb = TEST_AFTER_UNLINK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(cb) = cb {
-            cb();
-        }
+#[cfg(test)]
+fn run_after_unlink_hook(hook: &Mutex<Option<AfterUnlinkHook>>) {
+    let cb = hook.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(cb) = cb {
+        cb();
     }
 }
 fn should_warn(last: &mut Option<Instant>) -> bool {
@@ -351,6 +346,8 @@ struct WriterCtx {
     last_drop_reason: Arc<Mutex<Option<DiskDropReason>>>,
     free_bytes: Arc<AtomicU64>, reserve_bytes: Arc<AtomicU64>, pending_bytes: Arc<AtomicU64>,
     pending_jobs: Arc<AtomicU64>, delete_retry: Arc<Mutex<VecDeque<DeleteOp>>>,
+    #[cfg(test)]
+    after_unlink: Arc<Mutex<Option<AfterUnlinkHook>>>,
 }
 impl WriterCtx {
     fn effective_reserve(&self, total: u64) -> u64 { self.reserve_override.unwrap_or_else(|| min_free_bytes(total)) }
@@ -428,7 +425,8 @@ fn evict_one(ctx: &WriterCtx, exclude: &Path, reason: DiskDropReason) -> Option<
             return None;
         }
     };
-    run_after_unlink_hook();
+    #[cfg(test)]
+    run_after_unlink_hook(&ctx.after_unlink);
     let removed_entry = take_entry_and_account(
         &ctx.index,
         &ctx.used_bytes,
@@ -440,7 +438,11 @@ fn evict_one(ctx: &WriterCtx, exclude: &Path, reason: DiskDropReason) -> Option<
         ctx.provider.on_reclaimed(reclaimed);
     }
     if let Some(entry) = removed_entry {
-        ctx.evict_record(&victim, reason);
+        if removed_file {
+            ctx.evict_record(&victim, reason);
+        } else {
+            ctx.push_ack(0, victim.is_snap, victim.hash, DiskAckOutcome::Evicted);
+        }
         Some(entry.len)
     } else if removed_file {
         // Another path (e.g. quarantine) detached the index entry first and
@@ -478,9 +480,11 @@ fn handle_delete(ctx: &WriterCtx, job: &WriteJob) {
         if let Some(entry) = &entry {
             ctx.provider.on_reclaimed(entry.len);
         }
+        ctx.evictions.fetch_add(1, Ordering::SeqCst);
     }
-    ctx.evictions.fetch_add(1, Ordering::SeqCst);
-    ctx.push_ack(0, is_snap, hash, DiskAckOutcome::Evicted);
+    if removed_file || entry.is_some() {
+        ctx.push_ack(0, is_snap, hash, DiskAckOutcome::Evicted);
+    }
 }
 /// Drain deferred deletes whose hash is not currently in flight, preserving
 /// ordering and keeping in-flight hashes queued until their write finishes.
@@ -617,7 +621,9 @@ pub struct DiskKvTier {
     provider: Arc<dyn FreeSpaceProvider>, reserve_override: Option<u64>,
     last_free_refresh: Mutex<Option<Instant>>,
     tx: Mutex<Option<SyncSender<WriteJob>>>,
-    writer: Mutex<Option<JoinHandle<()>>>
+    writer: Mutex<Option<JoinHandle<()>>>,
+    #[cfg(test)]
+    test_after_unlink: Arc<Mutex<Option<AfterUnlinkHook>>>,
 }
 // Tracked / ack / delete APIs are consumed by Wave 1B (`blocks.rs` /
 // `restore.rs` migration); allow their temporary dead-code warnings here
@@ -663,6 +669,8 @@ impl DiskKvTier {
         let pending_bytes = Arc::new(AtomicU64::new(0));
         let pending_jobs = Arc::new(AtomicU64::new(0));
         let delete_retry: Arc<Mutex<VecDeque<DeleteOp>>> = Arc::new(Mutex::new(VecDeque::new()));
+        #[cfg(test)]
+        let test_after_unlink: Arc<Mutex<Option<AfterUnlinkHook>>> = Arc::new(Mutex::new(None));
         let next_gen = Arc::new(AtomicU64::new(1));
         let index = Arc::new(Mutex::new(index));
         let ctx = WriterCtx {
@@ -675,6 +683,8 @@ impl DiskKvTier {
             free_bytes: free_bytes_gauge.clone(), reserve_bytes: reserve_bytes_gauge.clone(),
             pending_bytes: pending_bytes.clone(), pending_jobs: pending_jobs.clone(),
             delete_retry: delete_retry.clone(),
+            #[cfg(test)]
+            after_unlink: test_after_unlink.clone(),
         };
         let handle = thread::Builder::new().name("glimmer-kv-disk".to_string())
             .spawn(move || writer_loop(&mut rx, &ctx)).context("spawning glimmer-kv-disk writer thread")?;
@@ -683,7 +693,9 @@ impl DiskKvTier {
             evictions_by_reason, dropped_duplicate, last_drop_reason, free_bytes_gauge, reserve_bytes_gauge,
             pending_bytes, pending_jobs, next_gen, index, delete_retry, provider, reserve_override: reserve,
             last_free_refresh: Mutex::new(None),
-            tx: Mutex::new(Some(tx)), writer: Mutex::new(Some(handle)) }, blocks, snaps))
+            tx: Mutex::new(Some(tx)), writer: Mutex::new(Some(handle)),
+            #[cfg(test)]
+            test_after_unlink }, blocks, snaps))
     }
     fn note_drop_metrics_only(&self, reason: DiskDropReason, is_snap: bool) {
         self.dropped.fetch_add(1, Ordering::SeqCst);
@@ -725,6 +737,7 @@ impl DiskKvTier {
     pub fn dropped_duplicate(&self) -> u64 { self.dropped_duplicate.load(Ordering::SeqCst) }
     pub fn pending_deletes(&self) -> usize { lock_deque(&self.delete_retry).len() }
     pub fn stats(&self) -> DiskTierStats {
+        let index = lock_index(&self.index);
         DiskTierStats {
             writes: self.writes.load(Ordering::SeqCst), restores: self.restores.load(Ordering::SeqCst),
             errors: self.errors.load(Ordering::SeqCst), evictions: self.evictions.load(Ordering::SeqCst),
@@ -733,6 +746,8 @@ impl DiskKvTier {
             dropped_duplicate: self.dropped_duplicate(), free_bytes: self.free_bytes(),
             reserve_bytes: self.reserve_bytes(), drop_counts: self.drop_counts_by_reason(),
             evictions_by_reason: self.evictions_by_reason(), last_drop_reason: self.last_drop_reason(),
+            index_persistence_errors: index.persistence_errors(),
+            index_journal_degraded: index.journal_degraded(),
         }
     }
     /// Refresh the `free_bytes` / `reserve_bytes` gauges from the
@@ -892,9 +907,9 @@ impl DiskKvTier {
             if let Some(entry) = &entry {
                 self.provider.on_reclaimed(entry.len);
             }
+            self.evictions.fetch_add(1, Ordering::SeqCst);
         }
         if entry.is_some() || removed_file {
-            self.evictions.fetch_add(1, Ordering::SeqCst);
             lock_vec(&self.acks).push(DiskAck {
                 gen: 0,
                 is_snap,
@@ -917,7 +932,8 @@ impl DiskKvTier {
                 return;
             }
         };
-        run_after_unlink_hook();
+        #[cfg(test)]
+        run_after_unlink_hook(&self.test_after_unlink);
         let removed_entry =
             take_entry_and_account(&self.index, &self.used_bytes, is_snap, hash);
         if removed_file {

@@ -37,7 +37,9 @@ use disk_index_scan::{
 };
 
 pub(super) const JOURNAL_COMPACT_RECORDS: u64 = 2048;
-pub(super) const JOURNAL_COMPACT_BYTES: u64 = 512 * 1024;
+/// Must stay below `JOURNAL_HEADER_LEN + JOURNAL_COMPACT_RECORDS *
+/// JOURNAL_RECORD_LEN` so the byte threshold is reachable independently.
+pub(super) const JOURNAL_COMPACT_BYTES: u64 = 128 * 1024;
 
 pub(crate) struct DiskIndex {
     pub entries: FxHashMap<(bool, u64), IndexEntry>,
@@ -50,6 +52,8 @@ pub(crate) struct DiskIndex {
     journal_bytes: u64,
     persistence_errors: u64,
     last_persistence_error: Option<String>,
+    journal_degraded: bool,
+    journal_recovery_pending: bool,
     namespace_lock: Option<NamespaceLock>,
     startup_ready: bool,
 }
@@ -67,6 +71,8 @@ impl DiskIndex {
             journal_bytes: JOURNAL_HEADER_LEN as u64,
             persistence_errors: 0,
             last_persistence_error: None,
+            journal_degraded: false,
+            journal_recovery_pending: false,
             namespace_lock: None,
             startup_ready: true,
         }
@@ -85,7 +91,6 @@ impl DiskIndex {
     pub(super) fn startup_ready(&self) -> bool {
         self.startup_ready
     }
-    #[cfg(test)]
     pub(super) fn persistence_errors(&self) -> u64 {
         self.persistence_errors
     }
@@ -93,18 +98,23 @@ impl DiskIndex {
     pub(super) fn last_persistence_error(&self) -> Option<&str> {
         self.last_persistence_error.as_deref()
     }
+    pub(super) fn journal_degraded(&self) -> bool {
+        self.journal_degraded
+    }
     fn record_persistence_error(&mut self, op: &str, error: &io::Error) {
         self.persistence_errors += 1;
+        self.journal_degraded = true;
         let namespace = self
             .ns_dir
             .as_deref()
             .map(|p| p.display().to_string())
             .unwrap_or_default();
-        tracing::warn!(
+        tracing::error!(
             namespace = %namespace,
             op,
             error = %error,
             persistence_errors = self.persistence_errors,
+            journal_degraded = self.journal_degraded,
             "disk KV index journal persistence failed"
         );
         self.last_persistence_error = Some(format!("{op}: {error}"));
@@ -135,6 +145,14 @@ impl DiskIndex {
             file_mtime,
             insert_seq,
         );
+        if self.journal.is_none() {
+            if !self.journal_recovery_pending {
+                return;
+            }
+            if !self.recover_journal() {
+                return;
+            }
+        }
         let write_result = match self.journal.as_mut() {
             Some(file) => file.write_all(&record),
             None => return,
@@ -143,6 +161,7 @@ impl DiskIndex {
             self.record_persistence_error("append", &e);
             return;
         }
+        self.journal_degraded = false;
         self.journal_records += 1;
         self.journal_bytes += record.len() as u64;
         self.maybe_compact();
@@ -228,6 +247,47 @@ impl DiskIndex {
             0,
         );
     }
+    /// Re-establish a lost journal after a failed compaction/header reset.
+    /// A fresh snapshot is written first so mutations made while degraded are
+    /// not lost, then the journal header is reset and reopened for append.
+    fn recover_journal(&mut self) -> bool {
+        let Some(ns_dir) = self.ns_dir.clone() else {
+            return false;
+        };
+        if let Err(e) = persist_snapshot_internal(
+            &ns_dir,
+            &self.entries,
+            self.next_seq,
+            self.fingerprint,
+            self.files,
+        ) {
+            self.record_persistence_error("journal recovery snapshot", &e);
+            return false;
+        }
+        if let Err(e) = persist_journal_header(&ns_dir, self.fingerprint) {
+            self.record_persistence_error("journal recovery header reset", &e);
+            return false;
+        }
+        match open_journal_append(&ns_dir) {
+            Ok(file) => {
+                self.journal = Some(file);
+                self.journal_records = 0;
+                self.journal_bytes = JOURNAL_HEADER_LEN as u64;
+                self.journal_degraded = false;
+                self.journal_recovery_pending = false;
+                tracing::info!(
+                    namespace = %ns_dir.display(),
+                    entries = self.entries.len(),
+                    "recovered disk KV index journal and snapshot"
+                );
+                true
+            }
+            Err(e) => {
+                self.record_persistence_error("reopening recovered journal", &e);
+                false
+            }
+        }
+    }
     fn maybe_compact(&mut self) {
         if self.journal_records < JOURNAL_COMPACT_RECORDS
             && self.journal_bytes < JOURNAL_COMPACT_BYTES
@@ -257,6 +317,8 @@ impl DiskIndex {
                     self.journal = Some(file);
                     self.journal_records = 0;
                     self.journal_bytes = JOURNAL_HEADER_LEN as u64;
+                    self.journal_degraded = false;
+                    self.journal_recovery_pending = false;
                     tracing::info!(
                         namespace = %ns_dir.display(),
                         entries = self.entries.len(),
@@ -266,11 +328,13 @@ impl DiskIndex {
                 }
                 Err(e) => {
                     self.journal = None;
+                    self.journal_recovery_pending = true;
                     self.record_persistence_error("reopening compacted journal", &e);
                 }
             },
             Err(e) => {
                 self.journal = None;
+                self.journal_recovery_pending = true;
                 self.record_persistence_error("resetting compacted journal", &e);
             }
         }
@@ -496,35 +560,28 @@ pub(super) fn open_namespace_index_detailed(
             )
         }
     };
+    index.ns_dir = Some(ns_dir.to_path_buf());
+    index.files = files;
     let persist_allowed = can_persist_index(dir_ok, accepted, errors);
     let mut ready = true;
     if persist_allowed {
         match persist_snapshot(ns_dir, &index, files) {
             Err(e) => {
-                tracing::warn!(
-                    namespace = %ns_dir.display(),
-                    error = %e,
-                    "failed to persist disk KV index snapshot"
-                );
+                index.journal_recovery_pending = true;
+                index.record_persistence_error("initial snapshot", &e);
                 ready = false;
             }
             Ok(()) => match persist_journal_header(ns_dir, fingerprint) {
                 Err(e) => {
-                    tracing::warn!(
-                        namespace = %ns_dir.display(),
-                        error = %e,
-                        "failed to reset disk KV index journal"
-                    );
+                    index.journal_recovery_pending = true;
+                    index.record_persistence_error("initial journal reset", &e);
                     ready = false;
                 }
                 Ok(()) => match open_journal_append(ns_dir) {
                     Ok(file) => index.journal = Some(file),
                     Err(e) => {
-                        tracing::warn!(
-                            namespace = %ns_dir.display(),
-                            error = %e,
-                            "failed to open disk KV index journal for append"
-                        );
+                        index.journal_recovery_pending = true;
+                        index.record_persistence_error("initial journal open", &e);
                         ready = false;
                     }
                 },
@@ -542,8 +599,6 @@ pub(super) fn open_namespace_index_detailed(
         );
         ready = false;
     }
-    index.ns_dir = Some(ns_dir.to_path_buf());
-    index.files = files;
     index.journal_records = 0;
     index.journal_bytes = JOURNAL_HEADER_LEN as u64;
     index.namespace_lock = Some(namespace_lock);

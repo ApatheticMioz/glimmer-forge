@@ -143,9 +143,11 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   `resolve_snap_budget_bytes`): `blocks`
   (refcounted 128-token global Q4_1 pages and 16-token sub-page radix blocks,
   with `PendingDisk` commit-after-write state while a tracked disk write is in
-  flight, startup chain validation that includes leaf `block_len` and
-  synchronously prunes orphans/cycles/orphan snaps so initial metrics are
-  post-prune, plus `blocks_tests`),
+  flight, startup chain validation that requires full-page ancestors while
+  allowing a valid aligned sub-page leaf (`RADIX_SUB_ALIGN..=KV_GLOBAL_PAGE`,
+  including sub-page root `block_idx == 0` and tail leaves) and synchronously
+  prunes only orphans/cycles/orphan snaps, never valid partial records, so
+  initial metrics are post-prune, plus `blocks_tests`),
   `snaps` (decoupled byte-budgeted LRU `SnapCache`: `SNAP_BUDGET_BYTES` /
   `GLIMMER_SNAPSHOT_CACHE_MIB` for SWA+DFlash separate from
   `GLIMMER_HIDRAFT_SNAP_MIB` HiDraft LRU-strip; `SnapCache` evictions spill SWA-only payloads to `disk_tier` when enabled, `SNAP_MIN_TOKENS = 512`, `keep`
@@ -167,15 +169,22 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   `disk_index` / `disk_index_format` (persistent disk-KV namespace index:
   versioned, checksummed, fingerprint-scoped snapshot written atomically plus
   a checksummed append-only journal for add/remove/touch mutations, compacted
-  when it exceeds size/record thresholds; warm starts load snapshot + journal
-  and reconcile only by canonical lowercase record names, trusting indexed
-  entries only when stored size and file mtime match and re-probing only
-  changed files; corruption, truncation, or version/fingerprint mismatch falls
-  back to the single-read header scan; incomplete scans/read_dir failures
-  never overwrite the snapshot or reset the journal; missing files are dropped
-  from the index; legacy/short files are purged only on successful unlink;
-  `namespace_lock` holds an OS exclusive lock on `.kv_index.lock` for the
-  namespace lifetime so a second open fails clearly; plus `disk_index_tests` /
+  when it exceeds `JOURNAL_COMPACT_BYTES` or `JOURNAL_COMPACT_RECORDS` (the
+  byte threshold is reachable before the record threshold); warm starts load
+  snapshot + journal and reconcile only by canonical lowercase record names,
+  trusting indexed entries only when stored size and file mtime match and
+  re-probing only changed files; corruption, truncation, or
+  version/fingerprint mismatch falls back to the single-read header scan;
+  truncated/invalid v2 records are skipped as invalid without blocking
+  readiness, while any per-entry stat/open/read/purge error (or read_dir
+  failure) makes the scan non-authoritative: valid entries are still returned
+  in memory but the snapshot is never overwritten and the journal is never
+  reset; missing files are dropped from the index; legacy/short files are
+  purged only on successful unlink; journal write/compaction/header-reset
+  failures are counted, logged as errors, and left recoverable rather than
+  silently stopping future journaling; `namespace_lock` holds an OS exclusive
+  lock on `.kv_index.lock` for the namespace lifetime so a second open
+  (including another process) fails clearly; plus `disk_index_tests` /
   `disk_index_warm_tests`), and
   `restore` (`find_best_match`, CoW restore, `insert_prefix*`, DFlash
   upgrade, true snap-independent `structural_prefix_len`, restore-time

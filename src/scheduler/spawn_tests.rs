@@ -174,6 +174,10 @@ fn spawn_scheduler_publishes_post_chain_prune_metrics_before_ready() {
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     let expected = tier.stats().used_bytes / 2;
+    let ns_dir = tier.namespace_dir.clone();
+    let kept_path = ns_dir.join(format!("blk_{:016x}.fgkv", 0x10u64));
+    let pruned_path = ns_dir.join(format!("blk_{:016x}.fgkv", 0x11u64));
+    assert!(kept_path.exists() && pruned_path.exists());
     let discovered = vec![
         DiscoveredBlock {
             hash: 0x10,
@@ -213,6 +217,24 @@ fn spawn_scheduler_publishes_post_chain_prune_metrics_before_ready() {
         handle.metrics.kv_disk_bytes.load(Ordering::Relaxed),
         expected,
         "initial metrics must exclude the chain-pruned orphan block"
+    );
+    assert!(
+        !pruned_path.exists(),
+        "synchronous startup chain prune must remove the orphan page file"
+    );
+    assert!(
+        kept_path.exists(),
+        "the valid root page file must remain after startup pruning"
+    );
+    assert_eq!(
+        handle.metrics.kv_disk_evictions_total.load(Ordering::Relaxed),
+        1,
+        "startup chain pruning must publish the eviction counter"
+    );
+    assert_eq!(
+        handle.metrics.kv_disk_errors_total.load(Ordering::Relaxed),
+        0,
+        "successful startup pruning must not report disk errors"
     );
     assert!(handle.metrics.kv_disk_free_bytes.load(Ordering::Relaxed) > 0);
     drop(handle);

@@ -129,9 +129,18 @@ fn forward_disk_prune_events(rkv: &mut RadixKvManager, sink: &DiagnosticsSink) {
 pub(crate) fn publish_initial_disk_metrics(metrics: &ServerMetrics, tier: Option<&DiskKvTier>) {
     let Some(tier) = tier else { return };
     let s = tier.stats();
+    let disk_errors = s.errors.saturating_add(s.index_persistence_errors);
+    if s.index_journal_degraded || s.index_persistence_errors > 0 {
+        tracing::error!(
+            namespace = %tier.namespace_dir.display(),
+            index_persistence_errors = s.index_persistence_errors,
+            index_journal_degraded = s.index_journal_degraded,
+            "disk KV index journal persistence is degraded at startup"
+        );
+    }
     metrics.sync_tier_stats(
         0, 0, 0, 0, 0,
-        s.writes, s.restores, s.errors, s.evictions, s.used_bytes, s.dropped,
+        s.writes, s.restores, disk_errors, s.evictions, s.used_bytes, s.dropped,
         s.free_bytes, s.reserve_bytes,
         &s.drop_counts.by_reason, &s.evictions_by_reason.by_reason,
         s.pending_jobs, s.pending_bytes, s.dropped_duplicate,
@@ -161,7 +170,8 @@ fn sync_telemetry(
             s.drop_counts.by_reason,
             s.evictions_by_reason.by_reason,
             (
-                s.writes, s.restores, s.errors, s.evictions, s.used_bytes, s.dropped,
+                s.writes, s.restores, s.errors.saturating_add(s.index_persistence_errors),
+                s.evictions, s.used_bytes, s.dropped,
                 s.free_bytes, s.reserve_bytes, s.pending_jobs, s.pending_bytes,
                 s.dropped_duplicate,
             ),

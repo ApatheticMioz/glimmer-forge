@@ -480,9 +480,21 @@
         t.enqueue_page(0x99, 0, 0, 128, Arc::from([2u8; 4])); wait_writes(&t, 2);
         assert_eq!(t.used_bytes.load(Ordering::SeqCst), 2 * (HEADER_LEN as u64 + 4), "failed delete must not subtract");
         assert!(path.is_dir() && lock_index(&t.index).entries.contains_key(&(false, 0x66u64)));
+        assert_eq!(t.evictions.load(Ordering::SeqCst), 0, "failed delete must not increment evictions");
         let acks = t.take_acks();
         assert!(!ack_contains(&acks, 0x66, DiskAckOutcome::Evicted));
         assert!(ack_contains(&acks, 0x99, DiskAckOutcome::Committed));
+    }
+    #[test]
+    fn noop_delete_does_not_increment_evictions() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = tier(dir.path(), 0x6ef6, 1 << 30, generous());
+        t.enqueue_delete_page(0xDEAD);
+        wait_for(&t, |t| t.pending_jobs() == 0);
+        assert_eq!(t.evictions.load(Ordering::SeqCst), 0, "missing file delete is a no-op");
+        assert!(!ack_contains(&t.take_acks(), 0xDEAD, DiskAckOutcome::Evicted));
+        t.remove_record_now(false, 0xBEEF);
+        assert_eq!(t.evictions.load(Ordering::SeqCst), 0, "synchronous prune no-op must not increment evictions");
     }
     #[test]
     fn failed_overwrite_emits_preserved_committed_ack() {
@@ -768,6 +780,7 @@
             pending_bytes: t.pending_bytes.clone(),
             pending_jobs: t.pending_jobs.clone(),
             delete_retry: t.delete_retry.clone(),
+            after_unlink: t.test_after_unlink.clone(),
         }
     }
 
@@ -780,7 +793,7 @@
         let used = HEADER_LEN as u64 + 4;
         assert_eq!(t.used_bytes.load(Ordering::SeqCst), used);
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
-        *TEST_AFTER_UNLINK.lock().unwrap() =
+        *t.test_after_unlink.lock().unwrap() =
             Some(std::sync::Arc::new(move || { barrier.wait(); }));
         let path = page_path(&t.namespace_dir, 0x66);
         let t1 = t.clone();
@@ -794,7 +807,7 @@
         });
         let evicted = h1.join().unwrap();
         h2.join().unwrap();
-        *TEST_AFTER_UNLINK.lock().unwrap() = None;
+        *t.test_after_unlink.lock().unwrap() = None;
         assert_eq!(t.used_bytes.load(Ordering::SeqCst), 0, "used_bytes must be subtracted exactly once");
         assert!(!page_path(&t.namespace_dir, 0x66).exists());
         assert!(

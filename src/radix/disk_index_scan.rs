@@ -90,21 +90,25 @@ enum Probe {
 fn probe_record(file: &File, md_len: u64, expected_hash: u64, kind: DiskRecordKind) -> Probe {
     let mut hdr = [0u8; HEADER_LEN];
     if let Err(e) = read_at_exact(file, &mut hdr, 0) {
+        if e.kind() != io::ErrorKind::UnexpectedEof {
+            return Probe::Error(e);
+        }
         let mut prefix = [0u8; 8];
         match read_at_exact(file, &mut prefix, 0) {
-            Err(prefix_err) if prefix_err.kind() == io::ErrorKind::UnexpectedEof => {
-                return Probe::Error(e);
+            Ok(()) => {
+                if prefix[0..4] != FGKV_MAGIC {
+                    return Probe::Skip;
+                }
+                if u32::from_le_bytes(prefix[4..8].try_into().unwrap()) != KV_DISK_FORMAT_VERSION {
+                    return Probe::Purge;
+                }
+                // Recognizable v2 prefix but truncated header: invalid
+                // record, skipped per scan contract (not a fatal I/O error).
+                return Probe::Skip;
             }
+            Err(prefix_err) if prefix_err.kind() == io::ErrorKind::UnexpectedEof => return Probe::Skip,
             Err(prefix_err) => return Probe::Error(prefix_err),
-            Ok(()) => {}
         }
-        if prefix[0..4] != FGKV_MAGIC {
-            return Probe::Skip;
-        }
-        if u32::from_le_bytes(prefix[4..8].try_into().unwrap()) != KV_DISK_FORMAT_VERSION {
-            return Probe::Purge;
-        }
-        return Probe::Error(e);
     }
     if hdr[0..4] != FGKV_MAGIC {
         return Probe::Skip;
@@ -525,10 +529,10 @@ pub(super) fn scan_namespace(ns_dir: &Path, fingerprint: u128) -> ScanResult {
     }
 }
 
-/// A scan may be persisted only when the directory was readable and valid
-/// entries outnumber errors (or there were no errors). This prevents a
-/// transient permission/lock failure from turning into an authoritative empty
-/// index and reset journal.
-pub(super) fn can_persist_index(dir_ok: bool, accepted: u64, errors: u64) -> bool {
-    dir_ok && (errors == 0 || accepted > errors)
+/// A scan may be persisted only when the directory was readable and no
+/// per-entry stat/open/read/purge errors occurred. A partial scan still
+/// returns its valid entries in memory, but must never overwrite the snapshot
+/// or reset the journal.
+pub(super) fn can_persist_index(dir_ok: bool, _accepted: u64, errors: u64) -> bool {
+    dir_ok && errors == 0
 }
