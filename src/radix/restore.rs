@@ -62,6 +62,8 @@ fn finish_restore_outcome(matched_tokens: usize, page_tbl: Vec<i32>, df_restored
 
 /// Bounded `match_and_restore` checkpoint retries after a dead spilled page.
 const MAX_RESTORE_RETRIES: usize = 8;
+/// Cap for the negative restore-miss cache; cleared on every snapshot insert.
+const RESTORE_MISS_CACHE_MAX: usize = 1024;
 
 /// `find_best_match` result: (matched tokens, snap hash, full 128-token
 /// pages, partial sub-page snap), or `None` when no snapshot backs a prefix.
@@ -140,6 +142,11 @@ fn emit_restore_diag(prompt_len: usize, longest_structural_tokens: usize, select
 impl RadixKvManager {
     /// True when a snapshot for `h` exists in any tier.
     pub(crate) fn has_any_snap(&self, h: u64) -> bool { self.swa_snaps.contains_key(&h) || self.ram_tier.contains_snap(h) || self.disk_snaps.contains(&h) || self.pending_disk_snaps.contains_key(&h) }
+
+    fn remember_restore_miss(&mut self, prompt_hash: u64, reason: &'static str, structural_tokens: usize) {
+        if self.restore_miss_cache.len() >= RESTORE_MISS_CACHE_MAX { self.restore_miss_cache.clear(); }
+        self.restore_miss_cache.insert(prompt_hash, (reason, structural_tokens));
+    }
 
     /// Pure CPU prefix lookup: finds the longest 16-token-aligned cached
     /// prefix with a snapshot in any tier, never letting a later full
@@ -492,6 +499,14 @@ impl RadixKvManager {
     ) -> Result<RestoreOutcome> {
         self.tick += 1;
         let tick = self.tick;
+        // A repeated attempt for the exact same prompt while no snapshot was
+        // created cannot change the answer: skip the scan, WARN, and metric
+        // bump. Snapshot insertion clears this cache immediately.
+        let prompt_hash = hash_span(0, tokens);
+        if let Some(&(reason, structural_tokens)) = self.restore_miss_cache.get(&prompt_hash) {
+            let report_reason = if structural_tokens == 0 { "cold" } else { reason };
+            return Ok(finish_restore_outcome(0, Vec::new(), false, None, restore_report("cold", structural_tokens, 0, 0, None, report_reason)));
+        }
         let prompt_len = tokens.len();
         let p1k = prefix_1k_hash(tokens);
         let page_bytes = kv.n_global_layers * KV_GLOBAL_LAYER_BYTES;
@@ -510,6 +525,9 @@ impl RadixKvManager {
         let Some(found) = found else {
             emit_restore_diag(prompt_len, longest_structural_tokens, 0, "none", 0, reject_reason, p1k, reject_reason != "no_snap_match");
             let reason = if longest_structural_tokens == 0 { "cold" } else { reject_reason };
+            if reject_reason == "no_snap_match" || reject_reason == "snap_missing" {
+                self.remember_restore_miss(prompt_hash, reject_reason, longest_structural_tokens);
+            }
             return Ok(finish_restore_outcome(0, Vec::new(), false, None, restore_report("cold", longest_structural_tokens, 0, retry_attempt as u32, last_missing_page_idx, reason)));
         };
         let matched_len = found.matched_len;

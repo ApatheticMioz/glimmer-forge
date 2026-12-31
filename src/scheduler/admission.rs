@@ -711,6 +711,23 @@ pub(super) fn admit_waiting(
         if req.tx.is_closed() {
             continue;
         }
+        // Cache-independent deferral checks BEFORE restore: a request that must
+        // wait must not rerun a futile restore (and its WARN/metric) per loop.
+        if !active.is_empty() {
+            if rkv.should_defer_for_inflight(&ptoks, 0) {
+                deferred.push_back((req, ptoks, vimgs, t_queue_enter, t_prep_done));
+                continue;
+            }
+            let need_initial_pages = (ptoks.len() + 1).div_ceil(KV_GLOBAL_PAGE);
+            let active_pairs: Vec<(usize, usize)> =
+                active.iter().map(|s| (s.max_tokens, s.gen_tokens.len())).collect();
+            let reserve_pages = decode_reserve_pages(&active_pairs, req.max_tokens, true);
+            let avail_plus_evict = eng.kv.free_pages.len() + rkv.count_evictable_pages();
+            if need_initial_pages + reserve_pages > avail_plus_evict {
+                deferred.push_back((req, ptoks, vimgs, t_queue_enter, t_prep_done));
+                break;
+            }
+        }
         let swa_slot = free_swa.pop().unwrap();
         let df_slot = free_df.pop();
 
@@ -753,33 +770,9 @@ pub(super) fn admit_waiting(
             (0, Vec::new(), false, None)
         };
 
-        // In-flight prefix deduplication: if another active request is prefilling a longer shared prefix, wait!
-        if !active.is_empty() && rkv.should_defer_for_inflight(&ptoks, matched) {
-            rkv.release_pages(&mut eng.kv, &page_tbl);
-            free_swa.push(swa_slot);
-            if let Some(d) = df_slot { free_df.push(d); }
-            deferred.push_back((req, ptoks, vimgs, t_queue_enter, t_prep_done));
-            continue;
-        }
-
         // Allocate pages required for the prompt + 1 decode token (never over-allocate +4096 near max_ctx!)
         let need_initial_pages = (ptoks.len() + 1).div_ceil(KV_GLOBAL_PAGE);
         let extra_needed = need_initial_pages.saturating_sub(page_tbl.len());
-        // Reserve realistic decode page headroom for every active sequence plus the incoming one
-        // (8192 tokens = 64 pages per sequence) so N-way admission never starves mid-decode.
-        let active_pairs: Vec<(usize, usize)> = active
-            .iter()
-            .map(|s| (s.max_tokens, s.gen_tokens.len()))
-            .collect();
-        let reserve_pages = decode_reserve_pages(&active_pairs, req.max_tokens, !active.is_empty());
-        let avail_plus_evict = eng.kv.free_pages.len() + rkv.count_evictable_pages();
-        if !active.is_empty() && extra_needed + reserve_pages > avail_plus_evict {
-            rkv.release_pages(&mut eng.kv, &page_tbl);
-            free_swa.push(swa_slot);
-            if let Some(d) = df_slot { free_df.push(d); }
-            deferred.push_back((req, ptoks, vimgs, t_queue_enter, t_prep_done));
-            break;
-        }
         match rkv.alloc_pages(&mut eng.kv, extra_needed) {
             Ok(extra) => page_tbl.extend_from_slice(&extra),
             Err(e) => {
