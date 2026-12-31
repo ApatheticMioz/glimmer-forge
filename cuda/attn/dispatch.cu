@@ -420,7 +420,8 @@ static int launch_paged_attn_core(
             if (is_swa && kv_group_size == M && M >= 2 && M <= 12) {
                 eff_grp = (M == 2) ? 2 : ((M <= 4 || M == 12) ? 4 : 8);
             } else {
-                eff_grp = (kv_group_size == 12) ? (is_swa ? 8 : 4) : ((is_swa && kv_group_size == 16) ? 8 : kv_group_size);
+                // eff_grp must divide kv_group_size: a block reads one KV cache, taken from its first row.
+                eff_grp = (kv_group_size == 12) ? 4 : ((is_swa && kv_group_size == 16) ? 8 : kv_group_size);
             }
             const int n_qgrps = (M + eff_grp - 1) / eff_grp;
             // Exact sm_86 register occupancy for gqa16_splitkv_shared_kernel at 128 regs/thread:

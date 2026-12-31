@@ -481,6 +481,85 @@ pub(crate) fn run_swa_q4_section(eng: &mut GlimmerEngine, next_u32: &mut dyn FnM
         println!("  SWA_Q8_0_VS_CPU_Q8_0_COMMIT_DECODE (M=100): max_err={:.5} rel_l2={:.6} [PASS]", max_err, rel_l2);
         check_q4_vs_q8_floor("SWA_Q4_1_VS_Q8_0_COMMIT_DECODE", &committed_outs[1], &committed_outs[0], &cpu_refs[1], &cpu_refs[0])?;
     }
+    check_two_trees_of_12(eng, qn, kn, &qn_arr, &kn_arr, next_u32)
+}
+
+/// Phase C: two 12-row trees on two KV caches in one batch (M=24, `kv_group_size` 12).
+/// Every row must attend to its own cache, so no query block may span both trees.
+fn check_two_trees_of_12(
+    eng: &mut GlimmerEngine,
+    qn: *const f32,
+    kn: *const f32,
+    qn_arr: &[f32; 128],
+    kn_arr: &[f32; 128],
+    next_u32: &mut dyn FnMut() -> u32,
+) -> Result<()> {
+    const KV: usize = 100;
+    const TREE: usize = 12;
+    const BASE: usize = KV - TREE;
+    let m = 2 * TREE;
+    let inputs = [make_qkvg(next_u32, KV), make_qkvg(next_u32, KV)];
+    let meta = |slot: usize, i: usize| TokenMeta {
+        pos: i as i32,
+        kv_pos: i as i32,
+        kv_len: KV as i32,
+        page_off: 0,
+        swa_slot: slot as i32,
+        tree_base_kv: BASE as i32,
+        // A tree without branches: row `i` sees the history and the rows up to itself.
+        tree_mask: if i < BASE { 0 } else { (1u64 << (i - BASE + 1)) - 1 },
+    };
+    for swa_q4 in [0i32, 1] {
+        let pool = DevBuf::alloc(2 * 33 * layer_bytes(swa_q4))?;
+        let mut q_rows: Vec<u16> = Vec::with_capacity(m * 4096);
+        let mut want: Vec<f32> = Vec::with_capacity(m * 4096);
+        for (slot, qkvg) in inputs.iter().enumerate() {
+            let metas: Vec<TokenMeta> = (0..KV).map(|i| meta(slot, i)).collect();
+            eng.scratch.qkvg.copy_from_host(bytemuck::cast_slice(qkvg))?;
+            eng.scratch.meta_dev.copy_from_host(bytemux_slice(&metas))?;
+            store(eng, qn, kn, pool.ptr, 1, KV as i32, swa_q4)?;
+            eng.stream.sync()?;
+            let mut q = vec![0u16; KV * 4096];
+            eng.scratch.q_buf.copy_to_host(bytemuck::cast_slice_mut(&mut q))?;
+            q_rows.extend_from_slice(&q[BASE * 4096..]);
+            want.extend_from_slice(&cpu_attention(qkvg, qn_arr, kn_arr, KV, swa_q4)[BASE * 4096..]);
+        }
+        let metas: Vec<TokenMeta> = (0..m).map(|r| meta(r / TREE, BASE + r % TREE)).collect();
+        eng.scratch.meta_dev.copy_from_host(bytemux_slice(&metas))?;
+        let q_dev = DevBuf::from_slice(&q_rows)?;
+        let out = DevBuf::alloc(m * 4096 * 2)?;
+        unsafe {
+            glimmer_paged_attn(
+                q_dev.ptr,
+                pool.ptr,
+                eng.scratch.page_tbl_dev.as_ptr(),
+                eng.scratch.meta_dev.ptr,
+                eng.scratch.part_o.as_mut_ptr(),
+                eng.scratch.part_l.as_mut_ptr(),
+                eng.scratch.fa8_scratch.ptr,
+                0,
+                0,
+                TREE as i32,
+                out.ptr,
+                m as i32,
+                KV as i32,
+                64,
+                1,
+                0,
+                1,
+                1.0f32 / 128.0f32.sqrt(),
+                swa_q4,
+                eng.stream.raw,
+            );
+        }
+        eng.stream.sync()?;
+        let got = read_half(&out, m * 4096)?;
+        let row_err: Vec<f64> = got.chunks(4096).zip(want.chunks(4096)).map(|(g, w)| rel_l2_of(g, w).1).collect();
+        let bad: Vec<(usize, f64)> = row_err.iter().copied().enumerate().filter(|&(_, e)| e.is_nan() || e > 0.03).collect();
+        let worst = row_err.iter().copied().fold(0.0f64, f64::max);
+        ensure!(bad.is_empty(), "SWA_TWO_TREES_OF_12 (swa_q4={swa_q4}): rows with a wrong result (row, rel_l2): {bad:.4?}");
+        println!("  SWA_TWO_TREES_OF_12 (M=24, swa_q4={swa_q4}): worst row rel_l2={worst:.6} [PASS]");
+    }
     Ok(())
 }
 
