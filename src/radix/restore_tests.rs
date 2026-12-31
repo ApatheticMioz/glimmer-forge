@@ -125,8 +125,11 @@ fn match_and_restore_rollback_releases_pre_pinned_resident_beyond_failure() {
     // beyond the failed index 1) are released: zero active_refs leak.
     assert_eq!(&rkv.active_refs[..3], &[0, 0, 0]);
     assert!(kv.free_pages.is_empty());
-    // The dead Ram block self-healed; the Resident leaf is kept.
-    assert!(!rkv.blocks.contains_key(&h1));
+    // Leaf-only pruning: the dead Ram block has a structural child, so it is
+    // kept (never cascade-deleted) until its child is gone; the Resident leaf
+    // is kept too and its Ram tier entry is already absent.
+    assert!(rkv.blocks.contains_key(&h1));
+    assert!(!rkv.ram_tier.contains_page(h1));
     assert!(rkv.blocks.contains_key(&h2));
 }
 
@@ -277,7 +280,10 @@ fn missing_page_at_257_preserves_initial_structural_in_report() {
     assert_eq!(out.report.retries, 1);
     assert_eq!(out.report.missing_page_idx, Some(257));
     assert_eq!(out.report.reason, "ok");
-    assert!(!rkv.blocks.contains_key(&hashes[257]), "dead spilled page must be pruned");
+    // Leaf-only pruning: page 257 still has structural descendants, so the
+    // dead spilled parent is kept rather than cascade-deleting durable
+    // descendants; its leaf descendants remain prunable one at a time.
+    assert!(rkv.blocks.contains_key(&hashes[257]), "non-leaf dead page must survive leaf-only pruning");
 }
 
 #[test]
