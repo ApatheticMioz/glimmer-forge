@@ -144,6 +144,14 @@ pub(crate) fn run_iq_section(eng: &mut GlimmerEngine, next_u32: &mut dyn FnMut()
                 let label = format!("IQ_MATMUL_{} M={}", kind.name(), m);
                 let ref_peak = ref_f32.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
                 let max_abs_tol = (ref_peak * 0.025).max(1.5);
+                // Expected Q4_K error: the GPU quantizes activations to signed
+                // IQ8 per 32-element group (sx = amax / 127) and rounds the
+                // output to f16; the reference uses exact f32 products. The
+                // synthetic Q4_K weights have RMS ~12, so IQ8 activation
+                // quantization alone gives rel_l2 ~0.002-0.010 depending on the
+                // random fixture draw. The 0.008 bound therefore depends on a
+                // frozen IQ fixture stream (selftest::SEED_IQ); do not widen it
+                // or share RNG state with other sections.
                 let (max_err, rel_l2) = check_finite_and_acc(&label, &got_f32, &ref_f32, 0.008, max_abs_tol)?;
                 println!(
                     "  {} M={}: max_err={:.4} (tol={:.4}) rel_l2={:.5} [PASS]",
