@@ -2,8 +2,8 @@
 //! limit: initial disk metrics published before the first request and small
 //! endpoint body limits.
 use super::*;
-use crate::radix::DiskKvTier;
-use crate::scheduler::publish_initial_disk_metrics;
+use crate::radix::{DiskKvTier, RadixKvManager};
+use crate::scheduler::{publish_initial_cache_stats, publish_initial_disk_metrics};
 use std::sync::LazyLock;
 use tokio::sync::Mutex;
 
@@ -81,6 +81,35 @@ async fn disk_metrics_are_nonzero_before_first_request() {
         .expect("free bytes metric present");
     let free: u64 = free_line.split_whitespace().nth(1).unwrap().parse().unwrap();
     assert!(free > 0, "forge_kv_disk_free_bytes must be nonzero: {body}");
+    handle.abort();
+}
+
+#[tokio::test]
+async fn snap_budget_metrics_are_nonzero_before_first_request() {
+    let (state, _rx) = make_test_state();
+    // make_test_state presets nonzero budgets for the Prometheus shape
+    // test; zero them so only the publish call can make them nonzero.
+    state.sched.metrics.swa_dflash_budget_bytes.store(0, Ordering::Relaxed);
+    state.sched.metrics.hidraft_snap_budget_bytes.store(0, Ordering::Relaxed);
+    let rkv = RadixKvManager::new(64);
+    publish_initial_cache_stats(&state.sched.metrics, &rkv);
+    let expected_swa = rkv.swa_snaps.budget_bytes() as u64;
+    let expected_hd = rkv.swa_snaps.hidraft_budget_bytes() as u64;
+    assert_eq!(state.sched.metrics.swa_dflash_budget_bytes.load(Ordering::Relaxed), expected_swa);
+    assert_eq!(state.sched.metrics.hidraft_snap_budget_bytes.load(Ordering::Relaxed), expected_hd);
+    assert!(expected_swa > 0, "SWA/DFlash budget must be nonzero at startup");
+    assert!(expected_hd > 0, "HiDraft budget must be nonzero at startup");
+    assert_eq!(state.sched.metrics.swa_snaps_count.load(Ordering::Relaxed), 0);
+    assert_eq!(state.sched.metrics.swa_dflash_bytes.load(Ordering::Relaxed), 0);
+
+    let (addr, handle) = spawn_server(state, ServerOptions::default()).await;
+    // No inference request is sent; /metrics must already report the
+    // configured budgets, as spawn_scheduler publishes them before
+    // signaling ready.
+    let (status, _, body) = http_req(addr, "GET", "/metrics", &[], None).await;
+    assert_eq!(status, 200);
+    assert!(body.contains(&format!("forge_swa_dflash_budget_bytes {expected_swa}")), "body: {body}");
+    assert!(body.contains(&format!("forge_hidraft_snap_budget_bytes {expected_hd}")), "body: {body}");
     handle.abort();
 }
 

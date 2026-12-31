@@ -143,8 +143,15 @@ fn prefix_1k_hash(tokens: &[u32]) -> u64 {
 /// `warn!` only when the restore failed, the reason is not the
 /// healthy `"ok"`, or it needed a retry. A healthy `ok` restore is
 /// DEBUG even when the structural chain runs past the restored
-/// length — that gap is already visible in `RestoreReport`.
-pub(super) fn restore_diag_is_warn(reason: &str, retries: u32, restore_failed: bool) -> bool {
+/// length -- that gap is already visible in `RestoreReport`. A true
+/// cold miss (`no_snap_match` with no structural prefix, no retry,
+/// and no failure) is DEBUG too: nothing was ever cached, so there
+/// is nothing lost. Any structural prefix on a `no_snap_match`, or
+/// any other non-`ok` reason, still warns.
+pub(super) fn restore_diag_is_warn(reason: &str, longest_structural_tokens: usize, retries: u32, restore_failed: bool) -> bool {
+    if reason == "no_snap_match" && longest_structural_tokens == 0 && retries == 0 && !restore_failed {
+        return false;
+    }
     restore_failed || reason != "ok" || retries > 0
 }
 
@@ -152,7 +159,7 @@ pub(super) fn restore_diag_is_warn(reason: &str, retries: u32, restore_failed: b
 /// `restore_diag_is_warn` for the warn/debug decision.
 fn emit_restore_diag(prompt_len: usize, longest_structural_tokens: usize, selected_ckpt_pos: usize, snap_tier: &str, restored_tokens: usize, reject_reason: &str, prefix_1k_hash: u64, retries: u32, restore_failed: bool) {
     let fields = (prompt_len, longest_structural_tokens, selected_ckpt_pos, snap_tier, restored_tokens, reject_reason);
-    if restore_diag_is_warn(reject_reason, retries, restore_failed) {
+    if restore_diag_is_warn(reject_reason, longest_structural_tokens, retries, restore_failed) {
         tracing::warn!(prompt_len = fields.0, longest_structural_tokens = fields.1, selected_ckpt_pos = fields.2, snap_tier = fields.3, restored_tokens = fields.4, reject_reason = fields.5, prefix_1k_hash = format!("{prefix_1k_hash:016x}"), "radix prefix restore");
     } else {
         tracing::debug!(prompt_len = fields.0, longest_structural_tokens = fields.1, selected_ckpt_pos = fields.2, snap_tier = fields.3, restored_tokens = fields.4, reject_reason = fields.5, prefix_1k_hash = format!("{prefix_1k_hash:016x}"), "radix prefix restore");

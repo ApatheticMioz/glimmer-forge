@@ -125,6 +125,15 @@ fn forward_disk_prune_events(rkv: &mut RadixKvManager, sink: &DiagnosticsSink) {
     }
 }
 
+/// Publish the SnapCache's configured budgets (and zeroed counts) onto
+/// `ServerMetrics` synchronously, before the HTTP listener can accept
+/// `/health` or `/metrics`, so `forge_swa_dflash_budget_bytes` and
+/// `forge_hidraft_snap_budget_bytes` report their configured budgets
+/// immediately at server ready, before the first request.
+pub(crate) fn publish_initial_cache_stats(metrics: &ServerMetrics, rkv: &RadixKvManager) {
+    metrics.sync_cache_stats(rkv, 0);
+}
+
 /// Publish the disk tier's already-loaded gauges/counters onto `ServerMetrics`
 /// synchronously, before the HTTP listener can accept `/health` or `/metrics`.
 pub(crate) fn publish_initial_disk_metrics(metrics: &ServerMetrics, tier: Option<&DiskKvTier>) {
@@ -289,7 +298,9 @@ pub fn spawn_scheduler(
         json_guard_fallbacks_total: AtomicU64::new(0),
         swa_snaps_count: AtomicU64::new(0),
         swa_dflash_bytes: AtomicU64::new(0),
+        swa_dflash_budget_bytes: AtomicU64::new(0),
         hidraft_snap_bytes: AtomicU64::new(0),
+        hidraft_snap_budget_bytes: AtomicU64::new(0),
         vis_cache_bytes: AtomicU64::new(0),
         dflash_strips_total: AtomicU64::new(0),
         kv_ram_spills_total: AtomicU64::new(0),
@@ -332,6 +343,11 @@ pub fn spawn_scheduler(
                 )
                 .unwrap_or_else(|e| panic!("failed to initialize tiered RadixKvManager: {e:#}"))
             };
+            // Publish cache budgets right after rkv construction, before
+            // signaling ready, so /metrics reports the configured
+            // forge_swa_dflash_budget_bytes / forge_hidraft_snap_budget_bytes
+            // immediately at server ready, before the first request.
+            publish_initial_cache_stats(&m_bg, &rkv);
             // Publish disk metrics after rkv construction / startup chain
             // pruning so /metrics reports the post-prune state, and signal
             // ready only after the values are visible.

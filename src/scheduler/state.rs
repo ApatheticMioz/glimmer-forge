@@ -155,7 +155,9 @@ pub struct ServerMetrics {
     pub json_guard_fallbacks_total: AtomicU64,
     pub swa_snaps_count: AtomicU64,
     pub swa_dflash_bytes: AtomicU64,
+    pub swa_dflash_budget_bytes: AtomicU64,
     pub hidraft_snap_bytes: AtomicU64,
+    pub hidraft_snap_budget_bytes: AtomicU64,
     pub vis_cache_bytes: AtomicU64,
     pub dflash_strips_total: AtomicU64,
     pub kv_ram_spills_total: AtomicU64,
@@ -199,7 +201,9 @@ impl ServerMetrics {
         self.radix_miss_no_snap_total.store(rkv.miss_no_snap, Ordering::Relaxed);
         self.swa_snaps_count.store(rkv.swa_snaps.len() as u64, Ordering::Relaxed);
         self.swa_dflash_bytes.store(rkv.swa_snaps.swa_dflash_total_bytes() as u64, Ordering::Relaxed);
+        self.swa_dflash_budget_bytes.store(rkv.swa_snaps.budget_bytes() as u64, Ordering::Relaxed);
         self.hidraft_snap_bytes.store(rkv.swa_snaps.hidraft_total_bytes() as u64, Ordering::Relaxed);
+        self.hidraft_snap_budget_bytes.store(rkv.swa_snaps.hidraft_budget_bytes() as u64, Ordering::Relaxed);
         self.vis_cache_bytes.store(vis_cache_bytes as u64, Ordering::Relaxed);
     }
 

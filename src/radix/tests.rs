@@ -361,13 +361,21 @@ fn test_restore_diag_reports_true_structural_prefix_without_snap() {
     assert!(longest >= 512, "structural prefix must not collapse to the snap length");
     assert_eq!(longest, 5120);
     assert_eq!(rkv.miss_no_snap, miss_before + 1);
-    // The diagnostic decision depends on reason/retries/failure, not
-    // on the structural-vs-restored gap: a healthy `ok` restore stays
-    // debug even when the structural chain runs past the snap length.
-    assert!(!restore_diag_is_warn("ok", 0, false), "healthy ok restore stays debug despite structural gap");
-    assert!(restore_diag_is_warn("no_snap_match", 0, false), "non-ok reason warns");
-    assert!(restore_diag_is_warn("ok", 1, false), "retried restore warns");
-    assert!(restore_diag_is_warn("ok", 0, true), "restore failures always warn");
+    // The diagnostic decision depends on reason/retries/failure and,
+    // for `no_snap_match` only, on whether any structural prefix was
+    // seen: a healthy `ok` restore stays debug even when the
+    // structural chain runs past the snap length, and a true cold
+    // `no_snap_match` (no structural prefix) stays debug, while a
+    // matched-prefix `no_snap_match` / `snap_missing` still warns.
+    assert!(!restore_diag_is_warn("ok", 0, 0, false), "healthy ok restore stays debug despite structural gap");
+    assert!(!restore_diag_is_warn("no_snap_match", 0, 0, false), "cold no_snap_match with no structural prefix stays debug");
+    assert!(restore_diag_is_warn("no_snap_match", 512, 0, false), "matched-prefix no_snap_match warns");
+    assert!(restore_diag_is_warn("snap_missing", 512, 0, false), "matched-prefix snap_missing warns");
+    assert!(restore_diag_is_warn("snap_missing", 0, 0, false), "any other non-ok reason warns even with no structural prefix");
+    assert!(restore_diag_is_warn("no_snap_match", 0, 1, false), "retried cold miss warns");
+    assert!(restore_diag_is_warn("no_snap_match", 0, 0, true), "failed cold miss warns");
+    assert!(restore_diag_is_warn("ok", 0, 1, false), "retried restore warns");
+    assert!(restore_diag_is_warn("ok", 0, 0, true), "restore failures always warn");
 }
 
 #[test]

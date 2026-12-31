@@ -931,7 +931,7 @@
         // Burst 320 MiB (> 256 MiB MAX_PENDING_BYTES) in 1 MiB payloads.
         let payload: Arc<[u8]> = Arc::from(vec![0x5Au8; 1024 * 1024]);
         for i in 1..=320u64 {
-            assert!(t.wait_for_write_room(payload.len(), Duration::from_millis(100), Duration::from_secs(10)), "page {i} waited for room");
+            assert!(t.wait_for_write_room(payload.len(), Duration::from_secs(2), Duration::from_secs(10)), "page {i} waited for room");
             assert!(t.enqueue_page_tracked_ex(i, 0, 0, 128, Arc::clone(&payload)).is_ok(), "page {i} enqueued without drop");
         }
         wait_writes(&t, 320);

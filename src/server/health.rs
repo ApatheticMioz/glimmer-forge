@@ -325,11 +325,27 @@ pub(crate) fn render_prometheus(st: &HttpState, vram_free: usize, vram_total: us
     );
     write_sample(
         &mut out,
+        "forge_swa_dflash_budget_bytes",
+        "gauge",
+        "Configured host-RAM budget for SWA and DFlash snapshots.",
+        None,
+        m.swa_dflash_budget_bytes.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
         "forge_hidraft_snap_bytes",
         "gauge",
         "Total bytes held in HiDraft snapshots.",
         None,
         m.hidraft_snap_bytes.load(Ordering::Relaxed),
+    );
+    write_sample(
+        &mut out,
+        "forge_hidraft_snap_budget_bytes",
+        "gauge",
+        "Configured host-RAM budget for HiDraft snapshots.",
+        None,
+        m.hidraft_snap_budget_bytes.load(Ordering::Relaxed),
     );
     write_sample(
         &mut out,
