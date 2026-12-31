@@ -7,7 +7,7 @@ use crate::cuda::{vram_info, Event, GraphExec, Stream};
 use crate::ffi::*;
 use crate::gguf::GgufFile;
 use crate::iq::{BlockKind, MixedIqWeights, MixedMatrix};
-use crate::weights::{LoraGroup, Q4TcMatrix, TargetLora, TargetWeights, WeightMat};
+use crate::weights::{LoraGroup, Q4TcMatrix, ResidualProjection, TargetLora, TargetWeights, WeightMat};
 use anyhow::{bail, Result};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -197,6 +197,7 @@ impl ModelBackend {
 pub struct GlimmerEngine {
     pub backend: ModelBackend,
     pub lora: Option<TargetLora>,
+    pub projection: Option<ResidualProjection>,
     pub kv: PagedKvPool,
     pub scratch: ScratchArena,
     pub stream: Stream,
@@ -274,6 +275,7 @@ impl GlimmerEngine {
         Ok(Self {
             backend,
             lora,
+            projection: None,
             kv,
             scratch,
             stream,
@@ -287,6 +289,33 @@ impl GlimmerEngine {
             pf_used: [false, false],
             pf_ev: [None, None],
         })
+    }
+
+    /// Enable a residual projection. Call before the first forward: captured
+    /// CUDA graphs bake in the kernel choice. Only the QE path has it.
+    pub fn set_projection(&mut self, projection: ResidualProjection) -> Result<()> {
+        let qe = match &self.backend {
+            ModelBackend::Q4Tc(w) => {
+                matches!(w.layers[0].qkvg, WeightMat::Qe(_)) && matches!(w.output, WeightMat::Qe(_))
+            }
+            ModelBackend::MixedIq(_) => false,
+        };
+        if !qe {
+            bail!("--control-vector-project needs Profile 1 weights on the QE path (incompatible with Profile 2 and GLIMMER_QE=0)");
+        }
+        self.graphs.clear();
+        self.projection = Some(projection);
+        Ok(())
+    }
+
+    /// Unit direction and dose for the output of layer `il`; null when the
+    /// layer is not projected.
+    #[inline]
+    fn projection_for(&self, il: usize) -> (*const f32, f32) {
+        self.projection
+            .as_ref()
+            .and_then(|p| p.directions[il].as_ref().map(|d| (d.as_ptr(), p.dose)))
+            .unwrap_or((std::ptr::null(), 0.0))
     }
 
     /// Apply one stacked [`LoraGroup`]: one A projection over the whole

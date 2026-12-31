@@ -456,6 +456,7 @@ impl GlimmerEngine {
                         }
                     }
                 }
+                let (proj_dir, proj_dose) = self.projection_for(il);
                 // DFlash-2 tap slot if (il + 1) is in [2, 14, 26, 38, 50] -> il in [1, 13, 25, 37, 49]!
                 let tap_dst = if ctx.capture_taps {
                     match il {
@@ -478,7 +479,7 @@ impl GlimmerEngine {
                             Some(l) if l.layers[il + 1].qkvg.is_some() => l.x_buf.ptr,
                             _ => std::ptr::null_mut(),
                         };
-                        glimmer_post_norm_add_rmsnorm_to_qe(
+                        glimmer_post_norm_add_project_rmsnorm_to_qe(
                             self.scratch.proj_out.ptr,
                             layer.post_ffn_norm_f16.as_ptr(),
                             ctx.weights.layers[il + 1].attn_norm_f16.as_ptr(),
@@ -493,6 +494,8 @@ impl GlimmerEngine {
                             ctx.cfg.rms_eps,
                             ctx.tap_t0,
                             next_qkvg_x,
+                            proj_dir,
+                            proj_dose,
                             self.stream.raw,
                         );
                     } else {
@@ -527,7 +530,7 @@ impl GlimmerEngine {
                             Some(l) if l.lm_head.is_some() => l.x_buf.ptr,
                             _ => std::ptr::null_mut(),
                         };
-                        glimmer_post_norm_add_rmsnorm_to_qe(
+                        glimmer_post_norm_add_project_rmsnorm_to_qe(
                             self.scratch.proj_out.ptr,
                             layer.post_ffn_norm_f16.as_ptr(),
                             ctx.weights.output_norm_f16.as_ptr(),
@@ -542,6 +545,8 @@ impl GlimmerEngine {
                             ctx.cfg.rms_eps,
                             ctx.tap_t0,
                             lm_head_x,
+                            proj_dir,
+                            proj_dose,
                             self.stream.raw,
                         );
                     } else {
@@ -592,6 +597,15 @@ impl GlimmerEngine {
                             ctx.cfg.post_norm_eps,
                             self.stream.raw,
                         );
+                        if !proj_dir.is_null() {
+                            glimmer_residual_project(
+                                self.scratch.residual.ptr,
+                                proj_dir,
+                                ctx.m as i32,
+                                proj_dose,
+                                self.stream.raw,
+                            );
+                        }
                     }
                 }
         }
