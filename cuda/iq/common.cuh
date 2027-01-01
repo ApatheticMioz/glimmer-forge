@@ -73,11 +73,17 @@ void launch_k_iq_warpsplit(const uint8_t* W, int rows, int cols,
     cudaStream_t stream);
 
 // iq_qe_ora.cu: 64-row RM4 Ora-kernel launcher (IQ3_S, IQ3_XXS, IQ2_S,
-// IQ2_XS, IQ2_XXS, IQ4_XS; M = 2..32). Returns true only when the RM4
-// kernel was launched (rows % 64 == 0 and rows / 64 >= 164); false leaves
-// the kind/shape to the committed 16-row warpsplit dispatching.
+// IQ2_XS, IQ2_XXS, IQ4_XS; M = 2..32). Launches the plain RM4 kernel when
+// rows % 64 == 0 and rows / 64 >= 164, or its deterministic K-split variant
+// (fp32 partials in an 8 MiB launcher workspace + reduce) for long-K
+// small-row shapes; false leaves the kind/shape to the 16-row warpsplit
+// dispatching.
 bool iq_qe_ora_try_launch(const void* W, int kind, const void* xq, const float* sx,
     void* Y, int rows, int cols, int M, int m_pad, int y_stride, cudaStream_t stream);
+// Allocates the K-split partial workspace; must run before CUDA graph
+// capture (called from glimmer_iq_qe_init; try_launch also calls it lazily
+// and fails loudly if capturing).
+void iq_qe_ora_register(cudaStream_t stream);
 
 // (The M >= 5 IQ MMA launchers formerly declared here are removed:
 // M >= 5 runs on IQ-QE, and M = 1..4 uses only the GEMV launchers

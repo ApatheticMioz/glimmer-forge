@@ -66,6 +66,7 @@ extern "C" void glimmer_iq_qe_init(cudaStream_t stream) {
     iq_qe_split_register_all(stream);
     iq_qe_other_register_all();
     iq_qe_q8_q4_init(stream);
+    iq_qe_ora_register(stream);
     iq_qe_register_persistent<IQ_KIND_IQ3_XXS, 4, 2, 2, 4, 5, 1>("iq3xxs_128x64");
     iq_qe_register_persistent<IQ_KIND_IQ3_XXS, 4, 2, 4, 4, 4, 1>("iq3xxs_256x64");
     iq_qe_register_persistent<IQ_KIND_IQ3_XXS, 4, 2, 2, 8, 4, 1>("iq3xxs_128x128");

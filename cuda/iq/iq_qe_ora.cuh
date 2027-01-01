@@ -4,7 +4,9 @@
 
 // Ora 3.1bpw 64-row RM4 IQ-QE GEMM for M = 2..32 (TN = total_nt in 1..4).
 // Large-row shapes only (rows % 64 == 0 and rows / 64 >= 164 CTAs; see
-// iq_qe_ora_try_launch in iq_qe_ora.cu); small-row shapes keep the 16-row
+// iq_qe_ora_try_launch in iq_qe_ora.cu); long-K small-row shapes run this
+// kernel with KSPLIT = true (blockIdx.y = K slice, fp32 partials reduced by
+// iq_qe_ora_ks_reduce_kernel); other small-row shapes keep the 16-row
 // warpsplit kernels in iq_qe_warpsplit.cuh / iq_qe_split.cuh /
 // iq_qe_other.cuh.
 //
@@ -174,12 +176,13 @@ static __device__ __forceinline__ uint32_t iq_qe_ora_sgn_apply(
     return (val ^ (m01 * 0xFFu)) + m01;
 }
 
-template <int KIND, int TN, int MINB>
+template <int KIND, int TN, int MINB, bool KSPLIT>
 __global__ void __launch_bounds__(128, MINB)
 gemm_iq_qe_ora_kernel(
     const uint8_t* __restrict__ W, const uint4* __restrict__ xq4,
     const float* __restrict__ sx, half* __restrict__ Y,
-    int M, int rows, int n_groups, int m_pad, int y_stride)
+    int M, int rows, int n_groups, int m_pad, int y_stride,
+    int kp, float* __restrict__ ws)
 {
     static_assert(KIND == IQ_KIND_IQ3_S || KIND == IQ_KIND_IQ3_XXS ||
                   KIND == IQ_KIND_IQ2_S || KIND == IQ_KIND_IQ2_XS ||
@@ -229,6 +232,11 @@ gemm_iq_qe_ora_kernel(
     const uint32_t grid_base = chunk_smem_addr(s_grid);
     const uint32_t sgn_base = chunk_smem_addr(s_sgn);
 
+    // KSPLIT: blockIdx.y selects one of kp equal n_groups slices; the
+    // partial float sums go to ws[k][tok * rows + row] and are reduced by
+    // iq_qe_ora_ks_reduce_kernel. Plain path: g_beg = 0, g_end = n_groups.
+    const int g_beg = KSPLIT ? (blockIdx.y * n_groups) / kp : 0;
+    const int g_end = KSPLIT ? ((blockIdx.y + 1) * n_groups) / kp : n_groups;
     const int row_tile = tile * 4 + wid;
     const uint8_t* wtile = W + (size_t)row_tile * n_groups * SLAB;
 
@@ -265,25 +273,27 @@ gemm_iq_qe_ora_kernel(
         }
     };
 
-    issue_x(0, 0);
+    issue_x(g_beg, 0);
     iq_qe_ora_cp_commit();
-    Slot cur = Tr::load(wtile, 0, lane, r);
+    Slot cur{};
+    if (g_beg < g_end) cur = Tr::load(wtile + (size_t)g_beg * SLAB, 0, lane, r);
 
-    for (int g = 0; g < n_groups; ++g) {
+    for (int g = g_beg; g < g_end; ++g) {
+        const int nb = g - g_beg;
         iq_qe_ora_cp_wait0();
         __syncthreads();
-        if (g + 1 < n_groups) {
-            issue_x(g + 1, (g + 1) & 1);
+        if (g + 1 < g_end) {
+            issue_x(g + 1, (nb + 1) & 1);
             iq_qe_ora_cp_commit();
         }
         load_hdr(g);
-        const uint32_t xbase = chunk_smem_addr(&s_x[g & 1][0]);
+        const uint32_t xbase = chunk_smem_addr(&s_x[nb & 1][0]);
         #pragma unroll
         for (int k4 = 0; k4 < 4; ++k4) {
             Slot nxt;
             if (k4 < 3) {
                 nxt = Tr::load(wtile + (size_t)g * SLAB, k4 + 1, lane, r);
-            } else if (g + 1 < n_groups) {
+            } else if (g + 1 < g_end) {
                 nxt = Tr::load(wtile + (size_t)(g + 1) * SLAB, 0, lane, r);
             }
             uint4 bvv[TN];
@@ -462,18 +472,35 @@ gemm_iq_qe_ora_kernel(
 
     const int row0 = row_tile * 16 + r;
     const int row1 = row0 + 8;
-    #pragma unroll
-    for (int tn = 0; tn < TN; ++tn) {
-        const int t0 = tn * 8 + 2 * c;
-        if (t0 < M) {
-            const float s_t0 = sx[t0];
-            if (row0 < rows) Y[(size_t)t0 * y_stride + row0] = __float2half(acc[tn][0] * s_t0);
-            if (row1 < rows) Y[(size_t)t0 * y_stride + row1] = __float2half(acc[tn][2] * s_t0);
+    if constexpr (KSPLIT) {
+        float* wsl = ws + (size_t)blockIdx.y * (size_t)M * (size_t)rows;
+        #pragma unroll
+        for (int tn = 0; tn < TN; ++tn) {
+            const int t0 = tn * 8 + 2 * c;
+            if (t0 < M) {
+                if (row0 < rows) wsl[(size_t)t0 * rows + row0] = acc[tn][0];
+                if (row1 < rows) wsl[(size_t)t0 * rows + row1] = acc[tn][2];
+            }
+            if (t0 + 1 < M) {
+                if (row0 < rows) wsl[(size_t)(t0 + 1) * rows + row0] = acc[tn][1];
+                if (row1 < rows) wsl[(size_t)(t0 + 1) * rows + row1] = acc[tn][3];
+            }
         }
-        if (t0 + 1 < M) {
-            const float s_t1 = sx[t0 + 1];
-            if (row0 < rows) Y[(size_t)(t0 + 1) * y_stride + row0] = __float2half(acc[tn][1] * s_t1);
-            if (row1 < rows) Y[(size_t)(t0 + 1) * y_stride + row1] = __float2half(acc[tn][3] * s_t1);
+    } else {
+        (void)kp; (void)ws;
+        #pragma unroll
+        for (int tn = 0; tn < TN; ++tn) {
+            const int t0 = tn * 8 + 2 * c;
+            if (t0 < M) {
+                const float s_t0 = sx[t0];
+                if (row0 < rows) Y[(size_t)t0 * y_stride + row0] = __float2half(acc[tn][0] * s_t0);
+                if (row1 < rows) Y[(size_t)t0 * y_stride + row1] = __float2half(acc[tn][2] * s_t0);
+            }
+            if (t0 + 1 < M) {
+                const float s_t1 = sx[t0 + 1];
+                if (row0 < rows) Y[(size_t)(t0 + 1) * y_stride + row0] = __float2half(acc[tn][1] * s_t1);
+                if (row1 < rows) Y[(size_t)(t0 + 1) * y_stride + row1] = __float2half(acc[tn][3] * s_t1);
+            }
         }
     }
 }

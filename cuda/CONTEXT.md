@@ -34,10 +34,12 @@ Present-state contract for `cuda/` only. See `AGENTS.md` for global rules and
   `iq_qe_split.cu` (`iq_qe_split.cuh`), and `iq_qe_ora.cu` (`iq_qe_ora.cuh`,
   64-row RM4 kernel; M=2..32 Ora kinds IQ3_S/IQ3_XXS/IQ2_S/IQ2_XS/IQ2_XXS/
   IQ4_XS, tried before the 16-row warpsplit kernels when rows % 64 == 0 and
-  rows / 64 >= 164; the IQ2_S / IQ4_XS / IQ2_XXS 16-row Ora warpsplit
-  kernels in `iq_qe_split.cuh` / `iq_qe_other.cuh` share the codec in
-  `iq_qe_ora_codec.cuh`), with shared headers `iq_qe_persistent.cuh` and
-  `iq_qe_warpsplit.cuh`.
+  rows / 64 >= 164 for the plain kernel, or with KSPLIT = true (deterministic
+  K-slice partials in an 8 MiB launcher workspace, `iq_qe_ora_register`,
+  plus `iq_qe_ora_ks_reduce_kernel`) on long-K small-row shapes; the IQ2_S /
+  IQ4_XS / IQ2_XXS 16-row Ora warpsplit kernels in `iq_qe_split.cuh` /
+  `iq_qe_other.cuh` share the codec in `iq_qe_ora_codec.cuh`), with shared
+  headers `iq_qe_persistent.cuh` and `iq_qe_warpsplit.cuh`.
 - `cuda/attn/` holds the paged-attention units, each including
   `attn/common.cuh` (device helpers as `static __device__ __forceinline__`,
   FA8 constants, `extern` state, kernel declarations; state defined once in
