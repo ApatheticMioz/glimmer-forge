@@ -1,14 +1,31 @@
 //! GGUF tensor loading, `MixedIqWeights::load`, and drafter/mmproj compatibility validation.
 
+use super::dequant_ref::dequantize_row_ref;
+use super::pack::get_scale_min_k4;
 use super::{BlockKind, IQ_GROUP, IQ_TILE, MappedPinnedBuf, MixedLayerWeights, MixedMatrix, MixedIqWeights};
 use crate::config::ModelConfig;
 use crate::cuda::{vram_info, DevBuf};
 use crate::gguf::{ggml_type_name, GgufFile};
 use anyhow::{anyhow, bail, Context, Result};
-use half::f16;
+use half::{bf16, f16};
+use rayon::prelude::*;
 
 #[cfg(test)]
 use std::path::Path;
+/// Effective kind plus optional source raw type when the loader transcodes a
+/// native GGUF tensor into a supported block kind.
+#[derive(Debug, Clone, Copy)]
+struct MixedTensorKind {
+    kind: BlockKind,
+    transcode_raw: Option<u32>,
+}
+
+/// Q5_K / Q6_K are accepted only on `attn_k` / `attn_v`, where the loader
+/// dequantizes to f32 and requantizes to Q8_0 (Ora 3.1bpw K/V tensors).
+fn is_kv_transcode_raw_type(raw: u32) -> bool {
+    raw == 13 || raw == 14
+}
+
 fn check_mixed_tensor_kind(g: &GgufFile, name: &str) -> Result<BlockKind> {
     let info = g
         .tensors
@@ -22,6 +39,135 @@ fn check_mixed_tensor_kind(g: &GgufFile, name: &str) -> Result<BlockKind> {
             info.raw_type
         )
     })
+}
+
+fn check_mixed_layer_tensor_kind(
+    g: &GgufFile,
+    name: &str,
+    allow_kv_transcode: bool,
+) -> Result<MixedTensorKind> {
+    let info = g
+        .tensors
+        .get(name)
+        .ok_or_else(|| anyhow!("missing tensor: {}", name))?;
+    if let Some(kind) = BlockKind::from_raw_type(info.raw_type) {
+        return Ok(MixedTensorKind { kind, transcode_raw: None });
+    }
+    if allow_kv_transcode && is_kv_transcode_raw_type(info.raw_type) {
+        return Ok(MixedTensorKind { kind: BlockKind::Q8_0, transcode_raw: Some(info.raw_type) });
+    }
+    bail!(
+        "unsupported tensor '{}' type {} (raw_type={}) for MixedIqWeights",
+        name,
+        ggml_type_name(info.raw_type),
+        info.raw_type
+    )
+}
+
+pub(super) fn dequant_q5_k_block(blk: &[u8], y: &mut [f32]) {
+    debug_assert_eq!(blk.len(), 176);
+    debug_assert_eq!(y.len(), 256);
+    let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+    let dmin = f16::from_le_bytes([blk[2], blk[3]]).to_f32();
+    let scales = &blk[4..16];
+    let qh = &blk[16..48];
+    let qs = &blk[48..176];
+    let mut is = 0usize;
+    let mut yoff = 0usize;
+    let mut u1: u8 = 1;
+    let mut u2: u8 = 2;
+    for j in 0..4 {
+        let (sc1, m1) = get_scale_min_k4(is, scales);
+        let (sc2, m2) = get_scale_min_k4(is + 1, scales);
+        let d1 = d * sc1 as f32;
+        let d2 = d * sc2 as f32;
+        let min1 = dmin * m1 as f32;
+        let min2 = dmin * m2 as f32;
+        let ql = &qs[j * 32..j * 32 + 32];
+        for l in 0..32 {
+            let lo = (ql[l] & 0x0F) as f32 + if qh[l] & u1 != 0 { 16.0 } else { 0.0 };
+            y[yoff + l] = d1 * lo - min1;
+        }
+        for l in 0..32 {
+            let hi = (ql[l] >> 4) as f32 + if qh[l] & u2 != 0 { 16.0 } else { 0.0 };
+            y[yoff + 32 + l] = d2 * hi - min2;
+        }
+        yoff += 64;
+        is += 2;
+        u1 = u1.wrapping_shl(2);
+        u2 = u2.wrapping_shl(2);
+    }
+}
+
+pub(super) fn dequant_q6_k_block(blk: &[u8], y: &mut [f32]) {
+    debug_assert_eq!(blk.len(), 210);
+    debug_assert_eq!(y.len(), 256);
+    let d = f16::from_le_bytes([blk[208], blk[209]]).to_f32();
+    let ql = &blk[0..128];
+    let qh = &blk[128..192];
+    let sc = &blk[192..208];
+    for n in 0..2 {
+        let ql = &ql[n * 64..n * 64 + 64];
+        let qh = &qh[n * 32..n * 32 + 32];
+        let sc = &sc[n * 8..n * 8 + 8];
+        let yb = &mut y[n * 128..n * 128 + 128];
+        for l in 0..32 {
+            let is = l / 16;
+            let q1 = ((ql[l] & 0x0F) | (((qh[l] >> 0) & 3) << 4)) as i32 - 32;
+            let q2 = ((ql[l + 32] & 0x0F) | (((qh[l] >> 2) & 3) << 4)) as i32 - 32;
+            let q3 = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) as i32 - 32;
+            let q4 = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) as i32 - 32;
+            yb[l] = d * (sc[is] as i8) as f32 * q1 as f32;
+            yb[l + 32] = d * (sc[is + 2] as i8) as f32 * q2 as f32;
+            yb[l + 64] = d * (sc[is + 4] as i8) as f32 * q3 as f32;
+            yb[l + 96] = d * (sc[is + 6] as i8) as f32 * q4 as f32;
+        }
+    }
+}
+
+/// Transcode a native Q5_K/Q6_K tensor (multiple of 256 weights) into native
+/// Q8_0 blocks (32 weights: f16 scale + 32 signed bytes), matching
+/// `ggml-quants.c` reference decode and `quantize_row_q8_0_ref`.
+pub(super) fn transcode_q_k_to_q8_0(raw_type: u32, raw: &[u8], n_elems: usize) -> Result<Vec<u8>> {
+    let src_b256 = match raw_type {
+        13 => 176usize,
+        14 => 210usize,
+        other => bail!("transcode_q_k_to_q8_0: unsupported raw_type {}", other),
+    };
+    if !n_elems.is_multiple_of(IQ_GROUP) {
+        bail!("transcode_q_k_to_q8_0: n_elems {} not divisible by {}", n_elems, IQ_GROUP);
+    }
+    let n_groups = n_elems / IQ_GROUP;
+    let exp = n_groups * src_b256;
+    if raw.len() != exp {
+        bail!("transcode_q_k_to_q8_0: raw.len() {} != expected {}", raw.len(), exp);
+    }
+    let mut out = vec![0u8; n_groups * 8 * 34];
+    let mut vals = [0f32; 256];
+    for g in 0..n_groups {
+        let blk = &raw[g * src_b256..(g + 1) * src_b256];
+        if raw_type == 13 {
+            dequant_q5_k_block(blk, &mut vals);
+        } else {
+            dequant_q6_k_block(blk, &mut vals);
+        }
+        for ib in 0..8 {
+            let v = &vals[ib * 32..ib * 32 + 32];
+            let dst = &mut out[g * 272 + ib * 34..g * 272 + (ib + 1) * 34];
+            let mut amax = 0.0f32;
+            for &x in v {
+                amax = amax.max(x.abs());
+            }
+            let d = amax / 127.0f32;
+            let id = if d != 0.0 { 1.0f32 / d } else { 0.0f32 };
+            dst[0..2].copy_from_slice(&f16::from_f32(d).to_le_bytes());
+            for j in 0..32 {
+                let q = (v[j] * id).round().clamp(-127.0, 127.0) as i8;
+                dst[2 + j] = q as u8;
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn check_f32_tensor(g: &GgufFile, name: &str) -> Result<()> {
@@ -227,18 +373,21 @@ impl MixedIqWeights {
     pub fn load(g: &GgufFile, cfg: &ModelConfig) -> Result<Self> {
         let t0 = std::time::Instant::now();
 
-        // 1. Validate embedding (BF16 = raw_type 30), norms (F32 = 0), and all mixed matrix tensors up front.
+        // 1. Validate embedding (BF16 raw_type 30 or IQ3_XXS raw_type 18, dequantized to host BF16),
+        //    norms (F32 = 0), and all mixed matrix tensors up front.
         let emb_info = g
             .tensors
             .get("token_embd.weight")
             .ok_or_else(|| anyhow!("missing tensor: token_embd.weight"))?;
-        if emb_info.raw_type != 30 {
-            bail!(
-                "MixedIqWeights expects BF16 (raw_type=30) token_embd.weight, got {} (raw_type={})",
-                ggml_type_name(emb_info.raw_type),
-                emb_info.raw_type
-            );
-        }
+        let emb_kind = match emb_info.raw_type {
+            30 => None,
+            18 => Some(BlockKind::Iq3Xxs),
+            other => bail!(
+                "MixedIqWeights expects BF16 (raw_type=30) or IQ3_XXS (raw_type=18) token_embd.weight, got {} (raw_type={})",
+                ggml_type_name(other),
+                other
+            ),
+        };
         let expected_emb_bytes = cfg.n_vocab * cfg.n_embd * 2;
         if emb_info.dims != vec![cfg.n_embd, cfg.n_vocab] {
             bail!(
@@ -269,24 +418,24 @@ impl MixedIqWeights {
             ] {
                 check_f32_tensor(g, &format!("{}.{}", p, norm_suf))?;
             }
-            let k_q = check_mixed_tensor_kind(g, &format!("{}.attn_q.weight", p))?;
-            let k_k = check_mixed_tensor_kind(g, &format!("{}.attn_k.weight", p))?;
-            let k_v = check_mixed_tensor_kind(g, &format!("{}.attn_v.weight", p))?;
-            let k_g = check_mixed_tensor_kind(g, &format!("{}.attn_gate.weight", p))?;
-            let k_o = check_mixed_tensor_kind(g, &format!("{}.attn_output.weight", p))?;
-            let k_fg = check_mixed_tensor_kind(g, &format!("{}.ffn_gate.weight", p))?;
-            let k_fu = check_mixed_tensor_kind(g, &format!("{}.ffn_up.weight", p))?;
-            let k_fd = check_mixed_tensor_kind(g, &format!("{}.ffn_down.weight", p))?;
+            let k_q = check_mixed_layer_tensor_kind(g, &format!("{}.attn_q.weight", p), false)?;
+            let k_k = check_mixed_layer_tensor_kind(g, &format!("{}.attn_k.weight", p), true)?;
+            let k_v = check_mixed_layer_tensor_kind(g, &format!("{}.attn_v.weight", p), true)?;
+            let k_g = check_mixed_layer_tensor_kind(g, &format!("{}.attn_gate.weight", p), false)?;
+            let k_o = check_mixed_layer_tensor_kind(g, &format!("{}.attn_output.weight", p), false)?;
+            let k_fg = check_mixed_layer_tensor_kind(g, &format!("{}.ffn_gate.weight", p), false)?;
+            let k_fu = check_mixed_layer_tensor_kind(g, &format!("{}.ffn_up.weight", p), false)?;
+            let k_fd = check_mixed_layer_tensor_kind(g, &format!("{}.ffn_down.weight", p), false)?;
             layer_kinds.push((k_q, k_k, k_v, k_g, k_o, k_fg, k_fu, k_fd));
 
-            total_gpu_weight_bytes += (q_dim / IQ_TILE) * (cfg.n_embd / IQ_GROUP) * k_q.slab_bytes();
-            total_gpu_weight_bytes += (kv_dim / IQ_TILE) * (cfg.n_embd / IQ_GROUP) * k_k.slab_bytes();
-            total_gpu_weight_bytes += (kv_dim / IQ_TILE) * (cfg.n_embd / IQ_GROUP) * k_v.slab_bytes();
-            total_gpu_weight_bytes += (q_dim / IQ_TILE) * (cfg.n_embd / IQ_GROUP) * k_g.slab_bytes();
-            total_gpu_weight_bytes += (cfg.n_embd / IQ_TILE) * (q_dim / IQ_GROUP) * k_o.slab_bytes();
-            total_gpu_weight_bytes += (cfg.n_ff / IQ_TILE) * (cfg.n_embd / IQ_GROUP) * k_fg.slab_bytes();
-            total_gpu_weight_bytes += (cfg.n_ff / IQ_TILE) * (cfg.n_embd / IQ_GROUP) * k_fu.slab_bytes();
-            total_gpu_weight_bytes += (cfg.n_embd / IQ_TILE) * (cfg.n_ff / IQ_GROUP) * k_fd.slab_bytes();
+            total_gpu_weight_bytes += (q_dim / IQ_TILE) * (cfg.n_embd / IQ_GROUP) * k_q.kind.slab_bytes();
+            total_gpu_weight_bytes += (kv_dim / IQ_TILE) * (cfg.n_embd / IQ_GROUP) * k_k.kind.slab_bytes();
+            total_gpu_weight_bytes += (kv_dim / IQ_TILE) * (cfg.n_embd / IQ_GROUP) * k_v.kind.slab_bytes();
+            total_gpu_weight_bytes += (q_dim / IQ_TILE) * (cfg.n_embd / IQ_GROUP) * k_g.kind.slab_bytes();
+            total_gpu_weight_bytes += (cfg.n_embd / IQ_TILE) * (q_dim / IQ_GROUP) * k_o.kind.slab_bytes();
+            total_gpu_weight_bytes += (cfg.n_ff / IQ_TILE) * (cfg.n_embd / IQ_GROUP) * k_fg.kind.slab_bytes();
+            total_gpu_weight_bytes += (cfg.n_ff / IQ_TILE) * (cfg.n_embd / IQ_GROUP) * k_fu.kind.slab_bytes();
+            total_gpu_weight_bytes += (cfg.n_embd / IQ_TILE) * (cfg.n_ff / IQ_GROUP) * k_fd.kind.slab_bytes();
             total_gpu_weight_bytes += (cfg.n_embd * 4 + cfg.head_dim * 2) * 4;
         }
         total_gpu_weight_bytes +=
@@ -303,10 +452,38 @@ impl MixedIqWeights {
         }
 
         // 2. Allocate pinned mapped host memory for BF16 token_embd.weight (fail loudly, zero fallback!).
-        let emb_bytes = read_tensor_bytes_checked(g, "token_embd.weight", expected_emb_bytes)?;
-        let tok_embd_bf16 = MappedPinnedBuf::from_bytes(&emb_bytes)
-            .context("failed to pin BF16 token_embd.weight on host")?;
-        drop(emb_bytes);
+        let tok_embd_bf16 = match emb_kind {
+            None => {
+                let emb_bytes = read_tensor_bytes_checked(g, "token_embd.weight", expected_emb_bytes)?;
+                let buf = MappedPinnedBuf::from_bytes(&emb_bytes)
+                    .context("failed to pin BF16 token_embd.weight on host")?;
+                drop(emb_bytes);
+                buf
+            }
+            Some(kind) => {
+                let row_raw = (cfg.n_embd / IQ_GROUP) * kind.native_bytes_per_256();
+                let raw_exp = cfg.n_vocab * row_raw;
+                let raw = read_tensor_bytes_checked(g, "token_embd.weight", raw_exp)?;
+                let row_bf16 = cfg.n_embd * 2;
+                let buf = MappedPinnedBuf::alloc(expected_emb_bytes)
+                    .context("failed to pin dequantized BF16 token_embd.weight on host")?;
+                // SAFETY: `alloc` guarantees `host_ptr` is writable for `expected_emb_bytes`.
+                let dst = unsafe { std::slice::from_raw_parts_mut(buf.host_ptr, expected_emb_bytes) };
+                dst.par_chunks_mut(row_bf16)
+                    .zip(raw.par_chunks_exact(row_raw))
+                    .try_for_each(|(dst_row, src_row)| -> Result<()> {
+                        let mut f32_row = vec![0f32; cfg.n_embd];
+                        dequantize_row_ref(kind, src_row, &mut f32_row)?;
+                        for (j, v) in f32_row.iter().enumerate() {
+                            dst_row[2 * j..2 * j + 2].copy_from_slice(&bf16::from_f32(*v).to_le_bytes());
+                        }
+                        Ok(())
+                    })
+                    .context("failed to dequantize token_embd.weight to host BF16")?;
+                drop(raw);
+                buf
+            }
+        };
 
         // 3. Load output.weight + output_norm.weight.
         let out_raw = read_tensor_bytes_checked(
@@ -322,11 +499,26 @@ impl MixedIqWeights {
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for (il, &(k_q, k_k, k_v, k_g, k_o, k_fg, k_fu, k_fd)) in layer_kinds.iter().enumerate() {
             let p = format!("blk.{}", il);
-            let load_mat = |suf: &str, rows: usize, cols: usize, kind: BlockKind| -> Result<MixedMatrix> {
+            let load_mat = |suf: &str, rows: usize, cols: usize, lk: MixedTensorKind| -> Result<MixedMatrix> {
                 let raw_name = format!("{}.{}", p, suf);
-                let exp = rows * (cols / IQ_GROUP) * kind.native_bytes_per_256();
-                let raw = read_tensor_bytes_checked(g, &raw_name, exp)?;
-                MixedMatrix::from_raw(&raw, rows, cols, kind)
+                if let Some(rt) = lk.transcode_raw {
+                    let n_elems = rows * cols;
+                    let src_b256 = match rt {
+                        13 => 176usize,
+                        14 => 210usize,
+                        _ => unreachable!(),
+                    };
+                    let exp = rows * (cols / IQ_GROUP) * src_b256;
+                    let raw = read_tensor_bytes_checked(g, &raw_name, exp)?;
+                    let q8 = transcode_q_k_to_q8_0(rt, &raw, n_elems)
+                        .with_context(|| format!("failed to transcode {} to Q8_0", raw_name))?;
+                    MixedMatrix::from_raw(&q8, rows, cols, BlockKind::Q8_0)
+                } else {
+                    let kind = lk.kind;
+                    let exp = rows * (cols / IQ_GROUP) * kind.native_bytes_per_256();
+                    let raw = read_tensor_bytes_checked(g, &raw_name, exp)?;
+                    MixedMatrix::from_raw(&raw, rows, cols, kind)
+                }
             };
 
             layers.push(MixedLayerWeights {

@@ -151,7 +151,7 @@ impl ModelBackend {
 
         let mut all_q4k = emb_raw == 12 && out_raw == 12;
         let mut all_mixed_supported =
-            emb_raw == 30 && BlockKind::from_raw_type(out_raw).is_some();
+            (emb_raw == 30 || emb_raw == 18) && BlockKind::from_raw_type(out_raw).is_some();
 
         for il in 0..cfg.n_layer {
             let p = format!("blk.{}", il);
@@ -174,7 +174,9 @@ impl ModelBackend {
                 if rt != 12 {
                     all_q4k = false;
                 }
-                if BlockKind::from_raw_type(rt).is_none() {
+                let kv_transcode = (suf == "attn_k.weight" || suf == "attn_v.weight")
+                    && (rt == 13 || rt == 14);
+                if BlockKind::from_raw_type(rt).is_none() && !kv_transcode {
                     all_mixed_supported = false;
                 }
             }
@@ -184,12 +186,12 @@ impl ModelBackend {
             tracing::debug!("Detected Profile 1 (uniform Q4_K) model backend");
             Ok(Self::Q4Tc(TargetWeights::load(g, cfg)?))
         } else if all_mixed_supported {
-            tracing::debug!("Detected Profile 2 (MixedIq BF16-host-embd + mixed IQ/K) model backend");
+            tracing::debug!("Detected Profile 2 (MixedIq host BF16 embd + mixed IQ/K) model backend");
             Ok(Self::MixedIq(MixedIqWeights::load(g, cfg)?))
         } else {
             bail!(
                 "unsupported GGUF weight layout (token_embd raw_type={}, output raw_type={}): \
-                 expected either Profile 1 (uniform Q4_K across all tensors) or Profile 2 (BF16 token_embd + supported IQ/K layer matrices)",
+                 expected either Profile 1 (uniform Q4_K across all tensors) or Profile 2 (BF16/IQ3_XXS token_embd + supported IQ/K layer matrices)",
                 emb_raw,
                 out_raw
             );

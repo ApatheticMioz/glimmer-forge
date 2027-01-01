@@ -1,5 +1,7 @@
-//! Profile 2 (`2M` pool, ISTA GSQ-RCO IQ3_XXS) standalone mixed-quant weight container,
-//! exact `ggml-quants.c` CPU reference decoders, and Option 1+ fragment-major lossless repack.
+//! Profile 2 (`2M` pool, mixed IQ/K quant: ISTA GSQ-RCO IQ3_XXS or Ora 3.1bpw) standalone
+//! mixed-quant weight container, exact `ggml-quants.c` CPU reference decoders, and Option 1+
+//! fragment-major lossless repack. Ora's IQ3_XXS `token_embd` is dequantized to host BF16 at
+//! load, and its Q5_K/Q6_K K/V tensors are transcoded to Q8_0 (`loader.rs`).
 
 pub mod dequant_ref;
 pub mod loader;

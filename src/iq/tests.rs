@@ -306,6 +306,66 @@
     }
 
     #[test]
+    fn q5k_q6k_transcode_block_layout_and_q8_roundtrip() {
+        use super::loader::{dequant_q5_k_block, dequant_q6_k_block, transcode_q_k_to_q8_0};
+
+        // Q5_K synthetic block: d=1, dmin=0, all 8 sub-block scales=1, mins=0.
+        let mut q5 = vec![0u8; 176];
+        q5[0..2].copy_from_slice(&f16::from_f32(1.0).to_le_bytes());
+        q5[2..4].copy_from_slice(&f16::from_f32(0.0).to_le_bytes());
+        for i in 0..4 {
+            q5[4 + i] = 1;
+            q5[8 + i] = 0;
+            q5[12 + i] = 1;
+        }
+        q5[16 + 5] = 0x01; // qh bit u1 (chunk j=0) for l=5
+        q5[48 + 3] = 0x0A; // qs low nibble 10, high nibble 0
+        q5[48 + 32 + 7] = 0xF2; // j=1: low 2, high 15
+        let mut y5 = [0f32; 256];
+        dequant_q5_k_block(&q5, &mut y5);
+        assert_eq!(y5[3], 10.0);
+        assert_eq!(y5[35], 0.0);
+        // l=5: qs[48+5]=0 low nibble 0 + qh bit u1 (0x01) => 16
+        assert_eq!(y5[5], 16.0);
+        // chunk j=1 covers weights 64..127: ql[7]=0xF2 => lo=2, hi=15
+        assert_eq!(y5[64 + 7], 2.0);
+        assert_eq!(y5[64 + 32 + 7], 15.0);
+
+        // Q6_K synthetic block: d=1, all scales=1, ql pattern, qh=0 -> q = nibble - 32.
+        let mut q6 = vec![0u8; 210];
+        for i in 0..128 {
+            q6[i] = (i % 16) as u8 | (((i / 16) as u8 & 0xF) << 4);
+        }
+        for i in 0..16 {
+            q6[192 + i] = 1;
+        }
+        q6[208..210].copy_from_slice(&f16::from_f32(1.0).to_le_bytes());
+        let mut y6 = [0f32; 256];
+        dequant_q6_k_block(&q6, &mut y6);
+        for l in 0..32usize {
+            let ql0 = (q6[l] & 0xF) as i32 - 32;
+            let ql1 = (q6[l + 32] & 0xF) as i32 - 32;
+            let ql2 = (q6[l] >> 4) as i32 - 32;
+            let ql3 = (q6[l + 32] >> 4) as i32 - 32;
+            assert_eq!(y6[l], ql0 as f32, "q6 l={}", l);
+            assert_eq!(y6[l + 32], ql1 as f32, "q6 l+32={}", l);
+            assert_eq!(y6[l + 64], ql2 as f32, "q6 l+64={}", l);
+            assert_eq!(y6[l + 96], ql3 as f32, "q6 l+96={}", l);
+        }
+
+        // Transcode a full 256-weight Q5_K block to Q8_0 and verify reference parity bounds.
+        let mut raw5 = vec![0u8; 176];
+        raw5.copy_from_slice(&q5);
+        let q8 = transcode_q_k_to_q8_0(13, &raw5, 256).unwrap();
+        assert_eq!(q8.len(), 272);
+        let mut deq = vec![0f32; 256];
+        dequantize_row_ref(BlockKind::Q8_0, &q8, &mut deq).unwrap();
+        for i in 0..256 {
+            assert!((deq[i] - y5[i]).abs() <= 0.135, "q8 roundtrip i={} got {} want {}", i, deq[i], y5[i]);
+        }
+    }
+
+    #[test]
     fn rejects_nonuniform_dflash_and_q8_mmproj_cleanly() {
         let mut p = std::env::temp_dir();
         p.push(format!("glimmer_iq_rej_{}.gguf", std::process::id()));
