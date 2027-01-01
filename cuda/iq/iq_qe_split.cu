@@ -175,10 +175,11 @@ IQ_QE_SPLIT_P_INST(IQ_KIND_IQ2_XS, 4, 2, 2, 8, 4, 1);
         const uint8_t* __restrict__ W, const uint4* __restrict__ xq4, \
         const float* __restrict__ sx, half* __restrict__ Y, \
         int M, int rows, int n_groups, int m_pad, int y_stride)
-IQ_QE_SPLIT_WS_INST(IQ_KIND_IQ2_S, 1);
-IQ_QE_SPLIT_WS_INST(IQ_KIND_IQ2_S, 2);
-IQ_QE_SPLIT_WS_INST(IQ_KIND_IQ2_S, 3);
-IQ_QE_SPLIT_WS_INST(IQ_KIND_IQ2_S, 4);
+#define IQ_QE_SPLIT_ORA_WS_INST(KIND, TN) \
+    template __global__ void gemm_iq_qe_split_ora_warpsplit_kernel<KIND, TN>( \
+        const uint8_t* __restrict__ W, const uint4* __restrict__ xq4, \
+        const float* __restrict__ sx, half* __restrict__ Y, \
+        int M, int rows, int n_groups, int m_pad, int y_stride)
 IQ_QE_SPLIT_WS_INST(IQ_KIND_Q3K, 1);
 IQ_QE_SPLIT_WS_INST(IQ_KIND_Q3K, 2);
 IQ_QE_SPLIT_WS_INST(IQ_KIND_Q3K, 3);
@@ -187,4 +188,9 @@ IQ_QE_SPLIT_WS_INST(IQ_KIND_IQ2_XS, 1);
 IQ_QE_SPLIT_WS_INST(IQ_KIND_IQ2_XS, 2);
 IQ_QE_SPLIT_WS_INST(IQ_KIND_IQ2_XS, 3);
 IQ_QE_SPLIT_WS_INST(IQ_KIND_IQ2_XS, 4);
+IQ_QE_SPLIT_ORA_WS_INST(IQ_KIND_IQ2_S, 1);
+IQ_QE_SPLIT_ORA_WS_INST(IQ_KIND_IQ2_S, 2);
+IQ_QE_SPLIT_ORA_WS_INST(IQ_KIND_IQ2_S, 3);
+IQ_QE_SPLIT_ORA_WS_INST(IQ_KIND_IQ2_S, 4);
+#undef IQ_QE_SPLIT_ORA_WS_INST
 #undef IQ_QE_SPLIT_WS_INST

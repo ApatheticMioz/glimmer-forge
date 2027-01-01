@@ -14,10 +14,10 @@ use anyhow::Result;
 use std::sync::atomic::Ordering;
 
 pub(super) fn warmup_draft_graphs(eng: &mut GlimmerEngine, drafter: &DFlash2Drafter, rkv: &mut RadixKvManager) {
-    // Pre-capture hottest canonical tree-verify graphs (M=8,12,16,24,32 @ 256 & 1024 + M=16 @ 16384)
+    // Pre-capture hottest canonical tree-verify graphs (M=8,12,16,24,32 @ 256, 1024 & 16384)
     // so short/med/long requests hit peak decode with zero WDDM stalls and minimal short-ctx splits!
-    // M=12 covers the 480K/900K fast12 override path (pos >= 131072); the
-    // default long-context verify is fast8 (M=8).
+    // The >=16K graph bucket covers every long-context decode: M=8 at >=128K
+    // (fast8; also M=12/16/24/32 for 16K..128K trees and batched waves).
     if let Ok(wp) = rkv.alloc_pages(&mut eng.kv, 1) {
         for &wm in &[8usize, 12, 16, 24, 32] {
             let wtoks = vec![1i32; wm];
@@ -34,9 +34,7 @@ pub(super) fn warmup_draft_graphs(eng: &mut GlimmerEngine, drafter: &DFlash2Draf
                 .collect();
             let _ = eng.forward_step_ex(&wtoks, &wmeta, &wp, 256, wm, true, true);
             let _ = eng.forward_step_ex(&wtoks, &wmeta, &wp, 1024, wm, true, true);
-            if wm == 16 {
-                let _ = eng.forward_step_ex(&wtoks, &wmeta, &wp, 16384, 16, true, true);
-            }
+            let _ = eng.forward_step_ex(&wtoks, &wmeta, &wp, 16384, wm, true, true);
         }
         for &dk in &[4usize, 8, 12, 16] {
             let _ = drafter.draft_block(eng, 1, 16, 0, 16, dk);

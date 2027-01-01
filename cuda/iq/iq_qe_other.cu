@@ -46,14 +46,19 @@ bool iq_qe_other_dispatch(const void* W, int kind, const void* xq,
         const uint8_t* __restrict__ W, const uint4* __restrict__ xq4, \
         const short4* __restrict__ xs8, const float* __restrict__ sx, \
         half* __restrict__ Y, int M, int rows, int n_groups, int m_pad, int y_stride)
-IQ_QE_OTHER_WSINST(IQ_KIND_IQ4_XS, 1);
-IQ_QE_OTHER_WSINST(IQ_KIND_IQ4_XS, 2);
-IQ_QE_OTHER_WSINST(IQ_KIND_IQ4_XS, 3);
-IQ_QE_OTHER_WSINST(IQ_KIND_IQ4_XS, 4);
-IQ_QE_OTHER_WSINST(IQ_KIND_IQ2_XXS, 1);
-IQ_QE_OTHER_WSINST(IQ_KIND_IQ2_XXS, 2);
-IQ_QE_OTHER_WSINST(IQ_KIND_IQ2_XXS, 3);
-IQ_QE_OTHER_WSINST(IQ_KIND_IQ2_XXS, 4);
+#define IQ_QE_OTHER_ORA_WSINST(KIND, TN) \
+    template __global__ void gemm_iq_qe_other_ora_warpsplit_kernel<KIND, TN>( \
+        const uint8_t* __restrict__ W, const uint4* __restrict__ xq4, \
+        const float* __restrict__ sx, half* __restrict__ Y, \
+        int M, int rows, int n_groups, int m_pad, int y_stride)
+IQ_QE_OTHER_ORA_WSINST(IQ_KIND_IQ4_XS, 1);
+IQ_QE_OTHER_ORA_WSINST(IQ_KIND_IQ4_XS, 2);
+IQ_QE_OTHER_ORA_WSINST(IQ_KIND_IQ4_XS, 3);
+IQ_QE_OTHER_ORA_WSINST(IQ_KIND_IQ4_XS, 4);
+IQ_QE_OTHER_ORA_WSINST(IQ_KIND_IQ2_XXS, 1);
+IQ_QE_OTHER_ORA_WSINST(IQ_KIND_IQ2_XXS, 2);
+IQ_QE_OTHER_ORA_WSINST(IQ_KIND_IQ2_XXS, 3);
+IQ_QE_OTHER_ORA_WSINST(IQ_KIND_IQ2_XXS, 4);
 IQ_QE_OTHER_WSINST(IQ_KIND_IQ1_S, 1);
 IQ_QE_OTHER_WSINST(IQ_KIND_IQ1_S, 2);
 IQ_QE_OTHER_WSINST(IQ_KIND_IQ1_S, 3);
@@ -71,3 +76,4 @@ IQ_QE_OTHER_WSINST(IQ_KIND_Q2_0, 2);
 IQ_QE_OTHER_WSINST(IQ_KIND_Q2_0, 3);
 IQ_QE_OTHER_WSINST(IQ_KIND_Q2_0, 4);
 #undef IQ_QE_OTHER_WSINST
+#undef IQ_QE_OTHER_ORA_WSINST

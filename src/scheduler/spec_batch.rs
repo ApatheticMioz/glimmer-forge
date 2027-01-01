@@ -8,7 +8,7 @@ use super::prefill::{
     ensure_seq_pages, finish_prefill_seq, prefill_boundary_cap, sample_with_guard,
     save_prefill_checkpoint, PrefillBoundary,
 };
-use super::spec_kblk::choose_batched_k_blk_with_cap;
+use super::spec_kblk::{choose_batched_k_blk_with_cap, spec_wave_chunk_for};
 use super::spec_mixed::{flush_all_hidraft_pending, pack_tap_rows, prepare_hidraft_ctx, try_suffix_for_limit};
 use super::state::{ActiveSeq, ServerMetrics, StreamEvent};
 use crate::dflash::{DFlash2Drafter, DF_RING_CAP, HD_TOK_Q8_BYTES};
@@ -163,7 +163,7 @@ pub(super) fn step_batched_spec(
         return step_batched_decode_plain(eng, Some(df), rkv, active, &dec_all, tok, eos, eot, eom, metrics, df.max_slots);
     }
     let mut plain_cursor = 0usize;
-    for chunk in spec_idx.chunks(16) {
+    for chunk in spec_idx.chunks(spec_wave_chunk_for(eng.backend.is_mixed())) {
         let max_verify_m = batch_max_m_for(chunk.len());
         let chunk_max_pos = chunk.iter().map(|&i| active[i].pos).max().unwrap_or(0);
         let remaining_plain = plain_idx.len().saturating_sub(plain_cursor);

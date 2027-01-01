@@ -46,6 +46,15 @@ pub(super) fn choose_batched_k_blk_with_cap(
     }
 }
 
+/// Maximum speculating sequences per batched verify wave. Q4TC grows one
+/// `M<=40` wave across up to 16 streams; MixedIq's fixed-k path only fits
+/// 8 streams at `k_blk=4` (`8*4=32 <= 40`), so larger MixedIq batches must
+/// split into 8-stream waves instead of hitting `k_blk=0` and falling back
+/// to unspeculated plain decode for all streams.
+pub(super) fn spec_wave_chunk_for(is_mixed: bool) -> usize {
+    if is_mixed { 8 } else { 16 }
+}
+
 #[cfg(test)]
 pub(super) fn choose_batched_k_blk(
     is_mixed: bool,
@@ -59,7 +68,7 @@ pub(super) fn choose_batched_k_blk(
 
 #[cfg(test)]
 mod tests {
-    use super::choose_batched_k_blk;
+    use super::{choose_batched_k_blk, choose_batched_k_blk_with_cap, spec_wave_chunk_for};
 
     #[test]
     fn q4tc_takes_k16_for_n2_and_n4_short_ctx() {
@@ -86,6 +95,17 @@ mod tests {
         assert_eq!(super::choose_batched_k_blk_with_cap(false, 8, 0, 0, 128, 128), 16);
         assert_eq!(super::choose_batched_k_blk_with_cap(false, 8, 0, 32768, 128, 128), 8);
         assert_eq!(super::choose_batched_k_blk_with_cap(false, 8, 0, 0, 128, 96), 8);
+    }
+
+    #[test]
+    fn mixediq_waves_chunk_to_eight_spec_streams() {
+        assert_eq!(spec_wave_chunk_for(true), 8);
+        assert_eq!(spec_wave_chunk_for(false), 16);
+        // Every MixedIq chunk of 8 fits the M<=40 fixed-k wave at k_blk=4.
+        assert!(choose_batched_k_blk(true, 8, 0, 0, 64) > 0);
+        // 16 speculating MixedIq streams need two waves (one 16-stream
+        // chunk would return k_blk=0 and drop to plain decode).
+        assert_eq!(choose_batched_k_blk_with_cap(true, 16, 0, 0, 64, 40), 0);
     }
 
     #[test]

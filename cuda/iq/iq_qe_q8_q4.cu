@@ -16,9 +16,9 @@
 // iq_decode.cuh:216-223 (Q8_0) and :233-268 (Q4_K). Unsigned Q4_K
 // nibbles give weight d*sc*q - dmin*mn: int32 sq_lo/sq_hi (sc*mma),
 // sm_lo/sm_hi (mn*xs32, xs32 = sum of four xs8 components), folded
-// once per g. Q8_0: split-K TN=2 for n_tiles<=32, M=9..64 (fixed 2 MiB
-// partials, capture-safe), else 4-warp warpsplit. Q4_K: warpsplit only,
-// TN=1..4 for M<=32, TN=4 + mb loop above. K+V pair: split-K M=9..48,
+// once per g. Q8_0 and Q4_K: split-K TN=2 for n_tiles<=32, M=2..64
+// (fixed 2 MiB float partials, capture-safe), else 4-warp warpsplit
+// (TN=1..4 for M<=32, TN=4 + mb loop above). K+V pair: split-K M=9..48,
 // direct TN=2 for M=2..8 and M>=49.
 
 static __device__ __forceinline__ void iq_qe_q8_q4_extract_sc_m(const uint4& h, int k32, uint32_t& sc, uint32_t& mn) {
@@ -59,6 +59,60 @@ static __device__ __forceinline__ void iq_qe_q8_accum256(const uint8_t* __restri
                 acc[tn][0] += d_lo * (float)d0; acc[tn][1] += d_lo * (float)d1;
                 acc[tn][2] += d_hi * (float)d2; acc[tn][3] += d_hi * (float)d3;
             }
+        }
+    }
+}
+
+// 256-thread Q4_K accumulation over [g_begin, g_end) for the two token
+// tiles at nt_base. Same slab math as the Q4_K warpsplit branch: unsigned
+// nibbles, per-k32 sc/mn, xs8 sums folded once per group.
+static __device__ __forceinline__ void iq_qe_q4k_accum256(const uint8_t* __restrict__ W,
+    const short4* __restrict__ xs8, int tile, int n_groups,
+    int g_begin, int g_end, const uint4* __restrict__ xq4, int total_nt,
+    int nt_base, int m_pad, int wid, int lane, int r, int c, float acc[2][4]) {
+    acc[0][0] = acc[0][1] = acc[0][2] = acc[0][3] = 0.0f;
+    acc[1][0] = acc[1][1] = acc[1][2] = acc[1][3] = 0.0f;
+    for (int g = wid + g_begin; g < g_end; g += 8) {
+        const uint8_t* slab = W + ((size_t)tile * n_groups + g) * 2304;
+        const uint4 hr = __ldg(reinterpret_cast<const uint4*>(slab + 2048) + r * 2);
+        const uint4 hhi = __ldg(reinterpret_cast<const uint4*>(slab + 2048) + r * 2 + 1);
+        float dr = 0.0f, dmr = 0.0f, dhi = 0.0f, dmhi = 0.0f;
+        half2_to_floats(hr.x, dr, dmr); half2_to_floats(hhi.x, dhi, dmhi);
+        int32_t sq_lo[2][2], sq_hi[2][2], sm_lo[2][2], sm_hi[2][2];
+        sq_lo[0][0] = sq_lo[0][1] = sq_lo[1][0] = sq_lo[1][1] = 0;
+        sq_hi[0][0] = sq_hi[0][1] = sq_hi[1][0] = sq_hi[1][1] = 0;
+        sm_lo[0][0] = sm_lo[0][1] = sm_lo[1][0] = sm_lo[1][1] = 0;
+        sm_hi[0][0] = sm_hi[0][1] = sm_hi[1][0] = sm_hi[1][1] = 0;
+        #pragma unroll 8
+        for (int k32 = 0; k32 < 8; ++k32) {
+            const uint4 q_u4 = __ldg(reinterpret_cast<const uint4*>(slab) + (k32 >> 1) * 32 + lane);
+            const uint32_t w01 = (k32 & 1) ? q_u4.z : q_u4.x, w23 = (k32 & 1) ? q_u4.w : q_u4.y;
+            const uint32_t a0 = w01 & 0x0F0F0F0Fu, a1 = (w01 >> 4) & 0x0F0F0F0Fu;
+            const uint32_t a2 = w23 & 0x0F0F0F0Fu, a3 = (w23 >> 4) & 0x0F0F0F0Fu;
+            uint32_t sc_lo, mn_lo, sc_hi, mn_hi;
+            iq_qe_q8_q4_extract_sc_m(hr, k32, sc_lo, mn_lo);
+            iq_qe_q8_q4_extract_sc_m(hhi, k32, sc_hi, mn_hi);
+            #pragma unroll
+            for (int tn = 0; tn < 2; ++tn) {
+                const int g_nt = nt_base + tn; if (g_nt >= total_nt) break;
+                const uint4 bv = __ldg(xq4 + (((size_t)g * total_nt + g_nt) * 4 + (k32 >> 1)) * 32 + lane);
+                int32_t d0, d1, d2, d3;
+                mma_m16n8k32_s8(d0, d1, d2, d3, a0, a1, a2, a3, (k32 & 1) ? bv.z : bv.x, (k32 & 1) ? bv.w : bv.y);
+                const int t0 = g_nt * 8 + 2 * c, t1 = t0 + 1;
+                const int32_t xs0 = xs8 ? iq_qe_xs32(__ldg(xs8 + ((size_t)g * m_pad + t0) * 8 + k32)) : 0;
+                const int32_t xs1 = xs8 ? iq_qe_xs32(__ldg(xs8 + ((size_t)g * m_pad + t1) * 8 + k32)) : 0;
+                sq_lo[tn][0] += (int32_t)sc_lo * d0; sq_lo[tn][1] += (int32_t)sc_lo * d1;
+                sm_lo[tn][0] += (int32_t)mn_lo * xs0; sm_lo[tn][1] += (int32_t)mn_lo * xs1;
+                sq_hi[tn][0] += (int32_t)sc_hi * d2; sq_hi[tn][1] += (int32_t)sc_hi * d3;
+                sm_hi[tn][0] += (int32_t)mn_hi * xs0; sm_hi[tn][1] += (int32_t)mn_hi * xs1;
+            }
+        }
+        #pragma unroll
+        for (int tn = 0; tn < 2; ++tn) {
+            acc[tn][0] += dr * (float)sq_lo[tn][0] - dmr * (float)sm_lo[tn][0];
+            acc[tn][1] += dr * (float)sq_lo[tn][1] - dmr * (float)sm_lo[tn][1];
+            acc[tn][2] += dhi * (float)sq_hi[tn][0] - dmhi * (float)sm_hi[tn][0];
+            acc[tn][3] += dhi * (float)sq_hi[tn][1] - dmhi * (float)sm_hi[tn][1];
         }
     }
 }
@@ -171,15 +225,23 @@ static __device__ __forceinline__ void iq_qe_q8_store_red(float s_red[8][16][16]
     s_red[wid][r + 8][8 + 2 * c] = acc[1][2]; s_red[wid][r + 8][8 + 2 * c + 1] = acc[1][3];
 }
 
+template <int KIND>
 __global__ void __launch_bounds__(256, 2)
-gemm_iq_qe_q8_splitk_kernel(const uint8_t* __restrict__ W, const uint4* __restrict__ xq4,
-    float* __restrict__ partials, int rows, int n_groups, int n_tiles, int n_mb, int n_splits, int M, int m_pad) {
+gemm_iq_qe_q8_q4_splitk_kernel(const uint8_t* __restrict__ W, const uint4* __restrict__ xq4,
+    const short4* __restrict__ xs8, float* __restrict__ partials, int rows, int n_groups,
+    int n_tiles, int n_mb, int n_splits, int M, int m_pad) {
+    static_assert(KIND == IQ_KIND_Q8_0 || KIND == IQ_KIND_Q4K, "splitk supports Q8_0 and Q4_K only");
     const int split = blockIdx.x % n_splits, rem = blockIdx.x / n_splits;
     const int tile = rem % n_tiles, mb = rem / n_tiles;
     const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, r = lane >> 2, c = lane & 3;
     float acc[2][4];
-    iq_qe_q8_accum256(W, tile, n_groups, (split * n_groups) / n_splits, ((split + 1) * n_groups) / n_splits,
-                      xq4, m_pad >> 3, mb * 2, wid, lane, r, c, acc);
+    if constexpr (KIND == IQ_KIND_Q8_0) {
+        iq_qe_q8_accum256(W, tile, n_groups, (split * n_groups) / n_splits, ((split + 1) * n_groups) / n_splits,
+                          xq4, m_pad >> 3, mb * 2, wid, lane, r, c, acc);
+    } else {
+        iq_qe_q4k_accum256(W, xs8, tile, n_groups, (split * n_groups) / n_splits, ((split + 1) * n_groups) / n_splits,
+                           xq4, m_pad >> 3, mb * 2, m_pad, wid, lane, r, c, acc);
+    }
     __shared__ float s_red[8][16][16]; iq_qe_q8_store_red(s_red, wid, r, c, acc); __syncthreads();
     const size_t base = ((size_t)((split * n_mb + mb) * n_tiles + tile) * 16) * (size_t)M;
     for (int idx = tid; idx < 16 * 16; idx += 256) {
@@ -317,8 +379,8 @@ static bool iq_qe_q8_dispatch(const void* W, const void* xq, const float* sx,
         const int n_mb = (total_nt + 1) >> 1, splits = iq_qe_q8_splits(n_tiles * n_mb, n_groups);
         float* partials = iq_qe_q8_q4_get_partials((size_t)splits * (size_t)n_mb * (size_t)n_tiles * 16u * (size_t)M, stream);
         if (partials != nullptr) {
-            gemm_iq_qe_q8_splitk_kernel<<<n_tiles * n_mb * splits, 256, 0, stream>>>(
-                (const uint8_t*)W, (const uint4*)xq, partials, rows, n_groups, n_tiles, n_mb, splits, M, m_pad);
+            gemm_iq_qe_q8_q4_splitk_kernel<IQ_KIND_Q8_0><<<n_tiles * n_mb * splits, 256, 0, stream>>>(
+                (const uint8_t*)W, (const uint4*)xq, nullptr, partials, rows, n_groups, n_tiles, n_mb, splits, M, m_pad);
             gemm_iq_qe_q8_splitk_reduce_kernel<<<n_tiles * n_mb, 256, 0, stream>>>(
                 partials, sx, (half*)Y_f16, rows, n_tiles, n_mb, splits, y_stride, M);
             q4tc_check_cuda(cudaGetLastError(), "iq_qe_q8_dispatch splitk launch");
@@ -338,12 +400,29 @@ static bool iq_qe_q8_dispatch(const void* W, const void* xq, const float* sx,
 static bool iq_qe_q4k_dispatch(const void* W, const void* xq, const void* xs8,
     const float* sx, void* Y_f16, int rows, int cols, int M, int m_pad, int y_stride, cudaStream_t stream) {
     iq_qe_q8_q4_check("iq_qe_q4k_dispatch: invalid argument", W, xq, sx, Y_f16, rows, cols, M, m_pad, y_stride, xs8, true);
-    const int total_nt = m_pad >> 3, TN = total_nt <= 4 ? total_nt : 4;
-    const dim3 grid(rows >> 4, (total_nt + TN - 1) / TN);
-    if (TN == 1) gemm_iq_qe_q8_q4_warpsplit_kernel<IQ_KIND_Q4K, 1><<<grid, 128, 0, stream>>>((const uint8_t*)W, (const uint4*)xq, (const short4*)xs8, sx, (half*)Y_f16, M, rows, cols >> 8, m_pad, y_stride);
-    else if (TN == 2) gemm_iq_qe_q8_q4_warpsplit_kernel<IQ_KIND_Q4K, 2><<<grid, 128, 0, stream>>>((const uint8_t*)W, (const uint4*)xq, (const short4*)xs8, sx, (half*)Y_f16, M, rows, cols >> 8, m_pad, y_stride);
-    else if (TN == 3) gemm_iq_qe_q8_q4_warpsplit_kernel<IQ_KIND_Q4K, 3><<<grid, 128, 0, stream>>>((const uint8_t*)W, (const uint4*)xq, (const short4*)xs8, sx, (half*)Y_f16, M, rows, cols >> 8, m_pad, y_stride);
-    else gemm_iq_qe_q8_q4_warpsplit_kernel<IQ_KIND_Q4K, 4><<<grid, 128, 0, stream>>>((const uint8_t*)W, (const uint4*)xq, (const short4*)xs8, sx, (half*)Y_f16, M, rows, cols >> 8, m_pad, y_stride);
+    const int n_tiles = rows >> 4, n_groups = cols >> 8, total_nt = m_pad >> 3;
+    if (n_tiles <= 32 && M >= 2 && M <= 64) {
+        const int n_mb = (total_nt + 1) >> 1, splits = iq_qe_q8_splits(n_tiles * n_mb, n_groups);
+        const size_t elems = (size_t)splits * (size_t)n_mb * (size_t)n_tiles * 16u * (size_t)M;
+        if (elems <= IQ_QE_Q8_Q4_MAX_PARTIALS) {
+            float* partials = iq_qe_q8_q4_get_partials(elems, stream);
+            if (partials != nullptr) {
+                gemm_iq_qe_q8_q4_splitk_kernel<IQ_KIND_Q4K><<<n_tiles * n_mb * splits, 256, 0, stream>>>(
+                    (const uint8_t*)W, (const uint4*)xq, (const short4*)xs8, partials,
+                    rows, n_groups, n_tiles, n_mb, splits, M, m_pad);
+                gemm_iq_qe_q8_splitk_reduce_kernel<<<n_tiles * n_mb, 256, 0, stream>>>(
+                    partials, sx, (half*)Y_f16, rows, n_tiles, n_mb, splits, y_stride, M);
+                q4tc_check_cuda(cudaGetLastError(), "iq_qe_q4k_dispatch splitk launch");
+                return true;
+            }
+        }
+    }
+    const int TN = total_nt <= 4 ? total_nt : 4;
+    const dim3 grid(n_tiles, (total_nt + TN - 1) / TN);
+    if (TN == 1) gemm_iq_qe_q8_q4_warpsplit_kernel<IQ_KIND_Q4K, 1><<<grid, 128, 0, stream>>>((const uint8_t*)W, (const uint4*)xq, (const short4*)xs8, sx, (half*)Y_f16, M, rows, n_groups, m_pad, y_stride);
+    else if (TN == 2) gemm_iq_qe_q8_q4_warpsplit_kernel<IQ_KIND_Q4K, 2><<<grid, 128, 0, stream>>>((const uint8_t*)W, (const uint4*)xq, (const short4*)xs8, sx, (half*)Y_f16, M, rows, n_groups, m_pad, y_stride);
+    else if (TN == 3) gemm_iq_qe_q8_q4_warpsplit_kernel<IQ_KIND_Q4K, 3><<<grid, 128, 0, stream>>>((const uint8_t*)W, (const uint4*)xq, (const short4*)xs8, sx, (half*)Y_f16, M, rows, n_groups, m_pad, y_stride);
+    else gemm_iq_qe_q8_q4_warpsplit_kernel<IQ_KIND_Q4K, 4><<<grid, 128, 0, stream>>>((const uint8_t*)W, (const uint4*)xq, (const short4*)xs8, sx, (half*)Y_f16, M, rows, n_groups, m_pad, y_stride);
     q4tc_check_cuda(cudaGetLastError(), "iq_qe_q4k_dispatch launch");
     return true;
 }

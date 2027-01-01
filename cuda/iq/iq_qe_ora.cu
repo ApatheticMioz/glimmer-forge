@@ -1,13 +1,17 @@
 #include "common.cuh"
 #include "iq_qe_ora.cuh"
 
-// Ora 3.1bpw 64-row RM4 launcher (see iq_qe_ora.cuh). Called by the
+// Ora 3.1bpw 64-row RM4 launcher (kernel in iq_qe_ora.cuh). Called by the
 // iq_qe_iq3.cu / iq_qe_split.cu / iq_qe_other.cu dispatchers for the six
 // Ora kinds when rows % 64 == 0 and rows / 64 >= 164 (two waves of 128
-// CTAs at 4 CTAs/SM on 82 SMs). Below that threshold the function returns
-// false and the caller keeps the committed 16-row warpsplit kernel, so
-// small-row shapes stay at parity and the IQ3 warpsplit LB6 choice is
-// untouched (rows with 328 < rows/16 <= 492 have rows/64 <= 123 < 164).
+// CTAs at 4 CTAs/SM on 82 SMs; e.g. rows = 19968 and output rows = 202048).
+// Below that threshold the function returns false and the caller keeps the
+// 16-row warpsplit kernels: microbenchmarks show the 16-row warpsplit
+// topology wins on the rows = 4096 / 6656 shapes (more independent 4-warp
+// CTAs per SM, no CTA-wide barriers) while RM4 wins above the threshold.
+// The 16-row Ora warpsplit kernels for IQ2_S / IQ4_XS / IQ2_XXS use the
+// shared codec in iq_qe_ora_codec.cuh; IQ3_S / IQ3_XXS keep their own
+// kernel in iq_qe_warpsplit.cuh.
 
 template <int KIND>
 static void iq_qe_ora_launch_tn(

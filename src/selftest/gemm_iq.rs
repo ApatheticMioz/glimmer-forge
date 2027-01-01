@@ -248,9 +248,9 @@ pub(crate) fn run_iq_section(eng: &mut GlimmerEngine, next_u32: &mut dyn FnMut()
         // M in [8, 16, 24, 32, 64, 128] covers warpsplit TN = 1, 2, 3, 4
         // (M = 8, 16, 24, 32) and the persistent 128x64 / 128x128 paths
         // (M = 64, 128); the 256x64 probes below cover the remaining
-        // persistent shape. Q8_0 / Q4_K are warpsplit-only in the CUDA
-        // dispatch (TN capped at 4 with an mb loop), so their M = 64 /
-        // 128 cases exercise that loop rather than a persistent kernel.
+        // persistent shape. Q8_0 / Q4_K small-row shapes use split-K for
+        // M = 2..64; Q4_K M = 128 falls back to the warpsplit mb loop, so
+        // both paths are exercised.
         // Quantisation mirrors the production scratch layout:
         // `qe_xq_dev` is the `act_xq` layout (one int8 per element,
         // m_pad * K bytes), `qe_xs8_dev` is the `iq_xsum16` layout

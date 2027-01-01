@@ -1,6 +1,5 @@
 #pragma once
-#include "../gemm/common.cuh"
-#include "iq_decode.cuh"
+#include "iq_qe_ora_codec.cuh"
 
 // IQ-QE for dual-half zero-min kinds: IQ2_S (1312 B, 48 mats), Q3K (1824 B,
 // 30 mats), IQ2_XS (1184 B, 22 mats). No xs8/min term, no s_w transpose,
@@ -58,30 +57,16 @@ struct IqQeSplitDec {
     int32_t u_lo0, u_lo1, u_hi0, u_hi1;  // row r low/high, row r+8 low/high
 };
 
-// Global-memory decode (warpsplit): direct __ldg from one slab.
+// Global-memory decode (warpsplit): direct __ldg from one slab (Q3K and
+// IQ2_XS; IQ2_S warpsplit uses the shared Ora codec in
+// gemm_iq_qe_split_ora_warpsplit_kernel below).
 template <int KIND>
 static __device__ __forceinline__ IqQeSplitDec iq_qe_split_decode_global(
     const uint8_t* slab, int k32, int r, int c, uint32_t grid_base) {
+    static_assert(KIND == IQ_KIND_Q3K || KIND == IQ_KIND_IQ2_XS,
+                  "split decode_global: Q3K or IQ2_XS only");
     IqQeSplitDec d{};
-    if constexpr (KIND == IQ_KIND_IQ2_S) {
-        const int k4 = k32 >> 1, sub = k32 & 1, g = c >> 1;
-        const uint8_t* blk = slab + 32 + k4 * 320;
-        const uint32_t H = __ldg(reinterpret_cast<const uint32_t*>(blk + 256 + sub * 32 + r * 4));
-        const uint32_t W = __ldg(reinterpret_cast<const uint32_t*>(blk + sub * 64 + (r * 2 + g) * 4));
-        const uint32_t S = __ldg(reinterpret_cast<const uint16_t*>(blk + 128 + sub * 64 + (r * 4 + c) * 2));
-        const uint32_t scr = (H >> 16) & 0xFFu, schi = H >> 24;
-        const uint32_t qh = (H >> ((c & 2) << 2)) & 0xFFu;
-        const uint32_t i0 = (W & 0xFFu) | ((qh & 3u) << 8);
-        const uint32_t i2 = ((W >> 8) & 0xFFu) | (((qh >> 2) & 3u) << 8);
-        const uint32_t i1 = ((W >> 16) & 0xFFu) | (((qh >> 4) & 3u) << 8);
-        const uint32_t i3 = (W >> 24) | ((qh >> 6) << 8);
-        d.a0 = apply_sign4(iq_qe_split_grid_half(grid_base, i0, c & 1), S & 0xFu);
-        d.a2 = apply_sign4(iq_qe_split_grid_half(grid_base, i2, c & 1), (S >> 4) & 0xFu);
-        d.a1 = apply_sign4(iq_qe_split_grid_half(grid_base, i1, c & 1), (S >> 8) & 0xFu);
-        d.a3 = apply_sign4(iq_qe_split_grid_half(grid_base, i3, c & 1), S >> 12);
-        d.u_lo0 = 1 + 2 * (int32_t)(scr & 0xFu);  d.u_lo1 = 1 + 2 * (int32_t)(scr >> 4);
-        d.u_hi0 = 1 + 2 * (int32_t)(schi & 0xFu); d.u_hi1 = 1 + 2 * (int32_t)(schi >> 4);
-    } else if constexpr (KIND == IQ_KIND_Q3K) {
+    if constexpr (KIND == IQ_KIND_Q3K) {
         const int k4 = k32 >> 1, sub = k32 & 1, lane = r * 4 + c;
         const uint8_t* blk = slab + 32 + k4 * 448;
         const uint32_t qw = __ldg(reinterpret_cast<const uint32_t*>(blk + sub * 128) + lane);
@@ -112,8 +97,8 @@ static __device__ __forceinline__ IqQeSplitDec iq_qe_split_decode_global(
         d.a2 = apply_ksigns7(iq_qe_split_grid_half(grid_base, q1r & 511u, half), q1r >> 9, half);
         d.a1 = apply_ksigns7(iq_qe_split_grid_half(grid_base, q0hi & 511u, half), q0hi >> 9, half);
         d.a3 = apply_ksigns7(iq_qe_split_grid_half(grid_base, q1hi & 511u, half), q1hi >> 9, half);
-        d.u_lo0 = 1 + 2 * (int32_t)(scr & 0xFu);  d.u_lo1 = 1 + 2 * (int32_t)(scr >> 4);
-        d.u_hi0 = 1 + 2 * (int32_t)(schi & 0xFu); d.u_hi1 = 1 + 2 * (int32_t)(schi >> 4);
+        d.u_lo0 = 1 + 2 * static_cast<int32_t>(scr & 0xFu);  d.u_lo1 = 1 + 2 * static_cast<int32_t>(scr >> 4);
+        d.u_hi0 = 1 + 2 * static_cast<int32_t>(schi & 0xFu); d.u_hi1 = 1 + 2 * static_cast<int32_t>(schi >> 4);
     }
     return d;
 }
@@ -125,8 +110,8 @@ gemm_iq_qe_split_warpsplit_kernel(
     const uint8_t* __restrict__ W, const uint4* __restrict__ xq4,
     const float* __restrict__ sx, half* __restrict__ Y,
     int M, int rows, int n_groups, int m_pad, int y_stride) {
-    static_assert(KIND == IQ_KIND_IQ2_S || KIND == IQ_KIND_Q3K || KIND == IQ_KIND_IQ2_XS,
-                  "split warpsplit: IQ2_S, Q3K or IQ2_XS only");
+    static_assert(KIND == IQ_KIND_Q3K || KIND == IQ_KIND_IQ2_XS,
+                  "split warpsplit: Q3K or IQ2_XS only (IQ2_S uses the Ora warpsplit kernel)");
     static_assert(TN >= 1 && TN <= 4, "split warpsplit TN must be 1..4");
     constexpr int SLAB_BYTES = iq_qe_split_slab_bytes(KIND);
     constexpr int LUT_ENTRIES = iq_qe_split_lut_entries(KIND);
@@ -231,21 +216,131 @@ gemm_iq_qe_split_warpsplit_kernel(
     }
 }
 
+// Ora warpsplit for IQ2_S (M = 2..32): same 16-row / 4-warp / group-split
+// topology and epilogue as the Q3K kernel above (no barriers in the K
+// loop), with the shared Ora codec (m16n8k16 x2 dual-half decode), one-k4
+// rolling weight prefetch, per-group header load and x B fragments hoisted
+// to one uint4 load per (tn, k4). SMEM: 8 KiB grid LUT + 8 KiB reduction
+// tile = 16.4 KiB (4 CTAs/SM). Microbench (M=32): +8..15% over the
+// committed masked-mma32 warpsplit kernel; LB4 beats LB5/LB6 on all
+// measured shapes, so the kernel is fixed at launch_bounds(128, 4).
+template <int KIND, int TN>
+__global__ void __launch_bounds__(128, 4)
+gemm_iq_qe_split_ora_warpsplit_kernel(
+    const uint8_t* __restrict__ W, const uint4* __restrict__ xq4,
+    const float* __restrict__ sx, half* __restrict__ Y,
+    int M, int rows, int n_groups, int m_pad, int y_stride) {
+    static_assert(KIND == IQ_KIND_IQ2_S, "split Ora warpsplit: IQ2_S only");
+    static_assert(TN >= 1 && TN <= 4, "split Ora warpsplit TN must be 1..4");
+    using Tr = IqQeOraWsTrait<KIND>;
+    using Slot = typename Tr::type;
+    constexpr int SLAB = Tr::SLAB;
+    constexpr int GRID_N = Tr::GRID_N;
+    __shared__ __align__(16) uint32_t s_grid[GRID_N];
+    __shared__ __align__(16) uint32_t s_sgn[1];
+    __shared__ float s_red[4][16][TN * 8];
+    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    const int r = lane >> 2, c = lane & 3, tile = blockIdx.x;
+    if (tile >= (rows >> 4)) return;
+    {
+        const uint32_t* g32 = reinterpret_cast<const uint32_t*>(c_iq2s_grid);
+        for (int i = tid; i < GRID_N; i += 128)
+            s_grid[i] = __ldg(g32 + i);
+    }
+    __syncthreads();
+    const uint32_t grid_base = chunk_smem_addr(s_grid);
+    int32_t sq[TN][4];
+    float acc[TN][4];
+    #pragma unroll
+    for (int tn = 0; tn < TN; ++tn) {
+        sq[tn][0] = sq[tn][1] = sq[tn][2] = sq[tn][3] = 0;
+        acc[tn][0] = acc[tn][1] = acc[tn][2] = acc[tn][3] = 0.0f;
+    }
+    const uint8_t* tile_base = W + (size_t)tile * n_groups * SLAB;
+    Slot cur{};
+    if (wid < n_groups) cur = Tr::load(tile_base + (size_t)wid * SLAB, 0, lane, r);
+    for (int g = wid; g < n_groups; g += 4) {
+        const uint8_t* slab = tile_base + (size_t)g * SLAB;
+        const uint8_t* slab_next = (g + 4 < n_groups)
+            ? (tile_base + (size_t)(g + 4) * SLAB) : nullptr;
+        IqQeOraWsHdr h{};
+        iq_qe_ora_ws_load_hdr<KIND>(slab, r, h);
+        #pragma unroll
+        for (int k4 = 0; k4 < 4; ++k4) {
+            Slot nxt{};
+            if (k4 < 3) nxt = Tr::load(slab, k4 + 1, lane, r);
+            else if (slab_next) nxt = Tr::load(slab_next, 0, lane, r);
+            uint4 bvv[TN];
+            #pragma unroll
+            for (int tn = 0; tn < TN; ++tn)
+                bvv[tn] = __ldg(xq4 + (((size_t)g * TN + tn) * 4 + k4) * 32 + lane);
+            #pragma unroll
+            for (int sub = 0; sub < 2; ++sub)
+                iq_qe_ora_ws_k32<KIND, TN>(cur, sub, 2 * k4 + sub, c, h,
+                                           grid_base, 0u, bvv, sq);
+            cur = nxt;
+        }
+        iq_qe_ora_ws_fold<KIND, TN>(h, acc, sq);
+    }
+    #pragma unroll
+    for (int tn = 0; tn < TN; ++tn) {
+        const int t0 = tn * 8 + 2 * c;
+        s_red[wid][r][t0] = acc[tn][0]; s_red[wid][r][t0 + 1] = acc[tn][1];
+        s_red[wid][r + 8][t0] = acc[tn][2]; s_red[wid][r + 8][t0 + 1] = acc[tn][3];
+    }
+    __syncthreads();
+    if (wid == 0) {
+        #pragma unroll
+        for (int tn = 0; tn < TN; ++tn) {
+            const int t0 = tn * 8 + 2 * c;
+            float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f, f3 = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                f0 += s_red[w][r][t0]; f1 += s_red[w][r][t0 + 1];
+                f2 += s_red[w][r + 8][t0]; f3 += s_red[w][r + 8][t0 + 1];
+            }
+            const int row0 = tile * 16 + r, row1 = row0 + 8;
+            if (t0 < M) {
+                const float s_t0 = sx[t0];
+                if (row0 < rows) Y[(size_t)t0 * y_stride + row0] = __float2half(f0 * s_t0);
+                if (row1 < rows) Y[(size_t)t0 * y_stride + row1] = __float2half(f2 * s_t0);
+            }
+            if (t0 + 1 < M) {
+                const float s_t1 = sx[t0 + 1];
+                if (row0 < rows) Y[(size_t)(t0 + 1) * y_stride + row0] = __float2half(f1 * s_t1);
+                if (row1 < rows) Y[(size_t)(t0 + 1) * y_stride + row1] = __float2half(f3 * s_t1);
+            }
+        }
+    }
+}
+
 template <int KIND>
 inline void launch_iq_qe_split_warpsplit(
     const void* W, const void* xq, const float* sx, void* Y,
     int M, int rows, int cols, int m_pad, int y_stride, cudaStream_t stream) {
     const int total_nt = m_pad >> 3, n_groups = cols / GL_GROUP;
     const dim3 grid(rows >> 4);
-    #define IQ_QE_SPLIT_WS_TN(TN) \
-        gemm_iq_qe_split_warpsplit_kernel<KIND, TN><<<grid, 128, 0, stream>>>( \
-            (const uint8_t*)W, (const uint4*)xq, sx, (half*)Y, M, rows, n_groups, m_pad, y_stride)
-    if (total_nt == 1) IQ_QE_SPLIT_WS_TN(1);
-    else if (total_nt == 2) IQ_QE_SPLIT_WS_TN(2);
-    else if (total_nt == 3) IQ_QE_SPLIT_WS_TN(3);
-    else if (total_nt == 4) IQ_QE_SPLIT_WS_TN(4);
-    else q4tc_check_cuda(cudaErrorInvalidValue, "launch_iq_qe_split_warpsplit: TN must be 1..4");
-    #undef IQ_QE_SPLIT_WS_TN
+    if constexpr (KIND == IQ_KIND_IQ2_S) {
+        #define IQ_QE_SPLIT_ORA_WS_TN(TN) \
+            gemm_iq_qe_split_ora_warpsplit_kernel<KIND, TN><<<grid, 128, 0, stream>>>( \
+                (const uint8_t*)W, (const uint4*)xq, sx, (half*)Y, M, rows, n_groups, m_pad, y_stride)
+        if (total_nt == 1) IQ_QE_SPLIT_ORA_WS_TN(1);
+        else if (total_nt == 2) IQ_QE_SPLIT_ORA_WS_TN(2);
+        else if (total_nt == 3) IQ_QE_SPLIT_ORA_WS_TN(3);
+        else if (total_nt == 4) IQ_QE_SPLIT_ORA_WS_TN(4);
+        else q4tc_check_cuda(cudaErrorInvalidValue, "launch_iq_qe_split_warpsplit: TN must be 1..4");
+        #undef IQ_QE_SPLIT_ORA_WS_TN
+    } else {
+        #define IQ_QE_SPLIT_WS_TN(TN) \
+            gemm_iq_qe_split_warpsplit_kernel<KIND, TN><<<grid, 128, 0, stream>>>( \
+                (const uint8_t*)W, (const uint4*)xq, sx, (half*)Y, M, rows, n_groups, m_pad, y_stride)
+        if (total_nt == 1) IQ_QE_SPLIT_WS_TN(1);
+        else if (total_nt == 2) IQ_QE_SPLIT_WS_TN(2);
+        else if (total_nt == 3) IQ_QE_SPLIT_WS_TN(3);
+        else if (total_nt == 4) IQ_QE_SPLIT_WS_TN(4);
+        else q4tc_check_cuda(cudaErrorInvalidValue, "launch_iq_qe_split_warpsplit: TN must be 1..4");
+        #undef IQ_QE_SPLIT_WS_TN
+    }
 }
 
 // Staged decode (persistent): wbase = stage base + tile_local * TILE_B.

@@ -101,7 +101,7 @@ extern "C" void glimmer_iq_qe_matmul(const void* W, int kind, const void* xq,
     if (total_nt <= 4) {
         // M = 2..32: 64-row RM4 Ora kernel on large-row shapes (same TN
         // template 1..4); small-row shapes keep the high-occupancy 16-row
-        // warpsplit kernel below, including its LB4/LB6 selection.
+        // warpsplit kernel below.
         if (iq_qe_ora_try_launch(W, kind, xq, sx, Y_f16, rows, cols, M, m_pad, y_stride, stream))
             return;
         if (kind == IQ_KIND_IQ3_XXS)

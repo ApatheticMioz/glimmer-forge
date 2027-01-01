@@ -1,6 +1,5 @@
 #pragma once
-#include "../gemm/common.cuh"
-#include "iq_decode.cuh"
+#include "iq_qe_ora_codec.cuh"
 
 extern "C" void glimmer_iq_qe_init(cudaStream_t stream);
 
@@ -114,31 +113,17 @@ static __device__ __forceinline__ uint32_t iq_other_iq1s_half(uint32_t idx, uint
     return iq_grid_ld_half32<false>(nullptr, c_iq1s_grid, idx, half);
 }
 
-// GRID_MODE: 0 = __ldg (unused for IQ2_XXS), 1 = warpsplit SMEM (grid_addr
-// is the SMEM base of a uint64 s_grid[256]), 2 = persistent replicated
-// LUT (grid_addr is the lane-replicated base: lut_base + replica*8).
-template <int GRID_MODE>
-static __device__ __forceinline__ uint32_t iq_other_iq2xxs_half(
-    uint32_t idx, uint32_t half, uint32_t grid_addr) {
-    if constexpr (GRID_MODE == 1) {
-        return iq_other_lds32(grid_addr + ((idx << 1) | half) * 4u);
-    } else if constexpr (GRID_MODE == 2) {
-        return iq_other_lds32(grid_addr + (idx * 16u) * 8u + half * 4u);
-    } else {
-        return iq_grid_ld_half32<false>(nullptr, c_iq2xxs_grid, idx, half);
-    }
-}
-
-// Decode one k32 for MMA lane (r, c). a_out[0..3] are the A fragments
-// (a0/a1 first 16, a2/a3 second 16; a0/a2 lo row, a1/a3 hi row, matching
-// iq_decode.cuh decode_k32_codes). GRID_MODE is only consulted for
-// IQ2_XXS; grid_addr is the warpsplit SMEM base or persistent
-// lane-replicated LUT base described above.
-template <int KIND, int GRID_MODE>
+// Decode for the four remaining warpsplit kinds (Q2_0, Q2_K, IQ1_S,
+// IQ1_M). IQ4_XS / IQ2_XXS moved to
+// gemm_iq_qe_other_ora_warpsplit_kernel below (shared Ora codec).
+template <int KIND>
 static __device__ __forceinline__ IqOtherCoeff iq_other_decode_k32(
     const uint8_t* __restrict__ slab, int k32, int r, int c,
-    uint32_t grid_addr, uint32_t a_out[4],
+    uint32_t a_out[4],
     float pd_lo = 0.0f, float pdmin_lo = 0.0f, float pd_hi = 0.0f, float pdmin_hi = 0.0f) {
+    static_assert(KIND == IQ_KIND_Q2_0 || KIND == IQ_KIND_Q2K ||
+                  KIND == IQ_KIND_IQ1_S || KIND == IQ_KIND_IQ1_M,
+                  "iq_other_decode_k32: Q2_0/Q2K/IQ1_S/IQ1_M only");
     IqOtherCoeff cf{};
     cf.d_lo = cf.d_hi = cf.dmin_lo = cf.dmin_hi = 0.0f;
     cf.usc_lo = cf.usc_hi = 0;
@@ -146,33 +131,7 @@ static __device__ __forceinline__ IqOtherCoeff iq_other_decode_k32(
     cf.mn_lo0 = cf.mn_lo1 = cf.mn_hi0 = cf.mn_hi1 = 0;
     cf.sign_lo = cf.sign_hi = 1;
     for (int i = 0; i < 4; ++i) cf.dlt_lo[i] = cf.dlt_hi[i] = 1;
-    if constexpr (KIND == IQ_KIND_IQ4_XS) {
-        const uint4 q_u4 = __ldg(reinterpret_cast<const uint4*>(slab) + (k32 >> 1) * 32 + ((r << 2) | c));
-        const uint4 hdr = __ldg(reinterpret_cast<const uint4*>(slab + 2048) + r);
-        const uint32_t sh_r = hdr.x >> 16, sh_hi = hdr.z >> 16;
-        half2_to_floats((hdr.x & 0xFFFFu) | ((hdr.z & 0xFFFFu) << 16), cf.d_lo, cf.d_hi);
-        cf.usc_lo = static_cast<int32_t>(((hdr.y >> (4 * k32)) & 0xFu) |
-                                          (((sh_r >> (2 * k32)) & 3u) << 4)) - 32;
-        cf.usc_hi = static_cast<int32_t>(((hdr.w >> (4 * k32)) & 0xFu) |
-                                          (((sh_hi >> (2 * k32)) & 3u) << 4)) - 32;
-        const uint32_t w01 = (k32 & 1) ? q_u4.z : q_u4.x;
-        const uint32_t w23 = (k32 & 1) ? q_u4.w : q_u4.y;
-        a_out[0] = iq4nl_map4(w01);
-        a_out[1] = iq4nl_map4(w01 >> 4);
-        a_out[2] = iq4nl_map4(w23);
-        a_out[3] = iq4nl_map4(w23 >> 4);
-    } else if constexpr (KIND == IQ_KIND_IQ2_XXS) {
-        const int l0 = c >> 1, l1 = 2 + (c >> 1);
-        float dr, dhi;
-        half2_to_floats(__ldg(reinterpret_cast<const uint32_t*>(slab) + r), dr, dhi);
-        cf.d_lo = dr; cf.d_hi = dhi;
-        const uint4 aux = __ldg(reinterpret_cast<const uint4*>(slab + 32) + (k32 * 8 + r));
-        a_out[0] = apply_ksigns7(iq_other_iq2xxs_half<GRID_MODE>((aux.x >> (8 * l0)) & 0xFFu, c & 1, grid_addr), (aux.y >> (7 * l0)) & 127u, c & 1);
-        a_out[2] = apply_ksigns7(iq_other_iq2xxs_half<GRID_MODE>((aux.x >> (8 * l1)) & 0xFFu, c & 1, grid_addr), (aux.y >> (7 * l1)) & 127u, c & 1);
-        a_out[1] = apply_ksigns7(iq_other_iq2xxs_half<GRID_MODE>((aux.z >> (8 * l0)) & 0xFFu, c & 1, grid_addr), (aux.w >> (7 * l0)) & 127u, c & 1);
-        a_out[3] = apply_ksigns7(iq_other_iq2xxs_half<GRID_MODE>((aux.z >> (8 * l1)) & 0xFFu, c & 1, grid_addr), (aux.w >> (7 * l1)) & 127u, c & 1);
-        cf.usc_lo = static_cast<int32_t>(2 * (aux.y >> 28) + 1); cf.usc_hi = static_cast<int32_t>(2 * (aux.w >> 28) + 1);
-    } else if constexpr (KIND == IQ_KIND_Q2_0) {
+    if constexpr (KIND == IQ_KIND_Q2_0) {
         const int sh = c * 8;
         const uint4 qs = __ldg(reinterpret_cast<const uint4*>(slab) + (k32 * 8 + r));
         a_out[0] = q2_expand_byte((qs.x >> sh) & 0xFFu);
@@ -214,7 +173,7 @@ static __device__ __forceinline__ IqOtherCoeff iq_other_decode_k32(
         cf.sc_hi0 = 2 * ((qhhi >> 12) & 7u) + 1;
         cf.sign_lo = (qhr & 0x8000u) ? -1 : 1;
         cf.sign_hi = (qhhi & 0x8000u) ? -1 : 1;
-    } else if constexpr (KIND == IQ_KIND_IQ1_M) {
+    } else {  // IQ1_M
         const uint4 sc_u4 = __ldg(reinterpret_cast<const uint4*>(slab) + r);
         auto unpack_sc = [&](uint32_t lo32, uint32_t hi32, float& d_out,
                              int32_t& s_first, int32_t& s_second) {
@@ -245,14 +204,13 @@ static __device__ __forceinline__ IqOtherCoeff iq_other_decode_k32(
         a_out[3] = iq_other_mul_s8x4_s(iq_other_iq1s_half(i1hi, c & 1), cf.sc_hi1);
         cf.dlt_lo[0] = (qh0r & 0x08u) ? -1 : 1; cf.dlt_lo[1] = (qh0r & 0x80u) ? -1 : 1; cf.dlt_lo[2] = (qh1r & 0x08u) ? -1 : 1; cf.dlt_lo[3] = (qh1r & 0x80u) ? -1 : 1;
         cf.dlt_hi[0] = (qh0hi & 0x08u) ? -1 : 1; cf.dlt_hi[1] = (qh0hi & 0x80u) ? -1 : 1; cf.dlt_hi[2] = (qh1hi & 0x08u) ? -1 : 1; cf.dlt_hi[3] = (qh1hi & 0x80u) ? -1 : 1;
-    } else {
-        static_assert(KIND == 0, "unsupported IQ-QE other kind");
     }
     return cf;
 }
 
 // ---------------------------------------------------------------------------
-// Warpsplit: M >= 2, TN = min(total_nt, 4), mb mapped to blockIdx.y, 128 threads.
+// Warpsplit: M >= 2, TN = min(total_nt, 4), mb mapped to blockIdx.y, 128
+// threads (Q2_0, Q2_K, IQ1_S, IQ1_M only).
 // ---------------------------------------------------------------------------
 template <int KIND, int TN>
 __global__ void __launch_bounds__(128, 4)
@@ -260,11 +218,8 @@ gemm_iq_qe_other_warpsplit_kernel(
     const uint8_t* __restrict__ W, const uint4* __restrict__ xq4,
     const short4* __restrict__ xs8, const float* __restrict__ sx,
     half* __restrict__ Y, int M, int rows, int n_groups, int m_pad, int y_stride) {
-    static_assert((KIND == IQ_KIND_IQ4_XS || KIND == IQ_KIND_IQ2_XXS || KIND == IQ_KIND_IQ1_S || KIND == IQ_KIND_Q2K || KIND == IQ_KIND_IQ1_M || KIND == IQ_KIND_Q2_0) && TN >= 1 && TN <= 4, "warpsplit other kinds / TN");
-    constexpr int SLAB_BYTES = (KIND == IQ_KIND_IQ4_XS) ? 2176 : (KIND == IQ_KIND_IQ2_XXS) ? 1056 : (KIND == IQ_KIND_IQ1_S) ? 800 : (KIND == IQ_KIND_Q2K) ? 1344 : (KIND == IQ_KIND_IQ1_M) ? 896 : 1152;
-    constexpr int GRID_MODE = (KIND == IQ_KIND_IQ2_XXS) ? 1 : 0;
-    constexpr int GRID_ENTRIES = (KIND == IQ_KIND_IQ2_XXS) ? 256 : 1;
-    __shared__ __align__(16) uint64_t s_grid[GRID_ENTRIES];  // IQ2_XXS: 2 KiB; others: 8 B
+    static_assert((KIND == IQ_KIND_IQ1_S || KIND == IQ_KIND_Q2K || KIND == IQ_KIND_IQ1_M || KIND == IQ_KIND_Q2_0) && TN >= 1 && TN <= 4, "warpsplit other kinds / TN");
+    constexpr int SLAB_BYTES = (KIND == IQ_KIND_IQ1_S) ? 800 : (KIND == IQ_KIND_Q2K) ? 1344 : (KIND == IQ_KIND_IQ1_M) ? 896 : 1152;
     __shared__ float s_red[4][16][TN * 8];        // <= 8 KiB (TN=4)
 
     const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
@@ -272,12 +227,6 @@ gemm_iq_qe_other_warpsplit_kernel(
     const int tile = blockIdx.x, mb = blockIdx.y, nt_base = mb * TN;
     if (tile >= (rows >> 4)) return;
     const int total_nt = m_pad >> 3;
-    if constexpr (KIND == IQ_KIND_IQ2_XXS) {
-        for (int i = tid; i < 128; i += 128)
-            reinterpret_cast<uint4*>(s_grid)[i] = __ldg(reinterpret_cast<const uint4*>(c_iq2xxs_grid) + i);
-    }
-    __syncthreads();
-    const uint32_t grid_addr = (KIND == IQ_KIND_IQ2_XXS) ? chunk_smem_addr(s_grid) : 0u;
 
     int32_t sq[TN][4];
     float acc[TN][4];
@@ -315,7 +264,7 @@ gemm_iq_qe_other_warpsplit_kernel(
         #pragma unroll 8
         for (int k32 = 0; k32 < 8; ++k32) {
             uint32_t a_out[4];
-            IqOtherCoeff cf = iq_other_decode_k32<KIND, GRID_MODE>(slab, k32, r, c, grid_addr, a_out,
+            IqOtherCoeff cf = iq_other_decode_k32<KIND>(slab, k32, r, c, a_out,
                 pd_lo, pdmin_lo, pd_hi, pdmin_hi);
             if (k32 == 0) { d_g_lo = cf.d_lo; d_g_hi = cf.d_hi; }
             #pragma unroll
@@ -347,10 +296,7 @@ gemm_iq_qe_other_warpsplit_kernel(
                     if constexpr (KIND == IQ_KIND_Q2K) iq_other_apply_q2k_corr(cf, part, acc[tn]); else iq_other_apply_iq1m_corr(cf, part, acc[tn]);
                 } else {
                     iq_other_mma_zero(d0, d1, d2, d3, a_out[0], a_out[1], a_out[2], a_out[3], bv0, bv1);
-                    if constexpr (KIND == IQ_KIND_IQ4_XS || KIND == IQ_KIND_IQ2_XXS) {
-                        sq[tn][0] += cf.usc_lo * d0; sq[tn][1] += cf.usc_lo * d1;
-                        sq[tn][2] += cf.usc_hi * d2; sq[tn][3] += cf.usc_hi * d3;
-                    } else { sq[tn][0] += d0; sq[tn][1] += d1; sq[tn][2] += d2; sq[tn][3] += d3; }
+                    sq[tn][0] += d0; sq[tn][1] += d1; sq[tn][2] += d2; sq[tn][3] += d3;
                     if constexpr (KIND == IQ_KIND_IQ1_S) {
                         const int t0 = g_nt * 8 + 2 * c;
                         const short4 x0 = __ldg(xs8 + ((size_t)g * m_pad + t0) * 8 + k32);
@@ -373,12 +319,9 @@ gemm_iq_qe_other_warpsplit_kernel(
         if constexpr (KIND != IQ_KIND_Q2_0) {
             #pragma unroll
             for (int tn = 0; tn < TN; ++tn) {
-                if constexpr (KIND == IQ_KIND_IQ4_XS || KIND == IQ_KIND_Q2K || KIND == IQ_KIND_IQ1_M) {
+                if constexpr (KIND == IQ_KIND_Q2K || KIND == IQ_KIND_IQ1_M) {
                     acc[tn][0] += d_g_lo * (float)sq[tn][0]; acc[tn][1] += d_g_lo * (float)sq[tn][1];
                     acc[tn][2] += d_g_hi * (float)sq[tn][2]; acc[tn][3] += d_g_hi * (float)sq[tn][3];
-                } else if constexpr (KIND == IQ_KIND_IQ2_XXS) {
-                    acc[tn][0] += (d_g_lo * 0.125f) * (float)sq[tn][0]; acc[tn][1] += (d_g_lo * 0.125f) * (float)sq[tn][1];
-                    acc[tn][2] += (d_g_hi * 0.125f) * (float)sq[tn][2]; acc[tn][3] += (d_g_hi * 0.125f) * (float)sq[tn][3];
                 } else {
                     acc[tn][0] += d_g_lo * ((float)sq[tn][0] + 0.125f * (float)sdelta_lo[tn][0]);
                     acc[tn][1] += d_g_lo * ((float)sq[tn][1] + 0.125f * (float)sdelta_lo[tn][1]);
@@ -415,17 +358,144 @@ gemm_iq_qe_other_warpsplit_kernel(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Ora warpsplit for IQ4_XS / IQ2_XXS (M >= 2, TN = min(total_nt, 4), mb on
+// blockIdx.y): same 16-row / 4-warp / group-split topology and epilogue as
+// above (no K-loop barriers), with the shared Ora codec (IQ4_XS header
+// hoisted to once per group, IQ2_XXS grid LUT R=2 + SGN_R=4 sign table),
+// one-k4 rolling weight prefetch and x B fragments hoisted to one uint4
+// load per (tn, k4). launch_bounds(128, 4): LB4 wins on all measured
+// shapes (LB5/LB6 cost ILP). SMEM: IQ4_XS 8.2 KiB, IQ2_XXS 14.4 KiB.
+// ---------------------------------------------------------------------------
+template <int KIND, int TN>
+__global__ void __launch_bounds__(128, 4)
+gemm_iq_qe_other_ora_warpsplit_kernel(
+    const uint8_t* __restrict__ W, const uint4* __restrict__ xq4,
+    const float* __restrict__ sx, half* __restrict__ Y,
+    int M, int rows, int n_groups, int m_pad, int y_stride) {
+    static_assert(KIND == IQ_KIND_IQ4_XS || KIND == IQ_KIND_IQ2_XXS,
+                  "other Ora warpsplit: IQ4_XS or IQ2_XXS only");
+    static_assert(TN >= 1 && TN <= 4, "other Ora warpsplit TN must be 1..4");
+    using Tr = IqQeOraWsTrait<KIND>;
+    using Slot = typename Tr::type;
+    constexpr int SLAB = Tr::SLAB;
+    constexpr int GRID_N = Tr::GRID_N;
+    constexpr int SGN_N = Tr::USE_SGN ? 256 * IQ_QE_ORA_WS_SGN_R : 1;
+    __shared__ __align__(16) uint32_t s_grid[GRID_N];
+    __shared__ __align__(16) uint32_t s_sgn[SGN_N];
+    __shared__ float s_red[4][16][TN * 8];
+
+    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    const int r = lane >> 2, c = lane & 3;
+    const int tile = blockIdx.x, mb = blockIdx.y, nt_base = mb * TN;
+    if (tile >= (rows >> 4)) return;
+    const int total_nt = m_pad >> 3;
+
+    if constexpr (GRID_N > 1) {
+        const uint32_t* g32 = reinterpret_cast<const uint32_t*>(c_iq2xxs_grid);
+        for (int i = tid; i < GRID_N; i += 128)
+            s_grid[i] = __ldg(g32 + i);
+    }
+    iq_qe_ora_ws_fill_sgn<KIND>(s_sgn, tid, 128);
+    __syncthreads();
+    const uint32_t grid_base = chunk_smem_addr(s_grid);
+    const uint32_t sgn_lane_base = Tr::USE_SGN
+        ? (chunk_smem_addr(s_sgn) + (uint32_t)(lane & (IQ_QE_ORA_WS_SGN_R - 1)) * 4u) : 0u;
+
+    int32_t sq[TN][4];
+    float acc[TN][4];
+    #pragma unroll
+    for (int tn = 0; tn < TN; ++tn) {
+        sq[tn][0] = sq[tn][1] = sq[tn][2] = sq[tn][3] = 0;
+        acc[tn][0] = acc[tn][1] = acc[tn][2] = acc[tn][3] = 0.0f;
+    }
+    const uint8_t* tile_base = W + (size_t)tile * n_groups * SLAB;
+    Slot cur{};
+    if (wid < n_groups) cur = Tr::load(tile_base + (size_t)wid * SLAB, 0, lane, r);
+    for (int g = wid; g < n_groups; g += 4) {
+        const uint8_t* slab = tile_base + (size_t)g * SLAB;
+        const uint8_t* slab_next = (g + 4 < n_groups)
+            ? (tile_base + (size_t)(g + 4) * SLAB) : nullptr;
+        IqQeOraWsHdr h{};
+        iq_qe_ora_ws_load_hdr<KIND>(slab, r, h);
+        #pragma unroll
+        for (int k4 = 0; k4 < 4; ++k4) {
+            Slot nxt{};
+            if (k4 < 3) nxt = Tr::load(slab, k4 + 1, lane, r);
+            else if (slab_next) nxt = Tr::load(slab_next, 0, lane, r);
+            uint4 bvv[TN];
+            #pragma unroll
+            for (int tn = 0; tn < TN; ++tn) {
+                const int g_nt = nt_base + tn;
+                bvv[tn] = (g_nt < total_nt)
+                    ? __ldg(xq4 + (((size_t)g * total_nt + g_nt) * 4 + k4) * 32 + lane)
+                    : make_uint4(0u, 0u, 0u, 0u);
+            }
+            #pragma unroll
+            for (int sub = 0; sub < 2; ++sub)
+                iq_qe_ora_ws_k32<KIND, TN>(cur, sub, 2 * k4 + sub, c, h,
+                                           grid_base, sgn_lane_base, bvv, sq);
+            cur = nxt;
+        }
+        iq_qe_ora_ws_fold<KIND, TN>(h, acc, sq);
+    }
+    #pragma unroll
+    for (int tn = 0; tn < TN; ++tn) {
+        const int t0 = tn * 8 + 2 * c;
+        s_red[wid][r][t0] = acc[tn][0];
+        s_red[wid][r][t0 + 1] = acc[tn][1];
+        s_red[wid][r + 8][t0] = acc[tn][2];
+        s_red[wid][r + 8][t0 + 1] = acc[tn][3];
+    }
+    __syncthreads();
+    if (wid == 0) {
+        #pragma unroll
+        for (int tn = 0; tn < TN; ++tn) {
+            const int s_t = tn * 8 + 2 * c;
+            const int t0 = nt_base * 8 + s_t;
+            float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f, f3 = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                f0 += s_red[w][r][s_t]; f1 += s_red[w][r][s_t + 1];
+                f2 += s_red[w][r + 8][s_t]; f3 += s_red[w][r + 8][s_t + 1];
+            }
+            const int row0 = tile * 16 + r, row1 = row0 + 8;
+            if (t0 < M) {
+                const float s_t0 = sx[t0];
+                if (row0 < rows) Y[(size_t)t0 * y_stride + row0] = __float2half(f0 * s_t0);
+                if (row1 < rows) Y[(size_t)t0 * y_stride + row1] = __float2half(f2 * s_t0);
+            }
+            if (t0 + 1 < M) {
+                const float s_t1 = sx[t0 + 1];
+                if (row0 < rows) Y[(size_t)(t0 + 1) * y_stride + row0] = __float2half(f1 * s_t1);
+                if (row1 < rows) Y[(size_t)(t0 + 1) * y_stride + row1] = __float2half(f3 * s_t1);
+            }
+        }
+    }
+}
+
 template <int KIND>
 inline void launch_iq_qe_other_warpsplit(
     const void* W, const void* xq, const void* xs8, const float* sx, void* Y,
     int M, int rows, int cols, int m_pad, int y_stride, cudaStream_t stream) {
     const int total_nt = m_pad >> 3, n_groups = cols / GL_GROUP;
     const int TN = total_nt <= 4 ? total_nt : 4;
-    const dim3 grid(rows >> 4, (total_nt + TN - 1) / TN);
-    #define IQ_QE_OTHER_WS_LAUNCH(TNV) gemm_iq_qe_other_warpsplit_kernel<KIND, TNV><<<grid, 128, 0, stream>>>((const uint8_t*)W, (const uint4*)xq, (const short4*)xs8, sx, (half*)Y, M, rows, n_groups, m_pad, y_stride)
-    if (TN == 1) IQ_QE_OTHER_WS_LAUNCH(1);
-    else if (TN == 2) IQ_QE_OTHER_WS_LAUNCH(2);
-    else if (TN == 3) IQ_QE_OTHER_WS_LAUNCH(3);
-    else IQ_QE_OTHER_WS_LAUNCH(4);
-    #undef IQ_QE_OTHER_WS_LAUNCH
+    if constexpr (KIND == IQ_KIND_IQ4_XS || KIND == IQ_KIND_IQ2_XXS) {
+        (void)xs8;
+        const dim3 grid(rows >> 4, (total_nt + TN - 1) / TN);
+        #define IQ_QE_OTHER_ORA_WS_LAUNCH(TNV) gemm_iq_qe_other_ora_warpsplit_kernel<KIND, TNV><<<grid, 128, 0, stream>>>((const uint8_t*)W, (const uint4*)xq, sx, (half*)Y, M, rows, n_groups, m_pad, y_stride)
+        if (TN == 1) IQ_QE_OTHER_ORA_WS_LAUNCH(1);
+        else if (TN == 2) IQ_QE_OTHER_ORA_WS_LAUNCH(2);
+        else if (TN == 3) IQ_QE_OTHER_ORA_WS_LAUNCH(3);
+        else IQ_QE_OTHER_ORA_WS_LAUNCH(4);
+        #undef IQ_QE_OTHER_ORA_WS_LAUNCH
+    } else {
+        const dim3 grid(rows >> 4, (total_nt + TN - 1) / TN);
+        #define IQ_QE_OTHER_WS_LAUNCH(TNV) gemm_iq_qe_other_warpsplit_kernel<KIND, TNV><<<grid, 128, 0, stream>>>((const uint8_t*)W, (const uint4*)xq, (const short4*)xs8, sx, (half*)Y, M, rows, n_groups, m_pad, y_stride)
+        if (TN == 1) IQ_QE_OTHER_WS_LAUNCH(1);
+        else if (TN == 2) IQ_QE_OTHER_WS_LAUNCH(2);
+        else if (TN == 3) IQ_QE_OTHER_WS_LAUNCH(3);
+        else IQ_QE_OTHER_WS_LAUNCH(4);
+        #undef IQ_QE_OTHER_WS_LAUNCH
+    }
 }

@@ -18,8 +18,9 @@
 // broadcasting per-k32 slabs from 4 c lanes, then decodes 4 s_grid LDS
 // lookups + apply_sign4 into one zeroed-C mma.m16n8k32 per k32/tn.
 // Two occupancy variants are compiled (MINB=4/6): the launcher picks LB6
-// only when the 16-row tile count lands in (328, 492] (one-wave fit at
-// 6 CTAs/SM), otherwise LB4 avoids the low-occupancy second wave.
+// for both IQ3 kinds when the 16-row tile count lands in (328, 492] (one
+// wave at 6 CTAs/SM; rows=6656), otherwise LB4 avoids the low-occupancy
+// second wave (rows=4096 and large shapes).
 static __device__ __forceinline__ void iq_qe_ws_mma_zero(
     int32_t& d0, int32_t& d1, int32_t& d2, int32_t& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
@@ -242,7 +243,9 @@ static inline void launch_iq_qe_warpsplit_tn(
     const int blocks = rows >> 4;
     // IQ3_S always prefers LB4 (128-reg no-spill ILP beats 80-reg LB6).
     // IQ3_XXS picks LB6 only for the 328 < blocks <= 492 single-wave fit.
-    const bool use_lb6 = (KIND == IQ_KIND_IQ3_XXS) && blocks > 328 && blocks <= 492;
+    // Microbench (rows=6656, blocks=416): LB6 wins for both IQ3 kinds at
+    // M=32 and M=16; rows=4096 (blocks=256) and large shapes keep LB4.
+    const bool use_lb6 = blocks > 328 && blocks <= 492;
     if (use_lb6) {
         gemm_iq_qe_warpsplit_kernel<KIND, TN, 6><<<grid, 128, 0, stream>>>(
             (const uint8_t*)W, (const uint4*)xq, sx, (half*)Y,
