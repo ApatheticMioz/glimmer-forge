@@ -30,8 +30,11 @@ Present-state contract for `cuda/` only. See `AGENTS.md` for global rules and
   `M = 5..255` (direct-MMA-lane `warpsplit` + `persistent` + `Q8_0`/`Q4_K`
   + fused `Q8_0` KV-pair, all 13 `MixedIq` `BlockKind`s, 0 B extra VRAM
   and zero `s_w` SMEM transpose) live in `iq_qe_iq3.cu`, `iq_qe_other.cu`
-  (`iq_qe_other.cuh`), `iq_qe_q8_q4.cu`, `iq_qe_quant.cu`, and
-  `iq_qe_split.cu` (`iq_qe_split.cuh`), with shared headers
+  (`iq_qe_other.cuh`), `iq_qe_q8_q4.cu`, `iq_qe_quant.cu`,
+  `iq_qe_split.cu` (`iq_qe_split.cuh`), and `iq_qe_ora.cu` (`iq_qe_ora.cuh`,
+  64-row RM4 kernel for M=2..32 large-row shapes of IQ3_S/IQ3_XXS/IQ2_S/
+  IQ2_XS/IQ2_XXS/IQ4_XS, tried before the 16-row warpsplit kernels when
+  rows % 64 == 0 and rows / 64 >= 164), with shared headers
   `iq_qe_persistent.cuh` and `iq_qe_warpsplit.cuh`.
 - `cuda/attn/` holds the paged-attention units, each including
   `attn/common.cuh` (device helpers as `static __device__ __forceinline__`,

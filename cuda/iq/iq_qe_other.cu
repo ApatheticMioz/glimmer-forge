@@ -1,3 +1,4 @@
+#include "common.cuh"
 #include "iq_qe_other.cuh"
 
 // Dispatch helpers for the six single-MMA IQ-QE kinds (see
@@ -22,6 +23,12 @@ bool iq_qe_other_dispatch(const void* W, int kind, const void* xq,
         q4tc_check_cuda(cudaErrorInvalidValue, "iq_qe_other_dispatch: invalid shape");
     if ((kind == IQ_KIND_IQ1_S || kind == IQ_KIND_Q2K || kind == IQ_KIND_IQ1_M) && !xs8)
         q4tc_check_cuda(cudaErrorInvalidValue, "iq_qe_other_dispatch: xs8 required for IQ1_S/Q2K/IQ1_M");
+    // 64-row RM4 Ora kernel on large-row shapes (IQ4_XS / IQ2_XXS only).
+    if ((kind == IQ_KIND_IQ4_XS || kind == IQ_KIND_IQ2_XXS) &&
+        iq_qe_ora_try_launch(W, kind, xq, sx, Y_f16, rows, cols, M, m_pad, y_stride, stream)) {
+        q4tc_check_cuda(cudaGetLastError(), "iq_qe_other_dispatch launch");
+        return true;
+    }
     switch (kind) {
         case IQ_KIND_IQ4_XS:  launch_iq_qe_other_warpsplit<IQ_KIND_IQ4_XS>(W, xq, xs8, sx, Y_f16, M, rows, cols, m_pad, y_stride, stream); break;
         case IQ_KIND_IQ2_XXS: launch_iq_qe_other_warpsplit<IQ_KIND_IQ2_XXS>(W, xq, xs8, sx, Y_f16, M, rows, cols, m_pad, y_stride, stream); break;

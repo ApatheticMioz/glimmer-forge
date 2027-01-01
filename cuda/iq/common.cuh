@@ -72,6 +72,13 @@ void launch_k_iq_warpsplit(const uint8_t* W, int rows, int cols,
     __half* Y, int y_stride, int M, int m_pad, int kind, int tn,
     cudaStream_t stream);
 
+// iq_qe_ora.cu: 64-row RM4 Ora-kernel launcher (IQ3_S, IQ3_XXS, IQ2_S,
+// IQ2_XS, IQ2_XXS, IQ4_XS; M = 2..32). Returns true only when the RM4
+// kernel was launched (rows % 64 == 0 and rows / 64 >= 164); false leaves
+// the kind/shape to the committed 16-row warpsplit dispatching.
+bool iq_qe_ora_try_launch(const void* W, int kind, const void* xq, const float* sx,
+    void* Y, int rows, int cols, int M, int m_pad, int y_stride, cudaStream_t stream);
+
 // (The M >= 5 IQ MMA launchers formerly declared here are removed:
 // M >= 5 runs on IQ-QE, and M = 1..4 uses only the GEMV launchers
 // above.)

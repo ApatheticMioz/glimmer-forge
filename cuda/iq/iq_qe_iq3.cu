@@ -1,3 +1,4 @@
+#include "common.cuh"
 #include "iq_qe_persistent.cuh"
 #include "iq_qe_warpsplit.cuh"
 
@@ -98,7 +99,11 @@ extern "C" void glimmer_iq_qe_matmul(const void* W, int kind, const void* xq,
     }
     const int total_nt = m_pad >> 3;
     if (total_nt <= 4) {
-        // M = 2..32: high-occupancy warpsplit, TN = total_nt in 1..4.
+        // M = 2..32: 64-row RM4 Ora kernel on large-row shapes (same TN
+        // template 1..4); small-row shapes keep the high-occupancy 16-row
+        // warpsplit kernel below, including its LB4/LB6 selection.
+        if (iq_qe_ora_try_launch(W, kind, xq, sx, Y_f16, rows, cols, M, m_pad, y_stride, stream))
+            return;
         if (kind == IQ_KIND_IQ3_XXS)
             launch_iq_qe_warpsplit<IQ_KIND_IQ3_XXS>(W, xq, sx, Y_f16, M, rows, cols, m_pad, y_stride, stream);
         else

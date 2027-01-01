@@ -1,3 +1,4 @@
+#include "common.cuh"
 #include "iq_qe_split.cuh"
 
 // IQ2_S / Q3K / IQ2_XS IQ-QE dispatch for Worker 3 (iq_qe_iq3.cu).
@@ -120,6 +121,13 @@ bool iq_qe_split_dispatch(const void* W, int kind, const void* xq, const float* 
         q4tc_check_cuda(cudaErrorInvalidValue, "iq_qe_split_dispatch: invalid shape");
     const int total_nt = m_pad >> 3;
     if (total_nt <= 4) {  // M = 2..32: warpsplit TN = total_nt in 1..4
+        // 64-row RM4 Ora kernel on large-row shapes for IQ2_S / IQ2_XS
+        // (Q3_K stays on the committed warpsplit kernel).
+        if ((kind == IQ_KIND_IQ2_S || kind == IQ_KIND_IQ2_XS) &&
+            iq_qe_ora_try_launch(W, kind, xq, sx, Y_f16, rows, cols, M, m_pad, y_stride, stream)) {
+            q4tc_check_cuda(cudaGetLastError(), "iq_qe_split_dispatch launch");
+            return true;
+        }
         if (kind == IQ_KIND_IQ2_S) launch_iq_qe_split_warpsplit<IQ_KIND_IQ2_S>(W, xq, sx, Y_f16, M, rows, cols, m_pad, y_stride, stream);
         else if (kind == IQ_KIND_Q3K) launch_iq_qe_split_warpsplit<IQ_KIND_Q3K>(W, xq, sx, Y_f16, M, rows, cols, m_pad, y_stride, stream);
         else launch_iq_qe_split_warpsplit<IQ_KIND_IQ2_XS>(W, xq, sx, Y_f16, M, rows, cols, m_pad, y_stride, stream);
