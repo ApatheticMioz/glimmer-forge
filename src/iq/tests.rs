@@ -109,6 +109,9 @@
             if kind == BlockKind::Iq3Xxs {
                 // Lane-major k4 layout adds one 64 B sign/scale plane.
                 assert_eq!(kind.slab_bytes(), native + 64, "IQ3_XXS slab size");
+            } else if kind == BlockKind::Q3K {
+                // Lane-major k4 layout with byte-aligned scales adds 64 B.
+                assert_eq!(kind.slab_bytes(), native + 64, "Q3_K slab size");
             } else {
                 assert_eq!(kind.slab_bytes(), native, "{} slab bytes grew!", kind.name());
             }
@@ -135,6 +138,8 @@
                 .unwrap_or_else(|e| panic!("pack failed for {}: {}", kind.name(), e));
             let expected_bytes = if kind == BlockKind::Iq3Xxs {
                 (part0_512.len() + part1_512.len()) / 98 * 102
+            } else if kind == BlockKind::Q3K {
+                (part0_512.len() + part1_512.len()) / 110 * 114
             } else {
                 part0_512.len() + part1_512.len()
             };

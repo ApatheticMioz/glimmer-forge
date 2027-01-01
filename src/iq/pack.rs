@@ -265,18 +265,22 @@ fn pack_slab_256(kind: BlockKind, rows: &[&[u8]; 16], slab: &mut [u8]) {
             }
         }
         BlockKind::Q3K => {
-            // [0..32]: u32 d[8 r] (half2(d_r, d_{r+8}))
-            // [32..224]: u32 sc_words[6][8 r] (0..2 = row r scales[12], 3..5 = row r+8 scales[12])
-            // [224..736]: uint2 hmask[8 k32][8 r] (.x=32 high bits row r, .y=32 high bits row r+8)
-            // [736..1760]: uint4 qs[8 k32][8 r] (8B row r, 8B row r+8)
+            // Lane-major k4-tiled layout (1824 B):
+            // [0..32): u32 d[8 r] (half2(d_r, d_{r+8}))
+            // for k4=0..3, block at 32 + k4*448:
+            //   +0..256:   u32 qs[2 sub][32 lane] bytes = code bytes a0,a2,a1,a3
+            //   +256..384: u16 hm[2 sub][32 lane] nibbles = high-bit nibbles a0,a2,a1,a3
+            //   +384..448: u32 sc[2 sub][8 r] bytes = sc_lo0,sc_lo1,sc_hi0,sc_hi1
+            //              (signed 6-bit scale + 32, one byte per 16-value half)
+            let mut old = [0u8; 1760];
             for r in 0..8 {
                 let d_r = read_u16_le(rows[r], 108);
                 let d_hi = read_u16_le(rows[r + 8], 108);
-                write_u32_le(slab, r * 4, (d_r as u32) | ((d_hi as u32) << 16));
+                write_u32_le(&mut old, r * 4, (d_r as u32) | ((d_hi as u32) << 16));
                 for w in 0..3 {
-                    write_u32_le(slab, 32 + (w * 8 + r) * 4, read_u32_le(rows[r], 96 + w * 4));
+                    write_u32_le(&mut old, 32 + (w * 8 + r) * 4, read_u32_le(rows[r], 96 + w * 4));
                     write_u32_le(
-                        slab,
+                        &mut old,
                         32 + ((w + 3) * 8 + r) * 4,
                         read_u32_le(rows[r + 8], 96 + w * 4),
                     );
@@ -320,13 +324,61 @@ fn pack_slab_256(kind: BlockKind, rows: &[&[u8]; 16], slab: &mut [u8]) {
             for k32 in 0..8 {
                 for r in 0..8 {
                     let h_off = 224 + (k32 * 8 + r) * 8;
-                    write_u32_le(slab, h_off, lin_h[r][k32]);
-                    write_u32_le(slab, h_off + 4, lin_h[r + 8][k32]);
+                    write_u32_le(&mut old, h_off, lin_h[r][k32]);
+                    write_u32_le(&mut old, h_off + 4, lin_h[r + 8][k32]);
 
                     let q_off = 736 + (k32 * 8 + r) * 16;
-                    slab[q_off..q_off + 8].copy_from_slice(&lin_q[r][k32 * 8..k32 * 8 + 8]);
-                    slab[q_off + 8..q_off + 16]
+                    old[q_off..q_off + 8].copy_from_slice(&lin_q[r][k32 * 8..k32 * 8 + 8]);
+                    old[q_off + 8..q_off + 16]
                         .copy_from_slice(&lin_q[r + 8][k32 * 8..k32 * 8 + 8]);
+                }
+            }
+            slab[0..32].copy_from_slice(&old[0..32]);
+            for k32 in 0..8 {
+                let k4 = k32 >> 1;
+                let sub = k32 & 1;
+                let blk = 32 + k4 * 448;
+                let w_idx = if (k32 & 2) != 0 { 1usize } else { 0 };
+                let shift4 = if k32 >= 4 { 4u32 } else { 0 };
+                let shift2 = ((k32 >> 1) * 2) as u32;
+                let bsh = sub * 16;
+                for r in 0..8 {
+                    let wr = read_u32_le(&old, 32 + (w_idx * 8 + r) * 4);
+                    let w2r = read_u32_le(&old, 32 + (2 * 8 + r) * 4);
+                    let aux_r = ((wr >> shift4) & 0x0F0F_0F0F)
+                        | (((w2r >> shift2) & 0x0303_0303) << 4);
+                    let wh = read_u32_le(&old, 32 + ((3 + w_idx) * 8 + r) * 4);
+                    let w2h = read_u32_le(&old, 32 + (5 * 8 + r) * 4);
+                    let aux_hi = ((wh >> shift4) & 0x0F0F_0F0F)
+                        | (((w2h >> shift2) & 0x0303_0303) << 4);
+                    let so = blk + 384 + sub * 32 + r * 4;
+                    slab[so] = ((aux_r >> bsh) & 0xFF) as u8;
+                    slab[so + 1] = ((aux_r >> (bsh + 8)) & 0xFF) as u8;
+                    slab[so + 2] = ((aux_hi >> bsh) & 0xFF) as u8;
+                    slab[so + 3] = ((aux_hi >> (bsh + 8)) & 0xFF) as u8;
+                }
+                for r in 0..8 {
+                    let h_off = 224 + (k32 * 8 + r) * 8;
+                    let hmx = read_u32_le(&old, h_off);
+                    let hmy = read_u32_le(&old, h_off + 4);
+                    let q_off = 736 + (k32 * 8 + r) * 16;
+                    let qx = read_u32_le(&old, q_off);
+                    let qy = read_u32_le(&old, q_off + 4);
+                    let qz = read_u32_le(&old, q_off + 8);
+                    let qw = read_u32_le(&old, q_off + 12);
+                    for c in 0..4 {
+                        let lane = r * 4 + c;
+                        let n0 = (hmx >> (4 * c)) & 0xF;
+                        let n2 = (hmx >> (16 + 4 * c)) & 0xF;
+                        let n1 = (hmy >> (4 * c)) & 0xF;
+                        let n3 = (hmy >> (16 + 4 * c)) & 0xF;
+                        let hw = (n0 | (n2 << 4) | (n1 << 8) | (n3 << 12)) as u16;
+                        write_u16_le(slab, blk + 256 + sub * 64 + lane * 2, hw);
+                        let byte = |w: u32| ((w >> (8 * c)) & 0xFF) as u32;
+                        let word =
+                            byte(qx) | (byte(qy) << 8) | (byte(qz) << 16) | (byte(qw) << 24);
+                        write_u32_le(slab, blk + sub * 128 + lane * 4, word);
+                    }
                 }
             }
         }
@@ -370,31 +422,86 @@ fn pack_slab_256(kind: BlockKind, rows: &[&[u8]; 16], slab: &mut [u8]) {
             }
         }
         BlockKind::Iq2S => {
-            // [0..32]: u32 d[8 r]
-            // [32..288]: u32 qh_sc[8 k32][8 r] (b0=qh_r, b1=sc_r, b2=qh_hi, b3=sc_hi)
-            // [288..1312]: uint4 qs_signs[8 k32][8 r] (.x=qs4_r, .y=signs4_r, .z=qs4_hi, .w=signs4_hi)
+            // Lane-major k4-tiled layout (1312 B, zero growth):
+            // [0..32): u32 d[8 r]
+            // for k4=0..3, block at 32 + k4*320:
+            //   +0..128:   u32 idxw[2 sub][8 r][2 g] bytes [A[g],A[g+2],C[g],C[g+2]]
+            //              A=qs bytes row r (groups 0..3), C=qs bytes row r+8
+            //   +128..256: u16 sgn[2 sub][32 lane] nibbles [a0,a2,a1,a3]
+            //              = nib(B[l0],half), nib(B[l0+2],half), nib(D[l0],half), nib(D[l0+2],half)
+            //   +256..320: u32 hdr[2 sub][8 r] bytes QH0,QH1,scr,schi
+            //              QH_g = h_a0 | h_a2<<2 | h_a1<<4 | h_a3<<6 from qhr/qhhi
+            let mut old = [0u8; 1312];
             for r in 0..8 {
                 let d_r = read_u16_le(rows[r], 0);
                 let d_hi = read_u16_le(rows[r + 8], 0);
-                write_u32_le(slab, r * 4, (d_r as u32) | ((d_hi as u32) << 16));
+                write_u32_le(&mut old, r * 4, (d_r as u32) | ((d_hi as u32) << 16));
             }
             for k32 in 0..8 {
                 for r in 0..8 {
                     let hs_off = 32 + (k32 * 8 + r) * 4;
-                    slab[hs_off] = rows[r][66 + k32];
-                    slab[hs_off + 1] = rows[r][74 + k32];
-                    slab[hs_off + 2] = rows[r + 8][66 + k32];
-                    slab[hs_off + 3] = rows[r + 8][74 + k32];
+                    old[hs_off] = rows[r][66 + k32];
+                    old[hs_off + 1] = rows[r][74 + k32];
+                    old[hs_off + 2] = rows[r + 8][66 + k32];
+                    old[hs_off + 3] = rows[r + 8][74 + k32];
 
                     let q_off = 288 + (k32 * 8 + r) * 16;
-                    slab[q_off..q_off + 4]
+                    old[q_off..q_off + 4]
                         .copy_from_slice(&rows[r][2 + k32 * 4..2 + k32 * 4 + 4]);
-                    slab[q_off + 4..q_off + 8]
+                    old[q_off + 4..q_off + 8]
                         .copy_from_slice(&rows[r][34 + k32 * 4..34 + k32 * 4 + 4]);
-                    slab[q_off + 8..q_off + 12]
+                    old[q_off + 8..q_off + 12]
                         .copy_from_slice(&rows[r + 8][2 + k32 * 4..2 + k32 * 4 + 4]);
-                    slab[q_off + 12..q_off + 16]
+                    old[q_off + 12..q_off + 16]
                         .copy_from_slice(&rows[r + 8][34 + k32 * 4..34 + k32 * 4 + 4]);
+                }
+            }
+            slab[0..32].copy_from_slice(&old[0..32]);
+            for k32 in 0..8 {
+                let k4 = k32 >> 1;
+                let sub = k32 & 1;
+                let base = 32 + k4 * 320;
+                for r in 0..8 {
+                    let hs_off = 32 + (k32 * 8 + r) * 4;
+                    let qhr = old[hs_off] as u32;
+                    let scr = old[hs_off + 1] as u32;
+                    let qhhi = old[hs_off + 2] as u32;
+                    let schi = old[hs_off + 3] as u32;
+
+                    let q_off = 288 + (k32 * 8 + r) * 16;
+                    let a = &old[q_off..q_off + 4];
+                    let b = &old[q_off + 4..q_off + 8];
+                    let c = &old[q_off + 8..q_off + 12];
+                    let d = &old[q_off + 12..q_off + 16];
+
+                    for g in 0..2 {
+                        let dst = base + sub * 64 + (r * 2 + g) * 4;
+                        slab[dst] = a[g];
+                        slab[dst + 1] = a[g + 2];
+                        slab[dst + 2] = c[g];
+                        slab[dst + 3] = c[g + 2];
+                    }
+                    for cc in 0..4usize {
+                        let l0 = cc >> 1;
+                        let l1 = 2 + l0;
+                        let half = cc & 1;
+                        let nib = |byte: u8| -> u16 { ((byte >> (4 * half)) & 0x0F) as u16 };
+                        let s16 = nib(b[l0])
+                            | (nib(b[l1]) << 4)
+                            | (nib(d[l0]) << 8)
+                            | (nib(d[l1]) << 12);
+                        write_u16_le(slab, base + 128 + sub * 64 + (r * 4 + cc) * 2, s16);
+                    }
+                    let mut qh = [0u32; 2];
+                    for g in 0..2 {
+                        let h_a0 = (qhr >> (2 * g)) & 3;
+                        let h_a2 = (qhr >> (4 + 2 * g)) & 3;
+                        let h_a1 = (qhhi >> (2 * g)) & 3;
+                        let h_a3 = (qhhi >> (4 + 2 * g)) & 3;
+                        qh[g] = h_a0 | (h_a2 << 2) | (h_a1 << 4) | (h_a3 << 6);
+                    }
+                    let hdr = qh[0] | (qh[1] << 8) | (scr << 16) | (schi << 24);
+                    write_u32_le(slab, base + 256 + sub * 32 + r * 4, hdr);
                 }
             }
         }

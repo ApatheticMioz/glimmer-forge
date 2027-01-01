@@ -2,13 +2,17 @@
 #include "../gemm/common.cuh"
 #include "iq_decode.cuh"
 
-// IQ-QE for dual-half zero-min kinds: IQ2_S (1312 B, 48 mats), Q3K (1760 B,
-// 30 mats), IQ2_XS (1184 B, 22 mats). No pack.rs change, no xs8/min term,
-// no s_w transpose, sx[tok] once at store. (iq_tables.cuh:19 spells it
-// IQ_KIND_Q3K.) Slabs: IQ2_S [0..32] d half2, [32..288] u32 hs (b0 qhr,
-// b1 scr, b2 qhhi, b3 schi), [288..] uint4 qs_sg; Q3K [0..32] d,
-// [32..224] u32 sc_words[6][8 r], [224..736] uint2 hmask, [736..] uint4 qs;
-// IQ2_XS [0..32] d, [32..160] u16 scp, [160..] uint4 qs.
+// IQ-QE for dual-half zero-min kinds: IQ2_S (1312 B, 48 mats), Q3K (1824 B,
+// 30 mats), IQ2_XS (1184 B, 22 mats). No xs8/min term, no s_w transpose,
+// sx[tok] once at store. (iq_tables.cuh:19 spells it IQ_KIND_Q3K.) Slabs:
+// IQ2_S lane-major k4-tiled (1312 B, zero growth): [0..32) d half2; per k4 at
+// 32+k4*320: +0..128 u32 idxw[2 sub][8 r][2 g] bytes [A[g],A[g+2],C[g],C[g+2]];
+// +128..256 u16 sgn[2 sub][32 lane] nibbles [a0,a2,a1,a3]; +256..320 u32
+// hdr[2 sub][8 r] bytes QH0,QH1,scr,schi.
+// Q3K lane-major k4-tiled (1824 B): [0..32) d; per k4 at 32+k4*448:
+// +0..256 u32 qs[2 sub][32 lane] (bytes a0,a2,a1,a3); +256..384 u16 hm
+// [2 sub][32 lane] (nibbles a0,a2,a1,a3); +384..448 u32 sc[2 sub][8 r]
+// (bytes signed6+32). IQ2_XS [0..32] d, [32..160] u16 scp, [160..] uint4 qs.
 // Per k32, a0/a1 = low-16 k (row r / r+8), a2/a3 = high-16 k, each with
 // its own integer scale (nibble 0/1 for IQ2_S/IQ2_XS, signed-byte-32 for
 // Q3K). Two masked zero-C mma.m16n8k32.s32.s8.s8 calls per k32 --
@@ -29,9 +33,8 @@ static __device__ __forceinline__ void iq_qe_split_mma_zero(
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
           "r"(0), "r"(0), "r"(0), "r"(0));
 }
-// Staged SMEM only (decode_stage hs/scw): volatile so the compiler cannot
-// cache a word across k4 ring stages. qs/hm go through chunk_lds4/lds2,
-// which are volatile in cuda/gemm/common.cuh.
+// Staged SMEM only (decode_stage hdr/idx/sgn/lane planes): volatile so the
+// compiler cannot cache a word across k4 ring stages.
 static __device__ __forceinline__ uint32_t iq_qe_split_lds32(uint32_t s) {
     uint32_t v; asm volatile("ld.shared.u32 %0, [%1];" : "=r"(v) : "r"(s)); return v;
 }
@@ -43,11 +46,8 @@ static __device__ __forceinline__ uint32_t iq_qe_split_lds32_imm(uint32_t s) {
 static __device__ __forceinline__ uint32_t iq_qe_split_grid_half(uint32_t base, uint32_t idx, uint32_t half) {
     return iq_qe_split_lds32_imm(base + ((idx << 1u) | half) * 4u);
 }
-static __device__ __forceinline__ int32_t iq_qe_split_q3k_sc(uint32_t aux, int shift) {
-    return (int32_t)(int8_t)((aux >> shift) & 0xFFu) - 32;
-}
-__host__ __device__ constexpr int iq_qe_split_slab_bytes(int kind) { return kind == IQ_KIND_IQ2_S ? 1312 : kind == IQ_KIND_Q3K ? 1760 : kind == IQ_KIND_IQ2_XS ? 1184 : 0; }
-__host__ __device__ constexpr int iq_qe_split_tile_u4(int kind) { return kind == IQ_KIND_IQ2_S ? 20 : kind == IQ_KIND_Q3K ? 24 : 18; }  // qs 16 + hs 4 / hm 8 / scp 2
+__host__ __device__ constexpr int iq_qe_split_slab_bytes(int kind) { return kind == IQ_KIND_IQ2_S ? 1312 : kind == IQ_KIND_Q3K ? 1824 : kind == IQ_KIND_IQ2_XS ? 1184 : 0; }
+__host__ __device__ constexpr int iq_qe_split_tile_u4(int kind) { return kind == IQ_KIND_IQ2_S ? 20 : kind == IQ_KIND_Q3K ? 28 : 18; }  // contiguous k4 blocks IQ2_S 320 B / Q3K 448 B; IQ2_XS qs16+scp2
 __host__ __device__ constexpr int iq_qe_split_lut_entries(int kind) { return kind == IQ_KIND_IQ2_S ? 1024 : kind == IQ_KIND_IQ2_XS ? 512 : 0; }
 __host__ __device__ constexpr int iq_qe_split_lut_r(int kind) { return kind == IQ_KIND_IQ2_S ? 4 : kind == IQ_KIND_IQ2_XS ? 8 : 0; }
 __host__ __device__ constexpr int iq_qe_split_lut_shift(int kind) { return kind == IQ_KIND_IQ2_S ? 2 : kind == IQ_KIND_IQ2_XS ? 3 : 0; }
@@ -64,31 +64,43 @@ static __device__ __forceinline__ IqQeSplitDec iq_qe_split_decode_global(
     const uint8_t* slab, int k32, int r, int c, uint32_t grid_base) {
     IqQeSplitDec d{};
     if constexpr (KIND == IQ_KIND_IQ2_S) {
-        const uint32_t hs = __ldg(reinterpret_cast<const uint32_t*>(slab + 32) + k32 * 8 + r);
-        const uint32_t qhr = hs & 0xFFu, scr = (hs >> 8) & 0xFFu, qhhi = (hs >> 16) & 0xFFu, schi = hs >> 24;
-        const uint4 qs = __ldg(reinterpret_cast<const uint4*>(slab + 288) + k32 * 8 + r);
-        const int l0 = c >> 1, l1 = 2 + l0, half = c & 1, sh0 = 8 * l0 + half * 4, sh1 = 8 * l1 + half * 4;
-        d.a0 = apply_sign4(iq_qe_split_grid_half(grid_base, ((qs.x >> (8 * l0)) & 0xFFu) | (((qhr >> (2 * l0)) & 3u) << 8), half), (qs.y >> sh0) & 0xFu);
-        d.a2 = apply_sign4(iq_qe_split_grid_half(grid_base, ((qs.x >> (8 * l1)) & 0xFFu) | (((qhr >> (2 * l1)) & 3u) << 8), half), (qs.y >> sh1) & 0xFu);
-        d.a1 = apply_sign4(iq_qe_split_grid_half(grid_base, ((qs.z >> (8 * l0)) & 0xFFu) | (((qhhi >> (2 * l0)) & 3u) << 8), half), (qs.w >> sh0) & 0xFu);
-        d.a3 = apply_sign4(iq_qe_split_grid_half(grid_base, ((qs.z >> (8 * l1)) & 0xFFu) | (((qhhi >> (2 * l1)) & 3u) << 8), half), (qs.w >> sh1) & 0xFu);
+        const int k4 = k32 >> 1, sub = k32 & 1, g = c >> 1;
+        const uint8_t* blk = slab + 32 + k4 * 320;
+        const uint32_t H = __ldg(reinterpret_cast<const uint32_t*>(blk + 256 + sub * 32 + r * 4));
+        const uint32_t W = __ldg(reinterpret_cast<const uint32_t*>(blk + sub * 64 + (r * 2 + g) * 4));
+        const uint32_t S = __ldg(reinterpret_cast<const uint16_t*>(blk + 128 + sub * 64 + (r * 4 + c) * 2));
+        const uint32_t scr = (H >> 16) & 0xFFu, schi = H >> 24;
+        const uint32_t qh = (H >> ((c & 2) << 2)) & 0xFFu;
+        const uint32_t i0 = (W & 0xFFu) | ((qh & 3u) << 8);
+        const uint32_t i2 = ((W >> 8) & 0xFFu) | (((qh >> 2) & 3u) << 8);
+        const uint32_t i1 = ((W >> 16) & 0xFFu) | (((qh >> 4) & 3u) << 8);
+        const uint32_t i3 = (W >> 24) | ((qh >> 6) << 8);
+        d.a0 = apply_sign4(iq_qe_split_grid_half(grid_base, i0, c & 1), S & 0xFu);
+        d.a2 = apply_sign4(iq_qe_split_grid_half(grid_base, i2, c & 1), (S >> 4) & 0xFu);
+        d.a1 = apply_sign4(iq_qe_split_grid_half(grid_base, i1, c & 1), (S >> 8) & 0xFu);
+        d.a3 = apply_sign4(iq_qe_split_grid_half(grid_base, i3, c & 1), S >> 12);
         d.u_lo0 = 1 + 2 * (int32_t)(scr & 0xFu);  d.u_lo1 = 1 + 2 * (int32_t)(scr >> 4);
         d.u_hi0 = 1 + 2 * (int32_t)(schi & 0xFu); d.u_hi1 = 1 + 2 * (int32_t)(schi >> 4);
     } else if constexpr (KIND == IQ_KIND_Q3K) {
-        const int w_idx = (k32 & 2) ? 1 : 0, shift4 = (k32 >= 4) ? 4 : 0, shift2 = (k32 >> 1) * 2;
-        const uint32_t* sp = reinterpret_cast<const uint32_t*>(slab + 32);
-        const uint32_t aux_r = ((__ldg(sp + w_idx * 8 + r) >> shift4) & 0x0F0F0F0Fu) | (((__ldg(sp + 2 * 8 + r) >> shift2) & 0x03030303u) << 4);
-        const uint32_t aux_hi = ((__ldg(sp + (3 + w_idx) * 8 + r) >> shift4) & 0x0F0F0F0Fu) | (((__ldg(sp + 5 * 8 + r) >> shift2) & 0x03030303u) << 4);
-        const int bsh = (k32 & 1) * 16;
-        d.u_lo0 = iq_qe_split_q3k_sc(aux_r, bsh);     d.u_lo1 = iq_qe_split_q3k_sc(aux_r, bsh + 8);
-        d.u_hi0 = iq_qe_split_q3k_sc(aux_hi, bsh);    d.u_hi1 = iq_qe_split_q3k_sc(aux_hi, bsh + 8);
-        const uint2 hm = __ldg(reinterpret_cast<const uint2*>(slab + 224) + k32 * 8 + r);
-        const uint4 qs = __ldg(reinterpret_cast<const uint4*>(slab + 736) + k32 * 8 + r);
-        const int sh = c * 8;
-        d.a0 = u2_expand_byte((qs.x >> sh) & 0xFFu) | q3_h4_sub4_mask((hm.x >> (c * 4)) & 0xFu);
-        d.a2 = u2_expand_byte((qs.y >> sh) & 0xFFu) | q3_h4_sub4_mask((hm.x >> (16 + c * 4)) & 0xFu);
-        d.a1 = u2_expand_byte((qs.z >> sh) & 0xFFu) | q3_h4_sub4_mask((hm.y >> (c * 4)) & 0xFu);
-        d.a3 = u2_expand_byte((qs.w >> sh) & 0xFFu) | q3_h4_sub4_mask((hm.y >> (16 + c * 4)) & 0xFu);
+        const int k4 = k32 >> 1, sub = k32 & 1, lane = r * 4 + c;
+        const uint8_t* blk = slab + 32 + k4 * 448;
+        const uint32_t qw = __ldg(reinterpret_cast<const uint32_t*>(blk + sub * 128) + lane);
+        const uint32_t hw = static_cast<uint32_t>(
+            __ldg(reinterpret_cast<const uint16_t*>(blk + 256 + sub * 64) + lane));
+        const uint32_t sw = __ldg(reinterpret_cast<const uint32_t*>(blk + 384 + sub * 32) + r);
+        d.u_lo0 = static_cast<int32_t>(sw & 0xFFu) - 32;
+        d.u_lo1 = static_cast<int32_t>((sw >> 8) & 0xFFu) - 32;
+        d.u_hi0 = static_cast<int32_t>((sw >> 16) & 0xFFu) - 32;
+        d.u_hi1 = static_cast<int32_t>(sw >> 24) - 32;
+        // grid_base holds the 4096-entry combined (qs byte, h4 nibble) LUT
+        // built in SMEM for warpsplit; 4 LDS.32 replace u2_expand+mask math.
+        auto lut = [&](uint32_t byte8, uint32_t h4) {
+            return iq_qe_split_lds32_imm(grid_base + (((byte8 & 0xFFu) << 4) | (h4 & 0xFu)) * 4u);
+        };
+        d.a0 = lut(qw, hw);
+        d.a2 = lut(qw >> 8, hw >> 4);
+        d.a1 = lut(qw >> 16, hw >> 8);
+        d.a3 = lut(qw >> 24, hw >> 12);
     } else {  // IQ_KIND_IQ2_XS
         const uint32_t scp = __ldg(reinterpret_cast<const uint16_t*>(slab + 32) + k32 * 8 + r);
         const uint32_t scr = scp & 0xFFu, schi = scp >> 8;
@@ -119,7 +131,9 @@ gemm_iq_qe_split_warpsplit_kernel(
     constexpr int SLAB_BYTES = iq_qe_split_slab_bytes(KIND);
     constexpr int LUT_ENTRIES = iq_qe_split_lut_entries(KIND);
     constexpr bool HAS_LUT = (LUT_ENTRIES > 0);
+    constexpr bool HAS_Q3LUT = (KIND == IQ_KIND_Q3K);
     __shared__ __align__(16) uint32_t s_grid[HAS_LUT ? LUT_ENTRIES * 2 : 1];  // 8/4 KiB, 0 for Q3K
+    __shared__ __align__(16) uint32_t s_q3lut[HAS_Q3LUT ? 4096 : 1];          // 16 KiB Q3K combined LUT
     __shared__ __align__(16) float s_red[4][16][TN * 8];                      // <= 8 KiB
     const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
     const int r = lane >> 2, c = lane & 3, tile = blockIdx.x;
@@ -129,9 +143,13 @@ gemm_iq_qe_split_warpsplit_kernel(
         const uint32_t* g32 = reinterpret_cast<const uint32_t*>(KIND == IQ_KIND_IQ2_S ? c_iq2s_grid : c_iq2xs_grid);
         for (int i = tid; i < LUT_ENTRIES / 2; i += 128)  // ENTRIES*2 u32 = ENTRIES/2 uint4
             reinterpret_cast<uint4*>(s_grid)[i] = __ldg(reinterpret_cast<const uint4*>(g32) + i);
+    } else if constexpr (HAS_Q3LUT) {
+        for (int i = tid; i < 1024; i += 128)
+            reinterpret_cast<uint4*>(s_q3lut)[i] =
+                __ldg(reinterpret_cast<const uint4*>(c_q3k_lut) + i);
     }
     __syncthreads();
-    const uint32_t grid_base = chunk_smem_addr(s_grid);
+    const uint32_t grid_base = HAS_Q3LUT ? chunk_smem_addr(s_q3lut) : chunk_smem_addr(s_grid);
     int32_t sq[TN][4]; float acc[TN][4];
     #pragma unroll
     for (int tn = 0; tn < TN; ++tn) {
@@ -149,20 +167,25 @@ gemm_iq_qe_split_warpsplit_kernel(
         float nd_lo = 0.0f, nd_hi = 0.0f;
         if (has_next) load_d(g_next, nd_lo, nd_hi);
         const uint8_t* slab = tile_base + (size_t)g * SLAB_BYTES;
-        #pragma unroll 8
-        for (int k32 = 0; k32 < 8; ++k32) {
-            const IqQeSplitDec dec = iq_qe_split_decode_global<KIND>(slab, k32, r, c, grid_base);
+        #pragma unroll 4
+        for (int k4 = 0; k4 < 4; ++k4) {
             #pragma unroll
-            for (int tn = 0; tn < TN; ++tn) {
-                const uint4 bv = __ldg(xq4 + (((size_t)g * total_nt + tn) * 4 + (k32 >> 1)) * 32 + lane);
-                const uint32_t bv0 = (k32 & 1) ? bv.z : bv.x, bv1 = (k32 & 1) ? bv.w : bv.y;
-                int32_t d0, d1, d2, d3, e0, e1, e2, e3;
-                iq_qe_split_mma_zero(d0, d1, d2, d3, dec.a0, dec.a1, 0u, 0u, bv0, bv1);
-                iq_qe_split_mma_zero(e0, e1, e2, e3, 0u, 0u, dec.a2, dec.a3, bv0, bv1);
-                sq[tn][0] += dec.u_lo0 * d0; sq[tn][1] += dec.u_lo0 * d1;
-                sq[tn][2] += dec.u_hi0 * d2; sq[tn][3] += dec.u_hi0 * d3;
-                sq[tn][0] += dec.u_lo1 * e0; sq[tn][1] += dec.u_lo1 * e1;
-                sq[tn][2] += dec.u_hi1 * e2; sq[tn][3] += dec.u_hi1 * e3;
+            for (int sub = 0; sub < 2; ++sub) {
+                const int k32 = 2 * k4 + sub;
+                const IqQeSplitDec dec = iq_qe_split_decode_global<KIND>(slab, k32, r, c, grid_base);
+                #pragma unroll
+                for (int tn = 0; tn < TN; ++tn) {
+                    const uint4 bv = __ldg(xq4 + (((size_t)g * total_nt + tn) * 4 + k4) * 32 + lane);
+                    const uint32_t bv0 = sub ? bv.z : bv.x;
+                    const uint32_t bv1 = sub ? bv.w : bv.y;
+                    int32_t d0, d1, d2, d3, e0, e1, e2, e3;
+                    iq_qe_split_mma_zero(d0, d1, d2, d3, dec.a0, dec.a1, 0u, 0u, bv0, bv1);
+                    iq_qe_split_mma_zero(e0, e1, e2, e3, 0u, 0u, dec.a2, dec.a3, bv0, bv1);
+                    sq[tn][0] += dec.u_lo0 * d0; sq[tn][1] += dec.u_lo0 * d1;
+                    sq[tn][2] += dec.u_hi0 * d2; sq[tn][3] += dec.u_hi0 * d3;
+                    sq[tn][0] += dec.u_lo1 * e0; sq[tn][1] += dec.u_lo1 * e1;
+                    sq[tn][2] += dec.u_hi1 * e2; sq[tn][3] += dec.u_hi1 * e3;
+                }
             }
         }
         #pragma unroll
@@ -226,25 +249,31 @@ inline void launch_iq_qe_split_warpsplit(
 }
 
 // Staged decode (persistent): wbase = stage base + tile_local * TILE_B.
-// Q3K aux_r/aux_hi are the k4-pair words hoisted per rr; ignored otherwise.
+// Q3K stages one contiguous 448 B k4 block per tile (qs/hm/sc planes).
 template <int KIND>
 static __device__ __forceinline__ IqQeSplitDec iq_qe_split_decode_stage(
-    uint32_t wbase, int sub, int r, int c, uint32_t lut_lane_base, int lut_shift,
-    uint32_t aux_r, uint32_t aux_hi) {
+    uint32_t wbase, int sub, int r, int c, uint32_t lut_lane_base, int lut_shift) {
     IqQeSplitDec d{};
-    const int idx32 = sub * 8 + r;
+    [[maybe_unused]] const int idx32 = sub * 8 + r;
     [[maybe_unused]] auto lut_half = [&](uint32_t idx, uint32_t half) {
         return iq_qe_split_lds32_imm(lut_lane_base + (((idx << 1u) | half) << (lut_shift + 2)));
     };
     if constexpr (KIND == IQ_KIND_IQ2_S) {
-        const uint4 qs = chunk_lds4(wbase + idx32 * 16);
-        const uint32_t hs = iq_qe_split_lds32(wbase + 256 + idx32 * 4);
-        const uint32_t qhr = hs & 0xFFu, scr = (hs >> 8) & 0xFFu, qhhi = (hs >> 16) & 0xFFu, schi = hs >> 24;
-        const int l0 = c >> 1, l1 = 2 + l0, half = c & 1, sh0 = 8 * l0 + half * 4, sh1 = 8 * l1 + half * 4;
-        d.a0 = apply_sign4(lut_half(((qs.x >> (8 * l0)) & 0xFFu) | (((qhr >> (2 * l0)) & 3u) << 8), half), (qs.y >> sh0) & 0xFu);
-        d.a2 = apply_sign4(lut_half(((qs.x >> (8 * l1)) & 0xFFu) | (((qhr >> (2 * l1)) & 3u) << 8), half), (qs.y >> sh1) & 0xFu);
-        d.a1 = apply_sign4(lut_half(((qs.z >> (8 * l0)) & 0xFFu) | (((qhhi >> (2 * l0)) & 3u) << 8), half), (qs.w >> sh0) & 0xFu);
-        d.a3 = apply_sign4(lut_half(((qs.z >> (8 * l1)) & 0xFFu) | (((qhhi >> (2 * l1)) & 3u) << 8), half), (qs.w >> sh1) & 0xFu);
+        const int g = c >> 1;
+        const uint32_t H = iq_qe_split_lds32(wbase + 256 + sub * 32 + r * 4);
+        const uint32_t W = iq_qe_split_lds32(wbase + sub * 64 + (r * 2 + g) * 4);
+        const uint32_t Sp = iq_qe_split_lds32(wbase + 128 + sub * 64 + (r * 4 + (c & 2)) * 2);
+        const uint32_t S = (c & 1) ? (Sp >> 16) : (Sp & 0xFFFFu);
+        const uint32_t scr = (H >> 16) & 0xFFu, schi = H >> 24;
+        const uint32_t qh = (H >> ((c & 2) << 2)) & 0xFFu;
+        const uint32_t i0 = (W & 0xFFu) | ((qh & 3u) << 8);
+        const uint32_t i2 = ((W >> 8) & 0xFFu) | (((qh >> 2) & 3u) << 8);
+        const uint32_t i1 = ((W >> 16) & 0xFFu) | (((qh >> 4) & 3u) << 8);
+        const uint32_t i3 = (W >> 24) | ((qh >> 6) << 8);
+        d.a0 = apply_sign4(lut_half(i0, c & 1), S & 0xFu);
+        d.a2 = apply_sign4(lut_half(i2, c & 1), (S >> 4) & 0xFu);
+        d.a1 = apply_sign4(lut_half(i1, c & 1), (S >> 8) & 0xFu);
+        d.a3 = apply_sign4(lut_half(i3, c & 1), S >> 12);
         d.u_lo0 = 1 + 2 * (int32_t)(scr & 0xFu);  d.u_lo1 = 1 + 2 * (int32_t)(scr >> 4);
         d.u_hi0 = 1 + 2 * (int32_t)(schi & 0xFu); d.u_hi1 = 1 + 2 * (int32_t)(schi >> 4);
     } else if constexpr (KIND == IQ_KIND_IQ2_XS) {
@@ -262,22 +291,29 @@ static __device__ __forceinline__ IqQeSplitDec iq_qe_split_decode_stage(
         d.u_lo0 = 1 + 2 * (int32_t)(scr & 0xFu);  d.u_lo1 = 1 + 2 * (int32_t)(scr >> 4);
         d.u_hi0 = 1 + 2 * (int32_t)(schi & 0xFu); d.u_hi1 = 1 + 2 * (int32_t)(schi >> 4);
     } else {  // Q3K
-        const uint4 qs = chunk_lds4(wbase + idx32 * 16);
-        const uint2 hm = chunk_lds2(wbase + 256 + idx32 * 8);
-        const int sh = c * 8, bsh = sub * 16;
-        d.u_lo0 = iq_qe_split_q3k_sc(aux_r, bsh);     d.u_lo1 = iq_qe_split_q3k_sc(aux_r, bsh + 8);
-        d.u_hi0 = iq_qe_split_q3k_sc(aux_hi, bsh);    d.u_hi1 = iq_qe_split_q3k_sc(aux_hi, bsh + 8);
-        d.a0 = u2_expand_byte((qs.x >> sh) & 0xFFu) | q3_h4_sub4_mask((hm.x >> (c * 4)) & 0xFu);
-        d.a2 = u2_expand_byte((qs.y >> sh) & 0xFFu) | q3_h4_sub4_mask((hm.x >> (16 + c * 4)) & 0xFu);
-        d.a1 = u2_expand_byte((qs.z >> sh) & 0xFFu) | q3_h4_sub4_mask((hm.y >> (c * 4)) & 0xFu);
-        d.a3 = u2_expand_byte((qs.w >> sh) & 0xFFu) | q3_h4_sub4_mask((hm.y >> (16 + c * 4)) & 0xFu);
+        const int lane = r * 4 + c;
+        const uint32_t qw = iq_qe_split_lds32(wbase + sub * 128 + lane * 4);
+        const uint32_t hmw = iq_qe_split_lds32(wbase + 256 + sub * 64 + (lane >> 1) * 4);
+        const uint32_t hw = (lane & 1) ? (hmw >> 16) : (hmw & 0xFFFFu);
+        const uint32_t sw = iq_qe_split_lds32(wbase + 384 + sub * 32 + r * 4);
+        d.u_lo0 = static_cast<int32_t>(sw & 0xFFu) - 32;
+        d.u_lo1 = static_cast<int32_t>((sw >> 8) & 0xFFu) - 32;
+        d.u_hi0 = static_cast<int32_t>((sw >> 16) & 0xFFu) - 32;
+        d.u_hi1 = static_cast<int32_t>(sw >> 24) - 32;
+        const uint32_t n0 = hw & 0xFu, n2 = (hw >> 4) & 0xFu;
+        const uint32_t n1 = (hw >> 8) & 0xFu, n3 = (hw >> 12) & 0xFu;
+        d.a0 = u2_expand_byte(qw & 0xFFu)         | q3_h4_sub4_mask(n0);
+        d.a2 = u2_expand_byte((qw >> 8) & 0xFFu)  | q3_h4_sub4_mask(n2);
+        d.a1 = u2_expand_byte((qw >> 16) & 0xFFu) | q3_h4_sub4_mask(n1);
+        d.a3 = u2_expand_byte(qw >> 24)           | q3_h4_sub4_mask(n3);
     }
     return d;
 }
 
 // Persistent: cp.async.cg + mbarrier, K-split on g_qe_ticket/flags/ws,
-// rgrp L2 swizzle, bar_live re-init per work unit. Stages per k4: qs (16
-// uint4) + hs (4) / hmask (8) / scp (2); d (and Q3K scale words) via __ldg.
+// rgrp L2 swizzle, bar_live re-init per work unit. Stages per k4: IQ2_S
+// contiguous 320 B k4 block (20 uint4); Q3K contiguous 448 B k4 block
+// (28 uint4); IQ2_XS qs (16) + scp (2); d via __ldg.
 template <int KIND, int RW, int TW, int MR, int NT, int NS, int MIN_BLK = 1>
 __global__ void __launch_bounds__(256, MIN_BLK)
 gemm_iq_qe_split_persistent_kernel(
@@ -356,9 +392,12 @@ gemm_iq_qe_split_persistent_kernel(
                 const int tile_local = idx / TILE_U4, local = idx % TILE_U4, tile = tile0 + tile_local;
                 wvalid[u] = (tile < n_tiles);
                 const uint4* base = W + ((size_t)tile * n_groups + g_beg) * SLAB_U4;
-                if (local < 16) wp[u] = base + (IS_IQ2S ? 18 : IS_Q3K ? 46 : 10) + local;
-                else if (IS_IQ2S || KIND == IQ_KIND_IQ2_XS) wp[u] = base + 2 + (local - 16);
-                else wp[u] = base + 14 + (local - 16);
+                if constexpr (IS_IQ2S || IS_Q3K) {
+                    wp[u] = base + 2 + local;  // contiguous k4 block (320/448 B)
+                } else {
+                    if (local < 16) wp[u] = base + 10 + local;
+                    else wp[u] = base + 2 + (local - 16);
+                }
                 if (!wvalid[u]) wp[u] = W;
             } else { wvalid[u] = false; wp[u] = W; }
         }
@@ -386,9 +425,13 @@ gemm_iq_qe_split_persistent_kernel(
             for (int u = 0; u < NW; ++u) {
                 const int idx = tid + u * 256;
                 if (idx < NW_TOTAL && wvalid[u]) {
-                    const int local = idx % TILE_U4;
-                    const int step = local < 16 ? 16 : IS_IQ2S ? 4 : IS_Q3K ? 8 : 2;
-                    wp[u] += (k4 == 3) ? (SLAB_U4 - 3 * step) : step;
+                    if constexpr (IS_IQ2S || IS_Q3K) {
+                        wp[u] += (k4 == 3) ? (SLAB_U4 - 3 * TILE_U4) : TILE_U4;
+                    } else {
+                        const int local = idx % TILE_U4;
+                        const int step = local < 16 ? 16 : 2;
+                        wp[u] += (k4 == 3) ? (SLAB_U4 - 3 * step) : step;
+                    }
                 }
             }
             #pragma unroll
@@ -420,25 +463,12 @@ gemm_iq_qe_split_persistent_kernel(
             for (int k4 = 0; k4 < 4; ++k4) {
                 chunk_bar_wait(full + ci * 8, cs & 1);
                 const uint32_t so = ci * ST;
-                uint32_t aux_r_arr[MR], aux_hi_arr[MR];
-                if constexpr (IS_Q3K) {
-                    const int w_idx = k4 & 1, shift4 = (k4 >= 2) ? 4 : 0, shift2 = k4 * 2;
-                    #pragma unroll
-                    for (int rr = 0; rr < MR; ++rr) {
-                        const int tile = tile0 + rw * MR + rr;
-                        const uint32_t* sp = reinterpret_cast<const uint32_t*>(w_bytes + (((size_t)tile * n_groups + g) * (size_t)SLAB_BYTES) + 32);
-                        if (tile < n_tiles) {
-                            aux_r_arr[rr] = ((__ldg(sp + w_idx * 8 + r) >> shift4) & 0x0F0F0F0Fu) | (((__ldg(sp + 2 * 8 + r) >> shift2) & 0x03030303u) << 4);
-                            aux_hi_arr[rr] = ((__ldg(sp + (3 + w_idx) * 8 + r) >> shift4) & 0x0F0F0F0Fu) | (((__ldg(sp + 5 * 8 + r) >> shift2) & 0x03030303u) << 4);
-                        } else aux_r_arr[rr] = aux_hi_arr[rr] = 0u;
-                    }
-                }
                 #pragma unroll
                 for (int rr = 0; rr < MR; ++rr) {
                     const uint32_t wbase = s0 + so + (rw * MR + rr) * TILE_B;
                     #pragma unroll
                     for (int sub = 0; sub < 2; ++sub) {
-                        const IqQeSplitDec dec = iq_qe_split_decode_stage<KIND>(wbase, sub, r, c, lut_lane_base, LUT_SHIFT, IS_Q3K ? aux_r_arr[rr] : 0u, IS_Q3K ? aux_hi_arr[rr] : 0u);
+                        const IqQeSplitDec dec = iq_qe_split_decode_stage<KIND>(wbase, sub, r, c, lut_lane_base, LUT_SHIFT);
                         #pragma unroll
                         for (int n = 0; n < NT; ++n) {
                             const uint4 bv = chunk_lds4(s0 + so + WB + (tw * NT + n) * 512 + lane * 16);

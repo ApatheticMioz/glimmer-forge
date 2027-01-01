@@ -16,7 +16,7 @@ static __device__ __forceinline__ int iq_slab_bytes(int kind) {
         case IQ_KIND_IQ3_S:   return 1760;
         case IQ_KIND_IQ1_S:   return 800;
         case IQ_KIND_Q2K:     return 1344;
-        case IQ_KIND_Q3K:     return 1760;
+        case IQ_KIND_Q3K:     return 1824;
         case IQ_KIND_IQ2_XS:  return 1184;
         case IQ_KIND_IQ2_S:   return 1312;
         case IQ_KIND_IQ1_M:   return 896;
@@ -403,32 +403,25 @@ static __device__ __forceinline__ IqDecodedK32<KIND> decode_k32_codes(
         float dr, dhi;
         half2_to_floats(d_pair, dr, dhi);
 
-        const int w_idx  = (k32 & 2) ? 1 : 0;
-        const int shift4 = (k32 >= 4) ? 4 : 0;
-        const int shift2 = (k32 >> 1) * 2;
-        const uint32_t* sc_ptr = reinterpret_cast<const uint32_t*>(slab + 32);
+        const int k4  = k32 >> 1;
+        const int sub = k32 & 1;
+        const int blk = 32 + k4 * 448;
+        const uint32_t qw = reinterpret_cast<const uint32_t*>(slab + blk + sub * 128)[lane];
+        const uint32_t hw = static_cast<uint32_t>(
+            reinterpret_cast<const uint16_t*>(slab + blk + 256 + sub * 64)[lane]);
+        const uint32_t sw = reinterpret_cast<const uint32_t*>(slab + blk + 384 + sub * 32)[r];
 
-        const uint32_t wx_r  = sc_ptr[w_idx * 8 + r];
-        const uint32_t w2_r  = sc_ptr[2 * 8 + r];
-        const uint32_t aux_r = ((wx_r >> shift4) & 0x0F0F0F0Fu) | (((w2_r >> shift2) & 0x03030303u) << 4);
+        res.s0_r  = dr  * static_cast<float>(static_cast<int>(sw & 0xFFu) - 32);
+        res.s1_r  = dr  * static_cast<float>(static_cast<int>((sw >> 8) & 0xFFu) - 32);
+        res.s0_hi = dhi * static_cast<float>(static_cast<int>((sw >> 16) & 0xFFu) - 32);
+        res.s1_hi = dhi * static_cast<float>(static_cast<int>(sw >> 24) - 32);
 
-        const uint32_t wx_hi  = sc_ptr[(3 + w_idx) * 8 + r];
-        const uint32_t w2_hi  = sc_ptr[(3 + 2) * 8 + r];
-        const uint32_t aux_hi = ((wx_hi >> shift4) & 0x0F0F0F0Fu) | (((w2_hi >> shift2) & 0x03030303u) << 4);
-
-        const int bsh = (k32 & 1) * 16;
-        res.s0_r  = dr  * static_cast<float>(static_cast<int>(static_cast<int8_t>((aux_r >> bsh) & 0xFFu)) - 32);
-        res.s1_r  = dr  * static_cast<float>(static_cast<int>(static_cast<int8_t>((aux_r >> (bsh + 8)) & 0xFFu)) - 32);
-        res.s0_hi = dhi * static_cast<float>(static_cast<int>(static_cast<int8_t>((aux_hi >> bsh) & 0xFFu)) - 32);
-        res.s1_hi = dhi * static_cast<float>(static_cast<int>(static_cast<int8_t>((aux_hi >> (bsh + 8)) & 0xFFu)) - 32);
-
-        const uint2 hm = reinterpret_cast<const uint2*>(slab + 224)[k32 * 8 + r];
-        const uint4 qs = reinterpret_cast<const uint4*>(slab + 736)[k32 * 8 + r];
-        const int sh = c * 8;
-        res.a0 = u2_expand_byte((qs.x >> sh) & 0xFFu) | q3_h4_sub4_mask((hm.x >> (c * 4)) & 0xFu);
-        res.a2 = u2_expand_byte((qs.y >> sh) & 0xFFu) | q3_h4_sub4_mask((hm.x >> (16 + c * 4)) & 0xFu);
-        res.a1 = u2_expand_byte((qs.z >> sh) & 0xFFu) | q3_h4_sub4_mask((hm.y >> (c * 4)) & 0xFu);
-        res.a3 = u2_expand_byte((qs.w >> sh) & 0xFFu) | q3_h4_sub4_mask((hm.y >> (16 + c * 4)) & 0xFu);
+        const uint32_t n0 = hw & 0xFu, n2 = (hw >> 4) & 0xFu;
+        const uint32_t n1 = (hw >> 8) & 0xFu, n3 = (hw >> 12) & 0xFu;
+        res.a0 = u2_expand_byte(qw & 0xFFu)         | q3_h4_sub4_mask(n0);
+        res.a2 = u2_expand_byte((qw >> 8) & 0xFFu)  | q3_h4_sub4_mask(n2);
+        res.a1 = u2_expand_byte((qw >> 16) & 0xFFu) | q3_h4_sub4_mask(n1);
+        res.a3 = u2_expand_byte(qw >> 24)           | q3_h4_sub4_mask(n3);
     } else if constexpr (KIND == IQ_KIND_IQ2_XS) {
         const uint32_t d_pair = reinterpret_cast<const uint32_t*>(slab)[r];
         float dr, dhi;
@@ -458,33 +451,30 @@ static __device__ __forceinline__ IqDecodedK32<KIND> decode_k32_codes(
         const uint32_t d_pair = reinterpret_cast<const uint32_t*>(slab)[r];
         float dr, dhi;
         half2_to_floats(d_pair, dr, dhi);
-        const uint32_t hs   = reinterpret_cast<const uint32_t*>(slab + 32)[k32 * 8 + r];
-        const uint32_t qhr  = hs & 0xFFu;
-        const uint32_t scr  = (hs >> 8) & 0xFFu;
-        const uint32_t qhhi = (hs >> 16) & 0xFFu;
-        const uint32_t schi = hs >> 24;
+        const int k4 = k32 >> 1, sub = k32 & 1;
+        const uint8_t* blk = slab + 32 + k4 * 320;
+        const int g = c >> 1;
+        const uint32_t H = *reinterpret_cast<const uint32_t*>(blk + 256 + sub * 32 + r * 4);
+        const uint32_t W = *reinterpret_cast<const uint32_t*>(blk + sub * 64 + (r * 2 + g) * 4);
+        const uint32_t S = *reinterpret_cast<const uint16_t*>(blk + 128 + sub * 64 + (r * 4 + c) * 2);
+        const uint32_t qh   = (H >> ((c & 2) << 2)) & 0xFFu;
+        const uint32_t scr  = (H >> 16) & 0xFFu;
+        const uint32_t schi = H >> 24;
 
         res.s0_r  = dr  * (0.5f + static_cast<float>(scr & 0xFu)) * 0.25f;
         res.s1_r  = dr  * (0.5f + static_cast<float>(scr >> 4)) * 0.25f;
         res.s0_hi = dhi * (0.5f + static_cast<float>(schi & 0xFu)) * 0.25f;
         res.s1_hi = dhi * (0.5f + static_cast<float>(schi >> 4)) * 0.25f;
 
-        const uint4 qs_sg = reinterpret_cast<const uint4*>(slab + 288)[k32 * 8 + r];
-        const int l0 = c >> 1;
-        const int l1 = 2 + (c >> 1);
-        [[maybe_unused]] const int half_sh = (c & 1) * 32;
-        const int sg_sh0  = 8 * l0 + (c & 1) * 4;
-        const int sg_sh1  = 8 * l1 + (c & 1) * 4;
+        const uint32_t i0 = (W & 0xFFu) | ((qh & 3u) << 8);
+        const uint32_t i2 = ((W >> 8) & 0xFFu) | (((qh >> 2) & 3u) << 8);
+        const uint32_t i1 = ((W >> 16) & 0xFFu) | (((qh >> 4) & 3u) << 8);
+        const uint32_t i3 = (W >> 24) | ((qh >> 6) << 8);
 
-        const uint32_t i0r  = ((qs_sg.x >> (8 * l0)) & 0xFFu) | (((qhr >> (2 * l0)) & 3u) << 8);
-        const uint32_t i1r  = ((qs_sg.x >> (8 * l1)) & 0xFFu) | (((qhr >> (2 * l1)) & 3u) << 8);
-        const uint32_t i0hi = ((qs_sg.z >> (8 * l0)) & 0xFFu) | (((qhhi >> (2 * l0)) & 3u) << 8);
-        const uint32_t i1hi = ((qs_sg.z >> (8 * l1)) & 0xFFu) | (((qhhi >> (2 * l1)) & 3u) << 8);
-
-        res.a0 = apply_sign4(iq_grid_ld_half32<SHARED_GRID>(smem64, c_iq2s_grid, i0r, c & 1), (qs_sg.y >> sg_sh0) & 0xFu);
-        res.a2 = apply_sign4(iq_grid_ld_half32<SHARED_GRID>(smem64, c_iq2s_grid, i1r, c & 1), (qs_sg.y >> sg_sh1) & 0xFu);
-        res.a1 = apply_sign4(iq_grid_ld_half32<SHARED_GRID>(smem64, c_iq2s_grid, i0hi, c & 1), (qs_sg.w >> sg_sh0) & 0xFu);
-        res.a3 = apply_sign4(iq_grid_ld_half32<SHARED_GRID>(smem64, c_iq2s_grid, i1hi, c & 1), (qs_sg.w >> sg_sh1) & 0xFu);
+        res.a0 = apply_sign4(iq_grid_ld_half32<SHARED_GRID>(smem64, c_iq2s_grid, i0, c & 1), S & 0xFu);
+        res.a2 = apply_sign4(iq_grid_ld_half32<SHARED_GRID>(smem64, c_iq2s_grid, i2, c & 1), (S >> 4) & 0xFu);
+        res.a1 = apply_sign4(iq_grid_ld_half32<SHARED_GRID>(smem64, c_iq2s_grid, i1, c & 1), (S >> 8) & 0xFu);
+        res.a3 = apply_sign4(iq_grid_ld_half32<SHARED_GRID>(smem64, c_iq2s_grid, i3, c & 1), S >> 12);
     } else if constexpr (KIND == IQ_KIND_IQ1_M) {
         const uint4 sc_u4 = reinterpret_cast<const uint4*>(slab)[r];
         auto unpack_iq1m_scales = [&](uint32_t lo32, uint32_t hi32, float& s0, float& s1) {

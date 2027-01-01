@@ -507,30 +507,35 @@ pub fn dequantize_repacked_slab_row(
         BlockKind::Q3K => {
             let dp = read_u32_le(slab, r * 4);
             let d = f16::from_bits(if is_hi { (dp >> 16) as u16 } else { dp as u16 }).to_f32();
-            let w_base_idx = if is_hi { 3 } else { 0 };
-            let w0 = read_u32_le(slab, 32 + (w_base_idx * 8 + r) * 4);
-            let w1 = read_u32_le(slab, 32 + ((w_base_idx + 1) * 8 + r) * 4);
-            let w2 = read_u32_le(slab, 32 + ((w_base_idx + 2) * 8 + r) * 4);
             for k32 in 0..8 {
-                let q_idx = k32 >> 1;
-                let wb = if (q_idx & 1) != 0 { w1 } else { w0 };
-                let lo4 = (if (q_idx & 2) != 0 { wb >> 4 } else { wb }) & 0x0f0f0f0f;
-                let hi2 = ((w2 >> (2 * q_idx)) & 0x03030303) << 4;
-                let aux_q = lo4 | hi2;
-                let sc0 = ((aux_q >> (8 * ((k32 & 1) * 2))) & 0xFF) as i32 - 32;
-                let sc1 = ((aux_q >> (8 * ((k32 & 1) * 2 + 1))) & 0xFF) as i32 - 32;
+                let k4 = k32 >> 1;
+                let sub = k32 & 1;
+                let blk = 32 + k4 * 448;
+                let sw = read_u32_le(slab, blk + 384 + sub * 32 + r * 4);
+                let sw_row = if is_hi { sw >> 16 } else { sw };
+                let sc0 = (sw_row & 0xFF) as i32 - 32;
+                let sc1 = ((sw_row >> 8) & 0xFF) as i32 - 32;
                 let ws0 = d * sc0 as f32;
                 let ws1 = d * sc1 as f32;
-                let hbits = read_u32_le(slab, 224 + (k32 * 8 + r) * 8 + if is_hi { 4 } else { 0 });
-                let q_off = 736 + (k32 * 8 + r) * 16 + if is_hi { 8 } else { 0 };
                 for c in 0..4 {
-                    let b_lo = slab[q_off + c];
-                    let b_hi = slab[q_off + 4 + c];
-                    let h_lo = (hbits >> (4 * c)) & 0xF;
-                    let h_hi = (hbits >> (16 + 4 * c)) & 0xF;
+                    let lane = r * 4 + c;
+                    let qw = read_u32_le(slab, blk + sub * 128 + lane * 4);
+                    let hw = read_u16_le(slab, blk + 256 + sub * 64 + lane * 2) as u32;
+                    let (q_lo, h_lo, q_hi, h_hi) = if is_hi {
+                        (
+                            (qw >> 16) & 0xFF,
+                            (hw >> 8) & 0xF,
+                            (qw >> 24) & 0xFF,
+                            (hw >> 12) & 0xF,
+                        )
+                    } else {
+                        (qw & 0xFF, hw & 0xF, (qw >> 8) & 0xFF, (hw >> 4) & 0xF)
+                    };
                     for j in 0..4 {
-                        let q0 = ((b_lo >> (2 * j)) & 3) as i32 - if ((h_lo >> j) & 1) != 0 { 0 } else { 4 };
-                        let q1 = ((b_hi >> (2 * j)) & 3) as i32 - if ((h_hi >> j) & 1) != 0 { 0 } else { 4 };
+                        let q0 = ((q_lo >> (2 * j)) & 3) as i32
+                            - if ((h_lo >> j) & 1) != 0 { 0 } else { 4 };
+                        let q1 = ((q_hi >> (2 * j)) & 3) as i32
+                            - if ((h_hi >> j) & 1) != 0 { 0 } else { 4 };
                         out[k32 * 32 + c * 4 + j] = ws0 * q0 as f32;
                         out[k32 * 32 + 16 + c * 4 + j] = ws1 * q1 as f32;
                     }
@@ -602,22 +607,41 @@ pub fn dequantize_repacked_slab_row(
             let dp = read_u32_le(slab, r * 4);
             let d = f16::from_bits(if is_hi { (dp >> 16) as u16 } else { dp as u16 }).to_f32();
             for k32 in 0..8 {
-                let hs_off = 32 + (k32 * 8 + r) * 4 + if is_hi { 2 } else { 0 };
-                let qh = slab[hs_off] as usize;
-                let sc_b = slab[hs_off + 1];
+                let k4 = k32 >> 1;
+                let sub = k32 & 1;
+                let base = 32 + k4 * 320;
+                let hdr = read_u32_le(slab, base + 256 + sub * 32 + r * 4);
+                let scr = ((hdr >> 16) & 0xFF) as u8;
+                let schi = (hdr >> 24) as u8;
+                let sc_b = if is_hi { schi } else { scr };
                 let ws0 = d * (0.5 + (sc_b & 0xF) as f32) * 0.25;
                 let ws1 = d * (0.5 + (sc_b >> 4) as f32) * 0.25;
-                let q_off = 288 + (k32 * 8 + r) * 16 + if is_hi { 8 } else { 0 };
                 for c in 0..4 {
-                    let l0 = c >> 1;
-                    let l1 = 2 + (c >> 1);
-                    let wsel = c & 1;
-                    let idx0 = slab[q_off + l0] as usize | ((qh << (8 - 2 * l0)) & 0x300);
-                    let idx1 = slab[q_off + l1] as usize | ((qh << (8 - 2 * l1)) & 0x300);
-                    let g0 = (IQ2S_GRID[idx0] >> (32 * wsel)) as u32;
-                    let g1 = (IQ2S_GRID[idx1] >> (32 * wsel)) as u32;
-                    let sg0 = (slab[q_off + 4 + l0] >> (4 * wsel)) & 0xF;
-                    let sg1 = (slab[q_off + 4 + l1] >> (4 * wsel)) & 0xF;
+                    let g = c >> 1;
+                    let half = c & 1;
+                    let qh_g = ((hdr >> (8 * g)) & 0xFF) as u32;
+                    let (hi0, hi1) = if is_hi {
+                        ((qh_g >> 4) & 3, (qh_g >> 6) & 3)
+                    } else {
+                        (qh_g & 3, (qh_g >> 2) & 3)
+                    };
+                    let w = read_u32_le(slab, base + sub * 64 + (r * 2 + g) * 4);
+                    let (lo0, lo1) = if is_hi {
+                        (((w >> 16) & 0xFF) as usize, ((w >> 24) & 0xFF) as usize)
+                    } else {
+                        ((w & 0xFF) as usize, ((w >> 8) & 0xFF) as usize)
+                    };
+                    let idx0 = lo0 | ((hi0 as usize) << 8);
+                    let idx1 = lo1 | ((hi1 as usize) << 8);
+                    let lane = r * 4 + c;
+                    let s16 = read_u16_le(slab, base + 128 + sub * 64 + lane * 2);
+                    let (sg0, sg1) = if is_hi {
+                        (((s16 >> 8) & 0xF) as u32, (s16 >> 12) as u32)
+                    } else {
+                        ((s16 & 0xF) as u32, ((s16 >> 4) & 0xF) as u32)
+                    };
+                    let g0 = (IQ2S_GRID[idx0] >> (32 * half)) as u32;
+                    let g1 = (IQ2S_GRID[idx1] >> (32 * half)) as u32;
                     for j in 0..4 {
                         let m0 = ((g0 >> (8 * j)) & 0xFF) as i32;
                         let m1 = ((g1 >> (8 * j)) & 0xFF) as i32;

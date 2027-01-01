@@ -4,8 +4,8 @@
 // Persistent shapes (RW=4, TW=2, 256 threads, MIN_BLK=1):
 //   128x64  <4,2,2,4,5,1>   256x64 <4,2,4,4,4,1>   128x128 <4,2,2,8,4,1>
 // SMEM = NS*(ROWS*TILE_U4 + TOK*64) + 2*NS*8 + LUT_BYTES, TILE_U4 = 20
-// (IQ2_S) / 24 (Q3K) / 18 (IQ2_XS), LUT_BYTES = 32768 / 0 / 32768:
-//   IQ2_S:  66,128 / 69,696 / 75,840 B    Q3K: 35,920 / 41,024 / 45,120 B
+// (IQ2_S) / 28 (Q3K k4 block) / 18 (IQ2_XS), LUT_BYTES = 32768 / 0 / 32768:
+//   IQ2_S:  66,128 / 69,696 / 75,840 B    Q3K: 38,480 / 45,120 / 47,168 B
 //   IQ2_XS: 64,848 / 67,648 / 74,816 B    All <= 101,376 B.
 // Call iq_qe_split_register_all(stream) before CUDA graph capture (it may
 // allocate the shared g_qe_* workspace via glimmer_q4tcqe_init).
