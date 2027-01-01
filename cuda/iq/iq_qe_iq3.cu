@@ -39,7 +39,7 @@ template <int KIND, int RW, int TW, int MR, int NT, int NS, int MIN_BLK>
 static void iq_qe_register_persistent(const char* name) {
     constexpr int ROWS = RW * MR * 16;
     constexpr int TOK = TW * NT * 8;
-    constexpr int WB = ROWS * (KIND == IQ_KIND_IQ3_XXS ? 24 : 26);
+    constexpr int WB = ROWS * (KIND == IQ_KIND_IQ3_XXS ? 25 : 26);
     constexpr int ST = WB + TOK * 64;
     constexpr int LUT_BYTES = (KIND == IQ_KIND_IQ3_XXS ? 256 : 512) *
                               (KIND == IQ_KIND_IQ3_XXS ? 32 : 16) * 4;
@@ -139,17 +139,21 @@ IQ_QE_INST(IQ_KIND_IQ3_S, 4, 2, 4, 4, 4, 1);
 IQ_QE_INST(IQ_KIND_IQ3_S, 4, 2, 2, 8, 4, 1);
 #undef IQ_QE_INST
 
-#define IQ_QE_WS_INST(KIND, TN) \
-    template __global__ void gemm_iq_qe_warpsplit_kernel<KIND, TN>( \
+#define IQ_QE_WS_INST(KIND, TN, MINB) \
+    template __global__ void gemm_iq_qe_warpsplit_kernel<KIND, TN, MINB>( \
         const uint8_t* __restrict__ W, const uint4* __restrict__ xq4, \
         const float* __restrict__ sx, half* __restrict__ Y, \
         int M, int rows, int n_groups, int m_pad, int y_stride)
-IQ_QE_WS_INST(IQ_KIND_IQ3_XXS, 1);
-IQ_QE_WS_INST(IQ_KIND_IQ3_XXS, 2);
-IQ_QE_WS_INST(IQ_KIND_IQ3_XXS, 3);
-IQ_QE_WS_INST(IQ_KIND_IQ3_XXS, 4);
-IQ_QE_WS_INST(IQ_KIND_IQ3_S, 1);
-IQ_QE_WS_INST(IQ_KIND_IQ3_S, 2);
-IQ_QE_WS_INST(IQ_KIND_IQ3_S, 3);
-IQ_QE_WS_INST(IQ_KIND_IQ3_S, 4);
+#define IQ_QE_WS_INST_BOTH(KIND, TN) \
+    IQ_QE_WS_INST(KIND, TN, 4); \
+    IQ_QE_WS_INST(KIND, TN, 6)
+IQ_QE_WS_INST_BOTH(IQ_KIND_IQ3_XXS, 1);
+IQ_QE_WS_INST_BOTH(IQ_KIND_IQ3_XXS, 2);
+IQ_QE_WS_INST_BOTH(IQ_KIND_IQ3_XXS, 3);
+IQ_QE_WS_INST_BOTH(IQ_KIND_IQ3_XXS, 4);
+IQ_QE_WS_INST_BOTH(IQ_KIND_IQ3_S, 1);
+IQ_QE_WS_INST_BOTH(IQ_KIND_IQ3_S, 2);
+IQ_QE_WS_INST_BOTH(IQ_KIND_IQ3_S, 3);
+IQ_QE_WS_INST_BOTH(IQ_KIND_IQ3_S, 4);
+#undef IQ_QE_WS_INST_BOTH
 #undef IQ_QE_WS_INST

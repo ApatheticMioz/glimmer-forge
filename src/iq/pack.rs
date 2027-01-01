@@ -399,66 +399,151 @@ fn pack_slab_256(kind: BlockKind, rows: &[&[u8]; 16], slab: &mut [u8]) {
             }
         }
         BlockKind::Iq3Xxs => {
-            // [0..32]: u32 d[8 r]
-            // [32..544]: uint2 aux[8 k32][8 r] (.x=aux32_r, .y=aux32_hi)
-            // [544..1568]: uint4 qs[8 k32][8 r] (8B row r, 8B row r+8)
+            // Lane-major k4-tiled layout (1632 B):
+            // [0..32): u32 d[8 r]
+            // for k4=0..3, block at 32 + k4*400:
+            //   +0..256:   grid indices [lane][2 k32 x u32] (bytes a0,a2,a1,a3)
+            //   +256..384: sign4s [lane][2 k32 x u16] (nibbles a0,a2,a1,a3)
+            //   +384..400: usc [r][2 k32 bytes] (lo nib=row r, hi nib=row r+8)
+            let mut old = [0u8; 1568];
             for r in 0..8 {
                 let d_r = read_u16_le(rows[r], 0);
                 let d_hi = read_u16_le(rows[r + 8], 0);
-                write_u32_le(slab, r * 4, (d_r as u32) | ((d_hi as u32) << 16));
+                write_u32_le(&mut old, r * 4, (d_r as u32) | ((d_hi as u32) << 16));
             }
             for k32 in 0..8 {
                 for r in 0..8 {
                     let aux_off = 32 + (k32 * 8 + r) * 8;
-                    slab[aux_off..aux_off + 4]
+                    old[aux_off..aux_off + 4]
                         .copy_from_slice(&rows[r][66 + k32 * 4..66 + k32 * 4 + 4]);
-                    slab[aux_off + 4..aux_off + 8]
+                    old[aux_off + 4..aux_off + 8]
                         .copy_from_slice(&rows[r + 8][66 + k32 * 4..66 + k32 * 4 + 4]);
 
                     let q_off = 544 + (k32 * 8 + r) * 16;
-                    slab[q_off..q_off + 8]
+                    old[q_off..q_off + 8]
                         .copy_from_slice(&rows[r][2 + k32 * 8..2 + k32 * 8 + 8]);
-                    slab[q_off + 8..q_off + 16]
+                    old[q_off + 8..q_off + 16]
                         .copy_from_slice(&rows[r + 8][2 + k32 * 8..2 + k32 * 8 + 8]);
+                }
+            }
+            slab[0..32].copy_from_slice(&old[0..32]);
+            for r in 0..8 {
+                for c in 0..4 {
+                    let lane = r * 4 + c;
+                    let l0 = c >> 1;
+                    let l1 = 2 + l0;
+                    let half = c & 1;
+                    for k32 in 0..8 {
+                        let aux_off = 32 + (k32 * 8 + r) * 8;
+                        let ax = read_u32_le(&old, aux_off);
+                        let ay = read_u32_le(&old, aux_off + 4);
+                        let s4 = |word: u32, l: usize| -> u8 {
+                            let field = (word >> (7 * l)) & 127;
+                            let p = field.count_ones() & 1;
+                            let sw = field ^ (p << 7);
+                            ((sw >> (half * 4)) & 0xF) as u8
+                        };
+                        let s16 = s4(ax, l0) as u16
+                            | ((s4(ax, l1) as u16) << 4)
+                            | ((s4(ay, l0) as u16) << 8)
+                            | ((s4(ay, l1) as u16) << 12);
+                        let q_off = 544 + (k32 * 8 + r) * 16;
+                        let qx = read_u32_le(&old, q_off);
+                        let qy = read_u32_le(&old, q_off + 4);
+                        let qz = read_u32_le(&old, q_off + 8);
+                        let qw = read_u32_le(&old, q_off + 12);
+                        let byte = |w: u32| ((w >> (8 * c)) & 0xFF) as u32;
+                        let idxs = byte(qx) | (byte(qy) << 8) | (byte(qz) << 16) | (byte(qw) << 24);
+                        let ubyte = ((ax >> 28) & 0xF) as u8 | ((((ay >> 28) & 0xF) as u8) << 4);
+                        let k4 = k32 >> 1;
+                        let sub = k32 & 1;
+                        let blk = 32 + k4 * 400;
+                        write_u32_le(slab, blk + lane * 8 + sub * 4, idxs);
+                        write_u16_le(slab, blk + 256 + lane * 4 + sub * 2, s16);
+                        slab[blk + 384 + r * 2 + sub] = ubyte;
+                    }
                 }
             }
         }
         BlockKind::Iq3S => {
-            // [0..32]: u32 d[8 r]
-            // [32..96]: uint2 scales[8 r] (4B scales row r, 4B scales row r+8)
-            // [96..224]: u32 qh[4 k64][8 r] (b0=qh_r[2k], b1=qh_r[2k+1], b2=qh_hi[2k], b3=qh_hi[2k+1])
-            // [224..1248]: uint4 qs[8 k32][8 r] (8B row r, 8B row r+8)
-            // [1248..1760]: uint2 signs[8 k32][8 r] (4B row r, 4B row r+8)
+            // Lane-major k4-tiled layout (1760 B):
+            // [0..32): u32 d[8 r]
+            // [32..96): uint2 scales[8 r] (unchanged)
+            // for k4=0..3, block at 96 + k4*416:
+            //   +0..256:   grid low bytes [lane][2 k32 x u32] (a0,a2,a1,a3)
+            //   +256..384: sign4s [lane][2 k32 x u16] (nibbles a0,a2,a1,a3)
+            //   +384..416: highbits [lane][1B: sub0 h4 low nibble, sub1 h4 high nibble]
+            let mut old = [0u8; 1760];
             for r in 0..8 {
                 let d_r = read_u16_le(rows[r], 0);
                 let d_hi = read_u16_le(rows[r + 8], 0);
-                write_u32_le(slab, r * 4, (d_r as u32) | ((d_hi as u32) << 16));
+                write_u32_le(&mut old, r * 4, (d_r as u32) | ((d_hi as u32) << 16));
 
                 let sc_off = 32 + r * 8;
-                slab[sc_off..sc_off + 4].copy_from_slice(&rows[r][106..110]);
-                slab[sc_off + 4..sc_off + 8].copy_from_slice(&rows[r + 8][106..110]);
+                old[sc_off..sc_off + 4].copy_from_slice(&rows[r][106..110]);
+                old[sc_off + 4..sc_off + 8].copy_from_slice(&rows[r + 8][106..110]);
 
                 for k64 in 0..4 {
                     let qh_off = 96 + (k64 * 8 + r) * 4;
-                    slab[qh_off] = rows[r][66 + k64 * 2];
-                    slab[qh_off + 1] = rows[r][66 + k64 * 2 + 1];
-                    slab[qh_off + 2] = rows[r + 8][66 + k64 * 2];
-                    slab[qh_off + 3] = rows[r + 8][66 + k64 * 2 + 1];
+                    old[qh_off] = rows[r][66 + k64 * 2];
+                    old[qh_off + 1] = rows[r][66 + k64 * 2 + 1];
+                    old[qh_off + 2] = rows[r + 8][66 + k64 * 2];
+                    old[qh_off + 3] = rows[r + 8][66 + k64 * 2 + 1];
                 }
             }
             for k32 in 0..8 {
                 for r in 0..8 {
                     let q_off = 224 + (k32 * 8 + r) * 16;
-                    slab[q_off..q_off + 8]
+                    old[q_off..q_off + 8]
                         .copy_from_slice(&rows[r][2 + k32 * 8..2 + k32 * 8 + 8]);
-                    slab[q_off + 8..q_off + 16]
+                    old[q_off + 8..q_off + 16]
                         .copy_from_slice(&rows[r + 8][2 + k32 * 8..2 + k32 * 8 + 8]);
 
                     let s_off = 1248 + (k32 * 8 + r) * 8;
-                    slab[s_off..s_off + 4]
+                    old[s_off..s_off + 4]
                         .copy_from_slice(&rows[r][74 + k32 * 4..74 + k32 * 4 + 4]);
-                    slab[s_off + 4..s_off + 8]
+                    old[s_off + 4..s_off + 8]
                         .copy_from_slice(&rows[r + 8][74 + k32 * 4..74 + k32 * 4 + 4]);
+                }
+            }
+            slab[0..96].copy_from_slice(&old[0..96]);
+            for k32 in 0..8 {
+                let k4 = k32 >> 1;
+                let sub = k32 & 1;
+                let blk = 96 + k4 * 416;
+                for r in 0..8 {
+                    let qh_w = read_u32_le(&old, 96 + ((k32 >> 1) * 8 + r) * 4);
+                    let qhr = (qh_w >> ((k32 & 1) * 8)) & 0xFF;
+                    let qhhi = (qh_w >> (16 + (k32 & 1) * 8)) & 0xFF;
+                    let q_off = 224 + (k32 * 8 + r) * 16;
+                    let qx = read_u32_le(&old, q_off);
+                    let qy = read_u32_le(&old, q_off + 4);
+                    let qz = read_u32_le(&old, q_off + 8);
+                    let qw = read_u32_le(&old, q_off + 12);
+                    let s_off = 1248 + (k32 * 8 + r) * 8;
+                    let sx = read_u32_le(&old, s_off);
+                    let sy = read_u32_le(&old, s_off + 4);
+                    for c in 0..4 {
+                        let lane = r * 4 + c;
+                        let h4 = ((qhr >> c) & 1)
+                            | (((qhr >> (4 + c)) & 1) << 1)
+                            | (((qhhi >> c) & 1) << 2)
+                            | (((qhhi >> (4 + c)) & 1) << 3);
+                        let byte = |w: u32| ((w >> (8 * c)) & 0xFF) as u32;
+                        let lows = byte(qx) | (byte(qy) << 8) | (byte(qz) << 16) | (byte(qw) << 24);
+                        let s16 = ((sx >> (c * 4)) & 0xF) as u16
+                            | (((sx >> (16 + c * 4)) & 0xF) as u16) << 4
+                            | (((sy >> (c * 4)) & 0xF) as u16) << 8
+                            | (((sy >> (16 + c * 4)) & 0xF) as u16) << 12;
+                        write_u32_le(slab, blk + lane * 8 + sub * 4, lows);
+                        write_u16_le(slab, blk + 256 + lane * 4 + sub * 2, s16);
+                        let hb = &mut slab[blk + 384 + lane];
+                        if sub == 0 {
+                            *hb = (*hb & 0xF0) | h4 as u8;
+                        } else {
+                            *hb = (*hb & 0x0F) | ((h4 as u8) << 4);
+                        }
+                    }
                 }
             }
         }

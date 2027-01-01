@@ -121,10 +121,16 @@ impl BlockKind {
         (IQ_GROUP / bs) * bb
     }
 
-    /// Repacked slab bytes per (16 rows x 256 cols). Zero VRAM growth: == 16 * native_bytes_per_256!
+    /// Repacked slab bytes per (16 rows x 256 cols). All kinds except IQ3_XXS
+    /// stay at 16 * native_bytes_per_256() (zero VRAM growth). IQ3_XXS uses
+    /// 1632 B (+64 B, +4.08%) to store pre-expanded per-lane 4-bit sign masks
+    /// and a compact scale plane for the lane-major decode layout.
     #[inline]
     pub fn slab_bytes(self) -> usize {
-        IQ_TILE * self.native_bytes_per_256()
+        match self {
+            Self::Iq3Xxs => 1632,
+            _ => IQ_TILE * self.native_bytes_per_256(),
+        }
     }
 }
 

@@ -57,19 +57,24 @@ static __device__ __forceinline__ void decode_full_k32(
         }
     } else if constexpr (KIND == IQ_KIND_IQ3_S) {
         half2_to_floats(__ldg(reinterpret_cast<const uint32_t*>(slab) + r), dr, dhi);
-        const uint2 sc    = __ldg(reinterpret_cast<const uint2*>(slab + 32) + r);
-        const uint32_t qh = __ldg(reinterpret_cast<const uint32_t*>(slab + 96) + (k32 >> 1) * 8 + r);
-        const uint4 qs    = __ldg(reinterpret_cast<const uint4*>(slab + 224) + k32 * 8 + r);
-        const uint2 sg    = __ldg(reinterpret_cast<const uint2*>(slab + 1248) + k32 * 8 + r);
-        const uint32_t qhr  = (qh >> ((k32 & 1) * 8)) & 0xFFu;
-        const uint32_t qhhi = (qh >> (16 + (k32 & 1) * 8)) & 0xFFu;
+        const uint2 sc = __ldg(reinterpret_cast<const uint2*>(slab + 32) + r);
+        const int k4 = k32 >> 1, sub = k32 & 1;
+        const uint8_t* blk = slab + 96 + k4 * 416;
         #pragma unroll
         for (int c = 0; c < 4; ++c) {
-            const int sh = c * 8;
-            wr[c]     = apply_sign4(iq_grid_ld32<USE_SMEM_TBL>(smem32, c_iq3s_grid, ((qs.x>>sh)&0xFFu)|(((qhr>>c)&1u)<<8)), (sg.x>>(c*4))&0xFu);
-            wr[c + 4] = apply_sign4(iq_grid_ld32<USE_SMEM_TBL>(smem32, c_iq3s_grid, ((qs.y>>sh)&0xFFu)|(((qhr>>(4+c))&1u)<<8)), (sg.x>>(16+c*4))&0xFu);
-            wh[c]     = apply_sign4(iq_grid_ld32<USE_SMEM_TBL>(smem32, c_iq3s_grid, ((qs.z>>sh)&0xFFu)|(((qhhi>>c)&1u)<<8)), (sg.y>>(c*4))&0xFu);
-            wh[c + 4] = apply_sign4(iq_grid_ld32<USE_SMEM_TBL>(smem32, c_iq3s_grid, ((qs.w>>sh)&0xFFu)|(((qhhi>>(4+c))&1u)<<8)), (sg.y>>(16+c*4))&0xFu);
+            const int lane = r * 4 + c;
+            const uint32_t lows = __ldg(reinterpret_cast<const uint32_t*>(blk + lane * 8 + sub * 4));
+            const uint32_t s16 = __ldg(reinterpret_cast<const uint16_t*>(blk + 256 + lane * 4 + sub * 2));
+            const uint32_t hb = __ldg(blk + 384 + lane);
+            const uint32_t h4 = sub ? (hb >> 4) : (hb & 0xFu);
+            const uint32_t i0 = (lows & 0xFFu) | ((h4 & 1u) << 8);
+            const uint32_t i2 = ((lows >> 8) & 0xFFu) | (((h4 >> 1) & 1u) << 8);
+            const uint32_t i1 = ((lows >> 16) & 0xFFu) | (((h4 >> 2) & 1u) << 8);
+            const uint32_t i3 = (lows >> 24) | (((h4 >> 3) & 1u) << 8);
+            wr[c]     = apply_sign4(iq_grid_ld32<USE_SMEM_TBL>(smem32, c_iq3s_grid, i0), s16 & 0xFu);
+            wr[c + 4] = apply_sign4(iq_grid_ld32<USE_SMEM_TBL>(smem32, c_iq3s_grid, i2), (s16 >> 4) & 0xFu);
+            wh[c]     = apply_sign4(iq_grid_ld32<USE_SMEM_TBL>(smem32, c_iq3s_grid, i1), (s16 >> 8) & 0xFu);
+            wh[c + 4] = apply_sign4(iq_grid_ld32<USE_SMEM_TBL>(smem32, c_iq3s_grid, i3), s16 >> 12);
         }
         const uint32_t sb_r  = (sc.x >> ((k32 >> 1) * 8)) & 0xFFu;
         const uint32_t sb_hi = (sc.y >> ((k32 >> 1) * 8)) & 0xFFu;
@@ -77,27 +82,21 @@ static __device__ __forceinline__ void decode_full_k32(
         s0_h = dhi * static_cast<float>(1 + 2 * ((k32 & 1) ? (sb_hi >> 4) : (sb_hi & 0xFu)));
     } else if constexpr (KIND == IQ_KIND_IQ3_XXS) {
         half2_to_floats(__ldg(reinterpret_cast<const uint32_t*>(slab) + r), dr, dhi);
-        const uint2 aux = __ldg(reinterpret_cast<const uint2*>(slab + 32) + k32 * 8 + r);
-        const uint4 qs  = __ldg(reinterpret_cast<const uint4*>(slab + 544) + k32 * 8 + r);
+        const int k4 = k32 >> 1, sub = k32 & 1;
+        const uint8_t* blk = slab + 32 + k4 * 400;
+        const uint32_t ub = __ldg(blk + 384 + r * 2 + sub);
         #pragma unroll
-        for (int l = 0; l < 2; ++l) {
-            const uint32_t fr0 = (aux.x>>(7*l))&127u, fr1 = (aux.x>>(7*(l+2)))&127u;
-            const uint32_t sr0 = fr0^((static_cast<uint32_t>(__popc(fr0))&1u)<<7);
-            const uint32_t sr1 = fr1^((static_cast<uint32_t>(__popc(fr1))&1u)<<7);
-            const uint32_t fh0 = (aux.y>>(7*l))&127u, fh1 = (aux.y>>(7*(l+2)))&127u;
-            const uint32_t sh0 = fh0^((static_cast<uint32_t>(__popc(fh0))&1u)<<7);
-            const uint32_t sh1 = fh1^((static_cast<uint32_t>(__popc(fh1))&1u)<<7);
-            #pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                const int c = l*2+h, sh = c*8;
-                wr[c]   = apply_sign4(iq_grid_ld32<USE_SMEM_TBL>(smem32, c_iq3xxs_grid, (qs.x>>sh)&0xFFu), (sr0>>(h*4))&0xFu);
-                wr[c+4] = apply_sign4(iq_grid_ld32<USE_SMEM_TBL>(smem32, c_iq3xxs_grid, (qs.y>>sh)&0xFFu), (sr1>>(h*4))&0xFu);
-                wh[c]   = apply_sign4(iq_grid_ld32<USE_SMEM_TBL>(smem32, c_iq3xxs_grid, (qs.z>>sh)&0xFFu), (sh0>>(h*4))&0xFu);
-                wh[c+4] = apply_sign4(iq_grid_ld32<USE_SMEM_TBL>(smem32, c_iq3xxs_grid, (qs.w>>sh)&0xFFu), (sh1>>(h*4))&0xFu);
-            }
+        for (int c = 0; c < 4; ++c) {
+            const int lane = r * 4 + c;
+            const uint32_t idxs = __ldg(reinterpret_cast<const uint32_t*>(blk + lane * 8 + sub * 4));
+            const uint32_t s16 = __ldg(reinterpret_cast<const uint16_t*>(blk + 256 + lane * 4 + sub * 2));
+            wr[c]     = apply_sign4(iq_grid_ld32<USE_SMEM_TBL>(smem32, c_iq3xxs_grid, idxs & 0xFFu), s16 & 0xFu);
+            wr[c + 4] = apply_sign4(iq_grid_ld32<USE_SMEM_TBL>(smem32, c_iq3xxs_grid, (idxs >> 8) & 0xFFu), (s16 >> 4) & 0xFu);
+            wh[c]     = apply_sign4(iq_grid_ld32<USE_SMEM_TBL>(smem32, c_iq3xxs_grid, (idxs >> 16) & 0xFFu), (s16 >> 8) & 0xFu);
+            wh[c + 4] = apply_sign4(iq_grid_ld32<USE_SMEM_TBL>(smem32, c_iq3xxs_grid, idxs >> 24), s16 >> 12);
         }
-        s0_r = dr  * (0.5f + static_cast<float>(aux.x >> 28)) * 0.5f;
-        s0_h = dhi * (0.5f + static_cast<float>(aux.y >> 28)) * 0.5f;
+        s0_r = dr  * (0.5f + static_cast<float>(ub & 0xFu)) * 0.5f;
+        s0_h = dhi * (0.5f + static_cast<float>(ub >> 4)) * 0.5f;
     } else if constexpr (KIND == IQ_KIND_IQ2_S) {
         half2_to_floats(__ldg(reinterpret_cast<const uint32_t*>(slab) + r), dr, dhi);
         const uint32_t hs = __ldg(reinterpret_cast<const uint32_t*>(slab + 32) + k32 * 8 + r);

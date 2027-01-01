@@ -303,7 +303,21 @@ gemm_iq_qe_other_warpsplit_kernel(
                 const uint32_t bv0 = (k32 & 1) ? bv.z : bv.x, bv1 = (k32 & 1) ? bv.w : bv.y;
                 int32_t d0, d1, d2, d3;
                 if constexpr (KIND == IQ_KIND_Q2K || KIND == IQ_KIND_IQ1_M) {
-                    int32_t part[2][4]; iq_other_b_sums<KIND>(bv, k32 & 1, c, part);
+                    const int t0 = g_nt * 8 + 2 * c;
+                    const short4 x0 = __ldg(xs8 + ((size_t)g * m_pad + t0) * 8 + k32);
+                    const short4 x1 = __ldg(xs8 + ((size_t)g * m_pad + t0 + 1) * 8 + k32);
+                    int32_t part[2][4];
+                    if constexpr (KIND == IQ_KIND_Q2K) {
+                        const int32_t f0 = (int32_t)x0.x + (int32_t)x0.y;
+                        const int32_t s0 = (int32_t)x0.z + (int32_t)x0.w;
+                        const int32_t f1 = (int32_t)x1.x + (int32_t)x1.y;
+                        const int32_t s1 = (int32_t)x1.z + (int32_t)x1.w;
+                        part[0][0] = f0; part[0][1] = s0;
+                        part[1][0] = f1; part[1][1] = s1;
+                    } else {
+                        part[0][0] = x0.x; part[0][1] = x0.y; part[0][2] = x0.z; part[0][3] = x0.w;
+                        part[1][0] = x1.x; part[1][1] = x1.y; part[1][2] = x1.z; part[1][3] = x1.w;
+                    }
                     iq_other_mma_zero(d0, d1, d2, d3, a_out[0], a_out[1], a_out[2], a_out[3], bv0, bv1);
                     sq[tn][0] += d0; sq[tn][1] += d1; sq[tn][2] += d2; sq[tn][3] += d3;
                     if constexpr (KIND == IQ_KIND_Q2K) iq_other_apply_q2k_corr(cf, part, acc[tn]); else iq_other_apply_iq1m_corr(cf, part, acc[tn]);

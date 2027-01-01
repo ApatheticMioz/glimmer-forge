@@ -12,7 +12,7 @@ static __device__ __forceinline__ int iq_slab_bytes(int kind) {
         case IQ_KIND_Q4K:     return 2304;
         case IQ_KIND_IQ4_XS:  return 2176;
         case IQ_KIND_IQ2_XXS: return 1056;
-        case IQ_KIND_IQ3_XXS: return 1568;
+        case IQ_KIND_IQ3_XXS: return 1632;
         case IQ_KIND_IQ3_S:   return 1760;
         case IQ_KIND_IQ1_S:   return 800;
         case IQ_KIND_Q2K:     return 1344;
@@ -310,48 +310,38 @@ static __device__ __forceinline__ IqDecodedK32<KIND> decode_k32_codes(
         const uint32_t d_pair = reinterpret_cast<const uint32_t*>(slab)[r];
         float dr, dhi;
         half2_to_floats(d_pair, dr, dhi);
-        const uint2 aux = reinterpret_cast<const uint2*>(slab + 32)[k32 * 8 + r];
-        const uint4 qs  = reinterpret_cast<const uint4*>(slab + 544)[k32 * 8 + r];
-
-        const int sh = c * 8;
-        const int l0 = c >> 1;
-        const int l1 = 2 + (c >> 1);
-
-        const uint32_t g0r  = iq_grid_ld32<SHARED_GRID>(smem32, c_iq3xxs_grid, (qs.x >> sh) & 0xFFu);
-        const uint32_t g1r  = iq_grid_ld32<SHARED_GRID>(smem32, c_iq3xxs_grid, (qs.y >> sh) & 0xFFu);
-        res.a0 = apply_ksigns7(g0r, (aux.x >> (7 * l0)) & 127u, c & 1);
-        res.a2 = apply_ksigns7(g1r, (aux.x >> (7 * l1)) & 127u, c & 1);
-
-        const uint32_t g0hi = iq_grid_ld32<SHARED_GRID>(smem32, c_iq3xxs_grid, (qs.z >> sh) & 0xFFu);
-        const uint32_t g1hi = iq_grid_ld32<SHARED_GRID>(smem32, c_iq3xxs_grid, (qs.w >> sh) & 0xFFu);
-        res.a1 = apply_ksigns7(g0hi, (aux.y >> (7 * l0)) & 127u, c & 1);
-        res.a3 = apply_ksigns7(g1hi, (aux.y >> (7 * l1)) & 127u, c & 1);
-
-        res.s0_r  = dr * (0.5f + static_cast<float>(aux.x >> 28)) * 0.5f;
-        res.s0_hi = dhi * (0.5f + static_cast<float>(aux.y >> 28)) * 0.5f;
+        const int k4 = k32 >> 1, sub = k32 & 1;
+        const uint8_t* blk = slab + 32 + k4 * 400;
+        const int lane = r * 4 + c;
+        const uint32_t idxs = *reinterpret_cast<const uint32_t*>(blk + lane * 8 + sub * 4);
+        const uint32_t s16 = *reinterpret_cast<const uint16_t*>(blk + 256 + lane * 4 + sub * 2);
+        const uint8_t ub = blk[384 + r * 2 + sub];
+        res.a0 = apply_sign4(iq_grid_ld32<SHARED_GRID>(smem32, c_iq3xxs_grid, idxs & 0xFFu), s16 & 0xFu);
+        res.a2 = apply_sign4(iq_grid_ld32<SHARED_GRID>(smem32, c_iq3xxs_grid, (idxs >> 8) & 0xFFu), (s16 >> 4) & 0xFu);
+        res.a1 = apply_sign4(iq_grid_ld32<SHARED_GRID>(smem32, c_iq3xxs_grid, (idxs >> 16) & 0xFFu), (s16 >> 8) & 0xFu);
+        res.a3 = apply_sign4(iq_grid_ld32<SHARED_GRID>(smem32, c_iq3xxs_grid, idxs >> 24), s16 >> 12);
+        res.s0_r  = dr * (0.5f + static_cast<float>(ub & 0xFu)) * 0.5f;
+        res.s0_hi = dhi * (0.5f + static_cast<float>(ub >> 4)) * 0.5f;
     } else if constexpr (KIND == IQ_KIND_IQ3_S) {
         const uint32_t d_pair = reinterpret_cast<const uint32_t*>(slab)[r];
         float dr, dhi;
         half2_to_floats(d_pair, dr, dhi);
-        const uint2 sc    = reinterpret_cast<const uint2*>(slab + 32)[r];
-        const uint32_t qh = reinterpret_cast<const uint32_t*>(slab + 96)[(k32 >> 1) * 8 + r];
-        const uint4 qs    = reinterpret_cast<const uint4*>(slab + 224)[k32 * 8 + r];
-        const uint2 sg    = reinterpret_cast<const uint2*>(slab + 1248)[k32 * 8 + r];
-
-        const uint32_t qhr  = (qh >> ((k32 & 1) * 8)) & 0xFFu;
-        const uint32_t qhhi = (qh >> (16 + (k32 & 1) * 8)) & 0xFFu;
-        const int sh = c * 8;
-
-        const uint32_t g0r  = iq_grid_ld32<SHARED_GRID>(smem32, c_iq3s_grid, ((qs.x >> sh) & 0xFFu) | (((qhr >> c) & 1u) << 8));
-        const uint32_t g1r  = iq_grid_ld32<SHARED_GRID>(smem32, c_iq3s_grid, ((qs.y >> sh) & 0xFFu) | (((qhr >> (4 + c)) & 1u) << 8));
-        res.a0 = apply_sign4(g0r, (sg.x >> (c * 4)) & 0xFu);
-        res.a2 = apply_sign4(g1r, (sg.x >> (16 + c * 4)) & 0xFu);
-
-        const uint32_t g0hi = iq_grid_ld32<SHARED_GRID>(smem32, c_iq3s_grid, ((qs.z >> sh) & 0xFFu) | (((qhhi >> c) & 1u) << 8));
-        const uint32_t g1hi = iq_grid_ld32<SHARED_GRID>(smem32, c_iq3s_grid, ((qs.w >> sh) & 0xFFu) | (((qhhi >> (4 + c)) & 1u) << 8));
-        res.a1 = apply_sign4(g0hi, (sg.y >> (c * 4)) & 0xFu);
-        res.a3 = apply_sign4(g1hi, (sg.y >> (16 + c * 4)) & 0xFu);
-
+        const uint2 sc = reinterpret_cast<const uint2*>(slab + 32)[r];
+        const int k4 = k32 >> 1, sub = k32 & 1;
+        const uint8_t* blk = slab + 96 + k4 * 416;
+        const int lane = r * 4 + c;
+        const uint32_t lows = *reinterpret_cast<const uint32_t*>(blk + lane * 8 + sub * 4);
+        const uint32_t s16 = *reinterpret_cast<const uint16_t*>(blk + 256 + lane * 4 + sub * 2);
+        const uint8_t hb = blk[384 + lane];
+        const uint32_t h4 = sub ? (hb >> 4) : (hb & 0xFu);
+        const uint32_t i0 = (lows & 0xFFu) | ((h4 & 1u) << 8);
+        const uint32_t i2 = ((lows >> 8) & 0xFFu) | (((h4 >> 1) & 1u) << 8);
+        const uint32_t i1 = ((lows >> 16) & 0xFFu) | (((h4 >> 2) & 1u) << 8);
+        const uint32_t i3 = (lows >> 24) | (((h4 >> 3) & 1u) << 8);
+        res.a0 = apply_sign4(iq_grid_ld32<SHARED_GRID>(smem32, c_iq3s_grid, i0), s16 & 0xFu);
+        res.a2 = apply_sign4(iq_grid_ld32<SHARED_GRID>(smem32, c_iq3s_grid, i2), (s16 >> 4) & 0xFu);
+        res.a1 = apply_sign4(iq_grid_ld32<SHARED_GRID>(smem32, c_iq3s_grid, i1), (s16 >> 8) & 0xFu);
+        res.a3 = apply_sign4(iq_grid_ld32<SHARED_GRID>(smem32, c_iq3s_grid, i3), s16 >> 12);
         const uint32_t sb_r  = (sc.x >> ((k32 >> 1) * 8)) & 0xFFu;
         const uint32_t sb_hi = (sc.y >> ((k32 >> 1) * 8)) & 0xFFu;
         const int sn_r  = (k32 & 1) ? (sb_r >> 4) : (sb_r & 0xFu);

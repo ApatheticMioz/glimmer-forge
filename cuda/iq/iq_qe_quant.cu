@@ -58,18 +58,19 @@ static __device__ __forceinline__ void warp_quant_store_group_iqqe(
         }
     }
     if (xs8 != nullptr) {
-        // Per-lane sum over its own q0..q7; c == 0 gathers the four
-        // lanes sharing this kc. All lanes execute the shuffles
-        // (uniform xs8 branch), so the full-warp mask is safe.
-        const int s8 = q0 + q1 + q2 + q3 + q4 + q5 + q6 + q7;
-        const int s0 = __shfl_sync(0xffffffffu, s8, (lane & ~3) + 0);
-        const int s1 = __shfl_sync(0xffffffffu, s8, (lane & ~3) + 1);
-        const int s2 = __shfl_sync(0xffffffffu, s8, (lane & ~3) + 2);
-        const int s3 = __shfl_sync(0xffffffffu, s8, (lane & ~3) + 3);
+        // Contiguous 8-wide K sums for this k32: [k0..7, k8..15, k16..23,
+        // k24..31]. c0/c1 cover first16 offsets 0..7/8..15; c2/c3 likewise
+        // for k16..31. All lanes execute the shuffles (uniform branch).
+        int lo = q0 + q1 + q2 + q3;
+        int hi = q4 + q5 + q6 + q7;
+        lo += __shfl_xor_sync(0xffffffffu, lo, 1);
+        hi += __shfl_xor_sync(0xffffffffu, hi, 1);
+        const int g1 = __shfl_xor_sync(0xffffffffu, lo, 2);
+        const int g3 = __shfl_xor_sync(0xffffffffu, hi, 2);
         if (c == 0) {
             xs8[((size_t)g * m_pad + tok) * 8 + kc] = make_short4(
-                static_cast<short>(s0), static_cast<short>(s1),
-                static_cast<short>(s2), static_cast<short>(s3));
+                static_cast<short>(lo), static_cast<short>(g1),
+                static_cast<short>(hi), static_cast<short>(g3));
         }
     }
 }

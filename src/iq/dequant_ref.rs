@@ -633,19 +633,33 @@ pub fn dequantize_repacked_slab_row(
             let dp = read_u32_le(slab, r * 4);
             let d = f16::from_bits(if is_hi { (dp >> 16) as u16 } else { dp as u16 }).to_f32();
             for k32 in 0..8 {
-                let ax = read_u32_le(slab, 32 + (k32 * 8 + r) * 8 + if is_hi { 4 } else { 0 });
-                let ws = d * (0.5 + (ax >> 28) as f32) * 0.5;
-                let q_off = 544 + (k32 * 8 + r) * 16 + if is_hi { 8 } else { 0 };
+                let k4 = k32 >> 1;
+                let sub = k32 & 1;
+                let blk = 32 + k4 * 400;
+                let ubyte = slab[blk + 384 + r * 2 + sub];
+                let raw_usc = if is_hi { ubyte >> 4 } else { ubyte & 0xF };
+                let ws = d * (0.5 + raw_usc as f32) * 0.5;
                 for c in 0..4 {
-                    let l0 = c >> 1;
-                    let l1 = 2 + (c >> 1);
-                    let wsel = c & 1;
-                    let idx0 = slab[q_off + c] as usize;
-                    let idx1 = slab[q_off + 4 + c] as usize;
+                    let lane = r * 4 + c;
+                    let idxs = read_u32_le(slab, blk + lane * 8 + sub * 4);
+                    let s16 = read_u16_le(slab, blk + 256 + lane * 4 + sub * 2);
+                    let (idx0, idx1, sg0, sg1) = if is_hi {
+                        (
+                            ((idxs >> 16) & 0xFF) as usize,
+                            ((idxs >> 24) & 0xFF) as usize,
+                            ((s16 >> 8) & 0xF) as u32,
+                            ((s16 >> 12) & 0xF) as u32,
+                        )
+                    } else {
+                        (
+                            (idxs & 0xFF) as usize,
+                            ((idxs >> 8) & 0xFF) as usize,
+                            (s16 & 0xF) as u32,
+                            ((s16 >> 4) & 0xF) as u32,
+                        )
+                    };
                     let g0 = IQ3XXS_GRID[idx0];
                     let g1 = IQ3XXS_GRID[idx1];
-                    let sg0 = (KSIGNS_IQ2XS[((ax >> (7 * l0)) & 0x7F) as usize] >> (4 * wsel)) & 0xF;
-                    let sg1 = (KSIGNS_IQ2XS[((ax >> (7 * l1)) & 0x7F) as usize] >> (4 * wsel)) & 0xF;
                     for j in 0..4 {
                         let m0 = ((g0 >> (8 * j)) & 0xFF) as i32;
                         let m1 = ((g1 >> (8 * j)) & 0xFF) as i32;
@@ -664,20 +678,32 @@ pub fn dequantize_repacked_slab_row(
             for k32 in 0..8 {
                 let ls = ((sc_u32 >> (4 * k32)) & 0xF) as i32;
                 let ws = d * (1 + 2 * ls) as f32;
-                let qh_w = read_u32_le(slab, 96 + ((k32 >> 1) * 8 + r) * 4);
-                let qh_b = (qh_w >> ((if is_hi { 16 } else { 0 }) + (k32 & 1) * 8)) & 0xFF;
-                let q_off = 224 + (k32 * 8 + r) * 16 + if is_hi { 8 } else { 0 };
-                let s_off = 1248 + (k32 * 8 + r) * 8 + if is_hi { 4 } else { 0 };
+                let k4 = k32 >> 1;
+                let sub = k32 & 1;
+                let blk = 96 + k4 * 416;
                 for c in 0..4 {
-                    let l0 = c >> 1;
-                    let l1 = 2 + (c >> 1);
-                    let wsel = c & 1;
-                    let idx0 = slab[q_off + c] as usize | (((qh_b as usize >> c) & 1) << 8);
-                    let idx1 = slab[q_off + 4 + c] as usize | (((qh_b as usize >> (c + 4)) & 1) << 8);
+                    let lane = r * 4 + c;
+                    let lows = read_u32_le(slab, blk + lane * 8 + sub * 4);
+                    let s16 = read_u16_le(slab, blk + 256 + lane * 4 + sub * 2);
+                    let hb = slab[blk + 384 + lane];
+                    let h4 = (if sub == 0 { hb & 0xF } else { hb >> 4 }) as u32;
+                    let (idx0, idx1, sg0, sg1) = if is_hi {
+                        (
+                            (((lows >> 16) & 0xFF) | (((h4 >> 2) & 1) << 8)) as usize,
+                            (((lows >> 24) & 0xFF) | (((h4 >> 3) & 1) << 8)) as usize,
+                            ((s16 >> 8) & 0xF) as u32,
+                            ((s16 >> 12) & 0xF) as u32,
+                        )
+                    } else {
+                        (
+                            ((lows & 0xFF) | (((h4 & 1) & 1) << 8)) as usize,
+                            (((lows >> 8) & 0xFF) | (((h4 >> 1) & 1) << 8)) as usize,
+                            (s16 & 0xF) as u32,
+                            ((s16 >> 4) & 0xF) as u32,
+                        )
+                    };
                     let g0 = IQ3S_GRID[idx0];
                     let g1 = IQ3S_GRID[idx1];
-                    let sg0 = (slab[s_off + l0] >> (4 * wsel)) & 0xF;
-                    let sg1 = (slab[s_off + l1] >> (4 * wsel)) & 0xF;
                     for j in 0..4 {
                         let m0 = ((g0 >> (8 * j)) & 0xFF) as i32;
                         let m1 = ((g1 >> (8 * j)) & 0xFF) as i32;

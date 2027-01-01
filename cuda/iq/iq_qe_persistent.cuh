@@ -66,11 +66,11 @@ gemm_iq_qe_persistent_kernel(
     static_assert(MR * NT <= 16, "K-split workspace assumes MR*NT <= 16");
     constexpr bool IS_XXS = (KIND == IQ_KIND_IQ3_XXS);
     constexpr int CTA_TILES = RW * MR, ROWS = CTA_TILES * 16, TOK = TW * NT * 8, NTC = TOK / 8;
-    constexpr int SLAB_BYTES = IS_XXS ? 1568 : 1760;
+    constexpr int SLAB_BYTES = IS_XXS ? 1632 : 1760;
     constexpr int SLAB_U4 = SLAB_BYTES / 16;
-    constexpr int TILE_U4 = IS_XXS ? 24 : 26;          // uint4 per tile per k4
+    constexpr int TILE_U4 = IS_XXS ? 25 : 26;          // uint4 per tile per k4
     constexpr int TILE_B = TILE_U4 * 16;               // bytes per tile per k4
-    constexpr int WB = ROWS * (IS_XXS ? 24 : 26);      // staged W bytes per k4
+    constexpr int WB = ROWS * (IS_XXS ? 25 : 26);      // staged W bytes per k4
     constexpr int XB = TOK * 64;                       // staged xq bytes per k4
     constexpr int ST = WB + XB;
     constexpr int NW_TOTAL = WB / 16, NX_TOTAL = XB / 16;
@@ -164,11 +164,7 @@ gemm_iq_qe_persistent_kernel(
                 const int tile = tile0 + tile_local;
                 wvalid[u] = (tile < n_tiles);
                 const uint4* base = W + ((size_t)tile * n_groups + g_beg) * SLAB_U4;
-                if constexpr (IS_XXS) {
-                    wp[u] = base + (local < 16 ? 34 + local : 2 + (local - 16));
-                } else {
-                    wp[u] = base + (local < 16 ? 14 + local : (local < 24 ? 78 + (local - 16) : 6 + (local - 24)));
-                }
+                wp[u] = base + (IS_XXS ? 2 : 6) + local;
                 if (!wvalid[u]) wp[u] = W;  // guarded tile: no OOB source
             } else { wvalid[u] = false; wp[u] = W; }
         }
@@ -202,12 +198,7 @@ gemm_iq_qe_persistent_kernel(
             for (int u = 0; u < NW; ++u) {
                 const int idx = tid + u * 256;
                 if (idx < NW_TOTAL && wvalid[u]) {
-                    const int local = idx % TILE_U4;
-                    if (k4 == 3) {
-                        wp[u] += (local < 16) ? (SLAB_U4 - 48) : ((local < 24) ? (SLAB_U4 - 24) : (SLAB_U4 - 6));
-                    } else {
-                        wp[u] += (local < 16) ? 16 : ((local < 24) ? 8 : 2);
-                    }
+                    wp[u] += (k4 == 3) ? (SLAB_U4 - 3 * TILE_U4) : TILE_U4;
                 }
             }
             if (k4 == 3) {
@@ -260,14 +251,6 @@ gemm_iq_qe_persistent_kernel(
             for (int k4 = 0; k4 < 4; ++k4) {
                 chunk_bar_wait(full + ci * 8, cs & 1);
                 const uint32_t so = ci * ST;
-                // IQ3_S qh depends only on the stage (so) and rr, not on
-                // sub: load once per k4 per rr, not once per sub.
-                [[maybe_unused]] uint32_t qh_arr[MR];
-                if constexpr (!IS_XXS) {
-                    #pragma unroll
-                    for (int rr = 0; rr < MR; ++rr)
-                        qh_arr[rr] = iq_qe_lds32(s0 + so + (rw * MR + rr) * TILE_B + 384 + r * 4);
-                }
                 #pragma unroll
                 for (int rr = 0; rr < MR; ++rr) {
                     // IQ3_S scales depend only on (tile, g, r): load once
@@ -277,46 +260,50 @@ gemm_iq_qe_persistent_kernel(
                             ? __ldg(reinterpret_cast<const uint2*>(w_bytes +
                                 (((size_t)(tile0 + rw * MR + rr) * n_groups + g) * (size_t)SLAB_BYTES) + 32 + r * 8))
                             : make_uint2(0u, 0u);
+                    const uint32_t wbase = s0 + so + (rw * MR + rr) * TILE_B;
+                    // Lane-major k4 block: grid uint2 (sub0/sub1 words), sign u32
+                    // (sub0/sub1 u16), usc/highbits word loaded once per k4.
+                    const uint2 gq = chunk_lds2(wbase + lane * 8);
+                    const uint32_t sg32 = iq_qe_lds32(wbase + 256 + lane * 4);
+                    [[maybe_unused]] uint32_t usc2_word = 0u, hb_word = 0u;
+                    if constexpr (IS_XXS)
+                        usc2_word = iq_qe_lds32(wbase + 384 + (r >> 1) * 4);
+                    else
+                        hb_word = iq_qe_lds32(wbase + 384 + (lane >> 2) * 4);
                     #pragma unroll
                     for (int sub = 0; sub < 2; ++sub) {
                         [[maybe_unused]] const int k32 = 2 * k4 + sub;
-                        // Decode one rr, then MMA it over all n: a/usc
-                        // live for a single rr only. bv is reloaded per rr.
-                        const uint32_t wbase = s0 + so + (rw * MR + rr) * TILE_B;
-                        const uint4 qs = chunk_lds4(wbase + (sub * 8 + r) * 16);
-                        const int sh = c * 8;
+                        const uint32_t w = sub ? gq.y : gq.x;
+                        const uint32_t s16 = sub ? (sg32 >> 16) : (sg32 & 0xFFFFu);
                         uint32_t a0, a1, a2, a3;
                         int32_t usc_lo, usc_hi;
                         if constexpr (IS_XXS) {
-                            const uint2 aux = chunk_lds2(wbase + 256 + (sub * 8 + r) * 8);
-                            const int l0 = c >> 1, l1 = 2 + (c >> 1);
-                            const uint32_t v0 = iq_qe_lut32(lut_lane_base + (((qs.x >> sh) & 0xFFu) << (LUT_R_SHIFT + 2)));
-                            a0 = apply_ksigns7(v0, (aux.x >> (7 * l0)) & 127u, c & 1);
-                            const uint32_t v2 = iq_qe_lut32(lut_lane_base + (((qs.y >> sh) & 0xFFu) << (LUT_R_SHIFT + 2)));
-                            a2 = apply_ksigns7(v2, (aux.x >> (7 * l1)) & 127u, c & 1);
-                            const uint32_t v1 = iq_qe_lut32(lut_lane_base + (((qs.z >> sh) & 0xFFu) << (LUT_R_SHIFT + 2)));
-                            a1 = apply_ksigns7(v1, (aux.y >> (7 * l0)) & 127u, c & 1);
-                            const uint32_t v3 = iq_qe_lut32(lut_lane_base + (((qs.w >> sh) & 0xFFu) << (LUT_R_SHIFT + 2)));
-                            a3 = apply_ksigns7(v3, (aux.y >> (7 * l1)) & 127u, c & 1);
-                            usc_lo = (int32_t)(2 * (aux.x >> 28) + 1);
-                            usc_hi = (int32_t)(2 * (aux.y >> 28) + 1);
+                            const uint32_t ubyte = (usc2_word >> (8 * ((r & 1) * 2 + sub))) & 0xFFu;
+                            const uint32_t v0 = iq_qe_lut32(lut_lane_base + ((w & 0xFFu) << (LUT_R_SHIFT + 2)));
+                            a0 = apply_sign4(v0, s16 & 0xFu);
+                            const uint32_t v2 = iq_qe_lut32(lut_lane_base + (((w >> 8) & 0xFFu) << (LUT_R_SHIFT + 2)));
+                            a2 = apply_sign4(v2, (s16 >> 4) & 0xFu);
+                            const uint32_t v1 = iq_qe_lut32(lut_lane_base + (((w >> 16) & 0xFFu) << (LUT_R_SHIFT + 2)));
+                            a1 = apply_sign4(v1, (s16 >> 8) & 0xFu);
+                            const uint32_t v3 = iq_qe_lut32(lut_lane_base + ((w >> 24) << (LUT_R_SHIFT + 2)));
+                            a3 = apply_sign4(v3, s16 >> 12);
+                            usc_lo = (int32_t)(2 * (ubyte & 0xFu) + 1);
+                            usc_hi = (int32_t)(2 * (ubyte >> 4) + 1);
                         } else {
-                            const uint2 sg = chunk_lds2(wbase + 256 + (sub * 8 + r) * 8);
-                            const uint32_t qh = qh_arr[rr];  // hoisted once per k4
-                            const uint32_t qhr = (qh >> ((k32 & 1) * 8)) & 0xFFu;
-                            const uint32_t qhhi = (qh >> (16 + (k32 & 1) * 8)) & 0xFFu;
-                            const uint32_t i0 = ((qs.x >> sh) & 0xFFu) | (((qhr >> c) & 1u) << 8);
+                            const uint32_t hb = (hb_word >> (8 * (lane & 3))) & 0xFFu;
+                            const uint32_t h4 = sub ? (hb >> 4) : (hb & 0xFu);
+                            const uint32_t i0 = (w & 0xFFu) | ((h4 & 1u) << 8);
+                            const uint32_t i2 = ((w >> 8) & 0xFFu) | (((h4 >> 1) & 1u) << 8);
+                            const uint32_t i1 = ((w >> 16) & 0xFFu) | (((h4 >> 2) & 1u) << 8);
+                            const uint32_t i3 = (w >> 24) | (((h4 >> 3) & 1u) << 8);
                             const uint32_t v0 = iq_qe_lut32(lut_lane_base + (i0 << (LUT_R_SHIFT + 2)));
-                            a0 = apply_sign4(v0, (sg.x >> (c * 4)) & 0xFu);
-                            const uint32_t i2 = ((qs.y >> sh) & 0xFFu) | (((qhr >> (4 + c)) & 1u) << 8);
+                            a0 = apply_sign4(v0, s16 & 0xFu);
                             const uint32_t v2 = iq_qe_lut32(lut_lane_base + (i2 << (LUT_R_SHIFT + 2)));
-                            a2 = apply_sign4(v2, (sg.x >> (16 + c * 4)) & 0xFu);
-                            const uint32_t i1 = ((qs.z >> sh) & 0xFFu) | (((qhhi >> c) & 1u) << 8);
+                            a2 = apply_sign4(v2, (s16 >> 4) & 0xFu);
                             const uint32_t v1 = iq_qe_lut32(lut_lane_base + (i1 << (LUT_R_SHIFT + 2)));
-                            a1 = apply_sign4(v1, (sg.y >> (c * 4)) & 0xFu);
-                            const uint32_t i3 = ((qs.w >> sh) & 0xFFu) | (((qhhi >> (4 + c)) & 1u) << 8);
+                            a1 = apply_sign4(v1, (s16 >> 8) & 0xFu);
                             const uint32_t v3 = iq_qe_lut32(lut_lane_base + (i3 << (LUT_R_SHIFT + 2)));
-                            a3 = apply_sign4(v3, (sg.y >> (16 + c * 4)) & 0xFu);
+                            a3 = apply_sign4(v3, s16 >> 12);
                             usc_lo = (int32_t)(1 + 2 * ((scales.x >> (4 * k32)) & 0xFu));
                             usc_hi = (int32_t)(1 + 2 * ((scales.y >> (4 * k32)) & 0xFu));
                         }
@@ -449,7 +436,7 @@ inline void launch_iq_qe_persistent_cfg(
     constexpr int ROWS = CTA_TILES * 16;
     constexpr int TOK = TW * NT * 8;
     constexpr int NTC = TOK / 8;
-    constexpr int WB = ROWS * (KIND == IQ_KIND_IQ3_XXS ? 24 : 26);
+    constexpr int WB = ROWS * (KIND == IQ_KIND_IQ3_XXS ? 25 : 26);
     constexpr int XB = TOK * 64;
     constexpr int ST = WB + XB;
     // LUT_R fixed by kind (see kernel): 32 for XXS, 16 for IQ3_S.

@@ -102,15 +102,16 @@
     }
 
     #[test]
-    fn zero_growth_slab_sizes_match_native() {
+    fn slab_sizes_match_layout_contract() {
         for kind in BlockKind::ALL {
             assert_eq!(kind.slab_bytes() % 16, 0, "{} slab not 16B aligned", kind.name());
-            assert_eq!(
-                kind.slab_bytes(),
-                IQ_TILE * kind.native_bytes_per_256(),
-                "{} slab bytes grew!",
-                kind.name()
-            );
+            let native = IQ_TILE * kind.native_bytes_per_256();
+            if kind == BlockKind::Iq3Xxs {
+                // Lane-major k4 layout adds one 64 B sign/scale plane.
+                assert_eq!(kind.slab_bytes(), native + 64, "IQ3_XXS slab size");
+            } else {
+                assert_eq!(kind.slab_bytes(), native, "{} slab bytes grew!", kind.name());
+            }
         }
     }
 
@@ -132,10 +133,15 @@
 
             let packed = pack_mixed_stacked(&[(&part0_512, 16), (&part1_512, 16)], 512, kind)
                 .unwrap_or_else(|e| panic!("pack failed for {}: {}", kind.name(), e));
+            let expected_bytes = if kind == BlockKind::Iq3Xxs {
+                (part0_512.len() + part1_512.len()) / 98 * 102
+            } else {
+                part0_512.len() + part1_512.len()
+            };
             assert_eq!(
                 packed.len(),
-                part0_512.len() + part1_512.len(),
-                "zero-growth check failed for {}",
+                expected_bytes,
+                "packed length check failed for {}",
                 kind.name()
             );
 
@@ -263,7 +269,7 @@
             }
 
             let packed = pack_mixed_stacked(&[(&raw, 16)], cols, kind).unwrap();
-            assert_eq!(packed.len(), tile_bytes);
+            assert_eq!(packed.len(), n_groups * kind.slab_bytes());
 
             let slab_bytes = kind.slab_bytes();
             let mut ref_row = vec![0.0f32; cols];
