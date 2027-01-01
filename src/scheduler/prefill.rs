@@ -389,14 +389,17 @@ pub(super) fn finish_prefill_seq(
     // Only mark prefill done once sampling succeeds; on failure release
     // the in-flight hold and flag the seq errored so no caller treats a
     // half-finished prefill as ready to decode or caches it.
-    let (first, emitted_logit) = match sample_with_guard(ti_row, tv_row, &seq.params, seq.pos, &mut seq.json_guard, &mut *eng, logit_row_idx, metrics) {
-        Ok(pair) => pair,
-        Err(e) => {
-            rkv.in_flight.retain(|inf| inf.req_id != seq.req_id);
-            seq.errored = true;
-            return Err(e);
-        }
-    };
+    // The initial token is always sampled: reasoning_limit is >= 1 and
+    // gen_tokens is empty during prefill.
+    let (first, emitted_logit) =
+        match sample_with_guard(ti_row, tv_row, &seq.params, seq.pos, &mut seq.json_guard, &mut *eng, logit_row_idx, metrics) {
+            Ok(pair) => pair,
+            Err(e) => {
+                rkv.in_flight.retain(|inf| inf.req_id != seq.req_id);
+                seq.errored = true;
+                return Err(e);
+            }
+        };
     seq.prefill_done = true;
     // Prefill phase ends when the first token is sampled; the emit
     // below is decode/TTFT work, not prefill.
@@ -404,7 +407,7 @@ pub(super) fn finish_prefill_seq(
     seq.anchor = first;
     seq.first_emitted = true;
     let lr = lse_val.map(|lse| LogitRow { ids: ti_row, vals: tv_row, row_lse: lse, emitted_logit });
-    emit_seq_token_isolated(seq, tok, first, eos, eot, eom, lr);
+    emit_seq_token_isolated(seq, tok, first, eos, eot, eom, lr, false);
     rkv.in_flight.retain(|inf| inf.req_id != seq.req_id);
     // Full-prompt insert only when no turn checkpoint was saved: a
     // generation-header snapshot here would be redundant (and pollute
@@ -728,6 +731,12 @@ mod tests {
             spec_proposed: 0, spec_accepted: 0, spec_steps: 0,
             seen_thinking_switch: false,
             started_in_thinking: false,
+            reasoning_limit: 0,
+            reasoning_close_tokens: Vec::new(),
+            reasoning_force_idx: None,
+            reasoning_budget_finished: false,
+            forced_answer_tokens: 0,
+            stop_floor: None,
             stopped_by_emit: false,
             errored: false,
             first_emitted: false,

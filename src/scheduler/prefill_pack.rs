@@ -519,6 +519,7 @@ pub(super) fn step_packed_prefill(
         }
         let row_ids = &ti[j * MAX_TOPK..(j + 1) * MAX_TOPK];
         let row_vals = &tv[j * MAX_TOPK..(j + 1) * MAX_TOPK];
+        // Prefill always samples: reasoning_limit >= 1 and gen_tokens is empty.
         let sample = sample_with_guard(row_ids, row_vals, &seq.params, seq.pos, &mut seq.json_guard, &mut *eng, j, metrics);
         let (first, emitted_logit) = match record_final_sample(seq, sample, eos) {
             Ok(pair) => pair,
@@ -534,7 +535,7 @@ pub(super) fn step_packed_prefill(
         } else {
             None
         };
-        super::logprobs::emit_seq_token_isolated(seq, tok, first, eos, eot, eom, lr);
+        super::logprobs::emit_seq_token_isolated(seq, tok, first, eos, eot, eom, lr, false);
     }
     // Fallback full-prompt insert for finishing prompts >=
     // SNAP_MIN_TOKENS that never saved a turn checkpoint (e.g. the
@@ -724,6 +725,8 @@ mod tests {
             restore_disk_ms: 0.0, restore_h2d_ms: 0.0,
             spec_proposed: 0, spec_accepted: 0, spec_steps: 0,
             seen_thinking_switch: false, started_in_thinking: true,
+            reasoning_limit: 0, reasoning_close_tokens: Vec::new(),
+            reasoning_force_idx: None, reasoning_budget_finished: false, forced_answer_tokens: 0, stop_floor: None,
             stopped_by_emit: false, errored: false, first_emitted: false,
         };
         note_packed_taps(&mut seq, None, 0);

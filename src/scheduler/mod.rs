@@ -17,6 +17,8 @@ mod state;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod answer_reserve_tests;
+#[cfg(test)]
 mod spawn_tests;
 
 pub(crate) use logprobs::TokenLogprob;
@@ -539,7 +541,8 @@ pub fn spawn_scheduler(
                                 if !s.prefill_done {
                                     continue;
                                 }
-                                if s.dflash_slot.is_some()
+                                if !s.reasoning_force_active()
+                                    && s.dflash_slot.is_some()
                                     && s.df_taps_seeded >= 1
                                     && s.pos + 17 < m_bg.max_ctx
                                 {
@@ -618,10 +621,11 @@ pub fn spawn_scheduler(
                             }
                         }
                     }
-                } else if let Some(dr) = drafter
-                    .as_ref()
-                    .filter(|_| active.len() == 1 && active[0].dflash_slot.is_some())
-                {
+                } else if let Some(dr) = drafter.as_ref().filter(|_| {
+                    active.len() == 1
+                        && !active[0].reasoning_force_active()
+                        && active[0].dflash_slot.is_some()
+                }) {
                     // Single-sequence max-speed Exact ZE DFlash-2 + SuffixDrafterV5 M=32 Burst!
                     if let Err(e) = step_single_spec(
                         &mut eng,
@@ -641,7 +645,14 @@ pub fn spawn_scheduler(
                 } else if let Some(dr) = drafter.as_ref().filter(|_| {
                     (2..=32).contains(&active.len())
                         && {
-                            let n_spec = active.iter().filter(|s| s.dflash_slot.is_some() && s.df_taps_seeded >= 1).count();
+                            let n_spec = active
+                                .iter()
+                                .filter(|s| {
+                                    !s.reasoning_force_active()
+                                        && s.dflash_slot.is_some()
+                                        && s.df_taps_seeded >= 1
+                                })
+                                .count();
                             n_spec >= 1 && (n_spec * 2 >= active.len() || n_spec >= 4)
                         }
                 }) {

@@ -3,7 +3,7 @@
 use super::json_rows::GuardedTreeRows;
 use super::logprobs::{emit_seq_token_isolated, LogitRow};
 use super::prefill::{ensure_seq_pages, sample_with_guard};
-use super::state::{flush_hidraft_pending, ActiveSeq, ServerMetrics};
+use super::state::{flush_hidraft_pending, ActiveSeq, ServerMetrics, StreamEvent};
 use crate::dflash::{DFlash2Drafter, DF_RING_CAP};
 use crate::engine::{GlimmerEngine, MAX_TOPK};
 use crate::ffi::{glimmer_compact_tree, glimmer_hidraft_commit_q_path, TokenMeta};
@@ -78,6 +78,13 @@ const LONG_CTX_Q4TC_MAX_N: usize = 8;
 /// Long-context (`pos >= 131_072`) Q4TC draft-block cap. Baked constant from
 /// the long-context A/B: 12/16 draft blocks did not beat 8 at 480K/900K.
 const LONG_CTX_Q4TC_DRAFT_K: usize = 8;
+
+/// Longest linear suffix draft attempted by single-seq speculation; the
+/// verify emission is at most `SINGLE_SUFFIX_MAX_DRAFT + 1` bursts (draft +
+/// bonus token). Shared with `state::SPEC_MAX_BURST`.
+pub(super) const SINGLE_SUFFIX_MAX_DRAFT: usize = 63;
+const SINGLE_SUFFIX_MED_DRAFT: usize = 31;
+const SINGLE_SUFFIX_SHORT_DRAFT: usize = 15;
 
 /// Base maximum tree size for single-stream speculative verify.
 /// MixedIq: 16 below 32K, 12 at/above 32K. Q4TC: 32 below 64K, 24 in [64K, 128K),
@@ -191,6 +198,24 @@ pub(super) fn step_single_spec(
     eom: u32,
     metrics: &ServerMetrics,
 ) -> Result<()> {
+    // Defence in depth: a sequence within the speculative burst of its
+    // reasoning limit must run the plain decode path so the forced close
+    // lands exactly on the token boundary.
+    if seq.reasoning_force_active() {
+        return super::decode_plain::step_batched_decode_plain(
+            eng,
+            Some(df),
+            rkv,
+            std::slice::from_mut(seq),
+            &[0],
+            tok,
+            eos,
+            eot,
+            eom,
+            metrics,
+            df.max_slots,
+        );
+    }
     let dslot = seq.dflash_slot.unwrap();
     let rem_ctx = metrics.max_ctx.saturating_sub(seq.pos);
     static PROF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -204,28 +229,32 @@ pub(super) fn step_single_spec(
     let tree_opt: Option<DraftTree> = if seq.df_taps_seeded == 0 {
         None
     } else if let Some(ref mut sf) = seq.suffix {
-        if rem_ctx > 64 && seq.gen_tokens.len() + 64 <= seq.max_tokens {
-            if let Some(d63) = sf.try_draft(&seq.history, seq.anchor, 63) {
+        if rem_ctx > SINGLE_SUFFIX_MAX_DRAFT + 1
+            && seq.gen_tokens.len().saturating_add(SINGLE_SUFFIX_MAX_DRAFT) < seq.max_tokens
+        {
+            if let Some(d63) = sf.try_draft(&seq.history, seq.anchor, SINGLE_SUFFIX_MAX_DRAFT) {
                 used_suffix = true;
                 Some(DraftTree::from_linear(seq.anchor, &d63))
-            } else if let Some(d31) = sf.try_draft(&seq.history, seq.anchor, 31) {
+            } else if let Some(d31) = sf.try_draft(&seq.history, seq.anchor, SINGLE_SUFFIX_MED_DRAFT) {
                 used_suffix = true;
                 Some(DraftTree::from_linear(seq.anchor, &d31))
-            } else if let Some(d15) = sf.try_draft(&seq.history, seq.anchor, 15) {
+            } else if let Some(d15) = sf.try_draft(&seq.history, seq.anchor, SINGLE_SUFFIX_SHORT_DRAFT) {
                 used_suffix = true;
                 Some(DraftTree::from_linear(seq.anchor, &d15))
             } else {
                 None
             }
-        } else if let Some(d31) = sf.try_draft(&seq.history, seq.anchor, 31) {
-            if rem_ctx > 32 && seq.gen_tokens.len() + 32 <= seq.max_tokens {
+        } else if let Some(d31) = sf.try_draft(&seq.history, seq.anchor, SINGLE_SUFFIX_MED_DRAFT) {
+            if rem_ctx > SINGLE_SUFFIX_MED_DRAFT + 1
+                && seq.gen_tokens.len().saturating_add(SINGLE_SUFFIX_MED_DRAFT) < seq.max_tokens
+            {
                 used_suffix = true;
                 Some(DraftTree::from_linear(seq.anchor, &d31))
             } else {
                 None
             }
-        } else if let Some(d15) = sf.try_draft(&seq.history, seq.anchor, 15) {
-            if rem_ctx > 16 {
+        } else if let Some(d15) = sf.try_draft(&seq.history, seq.anchor, SINGLE_SUFFIX_SHORT_DRAFT) {
+            if rem_ctx > SINGLE_SUFFIX_SHORT_DRAFT + 1 {
                 used_suffix = true;
                 Some(DraftTree::from_linear(seq.anchor, &d15))
             } else {
@@ -432,6 +461,16 @@ pub(super) fn step_single_spec(
         let real_lse: &[f32] = if need_lse { &eng.last_topk_lse[..n_nodes] } else { &[] };
         let mut stopped = false;
         for (acc_i, &t) in accepted.iter().enumerate() {
+            if seq.spec_reasoning_boundary_reached() {
+                let _ = seq.tx.send(StreamEvent::Error(
+                    "reasoning budget reached inside speculative emission".into(),
+                ));
+                seq.errored = true;
+                seq.stopped_by_emit = true;
+                seq.anchor = eos;
+                stopped = true;
+                break;
+            }
             seq.history.push(t);
             let node_idx = path[acc_i];
             let rids = &ti[node_idx * MAX_TOPK..(node_idx + 1) * MAX_TOPK];
@@ -446,7 +485,7 @@ pub(super) fn step_single_spec(
             } else {
                 None
             };
-            if emit_seq_token_isolated(seq, tok, t, eos, eot, eom, lr) {
+            if emit_seq_token_isolated(seq, tok, t, eos, eot, eom, lr, false) {
                 stopped = true;
                 break;
             }
@@ -466,6 +505,15 @@ pub(super) fn step_single_spec(
         if !used_suffix { seq.gov.record(n_keep); }
         seq.df_ema = seq.gov.ema_committed;
 
+        if !stopped && seq.spec_reasoning_boundary_reached() {
+            let _ = seq.tx.send(StreamEvent::Error(
+                "reasoning budget reached inside speculative emission".into(),
+            ));
+            seq.errored = true;
+            seq.stopped_by_emit = true;
+            seq.anchor = eos;
+            stopped = true;
+        }
         if !stopped {
             seq.anchor = bonus;
             let last_node = *path.last().unwrap();
@@ -481,7 +529,7 @@ pub(super) fn step_single_spec(
             } else {
                 None
             };
-            emit_seq_token_isolated(seq, tok, bonus, eos, eot, eom, lr);
+            emit_seq_token_isolated(seq, tok, bonus, eos, eot, eom, lr, false);
         } else {
             seq.anchor = eos;
         }
@@ -525,15 +573,20 @@ pub(super) fn step_single_spec(
         seq.history.push(seq.anchor);
         seq.pos += 1;
         seq.decode_steps += 1;
-        let (nxt, emitted_logit) = sample_with_guard(&ti, &tv, &seq.params, seq.pos, &mut seq.json_guard, &mut *eng, 0, metrics)?;
+        let (nxt, emitted_logit, forced) = if let Some(forced_id) = seq.take_forced_reasoning_token() {
+            (forced_id, None, true)
+        } else {
+            let (id, logit) = sample_with_guard(&ti, &tv, &seq.params, seq.pos, &mut seq.json_guard, &mut *eng, 0, metrics)?;
+            (id, logit, false)
+        };
         seq.anchor = nxt;
         metrics.gen_tokens_total.fetch_add(1, Ordering::Relaxed);
-        let lr = if need_lse {
+        let lr = if need_lse && !forced {
             Some(LogitRow { ids: ti.as_slice(), vals: tv.as_slice(), row_lse: eng.last_topk_lse[0], emitted_logit })
         } else {
             None
         };
-        emit_seq_token_isolated(seq, tok, nxt, eos, eot, eom, lr);
+        emit_seq_token_isolated(seq, tok, nxt, eos, eot, eom, lr, forced);
     }
     Ok(())
 }

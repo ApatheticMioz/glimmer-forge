@@ -31,6 +31,8 @@ mod telemetry;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_answer_reserve;
+#[cfg(test)]
 mod tests_observability;
 mod types;
 
@@ -57,6 +59,11 @@ pub use types::{
 };
 #[allow(unused_imports)]
 pub(crate) use types::{openai_invalid_request, parse_stops};
+pub use crate::answer_reserve::ReservePolicy;
+#[allow(unused_imports)]
+pub(crate) use crate::answer_reserve::{
+    parse_thinking_answer_reserve, plan_reasoning_budget, MUSE_REASONING_CLOSE,
+};
 
 pub struct AppState {
     pub sched: EngineSchedulerHandle,
@@ -80,6 +87,9 @@ pub struct ServerOptions {
     pub telemetry: Arc<PromTelemetry>,
     pub video_cfg: Option<crate::video::VideoConfig>,
     pub default_reasoning_strength: u32,
+    /// Output tokens reserved for the final answer while thinking is active.
+    /// Default `Auto`; `Fixed(0)` disables the reserve.
+    pub thinking_answer_reserve: ReservePolicy,
     /// Alternative wiring for the diagnostics sink; `None` falls back to
     /// `AppState::diagnostics`. Kept optional so existing
     /// `ServerOptions { ..Default::default() }` callers keep compiling.
@@ -100,6 +110,7 @@ impl Default for ServerOptions {
             telemetry: Arc::new(PromTelemetry::default()),
             video_cfg: None,
             default_reasoning_strength: 512,
+            thinking_answer_reserve: ReservePolicy::Auto,
             diagnostics: None,
             on_ready: None,
         }
@@ -116,6 +127,7 @@ pub(crate) struct HttpState {
     pub telemetry: Arc<PromTelemetry>,
     pub video_cfg: Option<crate::video::VideoConfig>,
     pub default_reasoning_strength: u32,
+    pub thinking_answer_reserve: ReservePolicy,
     pub diagnostics: Option<Arc<crate::diagnostics::DiagnosticsSink>>,
 }
 
@@ -355,6 +367,7 @@ pub fn build_router_with_options(state: Arc<AppState>, opts: ServerOptions) -> R
         telemetry: opts.telemetry,
         video_cfg: opts.video_cfg,
         default_reasoning_strength: opts.default_reasoning_strength,
+        thinking_answer_reserve: opts.thinking_answer_reserve,
     });
 
     let open = Router::new()

@@ -1,5 +1,6 @@
 #![allow(clippy::too_many_arguments)] // CUDA launch wrappers mirror kernel argument lists 1:1.
 
+mod answer_reserve;
 mod chat;
 mod cli;
 mod config;

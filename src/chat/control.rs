@@ -70,6 +70,13 @@ impl MuseControlIds {
         Self::resolve_from_lookup(|s| tok.piece_id(s))
     }
 
+    /// Strictly resolve the four Muse control pieces, rejecting a tokenizer
+    /// that lacks any required control token or does not mark it special.
+    pub fn require_from_tokenizer(tok: &crate::tokenizer::Tokenizer) -> Result<Self, String> {
+        let ids = Self::from_tokenizer(tok);
+        crate::answer_reserve::validate_muse_control_ids(tok, ids)?;
+        Ok(ids)
+    }
 }
 
 /// Neutralize structural control markers and bare media placeholders in caller-supplied text

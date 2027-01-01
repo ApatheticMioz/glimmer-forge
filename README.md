@@ -277,7 +277,7 @@ Reasoning control defaults to `xhigh` (512); set `GLIMMER_DEFAULT_REASONING_EFFO
 | high | 256 |
 | xhigh | 512 |
 
-On `/v1/chat/completions`, the server accepts `reasoning_effort`, `chat_template_kwargs.reasoning_effort`, or `enable_thinking: false`. On `/v1/messages`, the server accepts `reasoning_effort` or `thinking: { "type": "disabled" }`.
+On `/v1/chat/completions`, the server accepts `reasoning_effort`, `chat_template_kwargs.reasoning_effort`, or `enable_thinking: false`. On `/v1/messages`, the server accepts `reasoning_effort` or `thinking: { "type": "disabled" }`. While reasoning is active, `--thinking-answer-reserve` (env `GLIMMER_THINKING_ANSWER_RESERVE`, default `auto`) keeps output tokens for the answer and lets the model finish the answer instead of spending the whole budget inside `to=self`. The effective output cap is `min(max_tokens, max_ctx - prompt_tokens)`. `auto` keeps `min(max(512, cap/4), cap/2)` counted output tokens for `cap >= 256`; below 256 it disables itself so short requests keep normal speculative decode instead of running plain decode inside the forced-close burst window. It also disables itself when the reserve cannot fit alongside the injected close header (`<|eom|><|start|>assistant to=user<|message|>`) plus at least one reasoning token. If the model emits EOT immediately after the injected header with no answer or tool-call tokens, the server reports `finish_reason: "length"` (`max_tokens` on `/v1/messages`) instead of a silent empty `stop`. An explicit `--thinking-answer-reserve N` is honored exactly; `N` larger than the effective cap can fit is rejected with HTTP 400, and `0` disables the reserve. At `reasoning_limit` the server injects the Muse close header and then resumes normal sampling in `to=user`. The leading `<|eom|>` token is emitted to parsers/SSE but excluded from `completion_tokens` (matching other control tokens); the remaining injected header tokens count in `completion_tokens`, not `reasoning_tokens` or content. Stop strings are ignored inside the injected header and only scan answer output after it. Logprobs cover sampled tokens; injected protocol tokens are emitted without logprob entries. Forced close works with `ignore_eos`, `logprobs`, tools, and ATEM/JSON grammar guards (grammar guards are bypassed for injected protocol tokens only); with tools, the answer segment is still `to=user` and tool calls remain possible via normal ATEM emission. `response_format` JSON mode disables thinking and therefore does not use the reserve. Startup and request planning validate that the tokenizer defines `<|eom|>`, `<|start|>`, `<|message|>`, and `<|eot|>` as special tokens; missing or malformed Muse controls fail with an explicit error instead of panicking or emitting literal control text.
 
 `/v1/chat/completions` supports `logprobs` (bool) and `top_logprobs` (integer 0..=20) through GPU LSE kernels. Invalid types, out-of-range values, or `top_logprobs` without `logprobs: true` return HTTP 400.
 
@@ -378,6 +378,7 @@ Pass `--model`, `--draft`, and `--mmproj`, or set `GLIMMER_MODEL`, `GLIMMER_DRAF
 | serve --host / --port | 127.0.0.1 / 18020 | HTTP bind address and port |
 | serve --alias | muse-glimmer-1.5-30b | Model ID returned by /v1/models |
 | serve --api-key / GLIMMER_API_KEY | unset | Optional Bearer / `x-api-key` authentication |
+| serve --thinking-answer-reserve / GLIMMER_THINKING_ANSWER_RESERVE | auto | Output tokens kept for the final answer while reasoning is active: `auto` = `min(max(512, cap/4), cap/2)` against `cap = min(max_tokens, max_ctx - prompt_tokens)` for `cap >= 256` (auto disables itself below 256 or when reserve + close header + 1 reasoning token does not fit), an exact token count (infeasible counts return HTTP 400), or `0` to disable |
 | serve --video-ffmpeg-dir / GLIMMER_VIDEO_FFMPEG_DIR | unset | Optional directory with external `ffmpeg`/`ffprobe` for MP4 extraction |
 | serve --max-video-frames | 16 | Maximum frames extracted per input video |
 | serve --video-fps | 1.0 | Frame sampling rate (fps) for input video extraction |
@@ -411,6 +412,7 @@ Disk KV format: `v0.3.8` writes header-authenticated format v2 files. On first s
 | GLIMMER_HIDRAFT_SNAP_MIB | 1024 | Separate host-RAM budget (MiB) for cached HiDraft snapshots (LRU-stripped) |
 | GLIMMER_SNAPSHOT_CACHE_MIB | 384 | Host-RAM budget (MiB) for SWA+DFlash prefix-cache snapshots (fails loud on invalid values) |
 | GLIMMER_DEFAULT_REASONING_EFFORT | xhigh | Default effort for requests that omit `reasoning_effort` (fails loud on invalid values) |
+| GLIMMER_THINKING_ANSWER_RESERVE | auto | Same as `--thinking-answer-reserve`: `auto`, an exact token count, or `0` to disable |
 | GLIMMER_TREE_MODE | planner | Set ze to force Zero-Entropy trees |
 | GLIMMER_SPEC_MAXN | 16 | Max nodes for Zero-Entropy trees in spec-bench |
 | GLIMMER_ZE_BETA | 0.40 | Beta parameter for ZE tree construction (> 0) |

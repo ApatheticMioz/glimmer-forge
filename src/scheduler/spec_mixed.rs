@@ -154,7 +154,9 @@ pub(super) fn decode_after_prefill_mixed(
 ) {
     let dec_indices = decodable_indices(active);
     if let Some(dr) = drafter.filter(|_| {
-        dec_indices.len() == 1 && active[dec_indices[0]].dflash_slot.is_some()
+        dec_indices.len() == 1
+            && !active[dec_indices[0]].reasoning_force_active()
+            && active[dec_indices[0]].dflash_slot.is_some()
     }) {
         let didx = dec_indices[0];
         if let Err(e) = step_single_spec(eng, dr, rkv, &mut active[didx], tok, eos, eot, eom, metrics) {
@@ -166,7 +168,11 @@ pub(super) fn decode_after_prefill_mixed(
         (2..=32).contains(&dec_indices.len()) && {
             let n_spec = dec_indices
                 .iter()
-                .filter(|&&i| active[i].dflash_slot.is_some() && active[i].df_taps_seeded >= 1)
+                .filter(|&&i| {
+                    !active[i].reasoning_force_active()
+                        && active[i].dflash_slot.is_some()
+                        && active[i].df_taps_seeded >= 1
+                })
                 .count();
             n_spec >= 1 && (n_spec * 2 >= dec_indices.len() || n_spec >= 4)
         }

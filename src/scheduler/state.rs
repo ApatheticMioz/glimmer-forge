@@ -29,6 +29,9 @@ pub struct GenRequest {
     pub json_mode: bool,
     pub grammar: Option<llguidance::Matcher>,
     pub started_in_thinking: bool,
+    pub reserve_policy: crate::answer_reserve::ReservePolicy,
+    pub reasoning_limit: usize,
+    pub reasoning_close_tokens: Vec<u32>,
     pub logprobs_top_n: Option<usize>,
     pub return_progress: bool,
     pub ignore_eos: bool,
@@ -463,12 +466,147 @@ pub(super) struct ActiveSeq {
     pub(super) spec_steps: u64,
     pub(super) seen_thinking_switch: bool,
     pub(super) started_in_thinking: bool,
+    pub(super) reasoning_limit: usize,
+    pub(super) reasoning_close_tokens: Vec<u32>,
+    pub(super) reasoning_force_idx: Option<usize>,
+    pub(super) reasoning_budget_finished: bool,
+    /// Sampled non-control tokens emitted after the injected forced-close
+    /// header; zero means the close consumed the reserve without an answer.
+    pub(super) forced_answer_tokens: usize,
+    /// Byte offset in `gen_text` after the injected forced-close header;
+    /// stop-string matching only considers bytes from here onward.
+    pub(super) stop_floor: Option<usize>,
     pub(super) stopped_by_emit: bool,
     pub(super) errored: bool,
     pub(super) first_emitted: bool,
 }
 
+/// Maximum tokens any single speculative verify step can emit for one
+/// sequence: the longest linear suffix draft (`SINGLE_SUFFIX_MAX_DRAFT`)
+/// plus its bonus token, and the batched wave row cap.
+pub(super) const SPEC_MAX_BURST: usize = {
+    let single = super::spec_single::SINGLE_SUFFIX_MAX_DRAFT + 1;
+    let batch = crate::spec_grow::SPEC_BATCH_MAX_M;
+    if single > batch { single } else { batch }
+};
+
+/// Deterministic finish reason for a reaped sequence. A forced close that
+/// completes with zero answer tokens (model emitted EOT immediately) reports
+/// `length`/`max_tokens` rather than a silent empty `stop`.
+pub(super) fn reap_finish_reason(
+    errored: bool,
+    done_len: bool,
+    closed: bool,
+    forced_close_without_answer: bool,
+) -> &'static str {
+    if errored {
+        "error"
+    } else if done_len {
+        "length"
+    } else if closed {
+        "cancelled"
+    } else if forced_close_without_answer {
+        "length"
+    } else {
+        "stop"
+    }
+}
+
 impl ActiveSeq {
+    /// True while this sequence must run the plain decode path so the
+    /// reasoning-budget close sequence is emitted exactly on the token
+    /// boundary, or while the close sequence itself is being forced.
+    /// Zero-margin safe: a speculative burst can add at most `SPEC_MAX_BURST`
+    /// tokens, so spec is still safe when `gen + SPEC_MAX_BURST == limit`.
+    pub(super) fn reasoning_force_active(&self) -> bool {
+        self.reasoning_force_idx.is_some()
+            || (self.reasoning_limit > 0
+                && !self.reasoning_close_tokens.is_empty()
+                && self.started_in_thinking
+                && !self.seen_thinking_switch
+                && !self.reasoning_budget_finished
+                && self.gen_tokens.len().saturating_add(SPEC_MAX_BURST) > self.reasoning_limit)
+    }
+
+    /// True when a spec path must stop emitting sampled tokens because the
+    /// reasoning limit has been reached (defence in depth for invalid routing).
+    pub(super) fn spec_reasoning_boundary_reached(&self) -> bool {
+        self.reasoning_limit > 0
+            && !self.reasoning_close_tokens.is_empty()
+            && self.started_in_thinking
+            && !self.seen_thinking_switch
+            && !self.reasoning_budget_finished
+            && self.gen_tokens.len() >= self.reasoning_limit
+    }
+
+    /// Return the next forced closing token when the reasoning budget is
+    /// reached. The scheduler bypasses sampling for these tokens so the
+    /// model always opens the answer recipient before `max_tokens` is spent
+    /// inside `to=self` reasoning.
+    pub(super) fn take_forced_reasoning_token(&mut self) -> Option<u32> {
+        if self.reasoning_budget_finished
+            || self.reasoning_limit == 0
+            || self.reasoning_close_tokens.is_empty()
+        {
+            return None;
+        }
+        let idx = if let Some(idx) = self.reasoning_force_idx {
+            idx
+        } else if self.started_in_thinking
+            && !self.seen_thinking_switch
+            && self.gen_tokens.len() >= self.reasoning_limit
+        {
+            self.reasoning_force_idx = Some(0);
+            0
+        } else {
+            return None;
+        };
+        if idx >= self.reasoning_close_tokens.len() {
+            self.reasoning_force_idx = None;
+            self.reasoning_budget_finished = true;
+            return None;
+        }
+        let tok = self.reasoning_close_tokens[idx];
+        if idx + 1 >= self.reasoning_close_tokens.len() {
+            self.reasoning_force_idx = None;
+            self.reasoning_budget_finished = true;
+        } else {
+            self.reasoning_force_idx = Some(idx + 1);
+        }
+        Some(tok)
+    }
+
+    /// True when the forced-close header completed but the model emitted no
+    /// answer/tool-call token before ending the turn (empty answer segment).
+    /// Callers report `length` instead of a silent empty `stop`.
+    pub(super) fn forced_close_without_answer(&self) -> bool {
+        self.reasoning_budget_finished && self.forced_answer_tokens == 0
+    }
+
+    /// Called after a forced close token is appended to `gen_text`: once the
+    /// whole header is emitted, stop-string matching starts at this boundary.
+    pub(super) fn after_forced_token_emitted(&mut self) {
+        if self.reasoning_budget_finished && self.stop_floor.is_none() {
+            self.stop_floor = Some(self.gen_text.len());
+        }
+    }
+
+    /// Suffix stop-string check over generated output after any forced header.
+    pub(super) fn stop_suffix_matches(&self) -> bool {
+        if self.reasoning_force_idx.is_some() {
+            return false;
+        }
+        let hay = match self.stop_floor {
+            Some(floor) if floor <= self.gen_text.len() && self.gen_text.is_char_boundary(floor) => {
+                &self.gen_text[floor..]
+            }
+            _ => self.gen_text.as_str(),
+        };
+        self.stop_strings
+            .iter()
+            .any(|st| !st.is_empty() && hay.ends_with(st))
+    }
+
     /// Clear all per-slot HiDraft staging state. Slot ownership changes
     /// (reclaim, grant, vision-swap DFlash drop) must go through this one
     /// method so a stale `hidraft_staged_len` / planned pages / pending

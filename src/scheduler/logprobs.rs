@@ -189,12 +189,52 @@ impl ActiveSeq {
         eot: u32,
         eom: u32,
         logit_row: Option<LogitRow<'a>>,
+        forced: bool,
     ) -> Result<bool> {
         let now = Instant::now();
         if self.t_first_tok.is_none() {
             self.t_first_tok = Some(now);
         }
         self.t_last_tok = Some(now);
+        if forced {
+            // Injected protocol tokens bypass sampling/logprobs/grammar/stop
+            // handling. The leading `<|eom|>` is not counted in gen_tokens
+            // (existing control-token convention); the rest of the header is.
+            if id == eom {
+                self.emit_utf8_tail();
+                if self.started_in_thinking && !self.seen_thinking_switch {
+                    self.seen_thinking_switch = true;
+                }
+                let piece = tok.decode_one(id);
+                self.gen_text.push_str(piece);
+                let _ = self.tx.send(StreamEvent::Token {
+                    id,
+                    text: piece.to_string(),
+                    logprob: None,
+                });
+                self.after_forced_token_emitted();
+                return Ok(false);
+            }
+            self.gen_tokens.push(id);
+            let bytes = tok.decode_token_bytes(id);
+            let piece = self.decode_utf8_incremental(bytes);
+            if !piece.is_empty() {
+                self.gen_text.push_str(&piece);
+            }
+            if self.started_in_thinking
+                && !self.seen_thinking_switch
+                && self.gen_text.contains("<|start|>assistant to=")
+            {
+                self.seen_thinking_switch = true;
+            }
+            let _ = self.tx.send(StreamEvent::Token {
+                id,
+                text: piece,
+                logprob: None,
+            });
+            self.after_forced_token_emitted();
+            return Ok(false);
+        }
         if (id == eos && !self.ignore_eos) || self.max_tokens == 0 {
             self.emit_utf8_tail();
             self.stopped_by_emit = true;
@@ -247,6 +287,9 @@ impl ActiveSeq {
             self.logprobs.push(lp.clone());
         }
         self.gen_tokens.push(id);
+        if self.reasoning_budget_finished {
+            self.forced_answer_tokens += 1;
+        }
         let bytes = tok.decode_token_bytes(id);
         if !self.json_guard.try_advance_token(id) {
             anyhow::bail!("grammar guard rejected emitted token id {}", id);
@@ -259,7 +302,12 @@ impl ActiveSeq {
         if self.started_in_thinking && !self.seen_thinking_switch && self.gen_text.contains("<|start|>assistant to=") {
             self.seen_thinking_switch = true;
         }
-        let stop_match_pos = find_stop_match(&self.gen_text, prev_len, &self.stop_strings);
+        let stop_match_pos = find_stop_match(
+            &self.gen_text,
+            prev_len,
+            &self.stop_strings,
+            self.stop_floor.unwrap_or(0),
+        );
         let emit_piece = match stop_match_pos {
             Some(pos) => {
                 self.gen_text.truncate(pos);
@@ -294,19 +342,29 @@ impl ActiveSeq {
 
 /// Find the earliest match position of any non-empty stop string introduced
 /// by appending bytes starting at `prev_len` (catches both trailing and mid-token stops).
-fn find_stop_match(gen_text: &str, prev_len: usize, stop_strings: &[String]) -> Option<usize> {
+fn find_stop_match(
+    gen_text: &str,
+    prev_len: usize,
+    stop_strings: &[String],
+    floor: usize,
+) -> Option<usize> {
+    let floor = floor.min(gen_text.len());
     let mut earliest: Option<usize> = None;
     for stop in stop_strings {
         if stop.is_empty() {
             continue;
         }
-        let mut start = prev_len.saturating_sub(stop.len().saturating_sub(1));
-        while start > 0 && !gen_text.is_char_boundary(start) {
-            start -= 1;
+        let mut start = prev_len
+            .saturating_sub(stop.len().saturating_sub(1))
+            .max(floor);
+        while start < gen_text.len() && !gen_text.is_char_boundary(start) {
+            start += 1;
         }
         if let Some(rel) = gen_text[start..].find(stop.as_str()) {
             let pos = start + rel;
-            earliest = Some(earliest.map_or(pos, |e| e.min(pos)));
+            if pos >= floor {
+                earliest = Some(earliest.map_or(pos, |e| e.min(pos)));
+            }
         }
     }
     earliest
@@ -320,8 +378,9 @@ pub(super) fn emit_seq_token_isolated(
     eot: u32,
     eom: u32,
     logit_row: Option<LogitRow<'_>>,
+    forced: bool,
 ) -> bool {
-    match seq.emit_token(tok, id, eos, eot, eom, logit_row) {
+    match seq.emit_token(tok, id, eos, eot, eom, logit_row, forced) {
         Ok(stopped) => stopped,
         Err(e) => {
             tracing::error!("seq {} logprob/emit error (isolated): {}", seq.req_id, e);
@@ -342,20 +401,25 @@ mod stop_tests {
     fn finds_trailing_mid_token_cross_token_and_earliest_stop() {
         // Trailing stop
         let s = "hello\n";
-        assert_eq!(find_stop_match(s, 5, &["\n".into()]), Some(5));
+        assert_eq!(find_stop_match(s, 5, &["\n".into()], 0), Some(5));
         // Mid-token stop (token added "bar\nbaz")
         let s = "foobar\nbaz";
-        assert_eq!(find_stop_match(s, 3, &["\n".into()]), Some(6));
+        assert_eq!(find_stop_match(s, 3, &["\n".into()], 0), Some(6));
         // Cross-token stop ("ST" then "OP")
         let s = "abcSTOP!";
-        assert_eq!(find_stop_match(s, 5, &["STOP".into()]), Some(3));
+        assert_eq!(find_stop_match(s, 5, &["STOP".into()], 0), Some(3));
         // Earliest stop wins across multiple candidates
         let s = "x END y STOP";
-        assert_eq!(find_stop_match(s, 0, &["STOP".into(), "END".into()]), Some(2));
+        assert_eq!(find_stop_match(s, 0, &["STOP".into(), "END".into()], 0), Some(2));
         // Multibyte UTF-8 boundary safe
         let s = "héllo🚀STOP";
-        assert_eq!(find_stop_match(s, "héllo🚀".len(), &["STOP".into()]), Some("héllo🚀".len()));
-        assert_eq!(find_stop_match("héllo", 2, &["STOP".into()]), None);
+        assert_eq!(find_stop_match(s, "héllo🚀".len(), &["STOP".into()], 0), Some("héllo🚀".len()));
+        assert_eq!(find_stop_match("héllo", 2, &["STOP".into()], 0), None);
+        // Floor suppresses matches inside an injected forced-close header.
+        let s = "<|eom|><|start|>assistant to=user<|message|>user";
+        let floor = "<|eom|><|start|>assistant to=user<|message|>".len();
+        assert_eq!(find_stop_match(s, s.len() - 4, &["user".into()], floor), Some(floor));
+        assert_eq!(find_stop_match(s, s.len() - 4, &["assistant".into()], floor), None);
     }
 }
 

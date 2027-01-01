@@ -151,6 +151,46 @@ pub(crate) async fn anthropic_messages_handler(
             }
         }
     };
+    let (reserve_policy, reasoning_limit, reasoning_close_tokens) = if anth_thinking {
+        match st.tok.as_deref() {
+            Some(tok) => match crate::answer_reserve::plan_reasoning_budget(
+                tok,
+                crate::chat::MuseControlIds::from_tokenizer(tok),
+                req.max_tokens,
+                st.thinking_answer_reserve,
+            ) {
+                Ok(plan) => (
+                    st.thinking_answer_reserve,
+                    plan.reasoning_limit,
+                    plan.close_tokens,
+                ),
+                Err(crate::answer_reserve::ReservePlanError::InvalidRequest(msg)) => {
+                    return tag_reject_reason(
+                        anthropic_invalid_request(&msg),
+                        "invalid_thinking_answer_reserve",
+                    );
+                }
+                Err(crate::answer_reserve::ReservePlanError::Model(msg)) => {
+                    return tag_reject_reason(
+                        anthropic_error_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "api_error",
+                            &msg,
+                        ),
+                        "thinking_answer_reserve_unavailable",
+                    );
+                }
+            },
+            None => {
+                tracing::warn!(
+                    "thinking answer reserve disabled: server has no tokenizer configured to resolve Muse control tokens"
+                );
+                (crate::answer_reserve::ReservePolicy::Fixed(0), 0, Vec::new())
+            }
+        }
+    } else {
+        (crate::answer_reserve::ReservePolicy::Fixed(0), 0, Vec::new())
+    };
     let (tx, mut rx) = mpsc::unbounded_channel();
     let req_id = match try_enqueue_request(
         &st.app.sched,
@@ -163,6 +203,9 @@ pub(crate) async fn anthropic_messages_handler(
             json_mode: false,
             grammar: compiled_grammar,
             started_in_thinking: anth_thinking,
+            reserve_policy,
+            reasoning_limit,
+            reasoning_close_tokens,
             logprobs_top_n: None,
             return_progress: false,
             ignore_eos: false,

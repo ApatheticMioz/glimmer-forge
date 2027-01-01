@@ -371,6 +371,48 @@ pub(crate) async fn chat_completions_handler(
             }
         };
     let want_logprobs = logprobs_top_n.is_some();
+    let (reserve_policy, reasoning_limit, reasoning_close_tokens) = if start_thinking {
+        match st.tok.as_deref() {
+            Some(tok) => match crate::answer_reserve::plan_reasoning_budget(
+                tok,
+                crate::chat::MuseControlIds::from_tokenizer(tok),
+                max_tokens,
+                st.thinking_answer_reserve,
+            ) {
+                Ok(plan) => (
+                    st.thinking_answer_reserve,
+                    plan.reasoning_limit,
+                    plan.close_tokens,
+                ),
+                Err(crate::answer_reserve::ReservePlanError::InvalidRequest(msg)) => {
+                    return tag_reject_reason(
+                        openai_invalid_request(&msg, Some("max_tokens")),
+                        "invalid_thinking_answer_reserve",
+                    );
+                }
+                Err(crate::answer_reserve::ReservePlanError::Model(msg)) => {
+                    return tag_reject_reason(
+                        openai_error_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            &msg,
+                            "server_error",
+                            None,
+                            Some("thinking_answer_reserve_unavailable"),
+                        ),
+                        "thinking_answer_reserve_unavailable",
+                    );
+                }
+            },
+            None => {
+                tracing::warn!(
+                    "thinking answer reserve disabled: server has no tokenizer configured to resolve Muse control tokens"
+                );
+                (crate::answer_reserve::ReservePolicy::Fixed(0), 0, Vec::new())
+            }
+        }
+    } else {
+        (crate::answer_reserve::ReservePolicy::Fixed(0), 0, Vec::new())
+    };
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let req_id = match try_enqueue_request(
@@ -384,6 +426,9 @@ pub(crate) async fn chat_completions_handler(
             json_mode,
             grammar: compiled_grammar,
             started_in_thinking: start_thinking,
+            reserve_policy,
+            reasoning_limit,
+            reasoning_close_tokens,
             logprobs_top_n,
             return_progress,
             ignore_eos,

@@ -4,7 +4,7 @@
 use super::spec_mixed::flush_all_hidraft_pending;
 use super::state::{
     admission_queue_wait_ms, build_request_timings, flush_hidraft_pending, prefix_hash_1k,
-    ActiveSeq, GenRequest, PendingRequest, ServerMetrics, StreamEvent,
+    reap_finish_reason, ActiveSeq, GenRequest, PendingRequest, ServerMetrics, StreamEvent,
 };
 use crate::chat::{FastJsonGuard, PromptPart};
 use crate::dflash::{DFlash2Drafter, DF_RING_CAP, HD_TOK_Q8_BYTES};
@@ -267,7 +267,6 @@ pub(super) fn prepare_request<'a>(
     }
     Ok((all_tokens, vis_images))
 }
-
 pub(super) fn decode_reserve_pages(active: &[(usize, usize)], new_max_tokens: usize, has_active: bool) -> usize {
     if !has_active {
         return 0;
@@ -284,7 +283,6 @@ pub(super) fn decode_reserve_pages(active: &[(usize, usize)], new_max_tokens: us
     let new_decode_reserve = new_max_tokens.min(8192).div_ceil(KV_GLOBAL_PAGE);
     active_decode_reserve.saturating_add(new_decode_reserve)
 }
-
 fn victim_by_smallest_gen<'a, I>(iter: I) -> Option<usize>
 where
     I: Iterator<Item = (usize, &'a ActiveSeq)>,
@@ -390,7 +388,6 @@ pub(super) fn should_cache_finish_prefix(seq: &ActiveSeq) -> bool {
 pub(super) fn should_emit_done(seq: &ActiveSeq) -> bool {
     !seq.errored
 }
-
 pub(super) fn finish_seq(
     eng: &mut GlimmerEngine,
     drafter: Option<&DFlash2Drafter>,
@@ -478,13 +475,11 @@ pub(super) fn finish_seq(
             eng.stream.raw,
         );
     }
-
     rkv.release_pages(&mut eng.kv, &seq.page_tbl);
     free_swa.push(seq.swa_slot);
     if let Some(d) = seq.dflash_slot {
         free_df.push(d);
     }
-
     let ttft_ms = timings.ttft_ms.unwrap_or(0.0);
     let gen_ms = timings.decode_ms.unwrap_or(0.0);
     let draft_n_accepted = seq.gen_tokens.len().saturating_sub(seq.decode_steps.max(1));
@@ -527,7 +522,6 @@ pub(super) fn spawn_deferred_suffixes(active: &mut [ActiveSeq], tok: &Arc<Tokeni
         }
     }
 }
-
 pub(super) fn admit_waiting(
     eng: &mut GlimmerEngine,
     drafter: &mut Option<DFlash2Drafter>,
@@ -670,6 +664,14 @@ pub(super) fn admit_waiting(
         if req.tx.is_closed() {
             continue;
         }
+        // Re-plan the answer reserve against the effective output budget:
+        // min(requested max_tokens, remaining context after the prompt).
+        let (effective_reasoning_limit, effective_close_tokens) = match crate::answer_reserve::effective_plan_for_request(
+            req.max_tokens, ptoks.len(), metrics.max_ctx, req.reserve_policy, req.reasoning_limit, &req.reasoning_close_tokens,
+        ) {
+            Ok(plan) => plan,
+            Err(msg) => { let _ = req.tx.send(StreamEvent::Error(msg)); continue; }
+        };
         // Estimate prefix hit BEFORE room/in-flight checks so warm hits are
         // charged only for their uncached delta and do not HoL-block behind
         // large cold requests. Bounded lookahead + head-age guard prevent
@@ -805,7 +807,6 @@ pub(super) fn admit_waiting(
                 prefix_hashes: cps,
             });
         }
-
         metrics.prompt_tokens_total.fetch_add(ptoks.len() as u64, Ordering::Relaxed);
         metrics.cached_tokens_total.fetch_add(matched as u64, Ordering::Relaxed);
         if let Err(e) = eng.kv.reset_hidraft_q_slot(swa_slot, eng.stream.raw) {
@@ -855,7 +856,6 @@ pub(super) fn admit_waiting(
             (false, None, Vec::new())
         };
         let history = ptoks.clone();
-
         let prefill_start = Instant::now();
         let queue_wait_ms = admission_queue_wait_ms(t_queue_enter, t_admit_decision);
         metrics.queue_wait_ms_total.fetch_add(queue_wait_ms, Ordering::Relaxed);
@@ -937,8 +937,9 @@ pub(super) fn admit_waiting(
             restore_pages_deferred, restore_pages_dead, restore_bytes_spilled, restore_pages_attempted,
             restore_scan_ms, restore_snap_resolve_ms, restore_alloc_ms, restore_ram_ms, restore_disk_ms, restore_h2d_ms,
             spec_proposed: 0, spec_accepted: 0, spec_steps: 0,
-            seen_thinking_switch: false,
-            started_in_thinking: req.started_in_thinking,
+            seen_thinking_switch: false, started_in_thinking: req.started_in_thinking,
+            reasoning_limit: effective_reasoning_limit, reasoning_close_tokens: effective_close_tokens,
+            reasoning_force_idx: None, reasoning_budget_finished: false, forced_answer_tokens: 0, stop_floor: None,
             stopped_by_emit: false,
             errored: false,
             first_emitted: false,
@@ -982,17 +983,9 @@ pub(super) fn reap_finished(
         let done_len = s.prefill_done && (s.gen_tokens.len() >= s.max_tokens || done_ctx);
         let done_json = s.json_guard.enabled && s.json_guard.finished;
         let closed = s.tx.is_closed();
-        let hit_stop = s.stop_strings.iter().any(|st| !st.is_empty() && s.gen_text.ends_with(st));
+        let hit_stop = s.stop_suffix_matches();
         if s.stopped_by_emit || done_len || done_json || closed || hit_stop {
-            let reason = if s.errored {
-                "error"
-            } else if done_len {
-                "length"
-            } else if closed {
-                "cancelled"
-            } else {
-                "stop"
-            };
+            let reason = reap_finish_reason(s.errored, done_len, closed, s.forced_close_without_answer());
             finish_seq(eng, drafter, rkv, active, i, free_swa, free_df, reason, metrics);
         }
     }

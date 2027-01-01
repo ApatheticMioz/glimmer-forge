@@ -7,10 +7,10 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
 
 - Single binary crate: `src/main.rs` (thin entry point: `Cli`/`Cmd` clap
   structs, `parse_lora_scaled`, and `main()` subcommand dispatch) declares
-  every top-level module (`main.rs:3-22`: `chat`, `cli`, `config`, `cuda`,
-  `diagnostics`, `dflash`, `engine`, `ffi`, `gguf`, `iq`, `planner`, `radix`,
-  `scheduler`, `selftest`, `server`, `spec`, `spec_grow`, `tokenizer`, `video`
-  (with `video_tests` as a child test module declared via `#[path]` in
+  every top-level module (`main.rs`: `answer_reserve`, `chat`, `cli`, `config`,
+  `cuda`, `diagnostics`, `dflash`, `engine`, `ffi`, `gguf`, `iq`, `planner`,
+  `radix`, `scheduler`, `selftest`, `server`, `spec`, `spec_grow`, `tokenizer`,
+  `video` (with `video_tests` as a child test module declared via `#[path]` in
   `video.rs`), `vision`, `weights`).
   Submodules live under `src/iq/`, `src/radix/`, `src/scheduler/`, `src/dflash/`,
   `src/diagnostics/`, `src/weights/`, `src/cli/`, `src/selftest/`, `src/chat/`,
@@ -68,6 +68,34 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
 - `vision.rs`: host-first `ParkedVision` (`load_host_first`) kept in
   pageable host RAM and uploaded per image; `--vision-mode
   auto|parked|resident` selects auto, parked, or resident placement.
+- `answer_reserve.rs`: thinking answer-reserve policy and forced-close
+  planning shared by `server/`, `cli/serve.rs`, and `scheduler/admission.rs`.
+  `ReservePolicy` is `Auto` or `Fixed(N)` (no sentinel); `parse_thinking_answer_reserve`
+  parses `auto`/`0`/integer and CLI validation rejects bad values before model
+  load. Auto reserves `min(max(512, cap/4), cap/2)` only for `cap >=
+  AUTO_RESERVE_MIN_CAP` (256; below that the reserve leaves at most `cap/2`
+  reasoning tokens, entirely inside the 64-token forced-close burst window, so
+  short requests keep normal speculative decode) and disables deterministically
+  below 256 or when that reserve + injected close header + 1 reasoning token
+  does not fit;
+  `Fixed(N)` is honored exactly and rejected (HTTP 400, code
+  `invalid_thinking_answer_reserve`, param `max_tokens`) when infeasible. The
+  injected close is `<|eom|><|start|>assistant to=user<|message|>`; its leading
+  `<|eom|>` is emitted to parsers/SSE but excluded from `completion_tokens`
+  (existing control-token convention), while the remaining header tokens count
+  in `completion_tokens` and not `reasoning_tokens`/content. `plan_reasoning_budget`
+  validates required Muse control IDs exist, are special, and encode/decode the
+  canonical close in order (clean 500 `thinking_answer_reserve_unavailable` on
+  tokenizer/model mismatch, no panic). `effective_plan_for_request` re-plans
+  against `min(max_tokens, max_ctx - prompt_len)` at admission; fixed budgets
+  that no longer fit fail with an `exceeds max_ctx` error mapped to 400, never
+  silently truncate. Scheduler forced-close state is per-sequence, routes only
+  that sequence to plain decode within `SPEC_MAX_BURST` of its limit (derived
+  from `SINGLE_SUFFIX_MAX_DRAFT`/`SPEC_BATCH_MAX_M`), enforces the boundary
+  defensively inside spec emission, and ignores stop strings inside the forced
+  header via `stop_floor`. A forced close that completes with zero sampled
+  answer/tool-call tokens (`forced_answer_tokens == 0`) reports `length`
+  (`max_tokens` on `/v1/messages`) instead of a silent empty `stop`.
 - `engine/` (via `src/engine/mod.rs`, which holds `GlimmerEngine`,
   `ModelBackend`, the `KV_*`/`MAX_TOPK` constants, constructors, and
   `launch_*` helpers; `resolve_min_free_vram_mib` resolves

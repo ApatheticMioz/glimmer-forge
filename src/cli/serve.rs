@@ -125,6 +125,13 @@ pub struct ServeArgs {
     /// Bounded request queue capacity; overflow is rejected with HTTP 503.
     #[arg(long, default_value_t = 256, help_heading = "Advanced")]
     pub max_waiting_requests: usize,
+    /// Output tokens kept for the final answer while reasoning is active:
+    /// `auto` (default: min(max(512, cap/4), cap/2) for cap >= 256; auto
+    /// disables itself below 256 or when that reserve plus the close header
+    /// leaves no reasoning token), an exact token count (infeasible counts are
+    /// rejected with HTTP 400), or `0` to disable.
+    #[arg(long, env = "GLIMMER_THINKING_ANSWER_RESERVE", default_value = "auto", help_heading = "Advanced")]
+    pub thinking_answer_reserve: String,
 }
 
 impl ServeArgs {
@@ -234,6 +241,8 @@ pub fn validate_serve_args(
     }
     let _ = args.build_video_config()?;
     let _ = server::resolve_default_reasoning_effort().map_err(|e| anyhow::anyhow!(e))?;
+    let _ = server::parse_thinking_answer_reserve(&args.thinking_answer_reserve)
+        .map_err(|e| anyhow::anyhow!(e))?;
     if let Some(mib) = args.snapshot_cache_mib {
         if mib == 0 {
             bail!("--snapshot-cache-mib / GLIMMER_SNAPSHOT_CACHE_MIB must be a positive integer (MiB)");
@@ -263,6 +272,10 @@ pub fn run_serve(
     // StartupCard weights delta isolates weights + KV + scratch + LoRA.
     let vram_at_engine: Option<(usize, usize)> = cuda::vram_info().ok();
     validate_serve_args(&args, draft_path.as_deref(), mmproj_path.as_deref())?;
+    let thinking_answer_reserve = server::parse_thinking_answer_reserve(&args.thinking_answer_reserve)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let control_ids = chat::MuseControlIds::require_from_tokenizer(&tok)
+        .map_err(|e| anyhow::anyhow!(e))?;
     // Off by default (`DiagnosticsSink::new` returns `Ok(None)`); build
     // before the scheduler so disk-prune forwarding has a live sink.
     let diagnostics_sink = args.build_diagnostics_sink()?;
@@ -372,7 +385,6 @@ pub fn run_serve(
     // zero-config auto-binding in Castor and other OpenAI clients; `/v1/chat/completions` &
     // `/v1/messages` continue accepting any requested `model` string such as `qwen4-35b-a3b`).
     let aliases = vec![args.alias.clone()];
-    let control_ids = chat::MuseControlIds::from_tokenizer(&tok);
     let tok_arc = std::sync::Arc::new(tok);
     let telemetry = std::sync::Arc::new(server::PromTelemetry::default());
     let disk_tier: Option<(DiskKvTier, Vec<DiscoveredBlock>, Vec<u64>)> =
@@ -554,6 +566,7 @@ pub fn run_serve(
         telemetry,
         video_cfg: Some(video_cfg),
         default_reasoning_strength,
+        thinking_answer_reserve,
         on_ready,
         ..server::ServerOptions::default()
     };

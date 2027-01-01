@@ -125,6 +125,32 @@ fn spec_wave_prof() -> &'static Mutex<SpecWaveProf> {
     P.get_or_init(|| Mutex::new(SpecWaveProf::new()))
 }
 
+/// Split decodable sequences into spec-eligible and plain-only indices.
+/// Only sequences whose reasoning budget is within one speculative burst
+/// (or already forcing) are routed to the plain path; peers keep speculating.
+pub(super) fn partition_spec_plain(
+    active: &[ActiveSeq],
+    max_ctx: usize,
+) -> (Vec<usize>, Vec<usize>) {
+    let mut spec_idx = Vec::with_capacity(active.len());
+    let mut plain_idx = Vec::with_capacity(active.len());
+    for (i, s) in active.iter().enumerate() {
+        if !s.prefill_done {
+            continue;
+        }
+        if !s.reasoning_force_active()
+            && s.dflash_slot.is_some()
+            && s.df_taps_seeded >= 1
+            && s.pos.saturating_add(17) < max_ctx
+        {
+            spec_idx.push(i);
+        } else {
+            plain_idx.push(i);
+        }
+    }
+    (spec_idx, plain_idx)
+}
+
 pub(super) fn step_batched_spec(
     eng: &mut GlimmerEngine,
     df: &DFlash2Drafter,
@@ -136,21 +162,7 @@ pub(super) fn step_batched_spec(
     eom: u32,
     metrics: &ServerMetrics,
 ) -> Result<()> {
-    let mut spec_idx: Vec<usize> = Vec::with_capacity(active.len());
-    let mut plain_idx: Vec<usize> = Vec::with_capacity(active.len());
-    for (i, s) in active.iter().enumerate() {
-        if !s.prefill_done {
-            continue;
-        }
-        if s.dflash_slot.is_some()
-            && s.df_taps_seeded >= 1
-            && s.pos + 17 < metrics.max_ctx
-        {
-            spec_idx.push(i);
-        } else {
-            plain_idx.push(i);
-        }
-    }
+    let (spec_idx, plain_idx) = partition_spec_plain(active, metrics.max_ctx);
     let decoding_count = spec_idx.len() + plain_idx.len();
     // Aligned with the 2..=32 dispatch gates in `scheduler/mod.rs` and
     // `spec_mixed.rs`; batched speculation for 33..=64 sequences is untested.
@@ -579,6 +591,16 @@ pub(super) fn step_batched_spec_wave(
         let mut stopped = false;
         let want_seq_lp = seq.logprobs_top_n.is_some();
         for (acc_i, &t) in accepted.iter().enumerate() {
+            if seq.spec_reasoning_boundary_reached() {
+                let _ = seq.tx.send(StreamEvent::Error(
+                    "reasoning budget reached inside speculative emission".into(),
+                ));
+                seq.errored = true;
+                seq.stopped_by_emit = true;
+                seq.anchor = eos;
+                stopped = true;
+                break;
+            }
             seq.history.push(t);
             let node_idx = path[acc_i];
             let rids = &ti_seq[node_idx * MAX_TOPK..(node_idx + 1) * MAX_TOPK];
@@ -593,7 +615,7 @@ pub(super) fn step_batched_spec_wave(
             } else {
                 None
             };
-            if emit_seq_token_isolated(seq, tok, t, eos, eot, eom, lr) {
+            if emit_seq_token_isolated(seq, tok, t, eos, eot, eom, lr, false) {
                 stopped = true;
                 break;
             }
@@ -626,6 +648,15 @@ pub(super) fn step_batched_spec_wave(
             }
         }
         seq.df_ema = seq.gov.ema_committed;
+        if !stopped && seq.spec_reasoning_boundary_reached() {
+            let _ = seq.tx.send(StreamEvent::Error(
+                "reasoning budget reached inside speculative emission".into(),
+            ));
+            seq.errored = true;
+            seq.stopped_by_emit = true;
+            seq.anchor = eos;
+            stopped = true;
+        }
         if !stopped {
             seq.anchor = bonus;
             let last_node = *path.last().unwrap();
@@ -641,7 +672,7 @@ pub(super) fn step_batched_spec_wave(
             } else {
                 None
             };
-            emit_seq_token_isolated(seq, tok, bonus, eos, eot, eom, lr);
+            emit_seq_token_isolated(seq, tok, bonus, eos, eot, eom, lr, false);
         } else {
             seq.anchor = eos;
         }
@@ -664,14 +695,18 @@ pub(super) fn step_batched_spec_wave(
         // Sample before advancing `history`/`pos`/`decode_steps` so an
         // errored seq leaves no phantom advance; `seq.pos + 1` keeps the
         // RNG seed position identical to the post-increment value.
-        let (nxt, emitted_logit) = match sample_with_guard(row_ids, row_vals, &seq.params, seq.pos + 1, &mut seq.json_guard, &mut *eng, plain_offs[k], metrics) {
-            Ok(pair) => pair,
-            Err(e) => {
-                let _ = seq.tx.send(StreamEvent::Error(format!("grammar error: {}", e)));
-                seq.errored = true;
-                seq.stopped_by_emit = true;
-                seq.anchor = eos;
-                continue;
+        let (nxt, emitted_logit, forced) = if let Some(forced_id) = seq.take_forced_reasoning_token() {
+            (forced_id, None, true)
+        } else {
+            match sample_with_guard(row_ids, row_vals, &seq.params, seq.pos + 1, &mut seq.json_guard, &mut *eng, plain_offs[k], metrics) {
+                Ok((id, logit)) => (id, logit, false),
+                Err(e) => {
+                    let _ = seq.tx.send(StreamEvent::Error(format!("grammar error: {}", e)));
+                    seq.errored = true;
+                    seq.stopped_by_emit = true;
+                    seq.anchor = eos;
+                    continue;
+                }
             }
         };
         seq.history.push(seq.anchor);
@@ -679,12 +714,12 @@ pub(super) fn step_batched_spec_wave(
         seq.decode_steps += 1;
         seq.anchor = nxt;
         metrics.gen_tokens_total.fetch_add(1, Ordering::Relaxed);
-        let lr = if seq.logprobs_top_n.is_some() {
+        let lr = if seq.logprobs_top_n.is_some() && !forced {
             Some(LogitRow { ids: row_ids, vals: row_vals, row_lse: eng.last_topk_lse[off], emitted_logit })
         } else {
             None
         };
-        emit_seq_token_isolated(seq, tok, nxt, eos, eot, eom, lr);
+        emit_seq_token_isolated(seq, tok, nxt, eos, eot, eom, lr, forced);
     }
 
     // Pack piggybacked prefill tail-ring taps BEFORE advancing seq.pos.

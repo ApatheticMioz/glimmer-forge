@@ -12,8 +12,11 @@ pub const GROW_TAIL_LAMBDA: f32 = 0.04;
 /// (exact 1:1 with `k_blk=16`/`8`; paired with the 2-CTA/SM `Cfg<8,8>` global
 /// attention and `256x64`/`128x64` persistent GEMM) and `40` for `n_spec >= 5`
 /// (the `M=40 K=6` A/B winner on `multiproj N=8`).
+/// Maximum rows in a batched speculative verify wave.
+pub const SPEC_BATCH_MAX_M: usize = 64;
+
 pub fn batch_max_m_for(n_spec: usize) -> usize {
-    if n_spec <= 4 { 64 } else { 40 }
+    if n_spec <= 4 { SPEC_BATCH_MAX_M } else { 40 }
 }
 
 /// Tail-marginal floor for `grow_together`: `GROW_TAIL_LAMBDA` (`0.04`) for

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-fn test_seq(prompt_tokens: Vec<u32>, pos: usize) -> (ActiveSeq, mpsc::UnboundedReceiver<StreamEvent>) {
+pub(super) fn test_seq(prompt_tokens: Vec<u32>, pos: usize) -> (ActiveSeq, mpsc::UnboundedReceiver<StreamEvent>) {
     let (tx, rx) = mpsc::unbounded_channel();
     let prompt_len = prompt_tokens.len();
     // All scheduler tests use EOT=999; precompute as admission does.
@@ -79,6 +79,12 @@ fn test_seq(prompt_tokens: Vec<u32>, pos: usize) -> (ActiveSeq, mpsc::UnboundedR
         restore_disk_ms: 0.0, restore_h2d_ms: 0.0, spec_proposed: 0, spec_accepted: 0, spec_steps: 0,
         seen_thinking_switch: false,
         started_in_thinking: true,
+        reasoning_limit: 0,
+        reasoning_close_tokens: Vec::new(),
+        reasoning_force_idx: None,
+        reasoning_budget_finished: false,
+        forced_answer_tokens: 0,
+        stop_floor: None,
         stopped_by_emit: false,
         errored: false,
         first_emitted: false,
@@ -488,13 +494,13 @@ fn eom_eot_control_tokens_stay_aligned_with_completion_tokens_and_isolate_errors
 
     let row2 = LogitRow { ids: &[2], vals: &[1.0], row_lse: 2.0, emitted_logit: None };
     let row1 = LogitRow { ids: &[1], vals: &[1.0], row_lse: 2.0, emitted_logit: None };
-    assert!(!emit_seq_token_isolated(&mut seq, &tok, 2, 3, 2, 1, Some(row2)));
-    assert!(!emit_seq_token_isolated(&mut seq, &tok, 1, 3, 2, 1, Some(row1)));
+    assert!(!emit_seq_token_isolated(&mut seq, &tok, 2, 3, 2, 1, Some(row2), false));
+    assert!(!emit_seq_token_isolated(&mut seq, &tok, 1, 3, 2, 1, Some(row1), false));
     assert_eq!(seq.gen_tokens.len(), 0);
     assert_eq!(seq.logprobs.len(), 0);
 
     let row0 = LogitRow { ids: &[0], vals: &[2.0], row_lse: 2.5, emitted_logit: None };
-    assert!(!emit_seq_token_isolated(&mut seq, &tok, 0, 3, 2, 1, Some(row0)));
+    assert!(!emit_seq_token_isolated(&mut seq, &tok, 0, 3, 2, 1, Some(row0), false));
     assert_eq!(seq.gen_tokens.len(), 1);
     assert_eq!(seq.logprobs.len(), 1);
 
@@ -506,7 +512,7 @@ fn eom_eot_control_tokens_stay_aligned_with_completion_tokens_and_isolate_errors
     assert!(matches!(ev2, StreamEvent::Token { id: 0, logprob: Some(_), .. }));
 
     let bad_row = LogitRow { ids: &[0], vals: &[2.0], row_lse: -1e30, emitted_logit: None };
-    assert!(emit_seq_token_isolated(&mut seq, &tok, 0, 3, 2, 1, Some(bad_row)));
+    assert!(emit_seq_token_isolated(&mut seq, &tok, 0, 3, 2, 1, Some(bad_row), false));
     assert!(seq.errored);
     assert!(matches!(rx.try_recv().unwrap(), StreamEvent::Error(_)));
 }
@@ -546,7 +552,7 @@ fn utf8_tail_flushed_before_eom_eot_survives_stream_parser() {
 
     // Seed dangling multibyte bytes right before <|eom|> (non-stopping control transition).
     assert_eq!(seq.decode_utf8_incremental(&[0xF0, 0x9F]), "");
-    assert!(!emit_seq_token_isolated(&mut seq, &tok, 1, 3, 2, 1, None));
+    assert!(!emit_seq_token_isolated(&mut seq, &tok, 1, 3, 2, 1, None, false));
     assert_eq!(seq.gen_text, "\u{FFFD}<|eom|>");
     assert!(seq.utf8_pending.is_empty());
 
@@ -576,7 +582,7 @@ fn utf8_tail_flushed_before_eom_eot_survives_stream_parser() {
 
     // Seed dangling multibyte bytes right before <|eot|> (stopping transition).
     assert_eq!(seq.decode_utf8_incremental(&[0xE2, 0x82]), "");
-    assert!(emit_seq_token_isolated(&mut seq, &tok, 2, 3, 2, 1, None));
+    assert!(emit_seq_token_isolated(&mut seq, &tok, 2, 3, 2, 1, None, false));
     assert!(seq.utf8_pending.is_empty());
 
     let mut parser2 = MuseStreamParser::new_with_control_ids(false, false, ctrl);

@@ -159,14 +159,18 @@ pub(super) fn step_batched_decode_plain(
             // Sample before advancing `history`/`pos`/`decode_steps` so an
             // errored seq leaves no phantom advance; `seq.pos + 1` keeps
             // the RNG seed position identical to the post-increment value.
-            let (nxt, emitted_logit) = match sample_with_guard(row_ids, row_vals, &seq.params, seq.pos + 1, &mut seq.json_guard, &mut *eng, j, metrics) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    let _ = seq.tx.send(StreamEvent::Error(format!("grammar error: {}", e)));
-                    seq.errored = true;
-                    seq.stopped_by_emit = true;
-                    seq.anchor = eos;
-                    continue;
+            let (nxt, emitted_logit, forced) = if let Some(forced_id) = seq.take_forced_reasoning_token() {
+                (forced_id, None, true)
+            } else {
+                match sample_with_guard(row_ids, row_vals, &seq.params, seq.pos + 1, &mut seq.json_guard, &mut *eng, j, metrics) {
+                    Ok((id, logit)) => (id, logit, false),
+                    Err(e) => {
+                        let _ = seq.tx.send(StreamEvent::Error(format!("grammar error: {}", e)));
+                        seq.errored = true;
+                        seq.stopped_by_emit = true;
+                        seq.anchor = eos;
+                        continue;
+                    }
                 }
             };
             seq.history.push(seq.anchor);
@@ -179,7 +183,7 @@ pub(super) fn step_batched_decode_plain(
             } else {
                 None
             };
-            emit_seq_token_isolated(seq, tok, nxt, eos, eot, eom, lr);
+            emit_seq_token_isolated(seq, tok, nxt, eos, eot, eom, lr, forced);
         }
     }
     Ok(())

@@ -84,7 +84,29 @@ pub(super) fn make_test_tokenizer() -> Arc<Tokenizer> {
         ("hello", false),
         ("world", false),
         ("<|eot|>", true),
+        ("<|eom|>", true),
+        ("<|start|>", true),
+        ("<|message|>", true),
+        ("assistant\u{0120}to=user", false),
     ]))
+}
+
+pub(super) fn make_test_state_with_control_ids(
+    control_ids: MuseControlIds,
+) -> (Arc<AppState>, mpsc::Receiver<GenRequest>) {
+    let (req_tx, req_rx) = mpsc::channel(64);
+    let state = Arc::new(AppState {
+        sched: EngineSchedulerHandle {
+            req_tx,
+            metrics: make_metrics("muse-test"),
+            next_req_id: AtomicU64::new(initial_req_id()),
+        },
+        aliases: vec!["muse-test".to_string()],
+        raw_turn_cache: RwLock::new(RawTurnCache::default()),
+        control_ids,
+        diagnostics: None,
+    });
+    (state, req_rx)
 }
 
 #[test]
