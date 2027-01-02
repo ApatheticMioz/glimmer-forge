@@ -156,43 +156,31 @@ fn stub_engine() -> GlimmerEngine {
 }
 
 #[test]
-fn spawn_scheduler_publishes_post_chain_prune_metrics_before_ready() {
+fn spawn_scheduler_publishes_startup_disk_metrics_before_ready() {
     let dir = tempfile::tempdir().unwrap();
     let fp = 0x5151_5151u128;
-    let tier = crate::radix::DiskKvTier::open_with_reserve(
+    let (tier, _blocks, _snaps) = crate::radix::DiskKvTier::open_with_reserve(
         dir.path(),
         fp,
         1 << 30,
         Some(1024),
     )
-    .unwrap()
-    .0;
-    tier.enqueue_page(0x10, 0, 0, KV_GLOBAL_PAGE as u16, Arc::from([1u8; 16]));
-    tier.enqueue_page(0x11, 0x99, 1, KV_GLOBAL_PAGE as u16, Arc::from([2u8; 16]));
-    let deadline = Instant::now() + std::time::Duration::from_secs(10);
-    while tier.writes.load(Ordering::SeqCst) < 2 {
-        assert!(Instant::now() < deadline, "timed out waiting for disk writes");
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-    let expected = tier.stats().used_bytes / 2;
-    let ns_dir = tier.namespace_dir.clone();
-    let kept_path = ns_dir.join(format!("blk_{:016x}.fgkv", 0x10u64));
-    let pruned_path = ns_dir.join(format!("blk_{:016x}.fgkv", 0x11u64));
-    assert!(kept_path.exists() && pruned_path.exists());
-    let discovered = vec![
-        DiscoveredBlock {
-            hash: 0x10,
-            parent_hash: 0,
-            block_idx: 0,
-            block_len: KV_GLOBAL_PAGE as u16,
-        },
-        DiscoveredBlock {
-            hash: 0x11,
-            parent_hash: 0x99,
-            block_idx: 1,
-            block_len: KV_GLOBAL_PAGE as u16,
-        },
-    ];
+    .unwrap();
+    let expected_used = {
+        let mut seed = crate::radix::RadixKvManager::new_with_tiers(
+            64,
+            128,
+            0,
+            Some((tier.clone(), Vec::new(), Vec::new())),
+            std::ptr::null_mut(),
+        )
+        .unwrap();
+        assert!(seed.test_write_snapshot_page(0x10, &[1u8; 16]));
+        let used = seed.disk_used_bytes();
+        assert!(used > 0);
+        let _ = seed.disk_stats();
+        used
+    };
     let tok = Arc::new(Tokenizer::from_test_pieces(&[
         ("hello", false),
         ("<|image_start|>", true),
@@ -210,33 +198,123 @@ fn spawn_scheduler_publishes_post_chain_prune_metrics_before_ready() {
         1,
         Arc::new(PromTelemetry::default()),
         0,
-        Some((tier, discovered, Vec::new())),
+        Some((tier, Vec::new(), Vec::new())),
         None,
         8,
-    );
-    assert_eq!(
-        handle.metrics.kv_disk_bytes.load(Ordering::Relaxed),
-        expected,
-        "initial metrics must exclude the chain-pruned orphan block"
-    );
-    assert!(
-        !pruned_path.exists(),
-        "synchronous startup chain prune must remove the orphan page file"
-    );
-    assert!(
-        kept_path.exists(),
-        "the valid root page file must remain after startup pruning"
-    );
-    assert_eq!(
-        handle.metrics.kv_disk_evictions_total.load(Ordering::Relaxed),
-        1,
-        "startup chain pruning must publish the eviction counter"
-    );
+    )
+    .unwrap();
+    // Recovery runs synchronously before spawn_scheduler returns, so the
+    // recovered durable bytes are already published on the handle.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while handle.metrics.kv_disk_bytes.load(Ordering::Relaxed) != expected_used {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "recovered durable page+snapshot bytes must be published: got {} expected {expected_used}",
+            handle.metrics.kv_disk_bytes.load(Ordering::Relaxed)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     assert_eq!(
         handle.metrics.kv_disk_errors_total.load(Ordering::Relaxed),
         0,
-        "successful startup pruning must not report disk errors"
+        "clean recovery must not report disk errors"
     );
     assert!(handle.metrics.kv_disk_free_bytes.load(Ordering::Relaxed) > 0);
     drop(handle);
+}
+
+#[test]
+fn attack_startup_init_failure_must_not_signal_ready_and_panic() {
+    let dir = tempfile::tempdir().unwrap();
+    let fp = 0x6262_6262u128;
+    let (tier, _, _) = crate::radix::DiskKvTier::open_with_reserve(
+        dir.path(),
+        fp,
+        1 << 30,
+        Some(1024),
+    )
+    .unwrap();
+    // Hold the namespace lock so the scheduler's CacheStateMachine::open
+    // fails during startup.
+    let ns = crate::radix::kvcore::keys::NamespaceKey::new(fp, 0, 0, 1);
+    let _holder = crate::radix::kvcore::machine::CacheStateMachine::open(
+        &tier.namespace_dir,
+        ns,
+        crate::radix::kvcore::records::CoreConfig::new(1 << 30),
+        Arc::new(crate::radix::kvcore::files::FsOps),
+    )
+    .expect("hold namespace lock");
+    let tok = Arc::new(Tokenizer::from_test_pieces(&[
+        ("hello", false),
+        ("<|image_start|>", true),
+        ("<|image_end|>", true),
+    ]));
+    let res = spawn_scheduler(
+        stub_engine(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        tok,
+        "test".to_string(),
+        1,
+        Arc::new(PromTelemetry::default()),
+        0,
+        Some((tier, Vec::new(), Vec::new())),
+        None,
+        8,
+    );
+    let err = res.err().expect("locked namespace must fail startup cleanly");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("locked"), "expected lock error, got: {msg}");
+}
+
+#[test]
+fn attack_startup_post_init_setup_panic_must_not_signal_ready() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let fp = 0x6363_6363u128;
+    let (tier, _, _) = crate::radix::DiskKvTier::open_with_reserve(
+        dir.path(),
+        fp,
+        1 << 30,
+        Some(1024),
+    )
+    .unwrap();
+    // Tokenizer missing the required <|image_start|> piece passes model/token
+    // setup, but scheduler setup panics on it AFTER init_tx sends Ok.
+    let tok = Arc::new(Tokenizer::from_test_pieces(&[("hello", false)]));
+    let panicked = Arc::new(AtomicBool::new(false));
+    let p2 = panicked.clone();
+    std::panic::set_hook(Box::new(move |_| {
+        p2.store(true, Ordering::SeqCst);
+    }));
+    let res = spawn_scheduler(
+        stub_engine(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        tok,
+        "test".to_string(),
+        1,
+        Arc::new(PromTelemetry::default()),
+        0,
+        Some((tier, Vec::new(), Vec::new())),
+        None,
+        8,
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !panicked.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let _ = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|info| eprintln!("{info}")));
+    assert!(
+        res.is_err(),
+        "spawn_scheduler returned Ok/HTTP-ready while thread panicked during post-init setup (panicked={})",
+        panicked.load(Ordering::SeqCst)
+    );
 }

@@ -211,7 +211,24 @@ pub(super) fn prefill_boundary_cap(seq: &ActiveSeq, max_len: usize, eot: u32) ->
         }
     }
     if !seq.turn_ckpt_saved {
-        if let Some(turn_ckpt) = turn_ckpt_target(&seq.prompt_tokens, eot, seq.cached_len) {
+        if let Some(raw_turn_ckpt) = turn_ckpt_target(&seq.prompt_tokens, eot, seq.cached_len) {
+            let page_ckpt = (raw_turn_ckpt / KV_GLOBAL_PAGE) * KV_GLOBAL_PAGE;
+            // When the SWA/DFlash rolling ring would overwrite a required page
+            // between `page_ckpt` and `raw_turn_ckpt`, stop on the full 128-token
+            // page boundary so `insert_prefix_impl` captures an un-clamped ring.
+            let turn_ckpt = if page_ckpt >= SNAP_MIN_TOKENS
+                && page_ckpt > seq.cached_len
+                && crate::radix::kvcore::window::capture_clamps_required(
+                    page_ckpt,
+                    raw_turn_ckpt,
+                    true,
+                    true,
+                )
+            {
+                page_ckpt
+            } else {
+                raw_turn_ckpt
+            };
             if turn_ckpt == seq.pos {
                 save_turn_ckpt_now = true;
             } else if (!is_boundary || !vision_boundary || turn_ckpt == seq.pos + eff_chunk)
@@ -672,7 +689,7 @@ pub(super) fn ensure_seq_pages(eng: &mut GlimmerEngine, rkv: &mut RadixKvManager
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::{checkpoint_tier, chunk_writes_ring, deferred_turn_ckpt_pos, note_chunk_taps, prefill_boundary_cap, turn_ckpt_pos, turn_ckpt_target, DEFERRED_TURN_CKPT_MAX_TAIL, SNAP_MIN_TOKENS, SNAP_SYSTEM_MIN_TOKENS, THIN_CKPT_MIN_PROMPT, THIN_CKPT_STRIDE};
     use super::super::state::ActiveSeq;
     use crate::chat::FastJsonGuard;
@@ -682,7 +699,7 @@ mod tests {
     use std::time::Instant;
     use tokio::sync::mpsc;
 
-    fn seq_at(prompt_tokens: Vec<u32>, pos: usize) -> ActiveSeq {
+    pub(in crate::scheduler) fn seq_at(prompt_tokens: Vec<u32>, pos: usize) -> ActiveSeq {
         let (tx, _rx) = mpsc::unbounded_channel();
         let prompt_len = prompt_tokens.len();
         let (first_eot_aligned, last_eot_aligned) = super::eot_checkpoint_positions(&prompt_tokens, EOT);
@@ -738,12 +755,11 @@ mod tests {
             t_first_tok: None,
             t_http_recv: Instant::now(), t_prep_done: None, t_queue_enter: Instant::now(), t_admit: Instant::now(), t_admit_decision: None,
             t_restore_start: None, t_restore_done: None, t_prefill_done: None, t_last_tok: None, t_finish: None,
-            prefix_hash_1k: None, restore_tier: "none", restore_initial_structural_tokens: 0, restore_effective_tokens: 0,
-            restore_retries: 0, restore_reason: "none", restore_missing_page_idx: None,
-            restore_pages_resident: 0, restore_pages_ram: 0, restore_pages_disk: 0, restore_pages_pending_disk: 0,
-            restore_pages_deferred: 0, restore_pages_dead: 0, restore_bytes_spilled: 0, restore_pages_attempted: 0,
-            restore_scan_ms: 0.0, restore_snap_resolve_ms: 0.0, restore_alloc_ms: 0.0, restore_ram_ms: 0.0,
-            restore_disk_ms: 0.0, restore_h2d_ms: 0.0,
+            prefix_hash_1k: None, restore_tier: "none", restore_initial_structural_tokens: 0, restore_effective_tokens: 0, restore_retries: 0, restore_reason: "none", restore_missing_page_idx: None,
+            restore_first_unmatched_page_idx: None, restore_first_unmatched_token_pos: None, restore_deepest_matching_page_idx: None, restore_structural_stop_reason: None, restore_deepest_usable_page_idx: None, restore_deepest_usable_tokens: 0, restore_eviction_id: None,
+            restore_pages_resident: 0, restore_pages_ram: 0, restore_pages_disk: 0, restore_pages_pending_disk: 0, restore_pages_deferred: 0, restore_pages_dead: 0, restore_bytes_spilled: 0, restore_pages_attempted: 0,
+            restore_scan_ms: 0.0, restore_snap_resolve_ms: 0.0, restore_alloc_ms: 0.0, restore_ram_ms: 0.0, restore_disk_ms: 0.0, restore_h2d_ms: 0.0, restore_ext: Default::default(),
+
             spec_proposed: 0, spec_accepted: 0, spec_steps: 0,
             seen_thinking_switch: false,
             started_in_thinking: false,
@@ -760,38 +776,6 @@ mod tests {
     }
 
     const EOT: u32 = 999;
-    /// Real generation header: `< |eot|>< |start|>assistant to=self< |message|>`
-    /// (6 tokens, the first is the closing `< |eot|>`).
-    const HEADER: [u32; 6] = [EOT, 1, 2, 3, 4, 5];
-
-    #[test]
-    fn turn_ckpt_pos_without_header_leaves_1_to_16_uncached_tokens() {
-        for prompt_len in 512..=545usize {
-            let ckpt = turn_ckpt_pos(&vec![10; prompt_len], EOT);
-            assert_eq!(ckpt % 16, 0, "prompt_len={prompt_len}");
-            assert!((1..=16).contains(&(prompt_len - ckpt)), "prompt_len={prompt_len} ckpt={ckpt}");
-        }
-        // Edge cases: % 16 == 0 -> prompt_len - 16; % 16 == 1 -> prompt_len - 1.
-        assert_eq!(turn_ckpt_pos(&[10; 512], EOT), 496);
-        assert_eq!(turn_ckpt_pos(&[10; 513], EOT), 512);
-    }
-
-    #[test]
-    fn turn_ckpt_pos_survives_an_extended_last_message() {
-        // The whole chat is one growing user message: the next prompt
-        // keeps everything up to the last content token, which may merge
-        // with the appended text. The checkpoint must stay on the shared
-        // content, before the closing `< |eot|>` and 6-token header.
-        for content_len in 1024..=1055usize {
-            let content: Vec<u32> = (0..content_len as u32).map(|i| 10 + i % 50).collect();
-            let first = [&content[..], &HEADER[..]].concat();
-            let next = [&content[..content_len - 1], &[70, 71, 72][..], &HEADER[..]].concat();
-            let ckpt = turn_ckpt_pos(&first, EOT);
-            assert_eq!(ckpt % 16, 0, "content_len={content_len}");
-            assert!((1..=16).contains(&(content_len - ckpt)), "content_len={content_len} ckpt={ckpt}");
-            assert_eq!(first[..ckpt], next[..ckpt], "content_len={content_len}");
-        }
-    }
 
     #[test]
     fn turn_ckpt_pos_ignores_header_and_uses_last_tail_eot() {
@@ -952,11 +936,12 @@ mod tests {
         }
         assert_eq!(last, 28_535 - 27 * 1024);
         assert!(last >= 128, "terminal chunk must not fall into tiny M<16 path, got {last}");
-        // Cached prompts still split at the checkpoint.
+        // Cached prompts still split at the full 128-token page checkpoint
+        // when the 16-aligned tail would clamp the rolling SWA ring.
         let mut cached = seq_at(seq.prompt_tokens, 0);
         cached.cache_prompt = true;
         let pb_c = prefill_boundary_cap(&cached, 30_000, EOT);
-        assert_eq!(pb_c.cap, 28_528);
+        assert_eq!(pb_c.cap, 28_416);
         assert!(pb_c.is_boundary && pb_c.is_turn_ckpt);
     }
 

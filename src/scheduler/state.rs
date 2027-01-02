@@ -79,10 +79,10 @@ pub enum StreamEvent {
 }
 
 /// Disk drop reasons in `DiskDropReason::as_index` order (see
-/// `src/radix/disk_tier.rs`); index `reason * 2 + kind` into
+/// `src/radix/tier.rs`); index `reason * 2 + kind` into
 /// `ServerMetrics::kv_disk_drops_by_reason` / `kv_disk_evictions_by_reason`.
 /// Job-count and byte-budget queue pressure are distinct reasons.
-pub const DISK_DROP_REASON_NAMES: [&str; 7] = [
+pub const DISK_DROP_REASON_NAMES: [&str; 8] = [
     "low_space",
     "cap_full",
     "oversize",
@@ -90,8 +90,65 @@ pub const DISK_DROP_REASON_NAMES: [&str; 7] = [
     "queue_full_jobs",
     "queue_full_bytes",
     "closed",
+    "unknown",
 ];
 pub const DISK_DROP_KIND_NAMES: [&str; 2] = ["page", "snap"];
+
+/// Issue #33 extended restore diagnostics carried per active sequence.
+#[derive(Debug, Clone, Default)]
+pub struct RestoreExtras {
+    pub ack_reconcile_ms: f64,
+    pub ack_reconcile_count: u64,
+    pub free_pages_before: u64,
+    pub free_pages_after: u64,
+    pub destination_pages_requested: u64,
+    pub bulk_reserve_ok: bool,
+    pub bulk_reserve_ms: f64,
+    pub bulk_reserved_pages: u64,
+    pub lazy_alloc_pages: u64,
+    pub lazy_alloc_ms: f64,
+    pub evict_select_ms: f64,
+    pub evict_select_count: u64,
+    pub pages_freed: u64,
+    pub pages_spilled: u64,
+    pub d2h_ms: f64,
+    pub backpressure_ms: f64,
+    pub peak_pending_jobs: u64,
+    pub peak_pending_bytes: u64,
+    pub first_failed_page_idx: Option<usize>,
+    pub first_failed_page_planned_tier: &'static str,
+    pub first_failed_page_current_tier: &'static str,
+    pub first_failed_page_eviction_id: Option<u64>,
+}
+
+impl RestoreExtras {
+    pub(crate) fn from_report(r: &crate::radix::RestoreReport) -> Self {
+        Self {
+            ack_reconcile_ms: r.ack_reconcile_ms,
+            ack_reconcile_count: r.ack_reconcile_count as u64,
+            free_pages_before: r.free_pages_before as u64,
+            free_pages_after: r.free_pages_after as u64,
+            destination_pages_requested: r.destination_pages_requested as u64,
+            bulk_reserve_ok: r.bulk_reserve_ok,
+            bulk_reserve_ms: r.bulk_reserve_ms,
+            bulk_reserved_pages: r.bulk_reserved_pages as u64,
+            lazy_alloc_pages: r.lazy_alloc_pages as u64,
+            lazy_alloc_ms: r.lazy_alloc_ms,
+            evict_select_ms: r.evict_select_ms,
+            evict_select_count: r.evict_select_count as u64,
+            pages_freed: r.pages_freed as u64,
+            pages_spilled: r.pages_spilled as u64,
+            d2h_ms: r.d2h_ms,
+            backpressure_ms: r.backpressure_ms,
+            peak_pending_jobs: r.peak_pending_jobs,
+            peak_pending_bytes: r.peak_pending_bytes,
+            first_failed_page_idx: r.first_failed_page_idx,
+            first_failed_page_planned_tier: r.first_failed_page_planned_tier,
+            first_failed_page_current_tier: r.first_failed_page_current_tier,
+            first_failed_page_eviction_id: r.first_failed_page_eviction_id,
+        }
+    }
+}
 
 /// Independent phase timings for one request, snapshotted in
 /// `finish_seq` before the final-stop tap flush / `insert_prefix` so
@@ -119,6 +176,13 @@ pub struct RequestTimings {
     pub restore_retries: u32,
     pub restore_reason: &'static str,
     pub restore_missing_page_idx: Option<usize>,
+    pub restore_first_unmatched_page_idx: Option<usize>,
+    pub restore_first_unmatched_token_pos: Option<usize>,
+    pub restore_deepest_matching_page_idx: Option<usize>,
+    pub restore_structural_stop_reason: Option<&'static str>,
+    pub restore_deepest_usable_page_idx: Option<usize>,
+    pub restore_deepest_usable_tokens: usize,
+    pub restore_eviction_id: Option<u64>,
     // Per-tier page counts and restore subphase timings (Issue #30),
     // mirroring `RestoreReport`; zero when restore was not attempted.
     pub restore_pages_resident: u32,
@@ -135,6 +199,28 @@ pub struct RequestTimings {
     pub restore_ram_ms: f64,
     pub restore_disk_ms: f64,
     pub restore_h2d_ms: f64,
+    pub restore_ack_reconcile_ms: f64,
+    pub restore_ack_reconcile_count: u64,
+    pub restore_free_pages_before: u64,
+    pub restore_free_pages_after: u64,
+    pub restore_destination_pages_requested: u64,
+    pub restore_bulk_reserve_ok: bool,
+    pub restore_bulk_reserve_ms: f64,
+    pub restore_bulk_reserved_pages: u64,
+    pub restore_lazy_alloc_pages: u64,
+    pub restore_lazy_alloc_ms: f64,
+    pub restore_evict_select_ms: f64,
+    pub restore_evict_select_count: u64,
+    pub restore_pages_freed: u64,
+    pub restore_pages_spilled: u64,
+    pub restore_d2h_ms: f64,
+    pub restore_backpressure_ms: f64,
+    pub restore_peak_pending_jobs: u64,
+    pub restore_peak_pending_bytes: u64,
+    pub restore_first_failed_page_idx: Option<usize>,
+    pub restore_first_failed_page_planned_tier: &'static str,
+    pub restore_first_failed_page_current_tier: &'static str,
+    pub restore_first_failed_page_eviction_id: Option<u64>,
     pub disk_pending_jobs: u64,
     pub disk_pending_bytes: u64,
     pub prefix_hash_1k: Option<u64>,
@@ -176,9 +262,9 @@ pub struct ServerMetrics {
     pub kv_disk_reserve_bytes: AtomicU64,
     /// Indexed `[reason * 2 + kind]`, reasons in
     /// `DISK_DROP_REASON_NAMES` order, kinds `0 = page`, `1 = snap`.
-    pub kv_disk_drops_by_reason: [AtomicU64; 14],
+    pub kv_disk_drops_by_reason: [AtomicU64; 16],
     /// Indexed `[reason * 2 + kind]` like `kv_disk_drops_by_reason`.
-    pub kv_disk_evictions_by_reason: [AtomicU64; 14],
+    pub kv_disk_evictions_by_reason: [AtomicU64; 16],
     pub kv_disk_pending_jobs: AtomicU64,
     pub kv_disk_pending_bytes: AtomicU64,
     pub kv_disk_dropped_duplicate: AtomicU64,
@@ -199,14 +285,14 @@ impl ServerMetrics {
 
     pub(super) fn sync_cache_stats(&self, rkv: &crate::radix::RadixKvManager, vis_cache_bytes: usize) {
         self.radix_evictions_total.store(rkv.evictions, Ordering::Relaxed);
-        self.snap_evictions_total.store(rkv.swa_snaps.snap_evictions, Ordering::Relaxed);
-        self.hidraft_strips_total.store(rkv.swa_snaps.hidraft_strips, Ordering::Relaxed);
+        self.snap_evictions_total.store(rkv.snap_evictions(), Ordering::Relaxed);
+        self.hidraft_strips_total.store(rkv.hidraft_strips_count(), Ordering::Relaxed);
         self.radix_miss_no_snap_total.store(rkv.miss_no_snap, Ordering::Relaxed);
-        self.swa_snaps_count.store(rkv.swa_snaps.len() as u64, Ordering::Relaxed);
-        self.swa_dflash_bytes.store(rkv.swa_snaps.swa_dflash_total_bytes() as u64, Ordering::Relaxed);
-        self.swa_dflash_budget_bytes.store(rkv.swa_snaps.budget_bytes() as u64, Ordering::Relaxed);
-        self.hidraft_snap_bytes.store(rkv.swa_snaps.hidraft_total_bytes() as u64, Ordering::Relaxed);
-        self.hidraft_snap_budget_bytes.store(rkv.swa_snaps.hidraft_budget_bytes() as u64, Ordering::Relaxed);
+        self.swa_snaps_count.store(rkv.swa_snaps_len() as u64, Ordering::Relaxed);
+        self.swa_dflash_bytes.store(rkv.swa_dflash_total_bytes() as u64, Ordering::Relaxed);
+        self.swa_dflash_budget_bytes.store(rkv.snap_budget_bytes() as u64, Ordering::Relaxed);
+        self.hidraft_snap_bytes.store(rkv.hidraft_total_bytes() as u64, Ordering::Relaxed);
+        self.hidraft_snap_budget_bytes.store(rkv.hidraft_budget_bytes() as u64, Ordering::Relaxed);
         self.vis_cache_bytes.store(vis_cache_bytes as u64, Ordering::Relaxed);
     }
 
@@ -225,8 +311,8 @@ impl ServerMetrics {
         disk_dropped: u64,
         disk_free_bytes: u64,
         disk_reserve_bytes: u64,
-        disk_drops_by_reason: &[[u64; 2]; 7],
-        disk_evictions_by_reason: &[[u64; 2]; 7],
+        disk_drops_by_reason: &[[u64; 2]; 8],
+        disk_evictions_by_reason: &[[u64; 2]; 8],
         disk_pending_jobs: u64,
         disk_pending_bytes: u64,
         disk_dropped_duplicate: u64,
@@ -324,6 +410,13 @@ pub(super) fn build_request_timings(
         restore_retries: seq.restore_retries,
         restore_reason: seq.restore_reason,
         restore_missing_page_idx: seq.restore_missing_page_idx,
+        restore_first_unmatched_page_idx: seq.restore_first_unmatched_page_idx,
+        restore_first_unmatched_token_pos: seq.restore_first_unmatched_token_pos,
+        restore_deepest_matching_page_idx: seq.restore_deepest_matching_page_idx,
+        restore_structural_stop_reason: seq.restore_structural_stop_reason,
+        restore_deepest_usable_page_idx: seq.restore_deepest_usable_page_idx,
+        restore_deepest_usable_tokens: seq.restore_deepest_usable_tokens,
+        restore_eviction_id: seq.restore_eviction_id,
         restore_pages_resident: seq.restore_pages_resident,
         restore_pages_ram: seq.restore_pages_ram,
         restore_pages_disk: seq.restore_pages_disk,
@@ -338,6 +431,28 @@ pub(super) fn build_request_timings(
         restore_ram_ms: seq.restore_ram_ms,
         restore_disk_ms: seq.restore_disk_ms,
         restore_h2d_ms: seq.restore_h2d_ms,
+        restore_ack_reconcile_ms: seq.restore_ext.ack_reconcile_ms,
+        restore_ack_reconcile_count: seq.restore_ext.ack_reconcile_count,
+        restore_free_pages_before: seq.restore_ext.free_pages_before,
+        restore_free_pages_after: seq.restore_ext.free_pages_after,
+        restore_destination_pages_requested: seq.restore_ext.destination_pages_requested,
+        restore_bulk_reserve_ok: seq.restore_ext.bulk_reserve_ok,
+        restore_bulk_reserve_ms: seq.restore_ext.bulk_reserve_ms,
+        restore_bulk_reserved_pages: seq.restore_ext.bulk_reserved_pages,
+        restore_lazy_alloc_pages: seq.restore_ext.lazy_alloc_pages,
+        restore_lazy_alloc_ms: seq.restore_ext.lazy_alloc_ms,
+        restore_evict_select_ms: seq.restore_ext.evict_select_ms,
+        restore_evict_select_count: seq.restore_ext.evict_select_count,
+        restore_pages_freed: seq.restore_ext.pages_freed,
+        restore_pages_spilled: seq.restore_ext.pages_spilled,
+        restore_d2h_ms: seq.restore_ext.d2h_ms,
+        restore_backpressure_ms: seq.restore_ext.backpressure_ms,
+        restore_peak_pending_jobs: seq.restore_ext.peak_pending_jobs,
+        restore_peak_pending_bytes: seq.restore_ext.peak_pending_bytes,
+        restore_first_failed_page_idx: seq.restore_ext.first_failed_page_idx,
+        restore_first_failed_page_planned_tier: seq.restore_ext.first_failed_page_planned_tier,
+        restore_first_failed_page_current_tier: seq.restore_ext.first_failed_page_current_tier,
+        restore_first_failed_page_eviction_id: seq.restore_ext.first_failed_page_eviction_id,
         disk_pending_jobs: metrics.kv_disk_pending_jobs.load(Ordering::Relaxed),
         disk_pending_bytes: metrics.kv_disk_pending_bytes.load(Ordering::Relaxed),
         prefix_hash_1k: seq.prefix_hash_1k,
@@ -442,6 +557,13 @@ pub(super) struct ActiveSeq {
     pub(super) restore_retries: u32,
     pub(super) restore_reason: &'static str,
     pub(super) restore_missing_page_idx: Option<usize>,
+    pub(super) restore_first_unmatched_page_idx: Option<usize>,
+    pub(super) restore_first_unmatched_token_pos: Option<usize>,
+    pub(super) restore_deepest_matching_page_idx: Option<usize>,
+    pub(super) restore_structural_stop_reason: Option<&'static str>,
+    pub(super) restore_deepest_usable_page_idx: Option<usize>,
+    pub(super) restore_deepest_usable_tokens: usize,
+    pub(super) restore_eviction_id: Option<u64>,
     // Per-tier page counts and restore subphase timings (Issue #30),
     // mirroring `RestoreReport`; zero when restore was not attempted.
     pub(super) restore_pages_resident: u32,
@@ -458,6 +580,7 @@ pub(super) struct ActiveSeq {
     pub(super) restore_ram_ms: f64,
     pub(super) restore_disk_ms: f64,
     pub(super) restore_h2d_ms: f64,
+    pub(super) restore_ext: RestoreExtras,
     // Per-seq spec counters, bumped alongside `metrics.spec_*_total`
     // by the spec decode workers; `build_request_timings` derives an
     // accepted fallback while they remain zero.

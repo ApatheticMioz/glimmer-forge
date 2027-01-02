@@ -1,6 +1,5 @@
 //! Request admission: tokenization/vision preparation, SRPF-ordered queue
 //! admission with Radix prefix matching, and sequence retirement/cleanup.
-
 use super::spec_mixed::flush_all_hidraft_pending;
 use super::state::{
     admission_queue_wait_ms, build_request_timings, flush_hidraft_pending, prefix_hash_1k,
@@ -12,7 +11,7 @@ use crate::engine::{GlimmerEngine, KV_GLOBAL_PAGE};
 use crate::ffi::TokenMeta;
 use super::prefill::{eot_checkpoint_positions, ensure_seq_pages};
 use crate::planner::HybridDraftPlanner;
-use crate::radix::{hash_span, InFlightPrefix, RadixKvManager, SNAP_MIN_TOKENS};
+use crate::radix::{InFlightPrefix, RadixKvManager, SNAP_MIN_TOKENS};
 use crate::spec::{AsyncSuffixDrafter, SpecGovernor};
 use crate::tokenizer::Tokenizer;
 use crate::vision::{EncodedImage, ParkedVision, VisionEncoder};
@@ -22,14 +21,10 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-
 /// Tokenized prompt text and image placements ready for admission.
 pub(super) type PreparedRequest = (Vec<u32>, Vec<(usize, Arc<EncodedImage>)>);
-
 pub(super) use super::admission_policy::VisCache;
-
 pub(super) const DRAFTER_RELOAD_COOLDOWN: Duration = Duration::from_secs(30);
-
 /// Issue #30 restore accounting, in `ActiveSeq` field order (pages_resident .. h2d_ms).
 type RestoreAccounting = (u32, u32, u32, u32, u32, u32, u64, u32, f64, f64, f64, f64, f64, f64);
 
@@ -715,19 +710,14 @@ pub(super) fn admit_waiting(
         let swa_slot = free_swa.pop().unwrap();
         let df_slot = free_df.pop();
 
-        // Restore report defaults for the `cache_prompt == false` path;
-        // overwritten from `RestoreOutcome::report` on a hit attempt.
         let (mut restore_tier, mut restore_initial, mut restore_effective, mut restore_retries, mut restore_reason, mut restore_missing) = ("none", 0usize, 0usize, 0u32, "none", None);
-        // Issue #30 per-tier / subphase accounting; zeroed, overwritten below.
+        let (mut restore_first_unmatched, mut restore_first_unmatched_tok, mut restore_deepest_match) = (None, None, None);
+        let (mut restore_stop_reason, mut restore_deepest_usable, mut restore_deepest_usable_tokens, mut restore_eviction_id) = (None, None, 0usize, None);
         let mut restore_accounting: RestoreAccounting = (0, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        let mut restore_ext = super::state::RestoreExtras::default();
         let (mut t_restore_start, mut t_restore_done): (Option<Instant>, Option<Instant>) = (None, None);
-        // Try 16-token sub-page CoW Radix prefix match (skipped when cache_prompt is false).
-        // `RestoreOutcome` is a struct with `matched`, `page_tbl`,
-        // `df_restored`, `hd_restored`, and `report: RestoreReport`.
         let (matched, mut page_tbl, df_restored, hd_restored) = if req.cache_prompt {
             let restore_start = Instant::now();
-            // Capture unconditionally, before the call, so an Err
-            // restore is timed too (not just the Ok arm below).
             t_restore_start = Some(restore_start);
             match rkv.match_and_restore(
                 &mut eng.kv,
@@ -745,9 +735,15 @@ pub(super) fn admit_waiting(
                     restore_retries = outcome.report.retries;
                     restore_reason = outcome.report.reason;
                     restore_missing = outcome.report.missing_page_idx;
-                    restore_accounting = (outcome.report.pages_resident, outcome.report.pages_ram, outcome.report.pages_disk, outcome.report.pages_pending_disk,
-                        outcome.report.pages_deferred, outcome.report.pages_dead, outcome.report.bytes_spilled, outcome.report.pages_attempted, outcome.report.scan_ms,
-                        outcome.report.snap_resolve_ms, outcome.report.alloc_ms, outcome.report.ram_ms, outcome.report.disk_ms, outcome.report.h2d_ms);
+                    restore_first_unmatched = outcome.report.first_unmatched_page_idx; restore_first_unmatched_tok = outcome.report.first_unmatched_token_pos;
+                    restore_deepest_match = outcome.report.deepest_matching_page_idx; restore_stop_reason = outcome.report.structural_stop_reason;
+                    restore_deepest_usable = outcome.report.deepest_usable_page_idx; restore_deepest_usable_tokens = outcome.report.deepest_usable_tokens; restore_eviction_id = outcome.report.eviction_id;
+                    restore_ext = super::state::RestoreExtras::from_report(&outcome.report);
+                    let rp = &outcome.report;
+                    restore_accounting = (rp.pages_resident, rp.pages_ram, rp.pages_disk,
+                        rp.pages_pending_disk, rp.pages_deferred, rp.pages_dead, rp.bytes_spilled,
+                        rp.pages_attempted, rp.scan_ms, rp.snap_resolve_ms, rp.alloc_ms, rp.ram_ms,
+                        rp.disk_ms, rp.h2d_ms);
                     (outcome.matched_tokens, outcome.page_tbl, outcome.df_restored, outcome.hd_restored)
                 }
                 Err(e) => {
@@ -761,7 +757,6 @@ pub(super) fn admit_waiting(
             (0, Vec::new(), false, None)
         };
 
-        // Allocate pages required for the prompt + 1 decode token (never over-allocate +4096 near max_ctx!)
         let need_initial_pages = (ptoks.len() + 1).div_ceil(KV_GLOBAL_PAGE);
         let extra_needed = need_initial_pages.saturating_sub(page_tbl.len());
         match rkv.alloc_pages(&mut eng.kv, extra_needed) {
@@ -792,14 +787,12 @@ pub(super) fn admit_waiting(
 
         // Register in-flight prefix checkpoints (every 1024 tok + final EOT boundary) for concurrent swarm dedup!
         if req.cache_prompt && ptoks.len() - matched >= 256 {
+            let keys = rkv.chained_page_keys(&ptoks);
             let mut cps = Vec::new();
-            let mut cur = 0u64;
-            let mut off = 0usize;
-            while off + KV_GLOBAL_PAGE <= ptoks.len() {
-                cur = hash_span(cur, &ptoks[off..off + KV_GLOBAL_PAGE]);
-                off += KV_GLOBAL_PAGE;
-                if off.is_multiple_of(1024) || off + KV_GLOBAL_PAGE > ptoks.len() {
-                    cps.push((off, cur));
+            for (i, key) in keys.iter().enumerate() {
+                let off = (i + 1) * KV_GLOBAL_PAGE;
+                if off.is_multiple_of(1024) || i + 1 == keys.len() {
+                    cps.push((off, *key));
                 }
             }
             rkv.in_flight.push(InFlightPrefix {
@@ -830,7 +823,7 @@ pub(super) fn admit_waiting(
         let hidraft_allow = std::env::var("GLIMMER_HIDRAFT").ok().as_deref() != Some("0");
         let cur_hd_bytes: usize = active.iter().map(|s| s.hidraft_tail.capacity()).sum();
         let need_hd_bytes = prompt_len.saturating_add(1024).saturating_mul(HD_TOK_Q8_BYTES);
-        let hd_cap = rkv.swa_snaps.hidraft_budget_bytes();
+        let hd_cap = rkv.hidraft_budget_bytes();
         let (hidraft_enabled, hidraft_base, hidraft_tail) = if let Some(hd_arc) = hd_restored {
             // Same hd_cap / 12 GiB aggregate caps as the cold path
             // (restored_hidraft_tail_cap); over cap, drop HiDraft cleanly.
@@ -933,9 +926,14 @@ pub(super) fn admit_waiting(
             prefix_hash_1k: p1k,
             restore_tier, restore_initial_structural_tokens: restore_initial, restore_effective_tokens: restore_effective,
             restore_retries, restore_reason, restore_missing_page_idx: restore_missing,
+            restore_first_unmatched_page_idx: restore_first_unmatched, restore_first_unmatched_token_pos: restore_first_unmatched_tok,
+            restore_deepest_matching_page_idx: restore_deepest_match, restore_structural_stop_reason: restore_stop_reason,
+            restore_deepest_usable_page_idx: restore_deepest_usable, restore_deepest_usable_tokens,
+            restore_eviction_id,
             restore_pages_resident, restore_pages_ram, restore_pages_disk, restore_pages_pending_disk,
             restore_pages_deferred, restore_pages_dead, restore_bytes_spilled, restore_pages_attempted,
             restore_scan_ms, restore_snap_resolve_ms, restore_alloc_ms, restore_ram_ms, restore_disk_ms, restore_h2d_ms,
+            restore_ext,
             spec_proposed: 0, spec_accepted: 0, spec_steps: 0,
             seen_thinking_switch: false, started_in_thinking: req.started_in_thinking,
             reasoning_limit: effective_reasoning_limit, reasoning_close_tokens: effective_close_tokens,

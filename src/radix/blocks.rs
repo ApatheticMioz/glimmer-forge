@@ -1,42 +1,70 @@
-//! Refcounted global KV pages and 16-token sub-page radix blocks.
+//! Single-owner radix KV manager facade over `kvcore::CacheStateMachine`.
 //!
-//! A block's KV payload lives in exactly one tier: `Resident` on GPU, `Ram`
-//! in the host-RAM tier, `PendingDisk` while a tracked disk write is in
-//! flight (readable from the disk tier's in-flight map), or `Disk` once
-//! the writer commits it. `pin_children` counts
-//! every structural child regardless of tier; `resident_children` counts
-//! only children whose `loc` is `Resident`, so a parent can spill to RAM
-//! once its leaves have left the GPU while the tree stays intact.
+//! All radix tree nodes, snapshots, component tail blocks, disk slots, the
+//! byte ledger, graves, leases, recovery and restore policy live in the
+//! state machine. This module only carries the engine-facing GPU page table
+//! (active sequence refs, spill staging ring, CUDA stream) and maps legacy
+//! call shapes onto the core. There are no parallel durable maps/sets.
 
-use super::disk_tier::{DiskAck, DiskAckOutcome, DiskDropCounts, DiskDropReason, DiskKvTier, DiskTierStats, DiscoveredBlock, EnqueueSkip};
-use super::ram_tier::{RamEvictions, RamKvTier, RamSnapEntry};
-use super::snaps::{SnapCache, SnapTier, SwaTailSnap};
-use crate::cuda::{cudaStreamSynchronize, cuda_check, CudaStream, PinnedRing, PINNED_RING_SLOTS};
-use crate::engine::{PagedKvPool, KV_GLOBAL_LAYER_BYTES, KV_GLOBAL_PAGE};
+use super::kvcore::adapter::CoreFacade;
+use super::kvcore::components::ComponentKind;
+use super::kvcore::keys::{BlockKey, NamespaceKey};
+use super::kvcore::machine::CacheStateMachine;
+use super::kvcore::records::{
+    CoreConfig, DropReason, RecordKey, RecordKind,
+    RestoreReport as CoreRestoreReport, SnapTier as CoreSnapTier,
+};
+use super::tier::{DiskKvTier, DiskTierStats, DiscoveredBlock};
+use crate::cuda::CudaStream;
+use crate::engine::{PagedKvPool, KV_GLOBAL_PAGE};
 use anyhow::Result;
-use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use super::blocks_capture::capture_gpu_page;
+pub(crate) use super::blocks_capture::capture_gpu_page_public;
 
 pub const RADIX_SUB_ALIGN: usize = 16;
-/// Bounded parking lot for `Ram` pages whose disk enqueue was transiently
-/// rejected (queue full): flushed, in order, by `reconcile_disk_acks()`.
-/// A page is pruned only when parking also fails (cap full / no disk).
-pub const DEFERRED_DISK_MAX_PAGES: usize = 64;
-pub const DEFERRED_DISK_MAX_BYTES: usize = 32 * 1024 * 1024;
-pub const DEFERRED_SNAP_MAX_JOBS: usize = 64;
-pub const DEFERRED_SNAP_MAX_BYTES: usize = 512 * 1024 * 1024;
-pub(super) const DISK_BACKPRESSURE_SLICE: Duration = Duration::from_millis(250);
-pub(super) const DISK_BACKPRESSURE_MAX_WAIT: Duration = Duration::from_secs(10);
+pub const SNAP_MIN_TOKENS: usize = 512;
+pub const SNAP_SYSTEM_MIN_TOKENS: usize = 128;
+pub const SNAP_BUDGET_BYTES: usize = 384 * 1024 * 1024;
+pub const MAX_HIDRAFT_SNAP_BYTES: usize = 1024 * 1024 * 1024;
 const PRUNE_EVENTS_CAP: usize = 256;
-const PRUNE_WARN_INTERVAL: Duration = Duration::from_secs(2);
-const PRUNE_WARN_FIRST: u32 = 5;
 
-/// One `prune_spilled_block` event, drained via `take_prune_events()`.
-/// `descendants_removed` is retained for event schema compatibility and is
-/// always 0 under leaf-only pruning (descendants are never cascaded).
+pub type SnapTier = CoreSnapTier;
+
+fn parse_snap_budget_mib(raw: &str) -> Result<usize, String> {
+    let trimmed = raw.trim();
+    let mib: usize = trimmed
+        .parse()
+        .map_err(|_| format!("invalid snapshot budget '{raw}': expected positive MiB integer"))?;
+    if mib == 0 {
+        return Err("snapshot budget must be positive MiB".to_string());
+    }
+    mib.checked_mul(1024 * 1024)
+        .ok_or_else(|| format!("snapshot budget '{raw}' overflows"))
+}
+
+static SNAP_BUDGET_OVERRIDE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+pub fn set_snap_budget_override_bytes(bytes: usize) {
+    let _ = SNAP_BUDGET_OVERRIDE.set(bytes);
+}
+pub fn resolve_snap_budget_bytes() -> Result<usize, String> {
+    if let Some(&bytes) = SNAP_BUDGET_OVERRIDE.get() {
+        if bytes == 0 {
+            return Err("snapshot budget must be positive".to_string());
+        }
+        return Ok(bytes);
+    }
+    match std::env::var("GLIMMER_SNAPSHOT_CACHE_MIB") {
+        Ok(raw) => parse_snap_budget_mib(&raw),
+        Err(std::env::VarError::NotPresent) => Ok(SNAP_BUDGET_BYTES),
+        Err(e) => Err(format!("GLIMMER_SNAPSHOT_CACHE_MIB: {e}")),
+    }
+}
+pub fn hidraft_snap_budget_bytes() -> usize {
+    MAX_HIDRAFT_SNAP_BYTES.min(resolve_snap_budget_bytes().unwrap_or(SNAP_BUDGET_BYTES))
+}
+
 #[derive(Debug, Clone)]
 pub struct DiskPruneEvent {
     pub page_idx: usize,
@@ -50,171 +78,93 @@ pub struct DiskPruneEvent {
 }
 
 #[derive(Clone)]
-struct DeferredDiskPage {
-    hash: u64,
-    parent_hash: u64,
-    block_idx: u32,
-    block_len: u16,
-    bytes: Vec<u8>,
-}
-
-#[derive(Clone)]
-struct DeferredDiskSnap { hash: u64, block_idx: u32, bytes: Vec<u8> }
-
-#[derive(Clone, Copy)]
-struct AncestorDesc {
-    hash: u64,
-    parent_hash: u64,
-    block_idx: usize,
-    block_len: usize,
-    loc: BlockLoc,
-    depth: usize,
-}
-
-#[inline]
-pub fn hash_span(prev_hash: u64, tokens: &[u32]) -> u64 {
-    let mut h = prev_hash ^ 0xcbf2_9ce4_8422_2325;
-    for &t in tokens {
-        h ^= t as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        h ^= h >> 29;
-    }
-    h
-}
-
-/// Where a radix block's KV payload currently lives.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BlockLoc {
-    Resident(i32),
-    Ram(u64),
-    PendingDisk { hash: u64, gen: u64 },
-    Disk(u64),
-    /// Direct disk spill whose enqueue was transiently rejected; payload is parked in `deferred_disk_pages` and the physical page is already freed.
-    DeferredDisk(u64),
-    /// Confirmed-missing spilled block with structural descendants: payload is gone, entry kept only as a chain anchor, never re-probed on disk.
-    Dead,
-}
-
-impl BlockLoc {
-    /// GPU page index iff this block is resident on GPU.
-    pub fn resident_page(self) -> Option<i32> {
-        match self {
-            BlockLoc::Resident(p) => Some(p),
-            _ => None,
-        }
-    }
-    /// Hash of a spilled (non-`Resident`) payload, if any.
-    pub fn spilled_hash(self) -> Option<u64> {
-        match self {
-            BlockLoc::Ram(h) | BlockLoc::Disk(h) | BlockLoc::DeferredDisk(h) => Some(h),
-            BlockLoc::PendingDisk { hash, .. } => Some(hash),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Clone)]
-pub struct RadixBlock {
-    pub hash: u64,
-    pub parent_hash: u64,
-    pub block_idx: usize,
-    pub block_len: usize, // 128 for full page, or 16..112 for tail sub-page
-    pub loc: BlockLoc,
-    pub pin_children: u32,      // structural children in any tier
-    pub resident_children: u32, // children whose loc is Resident(_)
-    pub last_tick: u64,
-}
-
-#[derive(Clone)]
 pub struct InFlightPrefix {
     pub req_id: u64,
-    pub prefix_hashes: Vec<(usize, u64)>, // (aligned_len, hash) checkpoints
+    pub prefix_hashes: Vec<(usize, BlockKey)>,
 }
 
 pub struct RadixKvManager {
-    pub active_refs: Vec<u32>, // active sequences currently using phys page
-    pub block_refs: Vec<u32>,  // RadixBlock entries pointing to phys page
-    pub blocks: FxHashMap<u64, RadixBlock>,
-    pub swa_snaps: SnapCache,
     pub in_flight: Vec<InFlightPrefix>,
     pub tick: u64,
     pub hits_tokens: u64,
     pub hits_count: u64,
     pub evictions: u64,
-    /// Actual no-snap miss decisions; cached retries do not re-count.
     pub miss_no_snap: u64,
-    /// Full-prompt restore misses: prompt_hash -> (reject_reason, structural_tokens).
-    /// Cleared whenever a snapshot is inserted so a later snap is never hidden.
-    pub(super) restore_miss_cache: FxHashMap<u64, (&'static str, usize)>,
-    pub(super) ram_tier: RamKvTier,
-    pub(super) disk_tier: Option<DiskKvTier>,
-    /// Hashes known to have an SWA-only snap on disk (discovery + enqueue).
-    pub(super) disk_snaps: FxHashSet<u64>,
-    /// Hashes already persisted (or queued) as page files on disk; ensures
-    /// shared root ancestors are written once so disk branches survive restarts.
-    pub(super) disk_persisted: FxHashSet<u64>,
-    /// Ancestor pages enqueued via `ensure_ancestors_on_disk` (still in
-    /// flight): hash -> tracked `gen`. Promotion to `disk_persisted`
-    /// happens only on a matching `Committed` ack.
-    pub(super) pending_disk_pages: FxHashMap<u64, u64>,
-    /// SWA snaps enqueued to disk but not yet committed: hash -> `gen`.
-    /// Distinct from durable `disk_snaps`.
-    pub(super) pending_disk_snaps: FxHashMap<u64, u64>,
-    pub(super) spill_ring: Option<PinnedRing>,
-    pub(super) spill_stream: Option<CudaStream>,
-    /// `parent_hash -> child hashes`, maintained by `insert_block` /
-    /// `remove_block_entry` so subtree walks are `O(|subtree|)`. Sibling
-    /// modules insert into `blocks` directly, so `ensure_children_index`
-    /// rebuilds once whenever `blocks.len()` diverges from the count
-    /// recorded at the last sync.
-    children: FxHashMap<u64, Vec<u64>>,
-    children_indexed_len: usize,
-    deferred_disk_pages: VecDeque<DeferredDiskPage>,
-    deferred_disk_bytes: usize,
-    deferred_disk_snaps: VecDeque<DeferredDiskSnap>,
-    deferred_disk_snap_bytes: usize,
+    pub(crate) core: CoreFacade,
+    ns: NamespaceKey,
+    page_bytes: usize,
+    pub(crate) active_refs: Vec<u32>,
+    pub(crate) block_refs: Vec<u32>,
+    ram_budget_bytes: usize,
+    pub(crate) ram_spills: u64,
+    pub(crate) ram_restores: u64,
+    ram_evictions: u64,
+    disk_tier: Option<DiskKvTier>,
+    spill_stream: Option<CudaStream>,
+    snap_evictions: u64,
+    hidraft_strips: u64,
+    pub(crate) dflash_strips: u64,
+    snap_budget: usize,
+    pub(crate) hidraft_budget: usize,
     prune_events: VecDeque<DiskPruneEvent>,
-    prune_warn_emitted: u32,
-    prune_warn_suppressed: u64,
-    last_prune_warn: Option<Instant>,
+    pub(crate) evict_select_ms: f64,
+    pub(crate) evict_select_count: u64,
+    pub(crate) evict_d2h_ms: f64,
+    pub(crate) evict_spill_ms: f64,
+    pub(crate) evict_spill_pages: u64,
+    pub(crate) evict_d2h_pages: u64,
+    pub(crate) evict_spill_bytes: u64,
+    /// Explicit CPU-test capture fixture; never enabled in production builds.
+    #[cfg(test)]
+    test_capture: bool,
 }
 
 impl RadixKvManager {
-    pub fn new(max_global_pages: usize) -> Self {
-        Self {
-            active_refs: vec![0u32; max_global_pages],
-            block_refs: vec![0u32; max_global_pages],
-            blocks: FxHashMap::default(),
-            swa_snaps: SnapCache::with_configured_budget(),
+    fn new_memory(max_global_pages: usize, ns: NamespaceKey) -> Result<Self> {
+        let mut cfg = CoreConfig::new(u64::MAX / 4);
+        cfg.max_snaps_per_lineage = 3;
+        cfg.max_snap_bytes_per_lineage = 0;
+        let machine = CacheStateMachine::open_in_memory(ns.clone(), cfg)?;
+        Ok(Self {
             in_flight: Vec::new(),
             tick: 0,
             hits_tokens: 0,
             hits_count: 0,
             evictions: 0,
             miss_no_snap: 0,
-            restore_miss_cache: FxHashMap::default(),
-            ram_tier: RamKvTier::new(0),
+            core: CoreFacade::new(machine),
+            ns,
+            page_bytes: 0,
+            active_refs: vec![0; max_global_pages],
+            block_refs: vec![0; max_global_pages],
+            ram_budget_bytes: 0,
+            ram_spills: 0,
+            ram_restores: 0,
+            ram_evictions: 0,
             disk_tier: None,
-            disk_snaps: FxHashSet::default(),
-            disk_persisted: FxHashSet::default(),
-            pending_disk_pages: FxHashMap::default(),
-            pending_disk_snaps: FxHashMap::default(),
-            spill_ring: None,
             spill_stream: None,
-            children: FxHashMap::default(),
-            children_indexed_len: 0,
-            deferred_disk_pages: VecDeque::new(),
-            deferred_disk_bytes: 0,
-            deferred_disk_snaps: VecDeque::new(),
-            deferred_disk_snap_bytes: 0,
+            snap_evictions: 0,
+            hidraft_strips: 0,
+            dflash_strips: 0,
+            snap_budget: resolve_snap_budget_bytes().unwrap_or(SNAP_BUDGET_BYTES),
+            hidraft_budget: hidraft_snap_budget_bytes(),
             prune_events: VecDeque::new(),
-            prune_warn_emitted: 0,
-            prune_warn_suppressed: 0,
-            last_prune_warn: None,
-        }
+            evict_select_ms: 0.0,
+            evict_select_count: 0,
+            evict_d2h_ms: 0.0,
+            evict_spill_ms: 0.0,
+            evict_spill_pages: 0,
+            evict_d2h_pages: 0,
+            evict_spill_bytes: 0,
+            #[cfg(test)]
+            test_capture: false,
+        })
     }
 
-    pub fn disk_tier_ref(&self) -> Option<&DiskKvTier> { self.disk_tier.as_ref() }
+    pub fn new(max_global_pages: usize) -> Self {
+        let ns = NamespaceKey::new(0x4b56_4d45_4d00_0001, 0, 0, 1);
+        Self::new_memory(max_global_pages, ns).expect("open in-memory KV core")
+    }
 
     pub fn new_with_tiers(
         max_global_pages: usize,
@@ -223,604 +173,438 @@ impl RadixKvManager {
         disk: Option<(DiskKvTier, Vec<DiscoveredBlock>, Vec<u64>)>,
         stream: CudaStream,
     ) -> Result<Self> {
-        let mut mgr = Self::new(max_global_pages);
-        mgr.ram_tier = RamKvTier::new(ram_budget_bytes);
-        let (mut spill_ring, mut spill_stream) = (None, None);
-        if (ram_budget_bytes > 0 || disk.is_some()) && page_bytes > 0 {
-            // Slots must hold a whole spilled page; the hardcoded
-            // 532,480 B slot only matches 13 global layers.
-            spill_ring = Some(PinnedRing::with_slot_bytes(page_bytes)?);
-            spill_stream = Some(stream);
+        let (disk_tier, ns) = if let Some((tier, _discovered, _snaps)) = disk {
+            let ns = NamespaceKey::new(tier.fingerprint, 0, 0, 1);
+            (Some(tier), ns)
+        } else {
+            (
+                None,
+                NamespaceKey::new(0x4b56_4d45_4d00_0001, 0, 0, 1),
+            )
+        };
+        let mut mgr = if let Some(tier) = disk_tier {
+            let mut cfg = CoreConfig::new(tier.max_bytes.max(1));
+            cfg.min_free_bytes = tier.reserve;
+            cfg.max_snaps_per_lineage = 3;
+            cfg.page_disk_hint = page_bytes as u64;
+            let machine = match CacheStateMachine::open(
+                &tier.namespace_dir,
+                ns.clone(),
+                cfg,
+                Arc::new(super::kvcore::files::FsOps),
+            ) {
+                Ok(m) => m,
+                Err(e) => {
+                    tier.mark_failed();
+                    return Err(e);
+                }
+            };
+            let m = Self {
+                in_flight: Vec::new(), tick: 0, hits_tokens: 0, hits_count: 0,
+                evictions: 0, miss_no_snap: 0,
+                core: CoreFacade::new(machine), ns, page_bytes,
+                active_refs: vec![0; max_global_pages],
+                block_refs: vec![0; max_global_pages],
+                ram_budget_bytes, ram_spills: 0, ram_restores: 0, ram_evictions: 0,
+                disk_tier: Some(tier), spill_stream: None,
+                snap_evictions: 0, hidraft_strips: 0, dflash_strips: 0,
+                snap_budget: resolve_snap_budget_bytes().unwrap_or(SNAP_BUDGET_BYTES),
+                hidraft_budget: hidraft_snap_budget_bytes(),
+                prune_events: VecDeque::new(),
+                evict_select_ms: 0.0,
+                evict_select_count: 0,
+                evict_d2h_ms: 0.0,
+                evict_spill_ms: 0.0,
+                evict_spill_pages: 0,
+                evict_d2h_pages: 0,
+                evict_spill_bytes: 0,
+                #[cfg(test)]
+                test_capture: false,
+            };
+            let shared = m.disk_tier.as_ref().expect("tier").clone();
+            shared.mark_ready();
+            let metrics = m.core.metrics();
+            shared.sync_from_core(&metrics);
+            m
+        } else {
+            Self::new_memory(max_global_pages, ns)?
+        };
+        mgr.page_bytes = page_bytes;
+        mgr.core.machine_mut().cfg.page_disk_hint = page_bytes as u64;
+        mgr.ram_budget_bytes = ram_budget_bytes;
+        if (ram_budget_bytes > 0 || mgr.disk_tier.is_some()) && page_bytes > 0 {
+            mgr.spill_stream = Some(stream);
         }
-        if let Some((tier, discovered, snaps)) = disk {
-            mgr.disk_tier = Some(tier);
-            mgr.attach_discovered_disk_blocks(&discovered, snaps);
-        }
-        mgr.spill_ring = spill_ring;
-        mgr.spill_stream = spill_stream;
         Ok(mgr)
     }
 
-    fn index_child(&mut self, parent_hash: u64, child: u64) { if parent_hash == 0 || parent_hash == child { return; } let entry = self.children.entry(parent_hash).or_default(); if !entry.contains(&child) { entry.push(child); } }
-
-    fn unindex_child(&mut self, parent_hash: u64, child: u64) {
-        if parent_hash == 0 { return; }
-        if let Some(entry) = self.children.get_mut(&parent_hash) {
-            entry.retain(|&c| c != child);
-            if entry.is_empty() { self.children.remove(&parent_hash); }
-        }
+    #[cfg(test)]
+    pub(crate) fn enable_test_capture(&mut self) {
+        self.test_capture = true;
     }
 
-    fn rebuild_children_index(&mut self) { let edges: Vec<(u64, u64)> = self.blocks.values().filter(|b| b.parent_hash != 0).map(|b| (b.parent_hash, b.hash)).collect(); self.children.clear(); for (parent, child) in edges { self.index_child(parent, child); } self.children_indexed_len = self.blocks.len(); }
-
-    fn ensure_children_index(&mut self) { if self.children_indexed_len != self.blocks.len() { self.rebuild_children_index(); }
+    #[cfg(test)]
+    pub(crate) fn test_capture_mode(&self) -> bool {
+        self.test_capture
     }
 
-    /// Insert (or replace) a block, keeping `children` duplicate-free.
-    pub(super) fn insert_block(&mut self, blk: RadixBlock) {
-        if let Some(old) = self.blocks.get(&blk.hash) { if old.parent_hash != blk.parent_hash { self.unindex_child(old.parent_hash, blk.hash); } }
-        let (parent, hash) = (blk.parent_hash, blk.hash); self.blocks.insert(hash, blk); self.index_child(parent, hash); self.children_indexed_len = self.blocks.len();
+    #[cfg(not(test))]
+    pub(crate) fn test_capture_mode(&self) -> bool {
+        false
     }
 
-    fn remove_block_entry(&mut self, h: u64) -> Option<RadixBlock> {
-        let blk = self.blocks.remove(&h)?;
-        if blk.parent_hash != 0 { self.unindex_child(blk.parent_hash, h); }
-        self.children_indexed_len = self.blocks.len();
-        Some(blk)
+    #[cfg(test)]
+    pub fn core(&self) -> &CacheStateMachine {
+        self.core.machine()
+    }
+    #[cfg(test)]
+    pub fn core_mut(&mut self) -> &mut CacheStateMachine {
+        self.core.machine_mut()
     }
 
-    #[allow(dead_code)]
-    pub(super) fn clear_blocks(&mut self) { self.blocks.clear(); self.children.clear(); self.children_indexed_len = 0; }
-
-
-    pub fn release_pages(&mut self, kv: &mut PagedKvPool, pages: &[i32]) {
-        for &p in pages {
-            let idx = p as usize;
-            if self.active_refs[idx] > 0 { self.active_refs[idx] -= 1; if self.active_refs[idx] == 0 && self.block_refs[idx] == 0 { kv.free_pages.push(p); } }
-        }
+    pub(crate) fn page_key_for(
+        &self,
+        parent: Option<BlockKey>,
+        block_idx: u32,
+        tokens: &[u32],
+    ) -> BlockKey {
+        self.ns.page_key(parent, block_idx, tokens)
     }
 
-    /// Drop all manager disk-ghost state for `h` and, for `Disk` /
-    /// `PendingDisk` blocks (or a durable snap), enqueue disk deletes so
-    /// evicted records do not consume quota or resurrect on restart.
-    /// `Ram` blocks keep their disk-page copy (shared ancestor persistence).
-    fn discard_disk_state(&mut self, h: u64, loc: BlockLoc) {
-        let had_snap = self.disk_snaps.remove(&h);
-        self.disk_persisted.remove(&h);
-        self.pending_disk_snaps.remove(&h);
-        self.pending_disk_pages.remove(&h);
-        if let Some(disk) = self.disk_tier.as_ref() {
-            match loc {
-                BlockLoc::Disk(_) | BlockLoc::PendingDisk { .. } => disk.enqueue_delete_page(h),
-                _ => {}
+    pub(crate) fn snap_key_for(
+        &self,
+        anchor: BlockKey,
+        token_end: usize,
+        tier: SnapTier,
+    ) -> BlockKey {
+        self.ns.snap_key(anchor, token_end, tier as u8)
+    }
+
+    pub(crate) fn chained_page_keys(&self, tokens: &[u32]) -> Vec<BlockKey> {
+        let mut out = Vec::new();
+        let mut parent = None;
+        for (idx, chunk) in tokens.chunks(KV_GLOBAL_PAGE).enumerate() {
+            if chunk.len() < KV_GLOBAL_PAGE {
+                break;
             }
-            if had_snap { disk.enqueue_delete_snap(h); }
-        }
-    }
-
-    fn defer_disk_page(&mut self, hash: u64, parent_hash: u64, block_idx: u32, block_len: u16, bytes: Vec<u8>) -> bool {
-        if self.disk_tier.is_none() || bytes.len() > DEFERRED_DISK_MAX_BYTES
-            || self.deferred_disk_pages.len() >= DEFERRED_DISK_MAX_PAGES
-            || self.deferred_disk_bytes.saturating_add(bytes.len()) > DEFERRED_DISK_MAX_BYTES
-            || self.deferred_disk_pages.iter().any(|d| d.hash == hash) { return false; }
-        self.deferred_disk_bytes += bytes.len();
-        self.deferred_disk_pages.push_back(DeferredDiskPage { hash, parent_hash, block_idx, block_len, bytes });
-        true
-    }
-
-    fn pop_deferred_front(&mut self) -> Option<DeferredDiskPage> {
-        let entry = self.deferred_disk_pages.pop_front()?;
-        self.deferred_disk_bytes = self.deferred_disk_bytes.saturating_sub(entry.bytes.len());
-        Some(entry)
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn deferred_disk_page_count(&self) -> usize { self.deferred_disk_pages.len() }
-    #[allow(dead_code)]
-    pub(super) fn deferred_disk_bytes(&self) -> usize { self.deferred_disk_bytes }
-
-    fn defer_disk_snap(&mut self, hash: u64, block_idx: u32, bytes: Vec<u8>) -> bool {
-        if self.disk_tier.is_none() || bytes.len() > DEFERRED_SNAP_MAX_BYTES
-            || self.deferred_disk_snaps.len() >= DEFERRED_SNAP_MAX_JOBS
-            || self.deferred_disk_snap_bytes.saturating_add(bytes.len()) > DEFERRED_SNAP_MAX_BYTES
-            || self.deferred_disk_snaps.iter().any(|d| d.hash == hash) { return false; }
-        self.deferred_disk_snap_bytes += bytes.len();
-        self.deferred_disk_snaps.push_back(DeferredDiskSnap { hash, block_idx, bytes });
-        true
-    }
-
-    fn pop_deferred_disk_snap_front(&mut self) -> Option<DeferredDiskSnap> {
-        let entry = self.deferred_disk_snaps.pop_front()?;
-        self.deferred_disk_snap_bytes = self.deferred_disk_snap_bytes.saturating_sub(entry.bytes.len());
-        Some(entry)
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn deferred_disk_snap_count(&self) -> usize { self.deferred_disk_snaps.len() }
-    #[allow(dead_code)]
-    pub(super) fn deferred_disk_snap_bytes(&self) -> usize { self.deferred_disk_snap_bytes }
-
-    /// Enqueue an SWA snap to disk, parking it in the bounded deferred-snap
-    /// queue on transient rejection so `reconcile_disk_acks` retries it.
-    /// A new pending snap is a snap-availability transition: clear the
-    /// restore-miss cache so a cached miss cannot hide it.
-    fn enqueue_snap_tracked_or_defer(&mut self, h: u64, block_idx: u32, bytes: Vec<u8>) -> bool {
-        if self.disk_snaps.contains(&h) || self.pending_disk_snaps.contains_key(&h) { return true; }
-        let Some(disk) = self.disk_tier.as_ref() else { return false };
-        disk.wait_for_write_room(bytes.len(), DISK_BACKPRESSURE_SLICE, DISK_BACKPRESSURE_MAX_WAIT);
-        match disk.enqueue_snap_tracked_at_ex(h, block_idx, Arc::from(bytes.as_slice())) {
-            Ok(gen) => { self.pending_disk_snaps.insert(h, gen); self.restore_miss_cache.clear(); true }
-            Err(EnqueueSkip::Duplicate) => true,
-            // Permanent failures are not parked: deferring them would
-            // head-of-line block the deferred queue forever.
-            Err(EnqueueSkip::Unrecoverable(reason)) => { tracing::warn!(hash = h, ?reason, "dropping snap with unrecoverable disk enqueue failure"); false }
-            Err(EnqueueSkip::Transient(_)) => self.defer_disk_snap(h, block_idx, bytes),
-        }
-    }
-
-    /// Retry parked snaps in FIFO order, stopping at the first rejection
-    /// (the snap API has no `Duplicate` distinction, so `None` is treated
-    /// as backpressure and the queue order is preserved).
-    fn flush_deferred_disk_snaps(&mut self) {
-        if self.disk_tier.is_none() { return; }
-        while let Some(front) = self.deferred_disk_snaps.front() {
-            let (h, block_idx) = (front.hash, front.block_idx);
-            if self.disk_snaps.contains(&h) || self.pending_disk_snaps.contains_key(&h) { self.pop_deferred_disk_snap_front(); continue; }
-            let payload: Arc<[u8]> = Arc::from(&front.bytes[..]);
-            let Some(disk) = self.disk_tier.as_ref() else { break };
-            if !disk.has_write_room(payload.len()) { break; }
-            match disk.enqueue_snap_tracked_at_ex(h, block_idx, payload) {
-                Ok(gen) => { self.pop_deferred_disk_snap_front(); self.pending_disk_snaps.insert(h, gen); self.restore_miss_cache.clear(); }
-                Err(EnqueueSkip::Duplicate) => { self.pop_deferred_disk_snap_front(); self.disk_snaps.insert(h); self.restore_miss_cache.clear(); }
-                // Transient backpressure preserves FIFO order; a permanent
-                // failure drops only this entry instead of blocking the queue.
-                Err(EnqueueSkip::Transient(_)) => break,
-                Err(EnqueueSkip::Unrecoverable(reason)) => { tracing::warn!(hash = h, ?reason, "dropping deferred snap with unrecoverable disk enqueue failure"); self.pop_deferred_disk_snap_front(); }
-            }
-        }
-    }
-
-    /// Retry parked pages in FIFO order, stopping at the first backpressure
-    /// rejection so a full disk queue cannot reorder or starve entries.
-    fn flush_deferred_disk_pages(&mut self) {
-        if self.disk_tier.is_none() { return; }
-        let mut parents: Vec<u64> = Vec::new();
-        while let Some(front) = self.deferred_disk_pages.front() {
-            let (hash, parent_hash, block_idx, block_len) = (front.hash, front.parent_hash, front.block_idx, front.block_len);
-            let payload: Arc<[u8]> = Arc::from(&front.bytes[..]);
-            let stale = !matches!(self.blocks.get(&hash).map(|b| b.loc), Some(BlockLoc::Resident(_)) | Some(BlockLoc::Ram(_)) | Some(BlockLoc::DeferredDisk(_))) || self.disk_persisted.contains(&hash) || self.pending_disk_pages.contains_key(&hash);
-            if stale { self.pop_deferred_front(); continue; }
-            let res = {
-                let Some(disk) = self.disk_tier.as_ref() else { break };
-                if !disk.has_write_room(payload.len()) { break; }
-                disk.enqueue_page_tracked_ex(hash, parent_hash, block_idx, block_len, payload)
-            };
-            match res {
-                Ok(gen) => {
-                    self.pop_deferred_front();
-                    self.pending_disk_pages.insert(hash, gen);
-                    if let Some(blk) = self.blocks.get_mut(&hash) { if blk.loc.spilled_hash() == Some(hash) && matches!(blk.loc, BlockLoc::Ram(_) | BlockLoc::DeferredDisk(_)) { blk.loc = BlockLoc::PendingDisk { hash, gen }; } }
-                    if !parents.contains(&parent_hash) { parents.push(parent_hash); }
-                }
-                Err(EnqueueSkip::Duplicate) => {
-                    self.pop_deferred_front(); self.disk_persisted.insert(hash);
-                    if let Some(blk) = self.blocks.get_mut(&hash) { if blk.loc.spilled_hash() == Some(hash) && matches!(blk.loc, BlockLoc::Ram(_) | BlockLoc::DeferredDisk(_)) { blk.loc = BlockLoc::Disk(hash); } }
-                }
-                // Transient backpressure preserves FIFO order; a permanent
-                // failure drops only this entry instead of blocking the queue.
-                Err(EnqueueSkip::Transient(_)) => break,
-                Err(EnqueueSkip::Unrecoverable(reason)) => { tracing::warn!(hash, ?reason, "dropping deferred page with unrecoverable disk enqueue failure"); self.pop_deferred_front(); }
-            }
-        }
-        if !parents.is_empty() { self.ensure_ancestors_on_disk(None, &parents); }
-    }
-
-    /// Drain gen-tagged acks only (`take_acks`); the gen-less
-    /// dropped/evicted key queue is never consulted here, as it cannot
-    /// distinguish a stale drop from a re-enqueue. Deferred spills are
-    /// retried after the acks so promotions above are honoured.
-    pub(super) fn reconcile_disk_acks(&mut self) {
-        self.attach_ready_disk_warmup();
-        if self.disk_tier.is_some() {
-            let acks = self.disk_tier.as_ref().map(|t| t.take_acks()).unwrap_or_default();
-            for ack in acks { self.apply_disk_ack(ack); }
-        }
-        self.flush_deferred_disk_pages();
-        self.flush_deferred_disk_snaps();
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn poll_disk_acks(&mut self) { self.reconcile_disk_acks(); }
-
-    fn apply_disk_ack(&mut self, ack: DiskAck) {
-        match ack.outcome {
-            DiskAckOutcome::Committed => {
-                if ack.is_snap {
-                    if self.pending_disk_snaps.get(&ack.hash) == Some(&ack.gen) {
-                        self.pending_disk_snaps.remove(&ack.hash);
-                        self.disk_snaps.insert(ack.hash);
-                        self.restore_miss_cache.clear();
-                    }
-                } else {
-                    if self.pending_disk_pages.get(&ack.hash) == Some(&ack.gen) {
-                        self.pending_disk_pages.remove(&ack.hash);
-                        self.disk_persisted.insert(ack.hash);
-                    }
-                    if let Some(blk) = self.blocks.get_mut(&ack.hash) {
-                        match blk.loc {
-                            BlockLoc::PendingDisk { hash, gen } if hash == ack.hash && gen == ack.gen => {
-                                blk.loc = BlockLoc::Disk(ack.hash);
-                                self.disk_persisted.insert(ack.hash);
-                            }
-                            BlockLoc::Resident(_) | BlockLoc::Disk(_) => { self.disk_persisted.insert(ack.hash); }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            DiskAckOutcome::Dropped(_) => {
-                // Always clear gen-matched pending tracking in both maps,
-                // regardless of current loc (Resident/Ram ancestors must
-                // not wedge `ensure_ancestors_on_disk`), but prune only a
-                // gen-matching `PendingDisk` — never a live `Disk`.
-                if self.pending_disk_snaps.get(&ack.hash) == Some(&ack.gen) {
-                    self.pending_disk_snaps.remove(&ack.hash);
-                    if ack.is_snap { self.disk_snaps.remove(&ack.hash); }
-                }
-                if self.pending_disk_pages.get(&ack.hash) == Some(&ack.gen) {
-                    self.pending_disk_pages.remove(&ack.hash);
-                }
-                if !ack.is_snap && matches!(self.blocks.get(&ack.hash).map(|b| b.loc), Some(BlockLoc::PendingDisk { hash, gen }) if hash == ack.hash && gen == ack.gen) {
-                    self.prune_spilled_block_with_reason(ack.hash, "disk_dropped");
-                }
-            }
-            DiskAckOutcome::Evicted => {
-                // Gen-less eviction removes durable state only. A newer
-                // in-flight `PendingDisk` write is untouched: no prune
-                // and no clearing of `pending_disk_*`.
-                if ack.is_snap {
-                    self.disk_snaps.remove(&ack.hash);
-                    self.restore_miss_cache.clear();
-                } else {
-                    self.disk_persisted.remove(&ack.hash);
-                    if matches!(self.blocks.get(&ack.hash).map(|b| b.loc), Some(BlockLoc::Disk(_))) {
-                        // Leaf-only prune returns false for a parent with
-                        // durable children: tombstone it as `Dead` instead
-                        // of leaving a ghost `Disk` block.
-                        if !self.prune_spilled_block_with_reason(ack.hash, "disk_evicted") {
-                            self.tombstone_dead_spilled_block(ack.hash);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// Remove one non-resident leaf block (no-op for missing, `Resident`,
-    /// or a block with structural children in any tier). A non-leaf parent
-    /// is kept until its children are gone: pruning never cascades into
-    /// durable RAM/Disk descendants. Only `parent.pin_children` is
-    /// decremented.
-    pub(super) fn prune_spilled_block(&mut self, h: u64) -> bool {
-        self.prune_spilled_block_with_reason(h, "spilled")
-    }
-
-    fn prune_spilled_block_with_reason(&mut self, h: u64, reason: &'static str) -> bool {
-        let (root_loc, page_idx, parent_hash) = match self.blocks.get(&h).map(|b| (b.loc, b.block_idx, b.parent_hash)) {
-            Some(v) => v,
-            None => return false,
-        };
-        if !matches!(root_loc, BlockLoc::Ram(_) | BlockLoc::Disk(_) | BlockLoc::PendingDisk { .. }) {
-            return false;
-        }
-        self.ensure_children_index();
-        if self.children.get(&h).is_some_and(|children| !children.is_empty()) {
-            return false;
-        }
-        let had_durable_copy = self.disk_persisted.contains(&h) || matches!(root_loc, BlockLoc::Disk(_));
-        let hit_turn_ckpt = self.swa_snaps.get_mut(&h).is_some_and(|s| s.tier == SnapTier::TurnCkpt);
-        let (disk_pending_jobs, disk_pending_bytes) = self.disk_tier.as_ref().map(|t| (t.pending_jobs(), t.pending_bytes())).unwrap_or((0, 0));
-        if self.remove_block_entry(h).is_none() { return false; }
-        if let BlockLoc::Ram(rh) = root_loc { self.ram_tier.remove_page(rh); self.ram_tier.remove_snap(rh); }
-        self.discard_disk_state(h, root_loc);
-        self.swa_snaps.remove(&h);
-        if parent_hash != 0 {
-            if let Some(par) = self.blocks.get_mut(&parent_hash) { par.pin_children = par.pin_children.saturating_sub(1); }
-        }
-        self.record_prune_event(&DiskPruneEvent {
-            page_idx, block_hash: h, reason, had_durable_copy, descendants_removed: 0,
-            hit_turn_ckpt, disk_pending_jobs, disk_pending_bytes,
-        });
-        true
-    }
-
-    /// Confirmed-missing spilled block: prune a leaf, else tombstone it as
-    /// `Dead` — descendants stay intact, parent counts are untouched, and
-    /// subsequent restores never re-probe its disk path.
-    pub(super) fn tombstone_dead_spilled_block(&mut self, h: u64) {
-        let loc = match self.blocks.get(&h).map(|b| b.loc) {
-            Some(l) if matches!(l, BlockLoc::Ram(_) | BlockLoc::Disk(_) | BlockLoc::PendingDisk { .. }) => l,
-            _ => return,
-        };
-        self.ensure_children_index();
-        if self.children.get(&h).is_none_or(Vec::is_empty) { self.prune_spilled_block(h); return; }
-        if let BlockLoc::Ram(rh) = loc { self.ram_tier.remove_page(rh); self.ram_tier.remove_snap(rh); }
-        self.discard_disk_state(h, loc);
-        self.swa_snaps.remove(&h);
-        if let Some(blk) = self.blocks.get_mut(&h) { blk.loc = BlockLoc::Dead; }
-    }
-
-    fn record_prune_event(&mut self, event: &DiskPruneEvent) {
-        if self.prune_events.len() >= PRUNE_EVENTS_CAP { self.prune_events.pop_front(); }
-        self.prune_events.push_back(event.clone());
-        if self.prune_warn_emitted < PRUNE_WARN_FIRST || self.last_prune_warn.is_none_or(|t| t.elapsed() >= PRUNE_WARN_INTERVAL) {
-            tracing::warn!(page_idx = event.page_idx, block_hash = event.block_hash, reason = event.reason, had_durable_copy = event.had_durable_copy, descendants_removed = event.descendants_removed, hit_turn_ckpt = event.hit_turn_ckpt, disk_pending_jobs = event.disk_pending_jobs, disk_pending_bytes = event.disk_pending_bytes, suppressed_prunes = self.prune_warn_suppressed, "radix disk prune");
-            self.prune_warn_emitted += 1; self.last_prune_warn = Some(Instant::now()); self.prune_warn_suppressed = 0;
-        } else { self.prune_warn_suppressed += 1; }
-    }
-
-    /// Persist un-persisted ancestors for every `starts` entry, deduplicated
-    /// across chains and written root -> leaf. `Resident` ancestors are
-    /// staged in chunks of `PINNED_RING_SLOTS` with one `cudaStreamSynchronize`
-    /// per chunk instead of one per ancestor.
-    fn ensure_ancestors_on_disk(&mut self, kv: Option<&PagedKvPool>, starts: &[u64]) {
-        if self.disk_tier.is_none() { return; }
-        let mut descs: Vec<AncestorDesc> = Vec::new();
-        let mut seen_desc: FxHashSet<u64> = FxHashSet::default();
-        for &start in starts {
-            let (mut chain, mut visited, mut cur) = (Vec::new(), FxHashSet::default(), start);
-            while cur != 0 && visited.insert(cur) && !self.disk_persisted.contains(&cur) { let Some(b) = self.blocks.get(&cur) else { break }; chain.push(AncestorDesc { hash: b.hash, parent_hash: b.parent_hash, block_idx: b.block_idx, block_len: b.block_len, loc: b.loc, depth: 0 }); cur = b.parent_hash; }
-            for (depth, mut d) in chain.into_iter().rev().enumerate() { d.depth = depth; if seen_desc.insert(d.hash) { descs.push(d); } }
-        }
-        descs.sort_by_key(|d| d.depth);
-        let staged: FxHashMap<u64, Arc<[u8]>> = match kv {
-            Some(pool) => { let residents: Vec<&AncestorDesc> = descs.iter().filter(|d| matches!(d.loc, BlockLoc::Resident(_))).collect(); self.stage_resident_ancestors(pool, &residents) }
-            None => FxHashMap::default(),
-        };
-        for d in &descs {
-            if self.pending_disk_pages.contains_key(&d.hash) { continue; }
-            let bytes: Option<Arc<[u8]>> = match d.loc {
-                BlockLoc::Disk(_) => { self.disk_persisted.insert(d.hash); continue; }
-                BlockLoc::PendingDisk { .. } => continue,
-                BlockLoc::Ram(rh) => self.ram_tier.get_page(rh).map(|e| Arc::from(e.bytes.as_ref())),
-                BlockLoc::Resident(_) => staged.get(&d.hash).cloned(),
-                BlockLoc::DeferredDisk(_) | BlockLoc::Dead => None,
-            };
-            if let Some(payload) = bytes {
-                let res = self.disk_tier.as_ref().map(|disk| {
-                    disk.wait_for_write_room(payload.len(), DISK_BACKPRESSURE_SLICE, DISK_BACKPRESSURE_MAX_WAIT);
-                    disk.enqueue_page_tracked_ex(d.hash, d.parent_hash, d.block_idx as u32, d.block_len.min(u16::MAX as usize) as u16, Arc::clone(&payload))
-                });
-                match res {
-                    Some(Ok(gen)) => { self.pending_disk_pages.insert(d.hash, gen); }
-                    Some(Err(EnqueueSkip::Duplicate)) => { self.disk_persisted.insert(d.hash); }
-                    Some(Err(EnqueueSkip::Transient(_))) => {
-                        self.defer_disk_page(d.hash, d.parent_hash, d.block_idx as u32, d.block_len.min(u16::MAX as usize) as u16, payload.to_vec());
-                    }
-                    _ => {}
-                }
-            }
-            if !self.disk_snaps.contains(&d.hash) && !self.pending_disk_snaps.contains_key(&d.hash) {
-                let swa_opt: Option<Vec<u8>> = self.swa_snaps.get_mut(&d.hash).map(|s| s.swa_bytes.clone()).or_else(|| self.ram_tier.get_snap(d.hash).map(|s| s.swa_bytes.to_vec()));
-                if let Some(swa) = swa_opt {
-                    self.enqueue_snap_tracked_or_defer(d.hash, d.block_idx as u32, swa);
-                }
-            }
-        }
-    }
-
-    fn stage_resident_ancestors(&mut self, pool: &PagedKvPool, residents: &[&AncestorDesc]) -> FxHashMap<u64, Arc<[u8]>> {
-        let mut out: FxHashMap<u64, Arc<[u8]>> = FxHashMap::default();
-        let Some(stream) = self.spill_stream else { return out };
-        if self.spill_ring.is_none() { return out; }
-        let page_bytes = pool.n_global_layers * KV_GLOBAL_LAYER_BYTES;
-        for chunk in residents.chunks(PINNED_RING_SLOTS) {
-            let mut slot_indices: Vec<Option<usize>> = vec![None; chunk.len()];
-            {
-                let Some(ring) = self.spill_ring.as_mut() else { return out };
-                for (i, d) in chunk.iter().enumerate() {
-                    let BlockLoc::Resident(pg) = d.loc else { continue };
-                    let src = unsafe { (pool.global_pool.ptr as *const u8).add(pg as usize * page_bytes) } as *const std::ffi::c_void;
-                    let (idx, slot) = ring.next_slot_indexed();
-                    if slot.copy_to_pinned_async(src, page_bytes, stream).is_ok() { slot_indices[i] = Some(idx); }
-                }
-            }
-            if cuda_check(unsafe { cudaStreamSynchronize(stream) }, "radix ancestor D2H sync").is_err() { continue; }
-            if let Some(ring) = self.spill_ring.as_ref() { for (i, d) in chunk.iter().enumerate() { if let Some(idx) = slot_indices[i] { out.insert(d.hash, Arc::from(&ring.slot(idx).as_slice()[..page_bytes])); } } }
+            let key = self.ns.page_key(parent, idx as u32, chunk);
+            out.push(key);
+            parent = Some(key);
         }
         out
     }
 
-    /// Forward RAM page evictions to disk. Already-durable (`disk_persisted`)
-    /// and in-flight (`pending_disk_pages`) pages promote in place with zero
-    /// re-enqueue; transient queue rejections park in the deferred queue
-    /// instead of pruning durable descendants. Only a missing disk tier, an
-    /// unrecoverable drop reason, or a full deferred queue prunes.
-    fn forward_page_evictions(&mut self, kv: Option<&PagedKvPool>, evicted: RamEvictions) {
-        let mut disk_parents: Vec<u64> = Vec::new();
-        for (h, entry) in evicted.pages {
-            if !self.blocks.get(&h).is_some_and(|b| b.loc == BlockLoc::Ram(h)) { continue; }
-            if self.disk_persisted.contains(&h) { if let Some(blk) = self.blocks.get_mut(&h) { blk.loc = BlockLoc::Disk(h); } continue; }
-            if let Some(&gen) = self.pending_disk_pages.get(&h) { if let Some(blk) = self.blocks.get_mut(&h) { blk.loc = BlockLoc::PendingDisk { hash: h, gen }; } continue; }
-            if self.deferred_disk_pages.iter().any(|d| d.hash == h) { continue; }
-            if self.disk_tier.is_none() { self.prune_spilled_block_with_reason(h, "no_disk_tier"); continue; }
-            let bytes_arc: Arc<[u8]> = Arc::from(entry.bytes);
-            let disk = self.disk_tier.as_ref().expect("checked above");
-            disk.wait_for_write_room(bytes_arc.len(), DISK_BACKPRESSURE_SLICE, DISK_BACKPRESSURE_MAX_WAIT);
-            let res = disk
-                .enqueue_page_tracked_ex(h, entry.parent_hash, entry.block_idx, entry.block_len, Arc::clone(&bytes_arc));
-            match res {
-                Ok(gen) => {
-                    self.pending_disk_pages.insert(h, gen);
-                    if !disk_parents.contains(&entry.parent_hash) { disk_parents.push(entry.parent_hash); }
-                    if let Some(blk) = self.blocks.get_mut(&h) { if blk.loc == BlockLoc::Ram(h) { blk.loc = BlockLoc::PendingDisk { hash: h, gen }; } }
+    pub fn disk_tier_ref(&self) -> Option<&DiskKvTier> {
+        self.disk_tier.as_ref()
+    }
+    pub fn refresh_disk_free_space(&self) {
+        if let Some(t) = self.disk_tier.as_ref() {
+            let _ = t.refresh_free_space();
+        }
+    }
+    pub fn disk_used_bytes(&self) -> u64 {
+        self.core.machine().used_bytes()
+    }
+    pub fn disk_free_bytes(&self) -> u64 {
+        self.disk_tier.as_ref().map_or(0, |t| t.free_bytes())
+    }
+    pub fn disk_reserve_bytes(&self) -> u64 {
+        self.disk_tier.as_ref().map_or(0, |t| t.reserve_bytes())
+    }
+    pub fn disk_stats(&self) -> Option<DiskTierStats> {
+        let tier = self.disk_tier.as_ref()?;
+        let m = self.core.machine().metrics_snapshot();
+        Some(tier.sync_from_core(&m))
+    }
+
+    pub fn snap_budget_bytes(&self) -> usize {
+        self.snap_budget
+    }
+    pub fn hidraft_budget_bytes(&self) -> usize {
+        self.hidraft_budget
+    }
+    pub fn swa_snaps_len(&self) -> usize {
+        self.core.machine().snaps.values().count()
+    }
+    pub fn swa_dflash_total_bytes(&self) -> usize {
+        self.core.machine().snaps.values().map(|s| s.bytes as usize).sum::<usize>()
+            + self
+                .core
+                .machine()
+                .tails
+                .values()
+                .filter(|t| matches!(t.kind, RecordKind::SwaTail | RecordKind::DraftTail))
+                .map(|t| t.bytes as usize)
+                .sum::<usize>()
+    }
+    pub fn hidraft_total_bytes(&self) -> usize {
+        self.core
+            .machine()
+            .tails
+            .values()
+            .filter(|t| t.kind == RecordKind::StateCheckpoint)
+            .map(|t| t.bytes as usize)
+            .sum()
+    }
+    pub fn snap_evictions(&self) -> u64 {
+        self.snap_evictions
+    }
+    pub fn hidraft_strips_count(&self) -> u64 {
+        self.hidraft_strips
+    }
+    pub fn dflash_strips(&self) -> u64 {
+        self.dflash_strips
+    }
+    pub fn ram_spills(&self) -> u64 {
+        self.ram_spills
+    }
+    pub fn ram_restores(&self) -> u64 {
+        self.ram_restores
+    }
+    pub fn ram_evictions(&self) -> u64 {
+        self.ram_evictions
+    }
+    pub fn ram_used_bytes(&self) -> usize {
+        self.core
+            .machine()
+            .tree
+            .nodes()
+            .filter(|n| n.loc.ram)
+            .count()
+            * self.page_bytes
+    }
+    pub fn clear_dflash_bindings(&mut self) {
+        let keys: Vec<BlockKey> = self
+            .core
+            .machine()
+            .tails
+            .values()
+            .filter(|t| t.kind == RecordKind::DraftTail)
+            .map(|t| t.key)
+            .collect();
+        for k in keys {
+            self.core.machine_mut().drop_mem_payload(RecordKey::new(RecordKind::DraftTail, k));
+            if let Some(t) = self.core.machine_mut().tails.get_mut(&k) {
+                t.loc.ram = false;
+                t.loc.gpu = None;
+            }
+        }
+    }
+
+    pub fn take_prune_events(&mut self) -> Vec<DiskPruneEvent> {
+        self.prune_events.drain(..).collect()
+    }
+
+    fn record_prune(&mut self, hash: u64, page_idx: usize, reason: &'static str, had_durable: bool, hit_turn: bool) {
+        if self.prune_events.len() >= PRUNE_EVENTS_CAP {
+            self.prune_events.pop_front();
+        }
+        let m = self.core.machine().metrics_snapshot();
+        self.prune_events.push_back(DiskPruneEvent {
+            page_idx,
+            block_hash: hash,
+            reason,
+            had_durable_copy: had_durable,
+            descendants_removed: 0,
+            hit_turn_ckpt: hit_turn,
+            disk_pending_jobs: m.pending_jobs,
+            disk_pending_bytes: m.reserved_bytes,
+        });
+    }
+
+    pub(crate) fn alloc_pages(&mut self, kv: &mut PagedKvPool, n: usize) -> Result<Vec<i32>> {
+        while kv.free_pages.len() < n {
+            if !self.evict_one_leaf(kv) {
+                anyhow::bail!("KV OOM even after radix eviction: need {n}, free {}", kv.free_pages.len());
+            }
+        }
+        let pages = kv.alloc_pages(n)?;
+        for &p in &pages {
+            let idx = p as usize;
+            debug_assert!(self.active_refs[idx] == 0 && self.block_refs[idx] == 0,
+                "allocated GPU page {p} already in use (active={}, block={})",
+                self.active_refs[idx], self.block_refs[idx]);
+            self.active_refs[idx] = 1;
+        }
+        Ok(pages)
+    }
+    fn evict_one_snapshot(&mut self) -> bool {
+        let victim = self
+            .core
+            .machine()
+            .snaps
+            .values()
+            .filter(|s| s.pins == 0 && s.lease == 0)
+            .min_by_key(|s| (s.touch, s.key))
+            .map(|s| s.key);
+        let Some(key) = victim else { return false };
+        // Only count/report success when invalidation actually happened:
+        // a DB/poisoned failure leaves the snapshot in place, and reporting
+        // `true` here would make the caller retry the same victim forever.
+        let invalidated = self
+            .core
+            .machine_mut()
+            .invalidate_snapshot(key, DropReason::EvictedCap)
+            .is_ok()
+            && !self.core.machine().snaps.contains_key(&key);
+        if !invalidated {
+            return false;
+        }
+        self.snap_evictions += 1;
+        true
+    }
+
+    fn evict_one_leaf(&mut self, kv: &mut PagedKvPool) -> bool {
+        // Iterative, bounded: each successful snapshot eviction removes
+        // exactly one snapshot, so snapshot attempts are capped at the
+        // initial snapshot count + 1. A DB/poisoned failure (or a snapshot
+        // eviction that does not remove its victim) returns `false`
+        // instead of recursing onto the same victim until stack overflow.
+        let snap_bound = self.core.machine().snaps.len() + 1;
+        let mut snapshot_attempts = 0usize;
+        loop {
+            let t_select = std::time::Instant::now();
+            let victim = {
+                let m = self.core.machine();
+                m.tree
+                    .nodes()
+                    .filter(|n| {
+                        n.children.is_empty()
+                            && n.pins == 0
+                            && n.lease == 0
+                            && n.comp(ComponentKind::Full).present
+                            && n.loc.gpu.is_some_and(|slot| {
+                                let s = slot as usize;
+                                s < self.active_refs.len() && self.active_refs[s] == 0
+                            })
+                            && !m.snaps.values().any(|sp| sp.anchor_page == n.key)
+                    })
+                    .min_by_key(|n| (n.comp(ComponentKind::Full).last_use, n.key))
+                    .map(|n| (n.key, n.block_idx, n.loc))
+            };
+            let Some((key, block_idx, loc)) = victim else {
+                self.evict_select_ms += t_select.elapsed().as_secs_f64() * 1000.0;
+                self.evict_select_count += 1;
+                if snapshot_attempts >= snap_bound {
+                    return false;
                 }
-                Err(EnqueueSkip::Duplicate) => {
-                    self.disk_persisted.insert(h); if let Some(blk) = self.blocks.get_mut(&h) { blk.loc = BlockLoc::Disk(h); }
+                snapshot_attempts += 1;
+                if !self.evict_one_snapshot() {
+                    return false;
                 }
-                Err(EnqueueSkip::Unrecoverable(_)) => {
-                    self.prune_spilled_block_with_reason(h, "disk_unrecoverable");
-                }
-                Err(EnqueueSkip::Transient(_)) => {
-                    if !self.defer_disk_page(h, entry.parent_hash, entry.block_idx, entry.block_len, bytes_arc.to_vec()) {
-                        self.prune_spilled_block_with_reason(h, "deferred_cap_full");
+                continue;
+            };
+            self.evict_select_ms += t_select.elapsed().as_secs_f64() * 1000.0;
+            self.evict_select_count += 1;
+            let hash = key.0 as u64;
+            let gpu = loc.gpu.unwrap() as i32;
+            let had_durable = loc.has_durable_disk();
+            let hit_turn = self
+                .core
+                .machine()
+                .snapped(key)
+                .is_some_and(|s| s.tier == SnapTier::Turn);
+            let mut spilled = false;
+            if self.disk_tier.is_some() && self.page_bytes > 0 {
+                let t_d2h = std::time::Instant::now();
+                let payload = capture_gpu_page(kv, gpu, self.page_bytes, self.spill_stream);
+                self.evict_d2h_ms += t_d2h.elapsed().as_secs_f64() * 1000.0;
+                if let Some(payload) = payload {
+                    self.evict_d2h_pages += 1;
+                    self.core
+                        .machine_mut()
+                        .store_mem_payload(RecordKey::page(key), Arc::from(payload));
+                    let t_spill = std::time::Instant::now();
+                    spilled = self
+                        .core
+                        .machine_mut()
+                        .spill_page(key, self.page_bytes as u64);
+                    self.evict_spill_ms += t_spill.elapsed().as_secs_f64() * 1000.0;
+                    if spilled {
+                        self.evict_spill_pages += 1;
+                        self.evict_spill_bytes += self.page_bytes as u64;
+                        self.ram_spills += 1;
                     }
                 }
             }
-        }
-        self.ensure_ancestors_on_disk(kv, &disk_parents);
-        self.forward_snap_evictions(evicted.snaps);
-    }
-
-    /// Forward RAM snap evictions (from `insert_snap`) to disk as
-    /// SWA-only payloads; tracked enqueues land in `pending_disk_snaps`
-    /// and promote to `disk_snaps` only on a matching `Committed` ack.
-    pub(super) fn forward_snap_evictions(&mut self, evicted: Vec<(u64, RamSnapEntry)>) {
-        self.restore_miss_cache.clear();
-        for (h, entry) in evicted {
-            if self.disk_snaps.contains(&h) || self.pending_disk_snaps.contains_key(&h) { continue; }
-            let block_idx = self.blocks.get(&h).map_or(0, |b| b.block_idx as u32);
-            self.enqueue_snap_tracked_or_defer(h, block_idx, entry.swa_bytes.to_vec());
-        }
-    }
-
-    /// Spill `SnapCache` evictions to disk as SWA-only payloads (phase 1
-    /// already stripped DFlash). No-op without a disk tier; never
-    /// re-queue a `disk_snaps`/`pending_disk_snaps` hash, and record
-    /// tracked enqueues in `pending_disk_snaps` only. The snap's KV
-    /// pages stay `Resident`/`Ram` until spilled (or persisted by
-    /// `ensure_ancestors_on_disk`).
-    pub(super) fn spill_evicted_snaps(&mut self, evicted: Vec<(u64, SwaTailSnap)>) {
-        if !evicted.is_empty() { self.reconcile_disk_acks(); }
-        self.restore_miss_cache.clear();
-        for (h, snap) in evicted {
-            if self.disk_snaps.contains(&h) || self.pending_disk_snaps.contains_key(&h) { continue; }
-            let block_idx = self.blocks.get(&h).map_or(0, |b| b.block_idx as u32);
-            self.enqueue_snap_tracked_or_defer(h, block_idx, snap.swa_bytes);
-        }
-    }
-
-    /// Insert into the `SnapCache` and spill any evictions it produced
-    /// to the disk tier. Every production snap insert goes through
-    /// here so a budget eviction can never silently orphan a prefix.
-    pub(super) fn insert_snap_with_disk_spill(&mut self, snap: SwaTailSnap) {
-        let evicted = self.swa_snaps.insert(snap);
-        self.spill_evicted_snaps(evicted);
-        self.restore_miss_cache.clear();
-    }
-
-    /// Move a snap companion into the RAM tier. With a disk tier present,
-    /// strip `dflash_k`/`dflash_v` BEFORE `ram_tier.insert_snap` so one snap
-    /// cannot evict many KV pages into the disk queue in a single burst;
-    /// the disk copy is SWA-only anyway. Returns true if RAM admitted it.
-    pub(super) fn spill_snap_to_ram_tier(&mut self, kv: Option<&PagedKvPool>, h: u64, mut snap: SwaTailSnap) -> bool {
-        let block_idx = self.blocks.get(&h).map_or(0, |b| b.block_idx as u32);
-        self.enqueue_snap_tracked_or_defer(h, block_idx, snap.swa_bytes.clone());
-        if self.disk_tier.is_some() { snap.dflash_k = None; snap.dflash_v = None; }
-        let total = snap.swa_bytes.len()
-            + snap.dflash_k.as_ref().map_or(0, Vec::len)
-            + snap.dflash_v.as_ref().map_or(0, Vec::len);
-        if !self.ram_tier.is_enabled() || total > self.ram_tier.budget_bytes() {
-            self.insert_snap_with_disk_spill(snap);
-            return false;
-        }
-        let evicted = self.ram_tier.insert_snap(h, RamSnapEntry {
-            swa_bytes: snap.swa_bytes.into_boxed_slice(),
-            dflash_k: snap.dflash_k.map(|v| v.into_boxed_slice()),
-            dflash_v: snap.dflash_v.map(|v| v.into_boxed_slice()),
-            checksum: 0,
-        });
-        self.restore_miss_cache.clear();
-        self.forward_page_evictions(kv, RamEvictions { pages: evicted.pages, snaps: Vec::new(), admitted: evicted.admitted });
-        self.forward_snap_evictions(evicted.snaps);
-        true
-    }
-
-
-    /// Evict the LRU true leaf: no structural children in any tier (RAM /
-    /// Disk / PendingDisk children count), resident and not used by an
-    /// active sequence. Removes only that victim; never cascades into a
-    /// descendant subtree. Returns false if no leaf is eligible.
-    pub(super) fn evict_one_leaf(&mut self, kv: &mut PagedKvPool) -> bool {
-        self.ensure_children_index();
-        let Some((victim_hash, victim_page)) = self.blocks.values()
-            .filter(|b| self.children.get(&b.hash).is_none_or(Vec::is_empty)
-                && b.loc.resident_page().is_some_and(|p| self.active_refs[p as usize] == 0))
-            .min_by_key(|b| (b.last_tick, b.hash))
-            .map(|b| (b.hash, b.loc.resident_page().unwrap()))
-        else {
-            return false;
-        };
-        let Some(blk) = self.remove_block_entry(victim_hash) else { return false; };
-        self.swa_snaps.remove(&victim_hash);
-        self.discard_disk_state(victim_hash, blk.loc);
-        if blk.parent_hash != 0 {
-            if let Some(par) = self.blocks.get_mut(&blk.parent_hash) {
-                par.pin_children = par.pin_children.saturating_sub(1);
-                par.resident_children = par.resident_children.saturating_sub(1);
+            if !spilled {
+                if self.ram_budget_bytes >= self.page_bytes && self.page_bytes > 0 {
+                    self.ram_spills += 1;
+                }
+                // Drop from core tree (no disk durable copy kept).
+                let m = self.core.machine_mut();
+                m.tree.remove_leaf(key);
+                m.mem_payloads.remove(&RecordKey::page(key));
+                m.bump_version();
+            } else {
+                self.core.machine_mut().set_gpu_slot(key, None);
             }
+            let idx = gpu as usize;
+            self.active_refs[idx] = 0;
+            self.block_refs[idx] = self.block_refs[idx].saturating_sub(1);
+            if self.active_refs[idx] == 0 && self.block_refs[idx] == 0 {
+                kv.free_pages.push(gpu);
+            }
+            self.evictions += 1;
+            self.record_prune(hash, block_idx as usize, "evicted", had_durable, hit_turn);
+            return true;
         }
-        let idx = victim_page as usize;
-        self.block_refs[idx] = self.block_refs[idx].saturating_sub(1);
-        if self.active_refs[idx] == 0 && self.block_refs[idx] == 0 { kv.free_pages.push(victim_page); }
-        self.evictions += 1;
-        true
     }
 
-    /// Count physical KV pages currently referenced by active sequences.
     pub fn active_pages(&self) -> usize {
-        self.active_refs.iter().filter(|&&refs| refs > 0).count()
+        self.active_refs.iter().filter(|&&r| r > 0).count()
     }
-
-    /// Physical pages not in `kv.free_pages`: `max_global_pages - free_pages.len()`.
     pub fn occupied_pages(&self, kv: &PagedKvPool) -> usize {
         kv.max_global_pages.saturating_sub(kv.free_pages.len())
     }
-
-    /// Count how many physical KV pages could actually be freed by
-    /// repeated `evict_one_leaf()` calls without mutating `blocks`: peel
-    /// inactive Resident true leaves only. Any structural child in any
-    /// tier (including RAM/Disk) blocks its parent until removed, matching
-    /// `evict_one_leaf`.
     pub fn count_evictable_pages(&self) -> usize {
-        let mut sim_children: FxHashMap<u64, u32> =
-            FxHashMap::with_capacity_and_hasher(self.blocks.len(), Default::default());
-        for b in self.blocks.values() { sim_children.insert(b.hash, 0); }
-        for b in self.blocks.values() {
-            if b.parent_hash != 0 && self.blocks.contains_key(&b.parent_hash) {
-                if let Some(c) = sim_children.get_mut(&b.parent_hash) { *c += 1; }
-            }
+        let m = self.core.machine();
+        let mut sim_children: std::collections::HashMap<BlockKey, u32> =
+            std::collections::HashMap::new();
+        for n in m.tree.nodes() {
+            sim_children.entry(n.key).or_insert(0);
         }
-        let mut sim_block_refs = self.block_refs.clone();
-        let mut queue: Vec<u64> = Vec::new();
-        for b in self.blocks.values() {
-            if sim_children.get(&b.hash).copied().unwrap_or(0) == 0 {
-                if let Some(p) = b.loc.resident_page() {
-                    if self.active_refs[p as usize] == 0 {
-                        queue.push(b.hash);
-                    }
+        for n in m.tree.nodes() {
+            if let Some(p) = n.parent {
+                if let Some(c) = sim_children.get_mut(&p) {
+                    *c += 1;
                 }
             }
         }
+        let mut queue: Vec<BlockKey> = Vec::new();
+        for n in m.tree.nodes() {
+            if sim_children.get(&n.key).copied().unwrap_or(0) == 0
+                && n.comp(ComponentKind::Full).present
+                && n.loc.gpu.is_some_and(|slot| {
+                    let s = slot as usize;
+                    s < self.active_refs.len() && self.active_refs[s] == 0
+                })
+            {
+                queue.push(n.key);
+            }
+        }
         let mut evictable = 0usize;
+        let mut peeled: std::collections::HashSet<BlockKey> = std::collections::HashSet::new();
         while let Some(h) = queue.pop() {
-            let Some(blk) = self.blocks.get(&h) else { continue };
-            let Some(p) = blk.loc.resident_page() else { continue };
-            let idx = p as usize;
-            // Count every inactive peeled leaf, even when `block_refs`
-            // is already 0 (undercounted previously): freeing the leaf
-            // releases its page regardless of the refcount value.
-            sim_block_refs[idx] = sim_block_refs[idx].saturating_sub(1);
-            if self.active_refs[idx] == 0 { evictable += 1; }
-            if blk.parent_hash != 0 {
-                if let Some(c) = sim_children.get_mut(&blk.parent_hash) {
+            if !peeled.insert(h) {
+                continue;
+            }
+            let Some(n) = m.tree.node(h) else { continue };
+            if n.loc.gpu.is_some() {
+                evictable += 1;
+            }
+            if let Some(p) = n.parent {
+                if let Some(c) = sim_children.get_mut(&p) {
                     *c = c.saturating_sub(1);
                     if *c == 0 {
-                        if let Some(par) = self.blocks.get(&blk.parent_hash) {
-                            if let Some(pp) = par.loc.resident_page() {
-                                if self.active_refs[pp as usize] == 0 {
-                                    queue.push(blk.parent_hash);
-                                }
+                        if let Some(pn) = m.tree.node(p) {
+                            if pn.comp(ComponentKind::Full).present
+                                && pn.loc.gpu.is_some_and(|slot| {
+                                    let s = slot as usize;
+                                    s < self.active_refs.len() && self.active_refs[s] == 0
+                                })
+                            {
+                                queue.push(p);
                             }
                         }
                     }
@@ -830,72 +614,363 @@ impl RadixKvManager {
         evictable
     }
 
-    /// (inactive-resident, spilled, resident-partial) counts for the first
-    /// `matched_tokens` tokens: inactive-resident pages pin on restore; spilled pages need a fresh GPU allocation.
     pub fn matched_prefix_loc_counts(&self, tokens: &[u32], matched_tokens: usize) -> (usize, usize, bool) {
-        let (mut inactive_resident, mut spilled, mut resident_partial) = (0, 0, false);
-        let (mut cur, mut off, mut bidx) = (0u64, 0, 0);
+        let m = self.core.machine();
+        let (mut inactive, mut spilled, mut partial) = (0usize, 0usize, false);
+        let (mut parent, mut off, mut bidx) = (None, 0usize, 0u32);
         while off < matched_tokens {
             let end = (off + KV_GLOBAL_PAGE).min(matched_tokens);
-            let h = hash_span(cur, &tokens[off..end]);
-            let Some(b) = self.blocks.get(&h).filter(|b| b.parent_hash == cur && b.block_idx == bidx && b.block_len == end - off) else { break };
-            match b.loc {
-                BlockLoc::Resident(p) => { if self.active_refs.get(p as usize).copied().unwrap_or(0) == 0 { inactive_resident += 1; } resident_partial |= end - off != KV_GLOBAL_PAGE; }
-                BlockLoc::Ram(_) | BlockLoc::Disk(_) | BlockLoc::PendingDisk { .. } => spilled += 1,
-                _ => {}
+            let key = self.ns.page_key(parent, bidx, &tokens[off..end]);
+            let Some(n) = m.page(key) else { break };
+            if n.parent != parent
+                || n.block_idx != bidx
+                || n.block_len as usize != end - off
+            {
+                break;
             }
-            cur = h; off = end; bidx += 1;
+            match n.loc.gpu {
+                Some(slot) => {
+                    if self.active_refs.get(slot as usize).copied().unwrap_or(0) == 0 {
+                        inactive += 1;
+                    }
+                    partial |= end - off != KV_GLOBAL_PAGE;
+                }
+                None if n.loc.ram || n.loc.has_durable_disk() => spilled += 1,
+                None => {}
+            }
+            parent = Some(key);
+            off = end;
+            bidx += 1;
         }
-        (inactive_resident, spilled, resident_partial)
+        (inactive, spilled, partial)
     }
 
-    /// Clear any cached DFlash-2 ring tap slot bindings on radix
-    /// snapshots while leaving all LLM KV pages, SWA snapshot bytes,
-    /// and host Q8 HiDraft snapshots 100% intact (used around DFlash VRAM swap).
-    pub fn clear_dflash_bindings(&mut self) {
-        for snap in self.swa_snaps.values_mut() {
-            snap.dflash_k = None;
-            snap.dflash_v = None;
-        }
-        self.ram_tier.clear_dflash_bindings();
+    pub fn has_any_snap(&self, key: BlockKey) -> bool {
+        self.core.machine().snapped(key).is_some()
     }
 
+    pub fn estimate_matched_prefix(&self, tokens: &[u32]) -> (usize, usize) {
+        let max_aligned = (tokens.len().saturating_sub(1) / RADIX_SUB_ALIGN) * RADIX_SUB_ALIGN;
+        if max_aligned == 0 {
+            return (0, 0);
+        }
+        let m = self.core.machine();
+        let restorable = |n: &super::kvcore::tree::PageNode| n.loc.has_readable_source();
+        let (mut parent, mut off, mut bidx, mut full_keys) = (None, 0usize, 0u32, Vec::new());
+        while off + KV_GLOBAL_PAGE <= max_aligned {
+            let key = self.ns.page_key(parent, bidx, &tokens[off..off + KV_GLOBAL_PAGE]);
+            let ok = m.page(key).is_some_and(|n| {
+                n.parent == parent
+                    && n.block_idx == bidx
+                    && n.block_len as usize == KV_GLOBAL_PAGE
+                    && restorable(n)
+            });
+            if !ok {
+                break;
+            }
+            full_keys.push(key);
+            parent = Some(key);
+            off += KV_GLOBAL_PAGE;
+            bidx += 1;
+        }
+        let rem = (max_aligned - off).min(KV_GLOBAL_PAGE - RADIX_SUB_ALIGN);
+        let mut sub = (rem / RADIX_SUB_ALIGN) * RADIX_SUB_ALIGN;
+        while sub >= RADIX_SUB_ALIGN {
+            let key = self.ns.page_key(parent, bidx, &tokens[off..off + sub]);
+            let ok = m.page(key).is_some_and(|n| {
+                n.parent == parent
+                    && n.block_idx == bidx
+                    && n.block_len as usize == sub
+                    && restorable(n)
+            });
+            if ok && self.has_any_snap(key) {
+                return (off + sub, full_keys.len() + 1);
+            }
+            sub -= RADIX_SUB_ALIGN;
+        }
+        for i in (0..full_keys.len()).rev() {
+            if self.has_any_snap(full_keys[i]) {
+                return ((i + 1) * KV_GLOBAL_PAGE, i + 1);
+            }
+            let par = if i == 0 { None } else { Some(full_keys[i - 1]) };
+            let page_off = i * KV_GLOBAL_PAGE;
+            let mut psub = KV_GLOBAL_PAGE - RADIX_SUB_ALIGN;
+            while psub >= RADIX_SUB_ALIGN {
+                let ph = self.ns.page_key(par, i as u32, &tokens[page_off..page_off + psub]);
+                if self.has_any_snap(ph)
+                    && m.page(ph).is_some_and(|n| {
+                        n.parent == par
+                            && n.block_idx == i as u32
+                            && n.block_len as usize == psub
+                            && restorable(n)
+                    })
+                {
+                    return (page_off + psub, i + 1);
+                }
+                psub -= RADIX_SUB_ALIGN;
+            }
+        }
+        (0, 0)
+    }
 
-    // ---- Telemetry ----
+    pub fn should_defer_for_inflight(&self, tokens: &[u32], have_matched: usize) -> bool {
+        let threshold = have_matched.saturating_add(64);
+        if tokens.len() <= threshold {
+            return false;
+        }
+        let wanted: Vec<(usize, BlockKey)> = self
+            .in_flight
+            .iter()
+            .flat_map(|inf| inf.prefix_hashes.iter().copied())
+            .filter(|&(len, _)| len > threshold && len <= tokens.len())
+            .collect();
+        if wanted.is_empty() {
+            return false;
+        }
+        let mut parent = None;
+        let mut off = 0usize;
+        let mut idx = 0u32;
+        while off + KV_GLOBAL_PAGE <= tokens.len() {
+            let key = self
+                .ns
+                .page_key(parent, idx, &tokens[off..off + KV_GLOBAL_PAGE]);
+            off += KV_GLOBAL_PAGE;
+            idx += 1;
+            if wanted
+                .iter()
+                .any(|&(len, h)| len == off && h == key)
+            {
+                return true;
+            }
+            parent = Some(key);
+        }
+        false
+    }
 
-    pub fn dflash_strips(&self) -> u64 { self.swa_snaps.dflash_strips() }
-    pub fn ram_spills(&self) -> u64 { self.ram_tier.spills() }
-    pub fn ram_restores(&self) -> u64 { self.ram_tier.restores() }
-    pub fn ram_evictions(&self) -> u64 { self.ram_tier.evictions() }
-    pub fn ram_used_bytes(&self) -> usize { self.ram_tier.used_bytes() }
-    #[allow(dead_code)]
-    pub fn disk_writes(&self) -> u64 { self.disk_tier.as_ref().map_or(0, |t| t.writes.load(Ordering::SeqCst)) }
-    #[allow(dead_code)]
-    pub fn disk_restores(&self) -> u64 { self.disk_tier.as_ref().map_or(0, |t| t.restores.load(Ordering::SeqCst)) }
-    #[allow(dead_code)]
-    pub fn disk_errors(&self) -> u64 { self.disk_tier.as_ref().map_or(0, |t| t.errors.load(Ordering::SeqCst)) }
-    #[allow(dead_code)]
-    pub fn disk_evictions(&self) -> u64 { self.disk_tier.as_ref().map_or(0, |t| t.evictions.load(Ordering::SeqCst)) }
-    #[allow(dead_code)]
-    pub fn disk_dropped(&self) -> u64 { self.disk_tier.as_ref().map_or(0, |t| t.dropped_count()) }
-    #[allow(dead_code)]
-    pub fn disk_used_bytes(&self) -> u64 { self.disk_tier.as_ref().map_or(0, |t| t.used_bytes.load(Ordering::SeqCst)) }
-    #[allow(dead_code)]
-    pub fn disk_free_bytes(&self) -> u64 { self.disk_tier.as_ref().map_or(0, |t| t.free_bytes()) }
-    #[allow(dead_code)]
-    pub fn disk_reserve_bytes(&self) -> u64 { self.disk_tier.as_ref().map_or(0, |t| t.reserve_bytes()) }
-    #[allow(dead_code)]
-    pub fn disk_drop_counts(&self) -> DiskDropCounts { self.disk_tier.as_ref().map_or(DiskDropCounts { by_reason: [[0; 2]; DiskDropReason::COUNT] }, |t| t.drop_counts_by_reason()) }
-    pub fn take_prune_events(&mut self) -> Vec<DiskPruneEvent> { std::mem::take(&mut self.prune_events).into_iter().collect() }
-    pub fn disk_stats(&self) -> Option<DiskTierStats> { self.disk_tier.as_ref().map(|t| t.stats()) }
-    pub fn refresh_disk_free_space(&self) { if let Some(t) = self.disk_tier.as_ref() { let _ = t.refresh_free_space(); } }
+    #[cfg(test)]
+    pub fn metrics(&self) -> super::kvcore::records::CoreMetrics {
+        self.core.metrics()
+    }
+
+    /// Restore moments: index chain built from prompt tokens matching the
+    /// cached chained page keys (full 128-token pages + aligned frontier).
+    pub(crate) fn prompt_chain(&self, tokens: &[u32]) -> Vec<BlockKey> {
+        let max_aligned = (tokens.len() / RADIX_SUB_ALIGN) * RADIX_SUB_ALIGN;
+        let mut out = Vec::new();
+        let mut parent = None;
+        let mut off = 0usize;
+        let mut bidx = 0u32;
+        while off + KV_GLOBAL_PAGE <= max_aligned {
+            let key = self
+                .ns
+                .page_key(parent, bidx, &tokens[off..off + KV_GLOBAL_PAGE]);
+            out.push(key);
+            parent = Some(key);
+            off += KV_GLOBAL_PAGE;
+            bidx += 1;
+        }
+        let rem = (max_aligned - off).min(KV_GLOBAL_PAGE - RADIX_SUB_ALIGN);
+        let mut sub = (rem / RADIX_SUB_ALIGN) * RADIX_SUB_ALIGN;
+        while sub >= RADIX_SUB_ALIGN {
+            let key = self.ns.page_key(parent, bidx, &tokens[off..off + sub]);
+            if self
+                .core
+                .machine()
+                .page(key)
+                .is_some_and(|n| n.block_len as usize == sub)
+            {
+                out.push(key);
+                break;
+            }
+            sub -= RADIX_SUB_ALIGN;
+        }
+        out
+    }
+
+    pub(crate) fn insert_tail_payload_block(
+        &mut self,
+        component: ComponentKind,
+        anchor_page: BlockKey,
+        range_start: u32,
+        range_end: u32,
+        token_end: usize,
+        payload: Arc<[u8]>,
+    ) -> BlockKey {
+        self.core
+            .machine_mut()
+            .insert_tail_payload_block(component, anchor_page, range_start, range_end, token_end, payload)
+            .expect("tail payload block insert")
+    }
+
+    pub(crate) fn spill_tail_payload(&mut self, kind: RecordKind, key: BlockKey, payload: &[u8]) -> bool {
+        let rk = RecordKey::new(kind, key);
+        let Some(rec) = self.core.machine().tail(key).cloned() else {
+            return false;
+        };
+        if payload.len() as u64 != rec.bytes {
+            // Content-addressed records are immutable: never publish bytes that
+            // disagree with the record's declared size.
+            return false;
+        }
+        if rec.loc.has_durable_disk() {
+            // Already durable: verify the caller's payload is the canonical
+            // payload (identical content) rather than silently accepting a
+            // different body under the same key.
+            return self
+                .core
+                .machine()
+                .read_record_payload(rk)
+                .is_some_and(|existing| existing.as_slice() == payload);
+        }
+        self.core.machine_mut().write_payload_now(rk, payload)
+    }
+
+    pub(crate) fn persist_snapshot(
+        &mut self,
+        snap_key: BlockKey,
+        anchor: BlockKey,
+        bidx: u32,
+        lineage: &str,
+        tier: SnapTier,
+        tail_deps: Vec<BlockKey>,
+        required_mask: u32,
+    ) -> bool {
+        let (status, err) = self.core.machine_mut().put_snap_with_tails_required(
+            snap_key,
+            anchor,
+            bidx,
+            lineage,
+            16,
+            tier,
+            tail_deps,
+            required_mask,
+            true,
+        );
+        if !matches!(
+            status,
+            super::kvcore::publish::PutStatus::Durable | super::kvcore::publish::PutStatus::Duplicate
+        ) {
+            tracing::debug!(?snap_key, ?err, "snapshot admission rejected by core capacity policy");
+            return false;
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_seed_page_key(
+        &mut self,
+        key: BlockKey,
+        parent: Option<BlockKey>,
+        block_idx: usize,
+        block_len: usize,
+        gpu: Option<i32>,
+        ram: bool,
+        disk: bool,
+    ) {
+        self.core
+            .machine_mut()
+            .put_page_with_slot(key, parent, block_idx as u32, block_len as u16, "", gpu.map(|g| g as u32))
+            .expect("seed page");
+        if let Some(g) = gpu {
+            let gi = g as usize;
+            if gi < self.block_refs.len() {
+                self.block_refs[gi] += 1;
+            }
+        }
+        let m = self.core.machine_mut();
+        if let Some(n) = m.tree.node_mut(key) {
+            n.loc.ram = ram;
+            if disk {
+                n.loc.disk = Some(super::kvcore::records::DiskSlot::durable(8, 1, 1, 0));
+            }
+        }
+        m.bump_version();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_seed_snap_key(&mut self, key: BlockKey, tier: SnapTier) {
+        let (block_idx, token_end) = self
+            .core
+            .machine()
+            .page(key)
+            .map_or((0, KV_GLOBAL_PAGE), |n| (n.block_idx, n.token_end));
+        self.core.machine_mut().snaps.insert(
+            key,
+            super::kvcore::records::SnapRecord {
+                key,
+                anchor_page: key,
+                block_idx,
+                token_end,
+                lineage: String::new(),
+                tier,
+                bytes: 8,
+                tail_deps: Vec::new(),
+                closure_mask: 0,
+                loc: super::kvcore::records::Loc { gpu: None, ram: true, disk: None },
+                pins: 0,
+                lease: 0,
+                touch: 1,
+                drop: None,
+            },
+        );
+        self.core.machine_mut().bump_version();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_write_snapshot_page(&mut self, h: u64, payload: &[u8]) -> bool {
+        let key = BlockKey(h as u128);
+        if self.core.machine().page(key).is_none() {
+            let _ = self.core.machine_mut().put_page_with_slot(
+                key,
+                None,
+                0,
+                128,
+                "",
+                Some(1),
+            );
+        }
+        self.core
+            .machine_mut()
+            .store_mem_payload(RecordKey::page(key), Arc::from(payload));
+        let (status, _) = self.core.machine_mut().put_snap_with_tails(
+            key,
+            key,
+            0,
+            "",
+            16,
+            SnapTier::Reply,
+            Vec::new(),
+        );
+        matches!(
+            status,
+            super::kvcore::publish::PutStatus::Durable | super::kvcore::publish::PutStatus::Duplicate
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_write_page(&mut self, h: u64, parent: u64, block_idx: u32, payload: &[u8]) -> bool {
+        let key = BlockKey(h as u128);
+        let par = if parent == 0 { None } else { Some(BlockKey(parent as u128)) };
+        if self.core.machine().page(key).is_none() {
+            let _ = self.core.machine_mut().put_page_with_slot(
+                key,
+                par,
+                block_idx,
+                128,
+                "",
+                None,
+            );
+        }
+        self.core
+            .machine_mut()
+            .write_payload_now(RecordKey::page(key), payload)
+    }
+
+    pub(crate) fn report_restore_diag(&mut self, core_report: &CoreRestoreReport) {
+        self.miss_no_snap += core_report
+            .fallback_chain
+            .iter()
+            .filter(|c| c.failure.is_some())
+            .count() as u64;
+    }
 }
-
-
-#[path = "blocks_attach.rs"]
-mod blocks_attach;
-#[path = "blocks_alloc.rs"]
-mod blocks_alloc;
-#[cfg(test)]
-#[path = "blocks_tests.rs"]
-mod blocks_tests;

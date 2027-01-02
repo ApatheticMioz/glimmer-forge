@@ -1,33 +1,44 @@
-//! 1M Unified Paged KV Manager, 16-Token Sub-Page CoW Radix Prefix Cache,
-//! and SWA/DFlash-2 Tail Snapshots. Adapted clean-room from MIT
-//! `fjlmcm/glimmer-apex` radix prefix design.
-//!
-//!   - `blocks`: refcounted 128-token global Q4_1 pages (up to 8,192
-//!     pages = 1,048,576 tokens) and 16-token sub-page radix blocks.
-//!   - `snaps`: byte-budgeted LRU `SnapCache` of SWA-2048 / DFlash-2 /
-//!     HiDraft tail host snapshots (0 WDDM Shared GPU bloat).
-//!   - `restore`: `find_best_match`, CoW restore, and `insert_prefix`.
-//!   - `ram_tier` / `disk_tier`: opt-in RAM spill and disk spill tiers.
-//!   - In-flight prefix deduplication for multi-agent swarms sharing a
-//!     system prompt (see `blocks::InFlightPrefix`).
+//! Single-owner radix KV cache: `kvcore` owns the radix tree, snapshots,
+//! paged component tail blocks (SWA/DFlash/recurrent state), SQLite metadata
+//! and content-addressed disk payloads with one byte ledger, restore leases
+//! and recovery. This module exposes the engine-facing GPU binding adapter
+//! (`RadixKvManager`), restore/insert helpers and the disk-tier shim.
 
+mod adapter_capture;
 mod blocks;
+mod blocks_capture;
 mod disk_fingerprint;
-mod disk_index;
-mod disk_index_format;
-mod disk_tier;
 mod namespace_lock;
-mod ram_tier;
+pub mod kvcore;
 mod restore;
-mod snaps;
+mod restore_report;
+mod restore_tails;
+mod restore_types;
+mod tail_blocks;
+mod tier;
 #[cfg(test)]
-mod tests;
+mod brutal_tests;
+#[cfg(test)]
+mod attack_tests;
+#[cfg(test)]
+mod attack_tests2;
+#[cfg(test)]
+mod attack_tests3;
+#[cfg(test)]
+mod attack_tests4;
+#[cfg(test)]
+mod attack_tests5;
+#[cfg(test)]
+mod p1_fix_tests;
 
-pub use blocks::{hash_span, InFlightPrefix, RadixKvManager};
-#[cfg(test)]
-pub(crate) use blocks::{BlockLoc, RadixBlock};
-#[cfg(test)]
-pub(crate) use snaps::SwaTailSnap;
+pub use blocks::{
+    hidraft_snap_budget_bytes, resolve_snap_budget_bytes, set_snap_budget_override_bytes,
+    InFlightPrefix, RadixKvManager, SnapTier, SNAP_BUDGET_BYTES, SNAP_MIN_TOKENS,
+    SNAP_SYSTEM_MIN_TOKENS,
+};
 pub use disk_fingerprint::hash_file_content;
-pub use disk_tier::{compute_layout_fingerprint, DiscoveredBlock, DiskKvTier, LayoutFingerprintInputs};
-pub use snaps::{resolve_snap_budget_bytes, set_snap_budget_override_bytes, SnapTier, SNAP_MIN_TOKENS, SNAP_SYSTEM_MIN_TOKENS};
+pub use tier::{
+    compute_layout_fingerprint, DiscoveredBlock, DiskKvTier, LayoutFingerprintInputs,
+};
+
+pub use restore_types::RestoreReport;

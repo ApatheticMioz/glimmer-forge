@@ -27,6 +27,10 @@ pub struct BoundedWriter {
     dropped: Arc<AtomicU64>,
     #[allow(dead_code)]
     paused: Arc<AtomicBool>,
+    #[allow(dead_code)] // Read by the Slice 3b fatal-record path via `write_urgent_line`.
+    path: PathBuf,
+    #[allow(dead_code)] // Read by the Slice 3b fatal-record path via `write_urgent_line`.
+    urgent_lock: Mutex<()>,
 }
 
 impl BoundedWriter {
@@ -49,14 +53,28 @@ impl BoundedWriter {
         let dropped = Arc::new(AtomicU64::new(0));
         let paused = Arc::new(AtomicBool::new(false));
         let paused_worker = Arc::clone(&paused);
+        let file_lock = Arc::new(Mutex::new(()));
+        let lock_worker = Arc::clone(&file_lock);
+        let path_copy = path.clone();
         let handle = thread::Builder::new()
             .name("glimmer-diag-writer".to_owned())
-            .spawn(move || writer_loop(&path, max_bytes, keep_files, &rx, &paused_worker))?;
+            .spawn(move || {
+                writer_loop(
+                    &path,
+                    max_bytes,
+                    keep_files,
+                    &rx,
+                    &paused_worker,
+                    &lock_worker,
+                )
+            })?;
         Ok(Self {
             sender: Mutex::new(Some(tx)),
             handle: Mutex::new(Some(handle)),
             dropped,
             paused,
+            path: path_copy,
+            urgent_lock: Mutex::new(()),
         })
     }
 
@@ -96,6 +114,99 @@ impl BoundedWriter {
     #[allow(dead_code)]
     pub(crate) fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::SeqCst);
+    }
+
+    /// Flush already-queued lines without ever blocking on a full channel.
+    /// Retained for shutdown/backpressure tests; the fatal CUDA path writes
+    /// directly and never waits on the writer thread.
+    #[allow(dead_code)]
+    pub fn flush_blocking(&self) {
+        let sender = self
+            .sender
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(sender) = sender {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            if sender.try_send(WriterMessage::Flush(reply_tx)).is_ok() {
+                let _ = reply_rx.recv_timeout(Duration::from_secs(2));
+            }
+        }
+    }
+
+    /// Guaranteed fatal-line append: writes directly to the JSONL file under
+    /// the shared file lock with an explicit fsync, completely independent of
+    /// the async writer thread and channel (works when paused/full). Never
+    /// waits on the writer thread; explicit write/flush/fsync errors are
+    /// logged and reported as `false`.
+    #[allow(dead_code)] // Slice 3b (src/cuda.rs) wires the fatal-record producer.
+    pub fn write_urgent_line(&self, line: &str) -> bool {
+        // Fatal appends serialize only with each other and never wait on the
+        // async writer thread's file lock / I/O.
+        let _guard = self
+            .urgent_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Err(error) = fs::create_dir_all(parent) {
+                    tracing::error!(
+                        path = %self.path.display(),
+                        error = %error,
+                        "urgent diagnostics directory create failed"
+                    );
+                    return false;
+                }
+            }
+        }
+        let mut file = match open_append(&self.path) {
+            Ok(file) => file,
+            Err(error) => {
+                tracing::error!(
+                    path = %self.path.display(),
+                    error = %error,
+                    "urgent diagnostics open failed"
+                );
+                return false;
+            }
+        };
+        let before_len = file.metadata().ok().map(|m| m.len());
+        let mut buf = Vec::with_capacity(line.len() + 1);
+        buf.extend_from_slice(line.as_bytes());
+        buf.push(b'\n');
+        let rollback = |file: &File| {
+            if let Some(len) = before_len {
+                let _ = file.set_len(len);
+            }
+        };
+        if let Err(error) = file.write_all(&buf) {
+            tracing::error!(
+                path = %self.path.display(),
+                error = %error,
+                "urgent diagnostics write failed"
+            );
+            rollback(&file);
+            return false;
+        }
+        if let Err(error) = file.flush() {
+            tracing::error!(
+                path = %self.path.display(),
+                error = %error,
+                "urgent diagnostics flush failed"
+            );
+            rollback(&file);
+            return false;
+        }
+        if let Err(error) = file.sync_data() {
+            tracing::error!(
+                path = %self.path.display(),
+                error = %error,
+                "urgent diagnostics fsync failed"
+            );
+            rollback(&file);
+            return false;
+        }
+        true
     }
 
     /// Flush every queued line to disk and join the writer thread.
@@ -202,6 +313,7 @@ fn writer_loop(
     keep_files: usize,
     rx: &Receiver<WriterMessage>,
     paused: &AtomicBool,
+    file_lock: &Mutex<()>,
 ) {
     let mut writer: Option<BufWriter<File>> = match open_append(path) {
         Ok(file) => Some(BufWriter::new(file)),
@@ -227,6 +339,9 @@ fn writer_loop(
         }
         match rx.recv_timeout(Duration::from_millis(5)) {
             Ok(WriterMessage::Line(line)) => {
+                let _guard = file_lock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if max_bytes > 0
                     && current_size > 0
                     && current_size.saturating_add(line.len() as u64 + 1) > max_bytes
@@ -267,21 +382,33 @@ fn writer_loop(
                 }
             }
             Ok(WriterMessage::Flush(reply)) => {
+                let _guard = file_lock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if let Some(ref mut w) = writer { let _ = w.flush(); }
                 dirty = false;
                 let _ = reply.send(());
             }
             Ok(WriterMessage::Shutdown) => {
+                let _guard = file_lock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if let Some(ref mut w) = writer { let _ = w.flush(); }
                 return;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if dirty {
+                    let _guard = file_lock
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
                     if let Some(ref mut w) = writer { let _ = w.flush(); }
                     dirty = false;
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _guard = file_lock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if let Some(ref mut w) = writer { let _ = w.flush(); }
                 return;
             }

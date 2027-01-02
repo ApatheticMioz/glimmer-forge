@@ -9,8 +9,8 @@
 //! into a plausible-looking value.
 
 use super::{
-    DiskPruneRecord, RequestSummaryRecord, RestoreAnomalyRecord, WindowSummaryRecord,
-    SCHEMA_VERSION,
+    CudaErrorRecord, CudaTraceEntry, DiskPruneRecord, RequestSummaryRecord, RestoreAnomalyRecord,
+    WindowSummaryRecord, SCHEMA_VERSION,
 };
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -28,9 +28,11 @@ pub const RESTORE_TIERS: &[&str] = &[
 pub const RESTORE_REASONS: &[&str] = &[
     "none",
     "ok",
+    "ok_after_fallback",
     "cold",
     "no_snap_match",
     "snap_missing",
+    "snap_missing_dependency",
     "transient",
     "spilled_page_missing",
     "partial_missing",
@@ -84,6 +86,141 @@ pub fn is_valid_restore_reason(value: &str) -> bool {
 
 pub fn is_valid_prune_reason(value: &str) -> bool {
     PRUNE_REASONS.contains(&value)
+}
+
+/// Allowlisted structural-walk stop reasons (matches `RestoreFailure`).
+pub const STRUCTURAL_STOP_REASONS: &[&str] = &[
+    "never_cached",
+    "evicted_cap",
+    "evicted_low_space",
+    "corrupt",
+    "in_flight",
+    "invalid_closure",
+];
+
+pub fn is_valid_structural_stop_reason(value: &str) -> bool {
+    STRUCTURAL_STOP_REASONS.contains(&value)
+}
+
+pub const CUDA_PHASES: &[&str] = &[
+    "unknown", "idle", "load", "restore", "prefill", "decode", "draft", "vision", "selftest",
+];
+pub const CUDA_OP_KINDS: &[&str] =
+    &["launch", "check", "sync", "copy", "alloc", "graph", "other"];
+pub const CUDA_BACKENDS: &[&str] = &["profile1_q4tc", "profile2_mixed_iq", "unknown"];
+pub const CUDA_SWA_TYPES: &[&str] = &["q8_0", "q4_1", "unknown"];
+pub const CUDA_VISION_MODES: &[&str] = &["auto", "parked", "resident", "off", "unknown"];
+pub const CUDA_DIAG_MODES: &[&str] = &["off", "summary", "trace"];
+pub const CUDA_STICKY_HINT: &str =
+    "sticky CUDA errors may be reported at the next checked launch; check the launch ring tail";
+
+pub fn is_safe_cuda_label(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 160
+        && value.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+        && !looks_sensitive(value)
+}
+
+#[allow(dead_code)] // Slice 3b (src/cuda.rs) wires the fatal-record producer.
+fn is_safe_cuda_id(value: &str) -> bool {
+    is_valid_run_id(value) || is_valid_req_alias(value)
+}
+
+#[allow(dead_code)] // Slice 3b (src/cuda.rs) wires the fatal-record producer.
+fn validate_cuda_trace_entry(entry: &CudaTraceEntry) -> bool {
+    CUDA_PHASES.contains(&entry.phase.as_str())
+        && CUDA_OP_KINDS.contains(&entry.kind.as_str())
+        && is_safe_cuda_label(&entry.operation)
+}
+
+/// Fatal-path sanitizer: never drops the record. If strict validation fails,
+/// sensitive/unknown fields are replaced with explicit safe placeholders while
+/// preserving the structured fatal event (code, phase, counters) so a GPU fatal
+/// record is always written.
+#[allow(dead_code)] // Slice 3b (src/cuda.rs) wires the fatal-record producer.
+pub fn sanitize_cuda_error_or_fallback(record: &mut CudaErrorRecord) {
+    record.schema_version = SCHEMA_VERSION;
+    record.event_type = "cuda_error";
+    if sanitize_cuda_error(record) {
+        return;
+    }
+    if !is_valid_run_id(&record.run_id) {
+        record.run_id = "unknown".to_string();
+    }
+    if !is_safe_cuda_id(&record.correlation_id) {
+        record.correlation_id = "req_000000".to_string();
+    }
+    if !is_valid_endpoint(&record.endpoint) {
+        record.endpoint = "openai_chat".to_string();
+    }
+    if !CUDA_PHASES.contains(&record.phase.as_str()) {
+        record.phase = "unknown".to_string();
+    }
+    if !CUDA_BACKENDS.contains(&record.backend_profile.as_str()) {
+        record.backend_profile = "unknown".to_string();
+    }
+    if !CUDA_SWA_TYPES.contains(&record.swa_type.as_str()) {
+        record.swa_type = "unknown".to_string();
+    }
+    if !CUDA_VISION_MODES.contains(&record.vision_mode.as_str()) {
+        record.vision_mode = "unknown".to_string();
+    }
+    if !CUDA_DIAG_MODES.contains(&record.diagnostics_mode.as_str()) {
+        record.diagnostics_mode = "off".to_string();
+    }
+    let redact = |s: &mut String| {
+        if !is_safe_cuda_label(s) {
+            *s = "redacted".to_string();
+        }
+    };
+    redact(&mut record.operation);
+    redact(&mut record.error_name);
+    redact(&mut record.error_string);
+    redact(&mut record.model_fingerprint);
+    redact(&mut record.model_name);
+    redact(&mut record.gpu_name);
+    redact(&mut record.driver_version);
+    redact(&mut record.cuda_runtime_version);
+    redact(&mut record.build_info);
+    record.sticky_error_hint = CUDA_STICKY_HINT.to_string();
+    if record.error_code < 0 {
+        record.error_code = 0;
+    }
+    record
+        .launch_ring
+        .retain(validate_cuda_trace_entry);
+    record.launch_ring.truncate(64);
+    record.launch_ring_len = record.launch_ring.len() as u64;
+    // Best-effort final validation; placeholders above satisfy every rule.
+    let _ = sanitize_cuda_error(record);
+}
+
+#[allow(dead_code)] // Slice 3b (src/cuda.rs) wires the fatal-record producer.
+pub fn sanitize_cuda_error(record: &mut CudaErrorRecord) -> bool {
+    record.schema_version = SCHEMA_VERSION;
+    record.event_type = "cuda_error";
+    is_valid_run_id(&record.run_id)
+        && is_safe_cuda_id(&record.correlation_id)
+        && is_valid_endpoint(&record.endpoint)
+        && CUDA_PHASES.contains(&record.phase.as_str())
+        && CUDA_BACKENDS.contains(&record.backend_profile.as_str())
+        && CUDA_SWA_TYPES.contains(&record.swa_type.as_str())
+        && CUDA_VISION_MODES.contains(&record.vision_mode.as_str())
+        && CUDA_DIAG_MODES.contains(&record.diagnostics_mode.as_str())
+        && is_safe_cuda_label(&record.operation)
+        && is_safe_cuda_label(&record.error_name)
+        && is_safe_cuda_label(&record.error_string)
+        && is_safe_cuda_label(&record.model_fingerprint)
+        && is_safe_cuda_label(&record.model_name)
+        && is_safe_cuda_label(&record.gpu_name)
+        && is_safe_cuda_label(&record.driver_version)
+        && is_safe_cuda_label(&record.cuda_runtime_version)
+        && is_safe_cuda_label(&record.build_info)
+        && record.sticky_error_hint == CUDA_STICKY_HINT
+        && record.error_code >= 0
+        && record.launch_ring_len as usize == record.launch_ring.len()
+        && record.launch_ring.len() <= 64
+        && record.launch_ring.iter().all(validate_cuda_trace_entry)
 }
 
 pub fn is_kv_collapse_reason(value: &str) -> bool {
@@ -303,6 +440,10 @@ pub fn sanitize_request_summary(record: &mut RequestSummaryRecord) -> bool {
         && is_valid_outcome(&record.outcome)
         && is_valid_restore_tier(&record.restore_tier)
         && is_valid_restore_reason(&record.restore_reason)
+        && record
+            .restore_structural_stop_reason
+            .as_deref()
+            .is_none_or(is_valid_structural_stop_reason)
         && optional_prefix_valid(&record.prefix_1k_alias)
         && finite_non_negative(record.decode_tps)
         && finite_non_negative(record.wall_output_tps)
@@ -317,6 +458,14 @@ pub fn sanitize_request_summary(record: &mut RequestSummaryRecord) -> bool {
         && finite_non_negative(record.restore_ram_ms)
         && finite_non_negative(record.restore_disk_ms)
         && finite_non_negative(record.restore_h2d_ms)
+        && finite_non_negative(record.restore_ack_reconcile_ms)
+        && finite_non_negative(record.restore_bulk_reserve_ms)
+        && finite_non_negative(record.restore_lazy_alloc_ms)
+        && finite_non_negative(record.restore_evict_select_ms)
+        && finite_non_negative(record.restore_d2h_ms)
+        && finite_non_negative(record.restore_backpressure_ms)
+        && record.restore_first_failed_page_planned_tier.len() <= 64
+        && record.restore_first_failed_page_current_tier.len() <= 64
 }
 
 #[allow(dead_code)]
@@ -327,6 +476,10 @@ pub fn sanitize_restore_anomaly(record: &mut RestoreAnomalyRecord) -> bool {
         && is_valid_req_alias(&record.req_alias)
         && is_valid_restore_tier(&record.restore_tier)
         && is_valid_restore_reason(&record.restore_reason)
+        && record
+            .restore_structural_stop_reason
+            .as_deref()
+            .is_none_or(is_valid_structural_stop_reason)
         && optional_prefix_valid(&record.prefix_1k_alias)
 }
 

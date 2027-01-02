@@ -38,11 +38,12 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   `llguidance`/`toktrie` (JSON Schema & Lark grammars), `quick-xml` (ATEM XML),
   `data-url` (image/video data URIs), `lru` (CUDA-graph caches in
   `engine/graph.rs` and `dflash/draft.rs`, `VisCache` in
-  `scheduler/admission.rs`, `radix/ram_tier.rs`, `RawTurnCache` in
+  `scheduler/admission.rs`, `RawTurnCache` in
   `chat/raw_turn_cache.rs`, and the encode cache in `tokenizer.rs`),
-  `xxhash-rust` (`xxh3`: disk record checksums and sampled-GGUF layout
-  fingerprints in `radix/disk_tier.rs`, `xxh3_128` checksums in
-  `radix/ram_tier.rs`),
+  `xxhash-rust` (`xxh3`: sampled-GGUF layout fingerprints in
+  `radix/tier.rs`, `xxh3_128` chained page/tail/snapshot keys in
+  `radix/kvcore/keys.rs`), `rusqlite` (bundled SQLite WAL metadata for
+  `radix/kvcore/db.rs`),
   `tempfile` + `tokio::process` (timeout-bounded `ffmpeg` extraction),
   `aho-corasick` + heap BPE (`tokenizer.rs`), and `ImageReader::limits`
   (`vision.rs`).
@@ -182,71 +183,58 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   CPU reference, isolated `SEED_PROJECTION` stream), and
   `attn_logprobs`.
 - `diagnostics/` (via `src/diagnostics/mod.rs`): off-by-default structured JSONL
-  diagnostics (schema v1, `--diagnostics off|summary|trace`) with
+  diagnostics (clean schema v2 only: older schemas are omitted/rejected by
+  export, never shimmed; `--diagnostics off|summary|trace`) with
   `DiagnosticsSink` (`RING_CAPACITY = 128`, `CHANNEL_CAPACITY = 4096`),
-  `sanitize` (strict allowlist sanitizer and run-local opaque `AliasTable`),
+  `RequestSummaryRecord`/`RestoreAnomalyRecord` (exact restore trace fields:
+  `restore_first_unmatched_page_idx`, `restore_first_unmatched_token_pos`,
+  `restore_deepest_matching_page_idx`, `restore_structural_stop_reason`,
+  `restore_deepest_usable_page_idx`, `restore_deepest_usable_tokens`,
+  `restore_eviction_id`), `CudaErrorRecord`/`CudaTraceEntry` (fatal CUDA-error
+  bundle plus bounded launch/operation ring, written immediately via
+  `record_cuda_error`/`flush_blocking`), `sanitize` (strict allowlist
+  sanitizer, `CUDA_*` enum/label checks, and run-local opaque `AliasTable`),
   `writer` (`BoundedWriter` bounded async rotated JSONL writer), `export`
   (`glimmer-forge diagnostics export --sanitize`), and `tests`.
-- `radix/` (via `src/radix/mod.rs` re-exports: `hash_span`, `InFlightPrefix`,
-  `RadixKvManager`, `SNAP_MIN_TOKENS`, `SNAP_SYSTEM_MIN_TOKENS` (`= 128`,
-  the lower minimum for `SnapTier::System` checkpoints), `SnapTier`,
-  `resolve_snap_budget_bytes`): `blocks`
-  (refcounted 128-token global Q4_1 pages and 16-token sub-page radix blocks,
-  with `PendingDisk` commit-after-write state while a tracked disk write is in
-  flight, leaf-only `evict_one_leaf` LRU selection and leaf-only
-  `prune_spilled_block` that never cascade-delete durable RAM/Disk descendants
-  (a parent with structural children is kept until they are gone), startup
-  chain validation that requires full-page ancestors while
-  allowing a valid aligned sub-page leaf (`RADIX_SUB_ALIGN..=KV_GLOBAL_PAGE`,
-  including sub-page root `block_idx == 0` and tail leaves) and synchronously
-  prunes only orphans/cycles/orphan snaps, never valid partial records, so
-  initial metrics are post-prune, plus `blocks_tests`),
-  `snaps` (decoupled byte-budgeted LRU `SnapCache`: `SNAP_BUDGET_BYTES` /
-  `GLIMMER_SNAPSHOT_CACHE_MIB` for SWA+DFlash separate from
-  `GLIMMER_HIDRAFT_SNAP_MIB` HiDraft LRU-strip; `SnapCache` evictions spill SWA-only payloads to `disk_tier` when enabled, `SNAP_MIN_TOKENS = 512`, `keep`
-  priority for turn checkpoints and system-prompt boundaries with fairness),
-  `ram_tier` (byte-budgeted host-RAM tier: `lru` caches for KV pages and
-  snaps, `xxh3_128` checksums; disabled at budget 0),
-  `disk_tier` (disk tier for KV pages and SWA-only snaps, never DFlash
-  K/V: header-authenticated format v2 (`KV_DISK_FORMAT_VERSION = 2`, header
-  `hash` covered by the `xxh3_128` checksum over the header prefix plus the
-  payload; files with a different header version are purged on scan, with no
-  v1 shim), deficit-bounded leaf-first reserve eviction defending
-  `serve --kv-cache-disk-min-free-gib` / `GLIMMER_KV_DISK_MIN_FREE_MIB` with
-  a default reserve of 1/16 of the volume clamped to 8-32 GiB and
-  shared-volume unwinnable-deficit preservation with 60 s throttled `WARN`,
-  `PendingDisk` promotion to `Disk` only on writer commit ack, dropped
-  hashes reconciled out of `disk_persisted`/`disk_snaps` via
-  `reconcile_disk_drops`, with `disk_dropped()` counting drops, plus
-  `disk_tier_tests`),
-  `disk_index` / `disk_index_format` (persistent disk-KV namespace index:
-  versioned, checksummed, fingerprint-scoped snapshot written atomically plus
-  a checksummed append-only journal for add/remove/touch mutations, compacted
-  when it exceeds `JOURNAL_COMPACT_BYTES` or `JOURNAL_COMPACT_RECORDS` (the
-  byte threshold is reachable before the record threshold); warm starts load
-  snapshot + journal and reconcile only by canonical lowercase record names,
-  trusting indexed entries only when stored size and file mtime match and
-  re-probing only changed files; corruption, truncation, or
-  version/fingerprint mismatch falls back to the single-read header scan;
-  truncated/invalid v2 records are skipped as invalid without blocking
-  readiness, while any per-entry stat/open/read/purge error (or read_dir
-  failure) makes the scan non-authoritative: valid entries are still returned
-  in memory but the snapshot is never overwritten and the journal is never
-  reset; missing files are dropped from the index; legacy/short files are
-  purged only on successful unlink; journal write/compaction/header-reset
-  failures are counted, logged as errors, and left recoverable rather than
-  silently stopping future journaling; `namespace_lock` holds an OS exclusive
-  lock on `.kv_index.lock` for the namespace lifetime so a second open
-  (including another process) fails clearly; plus `disk_index_tests` /
-  `disk_index_warm_tests`), and
-  `restore` (`find_best_match`, CoW restore, `insert_prefix*`, DFlash
-  upgrade, true snap-independent `structural_prefix_len`, restore-time
-  `RamKvTier` pinning via `pin_page` / `unpin_page` with pins released on
-  every exit path, and bounded checkpoint retry on `spilled_page_missing`
-  (`MAX_RESTORE_RETRIES = 8`), plus `restore_tests`), and `tests`
-  (end-to-end radix regression: interleaved SnapCache disk-spill, structural
-  prefix diag, corrupt-snap fallback, `evict_one_leaf` cleanup, and restart
-  recovery).
+- `cuda.rs` CUDA error wrapper: `cuda_check` and the C++ `q4tc_check_cuda`/
+  `attn_check_cuda` hooks call `glimmer_cuda_fatal_hook`/`report_fatal_cuda`
+  to emit the structured fatal bundle to stderr and diagnostics before
+  abort/return. Opt-in bounded launch trace ring (`CUDA_TRACE_RING_CAP = 64`)
+  is enabled by `GLIMMER_CUDA_TRACE=1` or `--diagnostics trace`; disabled hot
+  path does no allocation. `configure_runtime` stores sanitized runtime
+  config and `/props` exposes GPU/driver/CUDA/build/trace info.
+- `radix/` (via `src/radix/mod.rs` re-exports: `InFlightPrefix`,
+  `RadixKvManager`, `RestoreOutcome`, `RestoreReport`, `SNAP_MIN_TOKENS`,
+  `SNAP_SYSTEM_MIN_TOKENS` (`= 128`, the lower minimum for
+  `SnapTier::System` checkpoints), `SnapTier`, `resolve_snap_budget_bytes`,
+  `DiskKvTier`): `kvcore` is the single cache authority: `machine`
+  (`CacheStateMachine` owns tree, snapshots, paged SWA/Draft/State tail
+  blocks, pins/leases, graves, the byte ledger and the SQLite connection),
+  `db` (rusqlite bundled WAL + `synchronous=FULL` metadata DB: durable rows,
+  totals, eviction index, bounded graves, `snap_tail_deps`), `files`
+  (temp->fsync->rename content-addressed blobs, CRC32 verify, orphan/temp
+  sweep), `keys` (128-bit chained page/tail/snap namespace keys), `tree`
+  (component-aware radix tree, leaf-LRU per component, Full cascade),
+  `components` (Full/Swa/Draft/State model, window/Draft rules, sparse state
+  checkpoint policy), `publish` (reserve/publish/complete, capacity plan,
+  atomic DB+file publish, snapshot admission with durable closure),
+  `retention` (dependency-closed eviction planning, lineage snapshot bound
+  `max_snaps_per_lineage`, bounded snapshots per lineage), `tail` (reachable
+  window tail blocks only; no whole-ring SWA blob), `leases` (restore leases
+  pin snapshot + full closure across tiers; atomic corruption invalidation),
+  `restore` (lease-validated deepest-first restore with exact attribution
+  `never_cached`/`evicted_cap`/`evicted_low_space`/`corrupt`/`in_flight`/
+  `invalid_closure`, no retry ladder or negative cache), `recovery` (startup:
+  reset Writing rows, validate files/chains/tail deps/snapshot closure,
+  delete-wins, sweep temps/orphans, reconcile totals, cap eviction, ready only
+  after success), `metrics` (all telemetry derived from records/ledger,
+  `check_invariants`), `adapter` (`CoreFacade` seam); `blocks` is the thin
+  engine GPU-binding adapter (`RadixKvManager`: active refs, GPU slots,
+  spill ring/stream, `insert_prefix*`/`put_snap_with_tails`/tail blocks,
+  budget overrides), `restore` (GPU page binding, SWA/DFlash/State tail block
+  H2D/D2H and legacy `RestoreReport` mapping), `tier` (namespace config,
+  layout fingerprint, live `/metrics` telemetry shim over `CoreMetrics`), and
+  `disk_fingerprint` (model-file layout sample hashing).
 - `spec.rs`: `SpecGovernor::new(is_mixed)` pauses at `1.4` tokens/step for
   Q4TC and `1.75` for MixedIq.
 - `cuda.rs` owns CUDA runtime/stream handling; `engine/` (`GlimmerEngine`)
@@ -255,8 +243,20 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
 
 ## Invariants
 
-- **Radix eviction/prune is leaf-only:** `evict_one_leaf` and `prune_spilled_block` remove only a true leaf (no structural children in any tier, including RAM/Disk) and never cascade-delete durable descendants; forward/drop failures keep non-leaf parents. Startup chain validation remains the only orphan cleanup.
-- **Cross-state index consistency:** any change that expands which block states can own an entry in `disk_snaps` or `disk_persisted` must audit every read, eviction, prune, and drop site (`evict_one_leaf`, `prune_spilled_block`, `reconcile_disk_drops`) in the same pass.
+- **Single KV authority:** `radix::kvcore::CacheStateMachine` is the only
+  authority for pages/snapshots/tail blocks, the byte ledger, pins/leases,
+  graves and durable disk state; no parallel mirror maps/sets exist in
+  `RadixKvManager` or elsewhere. Durable state is SQLite metadata plus
+  content-addressed blobs (publish temp->fsync->rename, DB transaction, then
+  best-effort unlink); startup recovery runs before the scheduler signals
+  ready.
+- **Snapshot closure and bounded retention:** a snapshot is durable only when
+  its full ancestor page chain and every `tail_deps` tail block are durable;
+  eviction is dependency-closed (never breaks a retained snapshot), leaf-LRU
+  per component with Full cascade, and per-lineage snapshot count/byte bounds
+  hold under cap pressure. SWA/DFlash/State state is paged reachable tail
+  blocks, never a whole-ring snapshot blob; restore validates a lease over
+  the complete closure before GPU allocation and reports exact attribution.
 - **Custom code boundary:** hand-rolled code belongs strictly to CUDA kernels,
   paged KV/radix/`SnapCache`, and the speculative scheduler; non-kernel
   plumbing (grammars, XML, data URLs, LRU caches, tempfiles, subprocess
@@ -287,3 +287,41 @@ python -I scripts/check_hygiene.py --rust-only
 GLIMMER_CHECK_ONLY=1 cargo clippy --all-targets -- -D warnings
 cargo test --release
 ```
+
+## KV core / diagnostics / CUDA trace contracts (2027-01)
+
+- `radix/kvcore` snapshot admission/attach/recovery persist a canonical
+  `snap_closure_manifest` keyed by snapshot hash: exact expected tail keys and
+  metadata (kind, anchor, range, token_end). Recovery/admission/restore fail
+  closed on incomplete, extra, duplicate, re-keyed or cross-field-tampered
+  closures (`invalid_closure` / reject), and pickup a dead closure instead of
+  restoring `ok`.
+- Adapter snapshots are anchored on full 128-token pages (partial trailing
+  pages never anchor reusable checkpoints), carry anchor-distinct lineages so
+  root-sharing prompts do not evict each other under the per-lineage bound,
+  and retention keeps deepest+recent checkpoints. Cap-full planning evicts
+  eligible retained snapshots one at a time (cold/old/extras first) while
+  preserving a lone active closure, so new writes do not wedge.
+- Restore diagnostics (`RestoreReport`, `RequestSummaryRecord`,
+  `RestoreAnomalyRecord` schema v2, export allowlist/sanitizer) include
+  ack-reconcile time/count, destination free/requested pages, bulk-reserve
+  success/time/pages, lazy allocation count/time, eviction-selection
+  time/count, pages freed/spilled, D2H/backpressure time, peak pending
+  jobs/bytes (sampled via `pending_jobs_snapshot`, including reserved Writing
+  rows), and first-failed-page idx + planned/current tier + eviction ID.
+- Optional CUDA trace (`GLIMMER_CUDA_TRACE=1` / diagnostics trace) records a
+  `launch` entry at every production kernel/FFI launch call site (engine,
+  dflash draft/graph/hidraft, vision) plus checked ops, so a sticky CUDA 700
+  names the prior unchecked kernel in `CudaErrorRecord.launch_ring`. Default
+  overhead is one atomic flag check; ring allocation stays zero when off.
+
+- T=0 cold-prefill residual (8.6K, not claimed fixed): CPU tracing finds no
+  KV-cache/tail dependence in a truly cold prefill (`sample_with_guard` at
+  `temperature<=1e-5` takes `dist[0].0` deterministically; tail blocks are
+  only read on snapshot restore). Suspects needing live A/B evidence are GPU
+  run-to-run reduction/scheduling nondeterminism in persistent/split kernels
+  or DFlash speculative path logit row selection, plus any accidental warm
+  prefix reuse (pre-old-L1 partial hits). Use
+  `scripts/brutal/check_t0_determinism.py` (draft on/off, fresh cache) to
+  capture the first differing token/logprob; do not claim bit-exact until it
+  passes.

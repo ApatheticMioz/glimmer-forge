@@ -52,16 +52,20 @@ async fn disk_metrics_are_nonzero_before_first_request() {
     let dir = tempfile::tempdir().unwrap();
     let (tier, _blocks, _snaps) =
         DiskKvTier::open_with_reserve(dir.path(), 0x5151_5151, 1 << 30, Some(1024)).unwrap();
-    tier.enqueue_page(0x77, 0, 0, 128, Arc::from([1u8; 8]));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while tier.writes.load(Ordering::SeqCst) == 0 {
-        assert!(std::time::Instant::now() < deadline, "timed out waiting for disk write");
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-    let expected_used = tier.stats().used_bytes;
+    let mut rkv = RadixKvManager::new_with_tiers(
+        64,
+        128,
+        0,
+        Some((tier.clone(), Vec::new(), Vec::new())),
+        std::ptr::null_mut(),
+    )
+    .unwrap();
+    assert!(rkv.test_write_page(0x77, 0, 0, &[1u8; 8]));
+    let expected_used = rkv.disk_used_bytes();
     assert!(expected_used > 0, "fixture must have indexed bytes");
+    rkv.disk_stats();
     let (state, _rx) = make_test_state();
-    publish_initial_disk_metrics(&state.sched.metrics, Some(&tier));
+    publish_initial_disk_metrics(&state.sched.metrics, rkv.disk_tier_ref());
     assert_eq!(state.sched.metrics.kv_disk_bytes.load(Ordering::Relaxed), expected_used);
     assert!(state.sched.metrics.kv_disk_free_bytes.load(Ordering::Relaxed) > 0);
     assert_eq!(state.sched.metrics.kv_disk_reserve_bytes.load(Ordering::Relaxed), 1024);
@@ -93,8 +97,8 @@ async fn snap_budget_metrics_are_nonzero_before_first_request() {
     state.sched.metrics.hidraft_snap_budget_bytes.store(0, Ordering::Relaxed);
     let rkv = RadixKvManager::new(64);
     publish_initial_cache_stats(&state.sched.metrics, &rkv);
-    let expected_swa = rkv.swa_snaps.budget_bytes() as u64;
-    let expected_hd = rkv.swa_snaps.hidraft_budget_bytes() as u64;
+    let expected_swa = rkv.snap_budget_bytes() as u64;
+    let expected_hd = rkv.hidraft_budget_bytes() as u64;
     assert_eq!(state.sched.metrics.swa_dflash_budget_bytes.load(Ordering::Relaxed), expected_swa);
     assert_eq!(state.sched.metrics.hidraft_snap_budget_bytes.load(Ordering::Relaxed), expected_hd);
     assert!(expected_swa > 0, "SWA/DFlash budget must be nonzero at startup");
@@ -141,18 +145,23 @@ async fn graph_cache_metrics_are_exposed() {
 async fn disk_kv_state_and_live_gauges_exposed_before_first_request() {
     let _live_guard = live_disk_tier_test_lock().await;
     let dir = tempfile::tempdir().unwrap();
-    let (tier, blocks, snaps) = DiskKvTier::open_with_reserve_nonblocking(
+    let (tier, blocks, snaps) = DiskKvTier::open_with_reserve(
         dir.path(), 0x5152_5152, 1 << 30, Some(1024),
     ).unwrap();
-    assert!(blocks.is_empty() && snaps.is_empty(), "non-blocking open discovers nothing synchronously");
-    assert!(tier.wait_ready(), "warm-up must complete for this test");
+    assert!(blocks.is_empty() && snaps.is_empty());
+    assert_eq!(tier.disk_kv_state().as_str(), "warming");
+    let mut rkv = RadixKvManager::new_with_tiers(
+        64,
+        128,
+        0,
+        Some((tier.clone(), Vec::new(), Vec::new())),
+        std::ptr::null_mut(),
+    )
+    .unwrap();
+    assert!(tier.wait_ready());
     assert_eq!(tier.disk_kv_state().as_str(), "ready");
-    tier.enqueue_page(0x78, 0, 0, 128, Arc::from([1u8; 8]));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while tier.writes.load(Ordering::SeqCst) == 0 {
-        assert!(std::time::Instant::now() < deadline, "timed out waiting for disk write");
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
+    assert!(rkv.test_write_page(0x78, 0, 0, &[1u8; 8]));
+    let _ = rkv.disk_stats();
     let (state, _rx) = make_test_state();
     let (addr, handle) = spawn_server(state, ServerOptions::default()).await;
     let (status, _, body) = http_req(addr, "GET", "/health", &[], None).await;

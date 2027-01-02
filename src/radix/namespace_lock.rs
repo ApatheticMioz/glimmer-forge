@@ -6,7 +6,7 @@
 //! file left by a crashed process is harmless and the OS releases the lock
 //! deterministically when the owning handle or process exits.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::path::Path;
 
 pub(super) const NAMESPACE_LOCK_NAME: &str = ".kv_index.lock";
@@ -15,24 +15,89 @@ pub(super) struct NamespaceLock {
     file: File,
 }
 
+fn contention_err(ns_dir: &Path, e: impl std::fmt::Display) -> String {
+    format!(
+        "disk KV namespace {} is already locked by another process ({})",
+        ns_dir.display(),
+        e
+    )
+}
+
+fn lock_err(ns_dir: &Path, e: impl std::fmt::Display) -> String {
+    format!("locking disk KV namespace {}: {e}", ns_dir.display())
+}
+
 impl NamespaceLock {
     pub(super) fn acquire(ns_dir: &Path) -> Result<Self, String> {
-        let path = ns_dir.join(NAMESPACE_LOCK_NAME);
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .map_err(|e| format!("opening namespace lock {}: {e}", path.display()))?;
-        match imp::try_lock(&file) {
-            Ok(()) => Ok(Self { file }),
-            Err(e) if imp::is_busy(&e) => Err(format!(
-                "disk KV namespace {} is already locked by another process ({})",
-                ns_dir.display(),
-                e
-            )),
-            Err(e) => Err(format!("locking disk KV namespace {}: {e}", ns_dir.display())),
+        #[cfg(windows)]
+        {
+            use std::fs::OpenOptions;
+            use std::os::windows::fs::OpenOptionsExt;
+            let path = ns_dir.join(NAMESPACE_LOCK_NAME);
+            // FILE_SHARE_NONE: while the owner holds this handle no other
+            // process (or cleanup tool) can open/unlink/replace the lock file,
+            // so deleting the path cannot bypass the namespace exclusion. A
+            // stale file left by a crashed process has no handle and opens
+            // normally.
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(0)
+                .open(&path)
+                .map_err(|e| {
+                    if imp::is_busy(&e) {
+                        contention_err(ns_dir, e)
+                    } else {
+                        format!("opening namespace lock {}: {e}", path.display())
+                    }
+                })?;
+            match imp::try_lock(&file) {
+                Ok(()) => Ok(Self { file }),
+                Err(e) if imp::is_busy(&e) => Err(contention_err(ns_dir, e)),
+                Err(e) => Err(lock_err(ns_dir, e)),
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::fs::OpenOptions;
+            let path = ns_dir.join(NAMESPACE_LOCK_NAME);
+            // Keep the conventional lock file present for tooling, but the
+            // exclusion itself is an OS flock on the namespace directory
+            // inode: unlinking/recreating the lock file cannot create a second
+            // lock domain.
+            let _ = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+                .map_err(|e| format!("opening namespace lock {}: {e}", path.display()))?;
+            let dir = File::open(ns_dir)
+                .map_err(|e| format!("opening namespace directory {}: {e}", ns_dir.display()))?;
+            match imp::try_lock(&dir) {
+                Ok(()) => Ok(Self { file: dir }),
+                Err(e) if imp::is_busy(&e) => Err(contention_err(ns_dir, e)),
+                Err(e) => Err(lock_err(ns_dir, e)),
+            }
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            use std::fs::OpenOptions;
+            let path = ns_dir.join(NAMESPACE_LOCK_NAME);
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+                .map_err(|e| format!("opening namespace lock {}: {e}", path.display()))?;
+            match imp::try_lock(&file) {
+                Ok(()) => Ok(Self { file }),
+                Err(e) if imp::is_busy(&e) => Err(contention_err(ns_dir, e)),
+                Err(e) => Err(lock_err(ns_dir, e)),
+            }
         }
     }
 }

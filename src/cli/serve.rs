@@ -490,12 +490,10 @@ pub fn run_serve(
                     "kv_disk_fingerprint required when --kv-cache-dir is set (computed in main)"
                 )
             })?;
-            // Non-blocking: bind the namespace lock and free/reserve
-            // gauges now, scan/reconcile on a background warm-up thread
-            // so the HTTP listener binds immediately. Discovered
-            // blocks/snaps are empty until the index attaches; cold
-            // prefill works normally while lookups miss.
-            let (tier, blocks, snaps) = DiskKvTier::open_with_reserve_nonblocking(
+            // Namespace open/recovery happens synchronously in
+            // `spawn_scheduler` before the HTTP listener binds; startup
+            // failures propagate as clean errors.
+            let (tier, blocks, snaps) = DiskKvTier::open_with_reserve(
                 dir,
                 fp,
                 args.kv_cache_disk_gib.unwrap_or(0).saturating_mul(1024 * 1024 * 1024),
@@ -503,7 +501,7 @@ pub fn run_serve(
             )?;
             tracing::info!(
                 disk_kv_state = %tier.disk_kv_state().as_str(),
-                "disk KV tier opened; warm-up running in background"
+                "disk KV tier opened; recovery runs during scheduler startup"
             );
             Some((tier, blocks, snaps))
         } else {
@@ -591,7 +589,7 @@ pub fn run_serve(
         disk_tier,
         diagnostics_sink.clone(),
         args.max_waiting_requests,
-    );
+    )?;
     let state = std::sync::Arc::new(server::AppState {
         sched,
         aliases,

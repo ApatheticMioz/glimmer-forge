@@ -17,8 +17,8 @@ pub(crate) const PROM_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=u
 
 pub(crate) async fn health_handler(State(st): State<Arc<HttpState>>) -> Json<Value> {
     let m = &st.app.sched.metrics;
-    // Live disk-KV warm-up view (process-wide registry on DiskKvTier):
-    // reported immediately, even while a cold scan is still warming.
+    // Live disk-KV view (process-wide telemetry shim over the KV core):
+    // reported immediately, before the first request.
     let disk_kv_state = crate::radix::DiskKvTier::live_disk_kv_state()
         .map(|s| s.as_str())
         .unwrap_or("unavailable");
@@ -538,18 +538,48 @@ pub(crate) fn render_prometheus(st: &HttpState, vram_free: usize, vram_total: us
         None,
         m.kv_disk_bytes.load(Ordering::Relaxed),
     );
-    // Live warm-up gauges: read directly from the tier registry so they
-    // move during a background scan, before the scheduler syncs stats.
+    // Live tier gauges: read directly from the tier registry so startup
+    // state is visible before the scheduler syncs its stats.
     let live_state = crate::radix::DiskKvTier::live_disk_kv_state();
     let live_state_code = live_state.map_or(0, |s| match s.as_str() { "ready" => 1, "degraded" => 2, _ => 0 });
-    write_sample(&mut out, "forge_kv_disk_state_code", "gauge", "Disk KV warm-up state code: 0 warming/unavailable, 1 ready, 2 degraded.", None, live_state_code);
-    write_sample(&mut out, "forge_kv_disk_warming", "gauge", "Disk KV tier is warming (background scan in progress).", None, if live_state.is_some_and(|s| s.as_str() == "warming") { 1 } else { 0 });
+    write_sample(&mut out, "forge_kv_disk_state_code", "gauge", "Disk KV startup state code: 0 warming/not yet attached, 1 ready, 2 degraded.", None, live_state_code);
+    write_sample(&mut out, "forge_kv_disk_warming", "gauge", "Disk KV tier is starting up (synchronous recovery has not signaled ready yet).", None, if live_state.is_some_and(|s| s.as_str() == "warming") { 1 } else { 0 });
     write_sample(&mut out, "forge_kv_disk_ready", "gauge", "Disk KV tier index is attached and ready.", None, if live_state.is_some_and(|s| s.as_str() == "ready") { 1 } else { 0 });
-    write_sample(&mut out, "forge_kv_disk_degraded", "gauge", "Disk KV tier warm-up degraded.", None, if live_state.is_some_and(|s| s.as_str() == "degraded") { 1 } else { 0 });
-    write_sample(&mut out, "forge_kv_disk_scanned_files", "gauge", "Disk KV namespace files scanned so far during warm-up.", None, crate::radix::DiskKvTier::live_scanned_files().unwrap_or(0));
-    write_sample(&mut out, "forge_kv_disk_indexed_bytes", "gauge", "Bytes indexed by the disk KV tier (live during warm-up).", None, crate::radix::DiskKvTier::live_indexed_bytes().unwrap_or(0).max(m.kv_disk_bytes.load(Ordering::Relaxed)));
+    write_sample(&mut out, "forge_kv_disk_degraded", "gauge", "Disk KV tier startup degraded.", None, if live_state.is_some_and(|s| s.as_str() == "degraded") { 1 } else { 0 });
+    write_sample(&mut out, "forge_kv_disk_scanned_files", "gauge", "Disk KV namespace files indexed by startup recovery.", None, crate::radix::DiskKvTier::live_scanned_files().unwrap_or(0));
+    write_sample(&mut out, "forge_kv_disk_indexed_bytes", "gauge", "Bytes indexed by the disk KV tier after startup recovery.", None, crate::radix::DiskKvTier::live_indexed_bytes().unwrap_or(0).max(m.kv_disk_bytes.load(Ordering::Relaxed)));
     write_sample(&mut out, "forge_kv_disk_free_bytes_live", "gauge", "Free bytes on the disk KV tier volume, live from the tier registry.", None, crate::radix::DiskKvTier::live_free_bytes().unwrap_or_else(|| m.kv_disk_free_bytes.load(Ordering::Relaxed)));
     write_sample(&mut out, "forge_kv_disk_reserve_bytes_live", "gauge", "Free-space reserve defended by the disk KV tier, live from the tier registry.", None, crate::radix::DiskKvTier::live_reserve_bytes().unwrap_or_else(|| m.kv_disk_reserve_bytes.load(Ordering::Relaxed)));
+    write_sample(&mut out, "forge_kv_disk_orphan_bytes", "gauge", "Durable KV bytes outside the retained snapshot/pin/lease closure.", None, crate::radix::DiskKvTier::live_orphan_bytes().unwrap_or(0));
+    write_sample(&mut out, "forge_kv_disk_retained_closure_bytes", "gauge", "Durable KV bytes retained in the live snapshot dependency closure.", None, crate::radix::DiskKvTier::live_retained_closure_bytes().unwrap_or(0));
+    write_sample(&mut out, "forge_kv_snap_lineage_count", "gauge", "Distinct snapshot lineages currently retained.", None, crate::radix::DiskKvTier::live_snap_lineage_count().unwrap_or(0));
+    write_labeled_series_header(&mut out, "forge_kv_restore_truncated_total", "counter", "Restores truncated to an earlier complete checkpoint, split by reason.");
+    let trunc = crate::radix::DiskKvTier::live_restore_truncated_by_reason();
+    let trunc_reasons = ["never_cached", "evicted_cap", "evicted_low_space", "corrupt", "in_flight", "invalid_closure", "none"];
+    for reason in trunc_reasons {
+        let v = trunc.iter().find(|(r, _)| r == reason).map_or(0, |(_, n)| *n);
+        write_raw_labeled_sample(&mut out, "forge_kv_restore_truncated_total", &format!("reason=\"{}\"", reason), v);
+    }
+    write_labeled_series_header(&mut out, "forge_kv_restore_fallback_total", "counter", "Restore fallbacks to an earlier checkpoint, split by reason.");
+    let fb = crate::radix::DiskKvTier::live_restore_fallback_by_reason();
+    for reason in trunc_reasons {
+        let v = fb.iter().find(|(r, _)| r == reason).map_or(0, |(_, n)| *n);
+        write_raw_labeled_sample(&mut out, "forge_kv_restore_fallback_total", &format!("reason=\"{}\"", reason), v);
+    }
+    write_labeled_series_header(&mut out, "forge_kv_restore_eviction_miss_total", "counter", "Restore candidate misses attributed to an eviction/drop reason, split by reason.");
+    let ev_miss = crate::radix::DiskKvTier::live_restore_eviction_miss_by_reason();
+    let ev_miss_reasons = ["evicted_cap", "evicted_low_space", "explicit", "lineage_bound", "write_failed", "superseded"];
+    for reason in ev_miss_reasons {
+        let v = ev_miss.iter().find(|(r, _)| r == reason).map_or(0, |(_, n)| *n);
+        write_raw_labeled_sample(&mut out, "forge_kv_restore_eviction_miss_total", &format!("reason=\"{}\"", reason), v);
+    }
+    write_labeled_series_header(&mut out, "forge_kv_restore_structural_stop_total", "counter", "Structural restore walks stopped before the full prompt, split by stop reason.");
+    let stops = crate::radix::DiskKvTier::live_restore_structural_stop_by_reason();
+    for reason in trunc_reasons {
+        let v = stops.iter().find(|(r, _)| r == reason).map_or(0, |(_, n)| *n);
+        write_raw_labeled_sample(&mut out, "forge_kv_restore_structural_stop_total", &format!("reason=\"{}\"", reason), v);
+    }
+    write_sample(&mut out, "forge_kv_delete_retry_total", "counter", "Durable record delete retries reconciled by the KV core.", None, crate::radix::DiskKvTier::live_delete_retry_total().unwrap_or(0));
     write_sample(
         &mut out,
         "forge_spec_steps_total",

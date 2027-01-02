@@ -176,56 +176,26 @@ pub(super) fn can_look_ahead_past_room_block(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::radix::{hash_span, BlockLoc, InFlightPrefix, RadixBlock, SnapTier, SwaTailSnap};
+    use crate::radix::kvcore::keys::BlockKey;
+    use crate::radix::{InFlightPrefix, SnapTier};
     use std::collections::VecDeque;
 
     /// Populate a fake resident full-page chain with a snap on the last page.
     fn seed_resident_prefix(rkv: &mut RadixKvManager, tokens: &[u32], active_pages: usize) {
-        let mut parent = 0u64;
-        let mut off = 0usize;
-        let mut idx = 0usize;
-        let mut last = 0u64;
-        while off + KV_GLOBAL_PAGE <= tokens.len() {
-            let h = hash_span(parent, &tokens[off..off + KV_GLOBAL_PAGE]);
+        let keys = rkv.chained_page_keys(tokens);
+        let mut parent: Option<BlockKey> = None;
+        let mut last = None;
+        for (idx, key) in keys.into_iter().enumerate() {
             let phys = idx as i32;
-            rkv.blocks.insert(
-                h,
-                RadixBlock {
-                    hash: h,
-                    parent_hash: parent,
-                    block_idx: idx,
-                    block_len: KV_GLOBAL_PAGE,
-                    loc: BlockLoc::Resident(phys),
-                    pin_children: 0,
-                    resident_children: 0,
-                    last_tick: 1,
-                },
-            );
+            rkv.test_seed_page_key(key, parent, idx, KV_GLOBAL_PAGE, Some(phys), false, false);
             if idx < active_pages {
                 rkv.active_refs[idx] = 1;
             }
-            rkv.block_refs[idx] = 1;
-            if parent != 0 {
-                if let Some(par) = rkv.blocks.get_mut(&parent) {
-                    par.pin_children += 1;
-                    par.resident_children += 1;
-                }
-            }
-            parent = h;
-            last = h;
-            off += KV_GLOBAL_PAGE;
-            idx += 1;
+            parent = Some(key);
+            last = Some(key);
         }
-        if last != 0 {
-            let _ = rkv.swa_snaps.insert(SwaTailSnap {
-                hash: last,
-                swa_bytes: vec![0u8; 8],
-                dflash_k: None,
-                dflash_v: None,
-                hidraft_q8: None,
-                last_tick: 1,
-                tier: SnapTier::Reply,
-            });
+        if let Some(last) = last {
+            rkv.test_seed_snap_key(last, SnapTier::Reply);
         }
     }
 
@@ -384,15 +354,8 @@ mod tests {
         // Seed first 1024 tokens as matched resident prefix.
         seed_resident_prefix(&mut rkv, &tokens[..1024], 8);
         // In-flight request has a checkpoint right at 1024 (already matched!).
-        let h_1024 = {
-            let mut cur = 0u64;
-            let mut off = 0usize;
-            while off + KV_GLOBAL_PAGE <= 1024 {
-                cur = hash_span(cur, &tokens[off..off + KV_GLOBAL_PAGE]);
-                off += KV_GLOBAL_PAGE;
-            }
-            cur
-        };
+        let full_keys = rkv.chained_page_keys(&tokens);
+        let h_1024 = full_keys[7];
         rkv.in_flight.push(InFlightPrefix {
             req_id: 7,
             prefix_hashes: vec![(1024, h_1024)],
@@ -409,15 +372,7 @@ mod tests {
         );
 
         // If the in-flight request extends past matched + 64 (to 1536), defer.
-        let h_1536 = {
-            let mut cur = h_1024;
-            let mut off = 1024usize;
-            while off + KV_GLOBAL_PAGE <= 1536 {
-                cur = hash_span(cur, &tokens[off..off + KV_GLOBAL_PAGE]);
-                off += KV_GLOBAL_PAGE;
-            }
-            cur
-        };
+        let h_1536 = full_keys[11];
         rkv.in_flight.push(InFlightPrefix {
             req_id: 8,
             prefix_hashes: vec![(1536, h_1536)],
@@ -434,43 +389,15 @@ mod tests {
     /// with a snap on the partial hash, so `estimate_matched_prefix`
     /// reports the partial page as a matched page.
     fn seed_resident_full_and_partial(rkv: &mut RadixKvManager, tokens: &[u32]) {
-        let h0 = hash_span(0, &tokens[0..KV_GLOBAL_PAGE]);
-        rkv.blocks.insert(
-            h0,
-            RadixBlock {
-                hash: h0,
-                parent_hash: 0,
-                block_idx: 0,
-                block_len: KV_GLOBAL_PAGE,
-                loc: BlockLoc::Resident(0),
-                pin_children: 1,
-                resident_children: 1,
-                last_tick: 1,
-            },
+        let h0 = rkv.page_key_for(None, 0, &tokens[0..KV_GLOBAL_PAGE]);
+        rkv.test_seed_page_key(h0, None, 0, KV_GLOBAL_PAGE, Some(0), false, false);
+        let h1 = rkv.page_key_for(
+            Some(h0),
+            1,
+            &tokens[KV_GLOBAL_PAGE..KV_GLOBAL_PAGE + 16],
         );
-        let h1 = hash_span(h0, &tokens[KV_GLOBAL_PAGE..KV_GLOBAL_PAGE + 16]);
-        rkv.blocks.insert(
-            h1,
-            RadixBlock {
-                hash: h1,
-                parent_hash: h0,
-                block_idx: 1,
-                block_len: 16,
-                loc: BlockLoc::Resident(1),
-                pin_children: 0,
-                resident_children: 0,
-                last_tick: 1,
-            },
-        );
-        let _ = rkv.swa_snaps.insert(SwaTailSnap {
-            hash: h1,
-            swa_bytes: vec![0u8; 8],
-            dflash_k: None,
-            dflash_v: None,
-            hidraft_q8: None,
-            last_tick: 1,
-            tier: SnapTier::Reply,
-        });
+        rkv.test_seed_page_key(h1, Some(h0), 1, 16, Some(1), false, false);
+        rkv.test_seed_snap_key(h1, SnapTier::Reply);
     }
 
     /// Seed a two-page chain spilled to Ram/Disk with a snap on the last
@@ -479,53 +406,20 @@ mod tests {
     /// spilled page (`restore_spilled_page`) — none of which is charged
     /// by `evaluate_admission_room` (only the uncached delta is).
     fn seed_spilled_chain(rkv: &mut RadixKvManager, tokens: &[u32]) {
-        let h0 = hash_span(0, &tokens[0..KV_GLOBAL_PAGE]);
-        rkv.blocks.insert(
-            h0,
-            RadixBlock {
-                hash: h0,
-                parent_hash: 0,
-                block_idx: 0,
-                block_len: KV_GLOBAL_PAGE,
-                loc: BlockLoc::Ram(h0),
-                pin_children: 1,
-                resident_children: 0,
-                last_tick: 1,
-            },
+        let h0 = rkv.page_key_for(None, 0, &tokens[0..KV_GLOBAL_PAGE]);
+        rkv.test_seed_page_key(h0, None, 0, KV_GLOBAL_PAGE, None, true, false);
+        let h1 = rkv.page_key_for(
+            Some(h0),
+            1,
+            &tokens[KV_GLOBAL_PAGE..2 * KV_GLOBAL_PAGE],
         );
-        let h1 = hash_span(h0, &tokens[KV_GLOBAL_PAGE..2 * KV_GLOBAL_PAGE]);
-        rkv.blocks.insert(
-            h1,
-            RadixBlock {
-                hash: h1,
-                parent_hash: h0,
-                block_idx: 1,
-                block_len: KV_GLOBAL_PAGE,
-                loc: BlockLoc::Disk(h1),
-                pin_children: 0,
-                resident_children: 0,
-                last_tick: 1,
-            },
-        );
-        let _ = rkv.swa_snaps.insert(SwaTailSnap {
-            hash: h1,
-            swa_bytes: vec![0u8; 8],
-            dflash_k: None,
-            dflash_v: None,
-            hidraft_q8: None,
-            last_tick: 1,
-            tier: SnapTier::Reply,
-        });
+        rkv.test_seed_page_key(h1, Some(h0), 1, KV_GLOBAL_PAGE, None, false, true);
+        rkv.test_seed_snap_key(h1, SnapTier::Reply);
     }
 
-    fn chain_hash(tokens: &[u32], len: usize) -> u64 {
-        let mut cur = 0u64;
-        let mut off = 0usize;
-        while off + KV_GLOBAL_PAGE <= len {
-            cur = hash_span(cur, &tokens[off..off + KV_GLOBAL_PAGE]);
-            off += KV_GLOBAL_PAGE;
-        }
-        cur
+    fn chain_key_at(rkv: &RadixKvManager, tokens: &[u32], len: usize) -> BlockKey {
+        let keys = rkv.chained_page_keys(tokens);
+        *keys.get(len / KV_GLOBAL_PAGE - 1).expect("full page chain key")
     }
 
     #[test]
@@ -612,7 +506,7 @@ mod tests {
         let tokens = make_tokens(2_048, 55);
         rkv.in_flight.push(InFlightPrefix {
             req_id: 7,
-            prefix_hashes: vec![(1024, chain_hash(&tokens, 1024))],
+            prefix_hashes: vec![(1024, chain_key_at(&rkv, &tokens, 1024))],
         });
         // Control: cache_prompt=true defers (dedup is real there).
         assert!(matches!(
@@ -637,7 +531,7 @@ mod tests {
         seed_resident_prefix(&mut rkv, &tokens, 8);
         rkv.in_flight.push(InFlightPrefix {
             req_id: 7,
-            prefix_hashes: vec![(1024, chain_hash(&tokens, 1024))],
+            prefix_hashes: vec![(1024, chain_key_at(&rkv, &tokens, 1024))],
         });
         // Controls: already-matched and longer prompts behave.
         assert!(!rkv.should_defer_for_inflight(&tokens, 1024));

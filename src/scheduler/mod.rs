@@ -41,7 +41,7 @@ use state::{ActiveSeq, PendingRequest};
 pub use crate::chat::MuseControlIds;
 use crate::dflash::DFlash2Drafter;
 use crate::engine::{GlimmerEngine, KV_GLOBAL_LAYER_BYTES, KV_GLOBAL_PAGE};
-use crate::radix::{DiscoveredBlock, DiskKvTier, RadixKvManager};
+use crate::radix::{hidraft_snap_budget_bytes, resolve_snap_budget_bytes, DiscoveredBlock, DiskKvTier, RadixKvManager, SNAP_BUDGET_BYTES};
 use crate::server::{PromTelemetry, SlotSnapshot};
 use crate::tokenizer::Tokenizer;
 use crate::vision::{ParkedVision, VisionEncoder};
@@ -141,15 +141,7 @@ pub(crate) fn publish_initial_cache_stats(metrics: &ServerMetrics, rkv: &RadixKv
 pub(crate) fn publish_initial_disk_metrics(metrics: &ServerMetrics, tier: Option<&DiskKvTier>) {
     let Some(tier) = tier else { return };
     let s = tier.stats();
-    let disk_errors = s.errors.saturating_add(s.index_persistence_errors);
-    if s.index_journal_degraded || s.index_persistence_errors > 0 {
-        tracing::error!(
-            namespace = %tier.namespace_dir.display(),
-            index_persistence_errors = s.index_persistence_errors,
-            index_journal_degraded = s.index_journal_degraded,
-            "disk KV index journal persistence is degraded at startup"
-        );
-    }
+    let disk_errors = s.errors;
     metrics.sync_tier_stats(
         0, 0, 0, 0, 0,
         s.writes, s.restores, disk_errors, s.evictions, s.used_bytes, s.dropped,
@@ -176,20 +168,19 @@ fn sync_telemetry(
     rkv: &mut RadixKvManager,
     diagnostics: Option<&DiagnosticsSink>,
 ) {
-    rkv.attach_ready_disk_warmup();
     rkv.refresh_disk_free_space();
     let (drops, evictions, disk_vals) = match rkv.disk_stats() {
         Some(s) => (
             s.drop_counts.by_reason,
             s.evictions_by_reason.by_reason,
             (
-                s.writes, s.restores, s.errors.saturating_add(s.index_persistence_errors),
+                s.writes, s.restores, s.errors,
                 s.evictions, s.used_bytes, s.dropped,
                 s.free_bytes, s.reserve_bytes, s.pending_jobs, s.pending_bytes,
                 s.dropped_duplicate,
             ),
         ),
-        None => ([[0; 2]; 7], [[0; 2]; 7], (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)),
+        None => ([[0; 2]; 8], [[0; 2]; 8], (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)),
     };
     metrics.sync_tier_stats(
         rkv.dflash_strips(),
@@ -280,7 +271,7 @@ pub fn spawn_scheduler(
     disk_tier: Option<(DiskKvTier, Vec<DiscoveredBlock>, Vec<u64>)>,
     diagnostics: Option<Arc<DiagnosticsSink>>,
     max_waiting_requests: usize,
-) -> EngineSchedulerHandle {
+) -> anyhow::Result<EngineSchedulerHandle> {
     assert!(
         mixed_batch_budget >= 1,
         "mixed_batch_budget must be at least 1 (--mixed-batch is validated before model load)"
@@ -324,8 +315,8 @@ pub fn spawn_scheduler(
         kv_disk_dropped_total: AtomicU64::new(0),
         kv_disk_free_bytes: AtomicU64::new(0),
         kv_disk_reserve_bytes: AtomicU64::new(0),
-        kv_disk_drops_by_reason: [const { AtomicU64::new(0) }; 14],
-        kv_disk_evictions_by_reason: [const { AtomicU64::new(0) }; 14],
+        kv_disk_drops_by_reason: [const { AtomicU64::new(0) }; 16],
+        kv_disk_evictions_by_reason: [const { AtomicU64::new(0) }; 16],
         kv_disk_pending_jobs: AtomicU64::new(0),
         kv_disk_pending_bytes: AtomicU64::new(0),
         kv_disk_dropped_duplicate: AtomicU64::new(0),
@@ -335,32 +326,57 @@ pub fn spawn_scheduler(
         max_slots: eng.kv.max_swa_slots,
         model_name,
     });
+    // Publish configured cache budgets onto /metrics before HTTP binds. All
+    // disk namespace initialization/recovery runs synchronously in the
+    // scheduler thread before the ready signal (no background warming phase).
+    metrics.swa_dflash_budget_bytes.store(
+        resolve_snap_budget_bytes().unwrap_or(SNAP_BUDGET_BYTES) as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    metrics.hidraft_snap_budget_bytes.store(
+        hidraft_snap_budget_bytes() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let m_bg = metrics.clone();
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+    // Validate all required tokenizer/model prerequisites before spawning the
+    // scheduler thread or ever signaling ready: missing special tokens are a
+    // clean startup error, never a post-ready thread panic.
+    let control_ids = resolve_muse_control_ids(&tok);
+    let eom = control_ids.eom.unwrap_or(crate::chat::MUSE_FALLBACK_EOM_ID);
+    let img_start_id = tok.piece_id("<|image_start|>").ok_or_else(|| {
+        anyhow::anyhow!("tokenizer missing required <|image_start|> special token")
+    })?;
+    let img_end_id = tok.piece_id("<|image_end|>").ok_or_else(|| {
+        anyhow::anyhow!("tokenizer missing required <|image_end|> special token")
+    })?;
+    let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<(), String>>();
 
     std::thread::Builder::new()
         .name("glimmer-gpu-sched".into())
         .spawn(move || {
+            // Initialize (namespace lock, DB open, recovery) before any
+            // ready signal; failures are reported as a clean startup error
+            // instead of a detached-thread panic.
             let mut rkv = if kv_ram_bytes == 0 && disk_tier.is_none() {
                 RadixKvManager::new(eng.kv.max_global_pages)
             } else {
-                RadixKvManager::new_with_tiers(
+                match RadixKvManager::new_with_tiers(
                     eng.kv.max_global_pages,
                     eng.kv.n_global_layers * KV_GLOBAL_LAYER_BYTES,
                     kv_ram_bytes,
                     disk_tier,
                     eng.stream.raw,
-                )
-                .unwrap_or_else(|e| panic!("failed to initialize tiered RadixKvManager: {e:#}"))
+                ) {
+                    Ok(rkv) => rkv,
+                    Err(e) => {
+                        let _ = init_tx.send(Err(format!(
+                            "failed to initialize tiered RadixKvManager: {e:#}"
+                        )));
+                        return;
+                    }
+                }
             };
-            // Publish cache budgets right after rkv construction, before
-            // signaling ready, so /metrics reports the configured
-            // forge_swa_dflash_budget_bytes / forge_hidraft_snap_budget_bytes
-            // immediately at server ready, before the first request.
             publish_initial_cache_stats(&m_bg, &rkv);
-            // Publish disk metrics after rkv construction / startup chain
-            // pruning so /metrics reports the post-prune state, and signal
-            // ready only after the values are visible.
             publish_initial_disk_metrics(&m_bg, rkv.disk_tier_ref());
             let disk_ready = rkv
                 .disk_tier_ref()
@@ -372,7 +388,9 @@ pub fn spawn_scheduler(
                 ready = disk_ready,
                 "KV scheduler initialized"
             );
-            let _ = ready_tx.send(());
+            if init_tx.send(Ok(())).is_err() {
+                return;
+            }
             let mut waiting: VecDeque<PendingRequest> = VecDeque::new();
             let mut active: Vec<ActiveSeq> = Vec::new();
             let mut free_swa: Vec<usize> = (0..eng.kv.max_swa_slots).rev().collect();
@@ -388,15 +406,6 @@ pub fn spawn_scheduler(
 
             let eos = eng.cfg().eos_token_id;
             let eot = eng.cfg().eot_token_id;
-            // All Muse control IDs resolved once alongside the EOM lookup.
-            let control_ids = resolve_muse_control_ids(&tok);
-            let eom = control_ids.eom.unwrap_or(crate::chat::MUSE_FALLBACK_EOM_ID);
-            let img_start_id = tok
-                .piece_id("<|image_start|>")
-                .expect("tokenizer missing required <|image_start|> special token");
-            let img_end_id = tok
-                .piece_id("<|image_end|>")
-                .expect("tokenizer missing required <|image_end|> special token");
 
 
             // Do NOT pin graph_min_free to parked_vision.weight_bytes() + 448 MiB:
@@ -738,14 +747,20 @@ pub fn spawn_scheduler(
 
             }
         })
-        .expect("failed to spawn scheduler thread");
-    if ready_rx.recv().is_err() {
-        panic!("scheduler thread exited during initialization");
-    }
+        .map_err(|e| anyhow::anyhow!("failed to spawn scheduler thread: {e}"))?;
 
-    EngineSchedulerHandle {
+    match init_rx.recv() {
+        Ok(Ok(())) => {}
+        Ok(Err(msg)) => return Err(anyhow::anyhow!("{msg}")),
+        Err(_) => {
+            return Err(anyhow::anyhow!(
+                "scheduler thread exited during initialization"
+            ))
+        }
+    }
+    Ok(EngineSchedulerHandle {
         req_tx,
         metrics,
         next_req_id: AtomicU64::new(state::initial_req_id()),
-    }
+    })
 }

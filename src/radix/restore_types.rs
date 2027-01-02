@@ -1,0 +1,67 @@
+//! Adapter restore report/outcome types.
+
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Default)]
+pub struct RestoreReport {
+    pub tier: &'static str,
+    pub initial_structural_tokens: usize,
+    pub effective_tokens: usize,
+    pub retries: u32,
+    pub missing_page_idx: Option<usize>,
+    pub first_unmatched_page_idx: Option<usize>,
+    pub first_unmatched_token_pos: Option<usize>,
+    pub deepest_matching_page_idx: Option<usize>,
+    pub structural_stop_reason: Option<&'static str>,
+    pub structural_stop_drop_reason: Option<&'static str>,
+    pub deepest_usable_page_idx: Option<usize>,
+    pub deepest_usable_tokens: usize,
+    pub eviction_id: Option<u64>,
+    pub reason: &'static str,
+    pub pages_resident: u32,
+    pub pages_ram: u32,
+    pub pages_disk: u32,
+    pub pages_pending_disk: u32,
+    pub pages_deferred: u32,
+    pub pages_dead: u32,
+    pub bytes_spilled: u64,
+    pub pages_attempted: u32,
+    pub scan_ms: f64,
+    pub snap_resolve_ms: f64,
+    pub alloc_ms: f64,
+    pub ram_ms: f64,
+    pub disk_ms: f64,
+    pub h2d_ms: f64,
+    pub ack_reconcile_ms: f64,
+    pub ack_reconcile_count: u32,
+    pub free_pages_before: u32,
+    pub free_pages_after: u32,
+    pub destination_pages_requested: u32,
+    pub bulk_reserve_ok: bool,
+    pub bulk_reserve_ms: f64,
+    pub bulk_reserved_pages: u32,
+    pub lazy_alloc_pages: u32,
+    pub lazy_alloc_ms: f64,
+    pub evict_select_ms: f64,
+    pub evict_select_count: u32,
+    pub pages_freed: u32,
+    pub pages_spilled: u32,
+    pub d2h_ms: f64,
+    pub backpressure_ms: f64,
+    pub peak_pending_jobs: u64,
+    pub peak_pending_bytes: u64,
+    pub first_failed_page_idx: Option<usize>,
+    pub first_failed_page_planned_tier: &'static str,
+    pub first_failed_page_current_tier: &'static str,
+    pub first_failed_page_eviction_id: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RestoreOutcome {
+    pub matched_tokens: usize,
+    pub page_tbl: Vec<i32>,
+    pub df_restored: bool,
+    pub hd_restored: Option<Arc<Vec<u8>>>,
+    pub report: RestoreReport,
+}
+
