@@ -288,19 +288,19 @@ fn test_profile_and_documented_recipe_values_are_parsed() {
         (
             &[
                 "glimmer-forge", "--model", "model.gguf", "--draft", "draft.gguf", "--mmproj", "mmproj.gguf",
-                "--max-ctx", "2097152", "--max-slots", "8", "--max-batch", "2048",
+                "--max-ctx", "2097152", "--max-slots", "8", "--swa-kv-type", "q4_1", "--max-batch", "2048",
                 "serve", "--draft-slots", "8", "--mixed-batch", "512",
             ],
-            (2_097_152, 8, 2048, SwaKvType::Q8_0),
+            (2_097_152, 8, 2048, SwaKvType::Q4_1),
             (8, 512),
         ),
         (
             &[
                 "glimmer-forge", "--model", "model.gguf", "--draft", "draft.gguf", "--mmproj", "mmproj.gguf",
-                "--lora", "lora.gguf:1.0", "--max-ctx", "1048576", "--max-slots", "8", "--max-batch", "1024",
+                "--lora", "lora.gguf:1.0", "--max-ctx", "1048576", "--max-slots", "8", "--swa-kv-type", "q4_1", "--max-batch", "1024",
                 "serve", "--draft-slots", "8", "--mixed-batch", "192",
             ],
-            (1_048_576, 8, 1024, SwaKvType::Q8_0),
+            (1_048_576, 8, 1024, SwaKvType::Q4_1),
             (8, 192),
         ),
     ];

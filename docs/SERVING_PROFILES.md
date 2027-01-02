@@ -1,8 +1,11 @@
 # Serving profiles
 
 Profiles for `sm_86` GPUs. P1 is `UD-Q4_K_XL` or Meta-INT4 Q4_K, P2 is
-`IQ3_XXS`, and P3 is the LoRA profile on a Q4_K base. Recipes use the
+`Ora 3.1bpw` (mixed-IQ; `ISTA GSQ-RCO IQ3_XXS` also loads), and P3 is the
+`Unbound` + `Spellbreak` LoRA profile on a Q4_K base. Recipes use the
 `--draft` DFlash-2 drafter and `--mmproj` unless a recipe states otherwise.
+I recommend the `--profile` presets below: each preset fills the sizing
+flags, and explicit flags always win over a preset.
 
 ## 1. VRAM and max context
 
@@ -47,6 +50,51 @@ the environment variable).
 
 ## 2. Serving recipes
 
+### Recommended profiles (v0.3.12), 24 GiB
+
+Preset form (same sizing as the explicit recipes below):
+
+```sh
+./glimmer-forge.exe \
+  --model <model.gguf> --draft <draft.gguf> --mmproj <mmproj.gguf> \
+  --profile p1 serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b
+```
+
+```sh
+./glimmer-forge.exe \
+  --model <model.gguf> --draft <draft.gguf> --mmproj <mmproj.gguf> \
+  --profile p2 serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b
+```
+
+```sh
+./glimmer-forge.exe \
+  --model <model.gguf> --draft <draft.gguf> --mmproj <mmproj.gguf> \
+  --lora "<lora.gguf>:1.0" --profile p3 serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b
+```
+
+Explicit form:
+
+```sh
+./glimmer-forge.exe \
+  --model <model.gguf> --draft <draft.gguf> --mmproj <mmproj.gguf> \
+  --max-ctx 1048576 --max-slots 64 --swa-kv-type q4_1 --max-batch 1024 \
+  serve --host 127.0.0.1 --port 18020 --draft-slots 8 --mixed-batch 192 --alias muse-glimmer-1.5-30b
+```
+
+```sh
+./glimmer-forge.exe \
+  --model <model.gguf> --draft <draft.gguf> --mmproj <mmproj.gguf> \
+  --max-ctx 2097152 --max-slots 8 --swa-kv-type q4_1 --max-batch 2048 \
+  serve --host 127.0.0.1 --port 18020 --draft-slots 8 --mixed-batch 512 --alias muse-glimmer-1.5-30b
+```
+
+```sh
+./glimmer-forge.exe \
+  --model <model.gguf> --draft <draft.gguf> --mmproj <mmproj.gguf> \
+  --lora "<lora.gguf>:1.0" --max-ctx 1048576 --max-slots 8 --swa-kv-type q4_1 --max-batch 1024 \
+  serve --host 127.0.0.1 --port 18020 --draft-slots 8 --mixed-batch 192 --alias muse-glimmer-1.5-30b
+```
+
 ### 24 GiB: RTX 3090 / A5000
 
 P1, 1M, multi-agent:
@@ -87,7 +135,7 @@ P3, LoRA, 1M:
 ```sh
 ./glimmer-forge.exe \
   --model <model.gguf> --draft <draft.gguf> --mmproj <mmproj.gguf> \
-  --lora-scaled "<lora.gguf>:1.0" \
+  --lora "<lora.gguf>:1.0" \
   --max-ctx 1048576 --max-slots 8 --swa-kv-type q4_1 --max-batch 1024 \
   serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b
 ```
@@ -133,7 +181,7 @@ Opt-in host-RAM and disk KV tiers, when needed:
 
 ### 16 GiB: RTX A4000
 
-P2 (`IQ3_XXS`) with DFlash-2 and `ParkedVision`, up to 772K:
+P2 (`Ora 3.1bpw`, also `IQ3_XXS`) with DFlash-2 and `ParkedVision`, up to 772K:
 
 ```sh
 ./glimmer-forge.exe \
@@ -162,6 +210,8 @@ resident` to keep vision on the GPU.
 
 ## 3. Snapshot cache and tiered KV
 
+In v0.3.12 the RAM and disk KV tiers run on the canonical SQLite `kvcore`;
+`COLD`/`WARM`/`DISK` KV parity is OK in the v0.3.12 verification pass.
 The default `SnapCache` budget is 384 MiB of host RAM. Stripping the DFlash
 K/V halves (~25.3 MiB each) from a snapshot leaves only the SWA part, so a
 Q8_0 snapshot is about 42.7 MiB and a Q4_1 snapshot about 25.1 MiB. That

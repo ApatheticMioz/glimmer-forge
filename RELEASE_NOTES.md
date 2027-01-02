@@ -1,3 +1,33 @@
+# Glimmer Forge v0.3.12 Release Notes
+
+I keep this release pre-1.0. I bumped `Cargo.toml` and `Cargo.lock` from `0.3.11` to `0.3.12`, and I synced `README.md`, `docs/SERVING_PROFILES.md`, and `results/MANIFEST.json` with the recipes and numbers below. I did not tag this release yet, and I did not pin a v0.3.12 binary or archive hash: `results/MANIFEST.json` still holds the last pinned v0.3.11 hashes and says so, so I will replace them with the v0.3.12 release build before I tag.
+
+## Highlights
+
+- **Profile 2 `Ora 3.1bpw`, RM4 `TN=5..8`, and the `IQ3_S` DFlash screen:** I route long-K small-row Ora shapes through RM4 K-split tiles with `TN=5..8`, and I screen DFlash `lm_head` through `IQ3_S` so the draft path stays on the Tensor-Core path.
+- **Zero-spill `fast8`, `TOK=96`, and `M=1` Q4TC:** I keep `fast8` at `REG_LO=false` (SMEM-backed `L`/`off`, zero spill), I decode `M=65..96` on native `TOK=96` persistent tiles, and I keep the `M=1` split-K Q4TC GEMV.
+- **Answer reserve with speculative clamping:** I reserve answer tokens while I reason, and I clamp suffix drafts and trees to the remaining reasoning budget, demoting sub-2-node budgets to plain decode.
+- **Canonical SQLite KV core:** I replaced the legacy disk KV tiers with a canonical SQLite `kvcore`. For [#22](https://github.com/ApatheticMioz/glimmer-forge/issues/22) I attribute restore-miss eviction by ID, and for [#33](https://github.com/ApatheticMioz/glimmer-forge/issues/33) I carry restore subphase telemetry through admission and prefill into diagnostics.
+- **[#31](https://github.com/ApatheticMioz/glimmer-forge/issues/31) opt-in 64-entry CUDA launch-ring telemetry:** I added a bounded launch/operation trace ring (`CUDA_TRACE_RING_CAP=64`) that stays off the hot path until I opt in with `GLIMMER_CUDA_TRACE=1` or `--diagnostics trace`.
+- **T=0 cold-prefill determinism (`t0_dirty`):** I poison attention scratch with `0xA5` under `GLIMMER_DIRTY_SCRATCH=1` and I require bit-identical output over 50 iterations in the `t0_dirty` selftest, so a prior launch cannot leak stale split-K state into a cold prefill.
+- **Pre-1.0 `--profile` presets, unified `--lora`, strict validation:** I added `--profile p1|p2|p3` presets (explicit flags always win), I unified LoRA on repeatable `--lora <path>[:scale]` with `--lora-scaled` kept as a hidden alias, and I validate server and tokenizer inputs before I open the model.
+
+## Verification (v0.3.12)
+
+I verified v0.3.12 on an RTX 3090 (24 GiB, `sm_86`, 262.5 W power cap, Windows 11). I recorded these numbers from the v3 scorecard and the GPU hammer receipts:
+
+- `python -I scripts/check_hygiene.py`: `hygiene: OK`.
+- `GLIMMER_CHECK_ONLY=1 RUSTFLAGS="-D warnings" cargo clippy --release --locked --all-targets --target-dir target\chk_v0312`: 0 warnings.
+- `cargo test`: `550/550` passed, 0 failed.
+- P1/P2/P3 `selftest`: PASS on all three profiles.
+- Edge hammer: `105/105` PASS. `COLD`/`WARM`/`DISK` KV parity: OK.
+- Profile 1 (`1M UD-Q4_K_XL`) vs QEngine v2.7.1: `ms/step` wins 5/6, TTFT wins 6/6, long-context `ms/step` wins 4/4, long-context decode wins 3/4. Multi-project N=8 wall `89.94 s` vs `109.95 s`; N=16 steady / peak `682.3 / 755.4` tok/s.
+- Profile 2 (`2M Ora 3.1bpw` with `--swa-kv-type q4_1`): Gate64 `c=8` `409.2` tok/s, Gate256 `c=8` `399.8` tok/s, Multiproj N=8 steady / peak `402.7 / 527.5` tok/s, Club Code `161-171` tok/s.
+
+**Release assets:** Local v0.3.12 prep only. No v0.3.12 binary or archive hash is pinned yet. The split-archive layout is unchanged from v0.3.11, and `results/MANIFEST.json` retains the last pinned v0.3.11 build hashes and says so in `locked_binary.archive_note`.
+
+---
+
 # Glimmer Forge v0.3.11 Release Notes
 
 Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).

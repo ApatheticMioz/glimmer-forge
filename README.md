@@ -2,16 +2,16 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg">
-    <img alt="Glimmer Forge v0.3.11" src="docs/assets/banner-dark.svg" width="100%">
+    <img alt="Glimmer Forge v0.3.12" src="docs/assets/banner-dark.svg" width="100%">
   </picture>
 </p>
 
 <p align="center">
-  <a href="https://github.com/ApatheticMioz/glimmer-forge/releases/latest"><img src="https://img.shields.io/badge/release-v0.3.11-blue.svg" alt="Release v0.3.11"></a>
+  <a href="https://github.com/ApatheticMioz/glimmer-forge/releases/latest"><img src="https://img.shields.io/badge/release-v0.3.12-blue.svg" alt="Release v0.3.12"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License: MIT"></a>
   <a href="#build-from-source"><img src="https://img.shields.io/badge/CUDA-12%2F13%20sm__86-76B900.svg" alt="CUDA 12/13 sm_86"></a>
   <a href="#profiles"><img src="https://img.shields.io/badge/KV-1M%20%2F%202M-orange.svg" alt="1M / 2M KV"></a>
-  <a href="#verification"><img src="https://img.shields.io/badge/tests-601%2F601-success.svg" alt="601/601 tests"></a>
+  <a href="#verification"><img src="https://img.shields.io/badge/tests-550%2F550-success.svg" alt="550/550 tests"></a>
 </p>
 
 <p align="center">
@@ -37,17 +37,43 @@ All three profiles run from the same `glimmer-forge` executable with standard GG
 | Profile | Target model | Drafter | Unified KV pool | Best for |
 |---|---|---|---|---|
 | 1: 1M Q4_K | Meta INT4 Q4_K or Unsloth UD-Q4_K_XL | Meta DFlash-2 Q4_K | 1,048,576 tokens | General coding and reasoning, high prefill and batch throughput |
-| 2: 2M MixedIq | ISTA GSQ-RCO IQ3_XXS | ISTA DFlash-2 Q4_K | 2,097,152 tokens | Largest unified KV pool and fastest raw M=1 decode |
+| 2: 2M Ora 3.1bpw | Ora 3.1bpw (mixed-IQ; ISTA GSQ-RCO IQ3_XXS also loads) | Meta DFlash-2 Q4_K | 2,097,152 tokens | Largest unified KV pool and fastest raw M=1 decode |
 | 3: Abliterated + LoRA | Unbound INT4-Q4_K + optional Spellbreak F16 LoRA | Unbound DFlash-2 Q4_K | 1,048,576 tokens | Abliterated serving and runtime multi-adapter LoRA |
 
-Profile 2 requires the Meta INT4 `mmproj` file (`mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`). `validate_mmproj_compat` rejects the ISTA Q8_0-only projector with an error.
+Profile 2 (`Ora 3.1bpw` or `ISTA GSQ-RCO IQ3_XXS`) requires the Meta INT4 `mmproj` file (`mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`). `validate_mmproj_compat` rejects the ISTA Q8_0-only projector with an error.
 
 `--swa-kv-type q8_0|q4_1` selects the sliding-window attention KV quantization, with `q8_0` as the default. `q4_1` uses 25.14 MiB/slot and `q8_0` uses 42.73 MiB/slot, saving 2.20 GiB at N=128 concurrent slots. `SuffixDrafterV5` runs separately from the DFlash-2 slot cap. The LM head runs as a single-pass M=128+ chunked decode.
 
 Per-GPU maxima and recipes: [Serving profiles](docs/SERVING_PROFILES.md). `GLIMMER_SNAPSHOT_CACHE_MIB=2048`/`4096` is for multi-agent full-DFlash caching vs. the lean `384 MiB` default holding 8 Q8 / 15 Q4_1 snaps via DFlash-stripping.
 
 ```powershell
+# Recommended presets (v0.3.12): --profile fills sizing, explicit flags win.
 # Profile 1: 1M unified pool (Meta INT4 or Unsloth UD-Q4_K_XL)
+.\glimmer-forge.exe `
+  --model  "path\to\Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf" `
+  --draft  "path\to\dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf" `
+  --mmproj "path\to\mmproj-Muse-Glimmer-1.5-30B-INT4.gguf" `
+  --profile p1 `
+  serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b
+
+# Profile 2: 2M unified pool (Ora 3.1bpw)
+.\glimmer-forge.exe `
+  --model  "path\to\Muse-Glimmer-1.5-30B-Ora-3.1bpw.gguf" `
+  --draft  "path\to\dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf" `
+  --mmproj "path\to\mmproj-Muse-Glimmer-1.5-30B-INT4.gguf" `
+  --profile p2 `
+  serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b
+
+# Profile 3: Abliterated + Spellbreak F16 LoRA
+.\glimmer-forge.exe `
+  --model  "path\to\Muse-Glimmer-1.5-30B-Unbound-INT4-Q4_K.gguf" `
+  --draft  "path\to\dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf" `
+  --mmproj "path\to\mmproj-Muse-Glimmer-1.5-30B-INT4.gguf" `
+  --lora "path\to\Muse-Glimmer-1.5-30B-uncensored-lora-F16.gguf:1.0" `
+  --profile p3 `
+  serve --host 127.0.0.1 --port 18020 --alias muse-glimmer-1.5-30b
+
+# Explicit equivalents (same sizing as the presets above)
 .\glimmer-forge.exe `
   --model  "path\to\Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf" `
   --draft  "path\to\dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf" `
@@ -55,21 +81,19 @@ Per-GPU maxima and recipes: [Serving profiles](docs/SERVING_PROFILES.md). `GLIMM
   --max-ctx 1048576 --max-slots 64 --swa-kv-type q4_1 --max-batch 1024 `
   serve --host 127.0.0.1 --port 18020 --draft-slots 8 --mixed-batch 192 --alias muse-glimmer-1.5-30b
 
-# Profile 2: 2M unified pool (ISTA GSQ-RCO IQ3_XXS)
 .\glimmer-forge.exe `
-  --model  "path\to\Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf" `
-  --draft  "path\to\dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf" `
+  --model  "path\to\Muse-Glimmer-1.5-30B-Ora-3.1bpw.gguf" `
+  --draft  "path\to\dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf" `
   --mmproj "path\to\mmproj-Muse-Glimmer-1.5-30B-INT4.gguf" `
-  --max-ctx 2097152 --max-slots 8 --max-batch 2048 `
+  --max-ctx 2097152 --max-slots 8 --swa-kv-type q4_1 --max-batch 2048 `
   serve --host 127.0.0.1 --port 18020 --draft-slots 8 --mixed-batch 512 --alias muse-glimmer-1.5-30b
 
-# Profile 3: Abliterated + F16 LoRA adapter
 .\glimmer-forge.exe `
   --model  "path\to\Muse-Glimmer-1.5-30B-Unbound-INT4-Q4_K.gguf" `
   --draft  "path\to\dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf" `
   --mmproj "path\to\mmproj-Muse-Glimmer-1.5-30B-INT4.gguf" `
-  --lora-scaled "path\to\Muse-Glimmer-1.5-30B-uncensored-lora-F16.gguf:1.0" `
-  --max-ctx 1048576 --max-slots 8 --max-batch 1024 `
+  --lora "path\to\Muse-Glimmer-1.5-30B-uncensored-lora-F16.gguf:1.0" `
+  --max-ctx 1048576 --max-slots 8 --swa-kv-type q4_1 --max-batch 1024 `
   serve --host 127.0.0.1 --port 18020 --draft-slots 8 --mixed-batch 192 --alias muse-glimmer-1.5-30b
 ```
 
@@ -133,6 +157,21 @@ Historical `480K` / `900K` decode receipts from `f9d8c5c` (`2026-12-30`, retaine
 |---|---:|---:|---|
 | `480K` Cold / Warm Decode (`tok/s`) | 75.0 / 73.8 tok/s | **82.7 / 85.2 tok/s** | `v0.3.2` `step_ms`: `28.26/28.87` vs QEngine `32.65/32.63`; QEngine leads warm TTFT (`92.3` vs `596.7 ms`) |
 | `900K` Cold / Warm Decode (`tok/s`) | **66.5** / 59.9 tok/s | 64.5 / **74.2 tok/s** | `v0.3.2` `step_ms`: `34.28/37.25` vs QEngine `38.51/38.83`; QEngine leads warm TTFT (`352.5` vs `898.6 ms`) |
+
+### v0.3.12 measurements (RTX 3090 @ 262.5 W, Windows 11)
+
+I measured the v0.3.12 profiles on one RTX 3090 (24 GB, `sm_86`) at a 262.5 W cap and I keep the QEngine v2.7.1 comparison in the same table so I can see both the wins and the remaining gaps.
+
+| Workload | v0.3.12 (P1 `UD-Q4_K_XL`, 1M) | QEngine v2.7.1 | Notes |
+|---|---|---|---|
+| Club `ms/step` | beats QEngine on 5/6 cases | 26.15-30.41 ms | Only Narrative `greedy_t0` loses, 26.76 vs 26.15 ms |
+| Club TTFT | beats QEngine on 6/6 cases | 68.63-83.68 ms | v0.3.12 range 30.68-48.60 ms |
+| Long context `ms/step` | beats QEngine on 4/4 phases | 32.63-38.83 ms | v0.3.12 range 30.60-36.28 ms |
+| Long context decode | beats QEngine on 3/4 phases | 64.50-85.16 tok/s | 900K warm loses on draft acceptance, not step speed |
+| Multi-project N=8 wall | **89.94 s** | 109.95 s | v0.3.12 steady 561.51 tok/s vs QEngine 742.12 tok/s |
+| Multi-project N=16 steady / peak | **682.3 / 755.4 tok/s** | no N=16 receipt | v0.3.12 N=16 wall 181.79 s |
+
+Profile 2 (`Ora 3.1bpw`, 2M, `--swa-kv-type q4_1`): Gate64 `c=8` 409.2 tok/s and Gate256 `c=8` 399.8 tok/s, Multiproj N=8 steady / peak 402.7 / 527.5 tok/s, and Club Code 161-171 tok/s. I verified `550/550` unit tests, P1/P2/P3 `selftest` PASS, `105/105` edge hammer, and `COLD`/`WARM`/`DISK` KV parity OK for v0.3.12.
 
 ### Concurrent Coding Agents (Castor)
 
@@ -199,13 +238,13 @@ Author-reported figures for other custom RTX 3090 engines, measured under each p
 
 Prebuilt Windows releases are built from source on GitHub Actions (`windows-2022`, CUDA 13.1, `sm_86`) and signed with GitHub build-provenance attestations via `actions/attest-build-provenance@v4`. Releases ship as two split archives plus `SHA256SUMS.txt`:
 
-- `glimmer-forge-v0.3.11-win-x64-sm86.zip` (`~11.6 MB`): `glimmer-forge.exe` + `LICENSE`, `NOTICE`, `README.md` (sufficient on its own if CUDA Toolkit 13.1 is installed).
+- `glimmer-forge-v0.3.12-win-x64-sm86.zip` (`~11.6 MB`): `glimmer-forge.exe` + `LICENSE`, `NOTICE`, `README.md` (sufficient on its own if CUDA Toolkit 13.1 is installed).
 - `cuda131-runtime-dlls-win-x64.zip` (`~404 MB`, optional): `cublas64_13.dll`, `cublasLt64_13.dll`, and `cudart64_13.dll` for machines without a local CUDA 13.1 SDK install (download once and reuse across Forge releases).
 
-1. Download `glimmer-forge-v0.3.11-win-x64-sm86.zip` (and `cuda131-runtime-dlls-win-x64.zip` if you do not have CUDA Toolkit 13.1 installed) plus `SHA256SUMS.txt` from [releases](https://github.com/ApatheticMioz/glimmer-forge/releases/latest) and verify provenance:
+1. Download `glimmer-forge-v0.3.12-win-x64-sm86.zip` (and `cuda131-runtime-dlls-win-x64.zip` if you do not have CUDA Toolkit 13.1 installed) plus `SHA256SUMS.txt` from [releases](https://github.com/ApatheticMioz/glimmer-forge/releases/latest) and verify provenance:
 
 ```bash
-gh attestation verify glimmer-forge-v0.3.11-win-x64-sm86.zip --repo ApatheticMioz/glimmer-forge
+gh attestation verify glimmer-forge-v0.3.12-win-x64-sm86.zip --repo ApatheticMioz/glimmer-forge
 # Optional, if you downloaded the CUDA 13.1 runtime pack:
 gh attestation verify cuda131-runtime-dlls-win-x64.zip --repo ApatheticMioz/glimmer-forge
 ```
@@ -361,12 +400,10 @@ Pass `--model`, `--draft`, and `--mmproj`, or set `GLIMMER_MODEL`, `GLIMMER_DRAF
 
 | Flag | Default | Description |
 |---|---|---|
-| --model / GLIMMER_MODEL | required | Target GGUF (Q4_K, UD-Q4_K_XL, or ISTA IQ3_XXS) |
+| --model / GLIMMER_MODEL | required | Target GGUF (Q4_K, UD-Q4_K_XL, Ora 3.1bpw, or ISTA IQ3_XXS) |
 | --draft / GLIMMER_DRAFT | none | DFlash-2 drafter GGUF |
 | --mmproj / GLIMMER_MMPROJ | none | Vision projector GGUF |
-| --lora / GLIMMER_LORA | none | LoRA adapter GGUF (repeatable) |
-| --lora-scale | 1.0 | Shared scale for --lora flags |
-| --lora-scaled | none | Per-adapter `<path>:<scale>` (repeatable). Profile 1/3 LoRA supports `output.weight` `lm_head` adapters and `alpha=0.0` fallback to `rank` with a startup warning ([#24](https://github.com/ApatheticMioz/glimmer-forge/issues/24)) |
+| --lora / GLIMMER_LORA | none | LoRA adapter GGUF (repeatable): `--lora <path>[:scale]`, default scale 1.0; `--lora-scaled` is a hidden alias. Profile 1/3 only and supports `output.weight` `lm_head` adapters and `alpha=0.0` fallback to `rank` with a startup warning ([#24](https://github.com/ApatheticMioz/glimmer-forge/issues/24)) |
 | --control-vector-project / GLIMMER_CONTROL_VECTOR_PROJECT | none | Control-vector GGUF (`direction.<layer>` tensors) projected out of each layer's output, `x <- x - dose * (x . r) * r` with unit `r` (Profile 1, QE path); works together with `--lora` |
 | --control-vector-project-dose | 1.0 | Projection dose in [0, 1]; `1` removes the direction entirely, `0` is a no-op |
 | --max-ctx | 131072 | Unified global KV capacity (1048576 on P1 / P3, 2097152 on P2) |
@@ -461,19 +498,19 @@ cargo test --release
 |---|---|
 | `python -I` [`scripts/check_hygiene.py`](scripts/check_hygiene.py) | OK |
 | `GLIMMER_CHECK_ONLY=1 cargo clippy --all-targets -- -D warnings` | 0 warnings |
-| `cargo test --profile dev-release --target-dir target\staging` (`v0.3.11`) | 601/601 passed x 3 consecutive runs (`0` flakes, `0` clippy warnings) |
-| `cargo test --profile dev-release --locked --bin glimmer-forge` Windows CUDA CI (`v0.3.11`) | 594 passed, 7 GPU-only skipped (release run `53022008773`, CI `53022008640`; `sm_89` and `sm_120` clean compile) |
-| `selftest` (P1/P2/P3) & live GPU verification (`v0.3.11`) | P1/P2/P3 `selftest` `504/504` PASS (`16/16` exact graph parity), `production_gate.py` `6/6` PASS (`100.0 MiB` WDDM flat), 50k NTFS startup (`30/30`), A4500 20 GiB offload & 271k restore (`25/25`, `0` drops), `B=1..8` isolation (`16/16`), live OpenCode + Castor (`12/12` turns, `2.54M` tokens) |
+| `cargo test` (`v0.3.12`) | 550/550 passed (`0` failed) |
+| `GLIMMER_CHECK_ONLY=1 RUSTFLAGS="-D warnings" cargo clippy --release --locked --all-targets --target-dir target\chk_v0312` (`v0.3.12`) | 0 warnings |
+| `selftest` (P1/P2/P3) & live GPU verification (`v0.3.12`) | P1/P2/P3 `selftest` PASS, `105/105` edge hammer, `COLD`/`WARM`/`DISK` KV parity OK |
 
 Release history (full changelog and SHA-256 hashes in [RELEASE_NOTES.md](RELEASE_NOTES.md) and [results/MANIFEST.json](results/MANIFEST.json)):
 
 | Version | Commit | Highlights |
 |---|---|---|
+| [v0.3.12](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.3.12) | `213711e` | Ora 3.1bpw + RM4, SQLite kvcore, `#31` launch-ring telemetry, `--profile` presets + unified `--lora`; `550/550` tests, P1/P2/P3 `selftest` PASS, `105/105` edge hammer |
 | [v0.3.11](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.3.11) | `61d3311` | Disk-KV startup, batched restore, burst backpressure; `eff_grp` fix ([#29](https://github.com/ApatheticMioz/glimmer-forge/pull/29)); projection ([#27](https://github.com/ApatheticMioz/glimmer-forge/pull/27)) |
 | [v0.3.10](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.3.10) | `289d5ae` | [#22](https://github.com/ApatheticMioz/glimmer-forge/issues/22) radix; [#23](https://github.com/ApatheticMioz/glimmer-forge/issues/23) diag; [#24](https://github.com/ApatheticMioz/glimmer-forge/issues/24) LoRA; UI v2 |
-| [v0.3.9](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.3.9) | `3c37494` | `sm_120`/`sm_89` PTX hardening & `--min-free-vram-mib` ([#21](https://github.com/ApatheticMioz/glimmer-forge/issues/21)); native `Q4K-QE` drafter; 13-kind `IQ-QE` engine; tool `<\|eot\|>` fix |
 
-Earlier releases (`v0.1.0-v0.3.8`), full historical results, binary lineage, and compiler audits are in [RELEASE_NOTES.md](RELEASE_NOTES.md) and [results/MANIFEST.json](results/MANIFEST.json).
+Earlier releases (`v0.1.0-v0.3.9`), full historical results, binary lineage, and compiler audits are in [RELEASE_NOTES.md](RELEASE_NOTES.md) and [results/MANIFEST.json](results/MANIFEST.json).
 
 ---
 
