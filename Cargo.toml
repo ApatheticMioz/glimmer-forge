@@ -33,6 +33,7 @@ rustc-hash = "2.1"
 fancy-regex = "0.14"
 aho-corasick = "1.1"
 base64 = "0.22"
+crc32fast = "1.5"
 data-url = "0.3"
 lru = "0.12"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
