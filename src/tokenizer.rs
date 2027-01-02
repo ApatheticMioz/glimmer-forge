@@ -1,6 +1,6 @@
 use crate::gguf::GgufFile;
 use aho_corasick::{AhoCorasick, MatchKind};
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use fancy_regex::Regex;
 use lru::LruCache;
 use rustc_hash::FxHashMap;
@@ -76,10 +76,22 @@ impl Tokenizer {
             .get("tokenizer.ggml.tokens")
             .and_then(|v| v.as_str_arr())
             .ok_or_else(|| anyhow!("missing tokenizer.ggml.tokens"))?;
-        let token_types = g
-            .metadata
-            .get("tokenizer.ggml.token_type")
-            .and_then(|v| v.as_i32_arr());
+        let token_types = match g.metadata.get("tokenizer.ggml.token_type") {
+            Some(v) => {
+                let arr = v.as_i32_arr().ok_or_else(|| {
+                    anyhow!("tokenizer.ggml.token_type must be an i32 array")
+                })?;
+                if arr.len() != tokens.len() {
+                    bail!(
+                        "tokenizer.ggml.token_type length {} does not match tokenizer.ggml.tokens length {}",
+                        arr.len(),
+                        tokens.len()
+                    );
+                }
+                Some(arr)
+            }
+            None => None,
+        };
         let merges_arr = g
             .metadata
             .get("tokenizer.ggml.merges")
@@ -88,6 +100,28 @@ impl Tokenizer {
 
         let (b2c, c2b) = build_byte_tables();
         let n_vocab = tokens.len();
+        let read_special_id = |key: &str| -> Result<Option<u32>> {
+            let Some(value) = g.metadata.get(key) else {
+                return Ok(None);
+            };
+            let id = value
+                .as_u32()
+                .ok_or_else(|| anyhow!("{} must be a non-negative 32-bit integer", key))?;
+            if id as usize >= n_vocab {
+                bail!(
+                    "{} {} out of range for vocab size {}",
+                    key,
+                    id,
+                    n_vocab
+                );
+            }
+            Ok(Some(id))
+        };
+        let bos_id = read_special_id("tokenizer.ggml.bos_token_id")?
+            .ok_or_else(|| anyhow!("missing tokenizer.ggml.bos_token_id"))?;
+        read_special_id("tokenizer.ggml.eos_token_id")?;
+        read_special_id("tokenizer.ggml.eot_token_id")?;
+        read_special_id("tokenizer.ggml.padding_token_id")?;
         let mut piece_to_id = FxHashMap::default();
         piece_to_id.reserve(n_vocab);
         let mut id_to_bytes = Vec::with_capacity(n_vocab);
@@ -107,7 +141,7 @@ impl Tokenizer {
                 sym_to_tok.push(Some(id));
                 sid
             });
-            let ttype = token_types.and_then(|a| a.get(i).copied()).unwrap_or(1);
+            let ttype = token_types.map_or(1, |a| a[i]);
             // GGUF token_type: 3 = CONTROL, 4 = USER_DEFINED
             if ttype == 3 || ttype == 4 {
                 is_special[i] = true;
@@ -173,11 +207,6 @@ impl Tokenizer {
             byte_to_sym[b] = sym_to_id.get(s).copied();
         }
 
-        let bos_id = g
-            .metadata
-            .get("tokenizer.ggml.bos_token_id")
-            .and_then(|v| v.as_u32())
-            .unwrap_or(200000);
         let pre = g
             .metadata
             .get("tokenizer.ggml.pre")

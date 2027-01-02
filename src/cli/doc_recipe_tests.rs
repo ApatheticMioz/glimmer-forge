@@ -5,7 +5,8 @@
 //! a flag placed before `serve`, or a bad value type in a recipe fails
 //! here instead of only being noticed by a reader.
 
-use crate::Cli;
+use crate::engine::SwaKvType;
+use crate::{Cli, Cmd, Profile};
 use clap::Parser;
 
 const README: &str = include_str!("../../README.md");
@@ -181,6 +182,8 @@ fn clear_clap_env_vars() {
         "GLIMMER_KV_CACHE_DISK_GIB",
         "GLIMMER_API_KEY",
         "GLIMMER_VIDEO_FFMPEG_DIR",
+        "GLIMMER_SNAPSHOT_CACHE_MIB",
+        "GLIMMER_THINKING_ANSWER_RESERVE",
     ] {
         std::env::remove_var(name);
     }
@@ -236,4 +239,88 @@ fn test_serve_only_flags_before_serve_are_rejected() {
             "serve-only flags before `serve` must be rejected: {argv:?}"
         );
     }
+}
+
+/// Assert the *parsed values* (not just that parsing succeeds) for the
+/// profile presets and for the canonical README/SERVING_PROFILES recipes.
+#[test]
+fn test_profile_and_documented_recipe_values_are_parsed() {
+    clear_clap_env_vars();
+    type Limits = (usize, usize, usize, SwaKvType);
+    type Serve = (usize, usize);
+    let cases: [(Profile, Limits, Serve); 3] = [
+        (Profile::P1, (1_048_576, 64, 1024, SwaKvType::Q4_1), (8, 192)),
+        (Profile::P2, (2_097_152, 8, 2048, SwaKvType::Q4_1), (8, 512)),
+        (Profile::P3, (1_048_576, 8, 1024, SwaKvType::Q4_1), (8, 192)),
+    ];
+    for (profile, limits, serve) in cases {
+        let value = match profile {
+            Profile::P1 => "p1",
+            Profile::P2 => "p2",
+            Profile::P3 => "p3",
+        };
+        let argv = ["glimmer-forge", "--model", "model.gguf", "--profile", value, "serve"];
+        let parsed = Cli::try_parse_from(argv.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+            .unwrap_or_else(|e| panic!("profile {value} parse failed: {e}"));
+        assert_eq!(parsed.profile, Some(profile), "{value} profile field");
+        assert_eq!(parsed.resolve_limits(), limits, "{value} limits");
+        let Cmd::Serve(mut args) = parsed.cmd else { panic!("{value} must be serve") };
+        args.apply_profile_defaults(Some(profile));
+        assert_eq!(
+            (args.effective_draft_slots(), args.effective_mixed_batch()),
+            serve,
+            "{value} serve defaults"
+        );
+        assert_eq!(args.snapshot_cache_mib, 384, "{value} snapshot default");
+    }
+
+    // Documented explicit recipes (README.md P1/P2/P3 shapes).
+    let documented: [(&'static [&'static str], Limits, Serve); 3] = [
+        (
+            &[
+                "glimmer-forge", "--model", "model.gguf", "--draft", "draft.gguf", "--mmproj", "mmproj.gguf",
+                "--max-ctx", "1048576", "--max-slots", "64", "--swa-kv-type", "q4_1", "--max-batch", "1024",
+                "serve", "--draft-slots", "8", "--mixed-batch", "192",
+            ],
+            (1_048_576, 64, 1024, SwaKvType::Q4_1),
+            (8, 192),
+        ),
+        (
+            &[
+                "glimmer-forge", "--model", "model.gguf", "--draft", "draft.gguf", "--mmproj", "mmproj.gguf",
+                "--max-ctx", "2097152", "--max-slots", "8", "--max-batch", "2048",
+                "serve", "--draft-slots", "8", "--mixed-batch", "512",
+            ],
+            (2_097_152, 8, 2048, SwaKvType::Q8_0),
+            (8, 512),
+        ),
+        (
+            &[
+                "glimmer-forge", "--model", "model.gguf", "--draft", "draft.gguf", "--mmproj", "mmproj.gguf",
+                "--lora", "lora.gguf:1.0", "--max-ctx", "1048576", "--max-slots", "8", "--max-batch", "1024",
+                "serve", "--draft-slots", "8", "--mixed-batch", "192",
+            ],
+            (1_048_576, 8, 1024, SwaKvType::Q8_0),
+            (8, 192),
+        ),
+    ];
+    for (argv, limits, serve) in documented {
+        let parsed = Cli::try_parse_from(argv.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+            .unwrap_or_else(|e| panic!("documented recipe parse failed: {e}"));
+        assert_eq!(parsed.resolve_limits(), limits, "{argv:?} limits");
+        let Cmd::Serve(args) = parsed.cmd else { panic!("documented recipe must be serve") };
+        assert_eq!((args.effective_draft_slots(), args.effective_mixed_batch()), serve, "{argv:?} serve values");
+    }
+
+    // Explicit flags beat the preset; no preset keeps bench/test defaults.
+    let parsed = Cli::try_parse_from(vec![
+        "glimmer-forge", "--model", "model.gguf", "--profile", "p1", "--max-slots", "4", "serve", "--mixed-batch", "999",
+    ])
+    .unwrap();
+    assert_eq!(parsed.resolve_limits().1, 4);
+    let Cmd::Serve(mut args) = parsed.cmd else { panic!() };
+    args.apply_profile_defaults(Some(Profile::P1));
+    assert_eq!(args.effective_mixed_batch(), 999);
+    let parsed = Cli::try_parse_from(vec!["glimmer-forge", "--model", "model.gguf", "serve"]).unwrap();
+    assert_eq!(parsed.resolve_limits(), (131_072, 8, 6144, SwaKvType::Q8_0));
 }

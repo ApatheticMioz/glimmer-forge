@@ -15,7 +15,6 @@ fn config_for(path: &Path, mode: DiagnosticsMode, slow_ms: u64) -> DiagnosticsCo
         keep_files: 5,
         slow_ms,
         sanitize: true,
-        console_interval_s: 0,
     }
 }
 
@@ -102,7 +101,6 @@ fn defaults_and_off_mode_is_zero_cost() {
     assert_eq!(cfg.keep_files, 5);
     assert_eq!(cfg.slow_ms, 1000);
     assert!(cfg.sanitize);
-    assert_eq!(cfg.console_interval_s, 0);
     assert!(DiagnosticsSink::new(cfg).unwrap().is_none());
     let dir = TempDir::new().unwrap();
     let cfg = config_for(&dir.path().join("x.jsonl"), DiagnosticsMode::Off, 1000);

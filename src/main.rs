@@ -19,6 +19,8 @@ mod server;
 mod spec;
 mod spec_grow;
 #[cfg(test)]
+mod brutal_tests;
+#[cfg(test)]
 mod test_capture;
 mod tokenizer;
 mod video;
@@ -33,6 +35,59 @@ use gguf::GgufFile;
 use std::path::PathBuf;
 use tokenizer::Tokenizer;
 use weights::{LoraSpec, ResidualProjection, TargetLora};
+
+/// Serving-profile preset (`--profile p1|p2|p3`). Presets fill only
+/// sizing flags the user did not set explicitly; explicit flags win.
+/// Canonical values reconcile README.md / docs/SERVING_PROFILES.md
+/// (P1 `--max-slots 64`, P2 `--max-batch 2048` / `--mixed-batch 512`,
+/// P1/P2 `--swa-kv-type q4_1`) over the 8-slot / 192 launchers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Profile {
+    P1,
+    P2,
+    P3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProfilePreset {
+    pub max_ctx: usize,
+    pub max_slots: usize,
+    pub max_batch: usize,
+    pub swa_kv_type: SwaKvType,
+    pub draft_slots: usize,
+    pub mixed_batch: usize,
+}
+
+impl Profile {
+    pub fn preset(self) -> ProfilePreset {
+        match self {
+            Profile::P1 => ProfilePreset {
+                max_ctx: 1_048_576,
+                max_slots: 64,
+                max_batch: 1024,
+                swa_kv_type: SwaKvType::Q4_1,
+                draft_slots: 8,
+                mixed_batch: 192,
+            },
+            Profile::P2 => ProfilePreset {
+                max_ctx: 2_097_152,
+                max_slots: 8,
+                max_batch: 2048,
+                swa_kv_type: SwaKvType::Q4_1,
+                draft_slots: 8,
+                mixed_batch: 512,
+            },
+            Profile::P3 => ProfilePreset {
+                max_ctx: 1_048_576,
+                max_slots: 8,
+                max_batch: 1024,
+                swa_kv_type: SwaKvType::Q4_1,
+                draft_slots: 8,
+                mixed_batch: 192,
+            },
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(name = "glimmer-forge", about = "Glimmer Forge — High-throughput native Rust + CUDA inference engine for Muse Glimmer 1.5 30B")]
@@ -49,17 +104,16 @@ struct Cli {
     #[arg(long, env = "GLIMMER_MMPROJ", help_heading = "Core")]
     mmproj: Option<PathBuf>,
 
-    /// LoRA adapter GGUF (repeatable).
-    #[arg(long, env = "GLIMMER_LORA", help_heading = "LoRA")]
-    lora: Vec<PathBuf>,
+    /// LoRA adapter GGUF (repeatable): `--lora <path>[:scale]`, default scale 1.0.
+    /// `--lora-scaled` is a hidden alias for this flag.
+    #[arg(long, alias = "lora-scaled", value_name = "PATH[:SCALE]", env = "GLIMMER_LORA", help_heading = "LoRA")]
+    lora: Vec<String>,
 
-    /// Shared scale for `--lora` flags.
-    #[arg(long, default_value_t = 1.0, help_heading = "LoRA")]
-    lora_scale: f32,
-
-    /// Per-adapter `<path>:<scale>` (repeatable).
-    #[arg(long, help_heading = "LoRA")]
-    lora_scaled: Vec<String>,
+    /// Serving profile preset `p1`, `p2`, or `p3`: fills unset sizing
+    /// flags (max-ctx / max-slots / max-batch / swa-kv-type, plus serve
+    /// draft-slots / mixed-batch); explicit flags always win.
+    #[arg(long, value_enum, help_heading = "Core")]
+    profile: Option<Profile>,
 
     /// Control-vector GGUF (`direction.<layer>` tensors) projected out of each
     /// layer's output: `x <- x - dose * (x . r) * r` (Profile 1, QE path).
@@ -71,24 +125,24 @@ struct Cli {
     #[arg(long, value_name = "DOSE", default_value_t = 1.0, help_heading = "Control vector")]
     control_vector_project_dose: f32,
 
-    /// Unified global KV capacity in tokens.
-    #[arg(long, default_value_t = 131072, help_heading = "Core")]
-    max_ctx: usize,
+    /// Unified global KV capacity in tokens (default 131072, or `--profile`).
+    #[arg(long, help_heading = "Core")]
+    max_ctx: Option<usize>,
 
-    /// Max concurrent SWA sequence slots.
-    #[arg(long, default_value_t = 8, help_heading = "Core")]
-    max_slots: usize,
+    /// Max concurrent SWA sequence slots (default 8, or `--profile`).
+    #[arg(long, help_heading = "Core")]
+    max_slots: Option<usize>,
 
     /// Max prefill chunk (tokens) per step. The 6144 default keeps the
     /// M=2048 `bench`/`selftest` coverage that gates on `max_batch >= 2048`;
-    /// serving recipes pass `--max-batch 1024` explicitly.
-    #[arg(long, default_value_t = 6144, help_heading = "Core")]
-    max_batch: usize,
+    /// serving recipes pass `--max-batch 1024` explicitly, or use `--profile`.
+    #[arg(long, help_heading = "Core")]
+    max_batch: Option<usize>,
 
     /// SWA KV quantization: q8_0 (default) or q4_1 (20,480 B/layer/64-token
     /// page vs 34,816 B for q8_0; same 320 B/layer/token rate as global Q4_1).
-    #[arg(long, value_name = "TYPE", default_value = "q8_0", help_heading = "Core")]
-    swa_kv_type: SwaKvType,
+    #[arg(long, value_name = "TYPE", help_heading = "Core")]
+    swa_kv_type: Option<SwaKvType>,
 
     /// Minimum joint draft probability.
     #[arg(long, env = "GLIMMER_DRAFT_MIN_JOINT_P", default_value_t = 0.0, help_heading = "Advanced")]
@@ -105,23 +159,60 @@ struct Cli {
     cmd: Cmd,
 }
 
-fn parse_lora_scaled(spec: &str) -> Result<LoraSpec> {
-    let Some((path_str, scale_str)) = spec.rsplit_once(':') else {
-        bail!("--lora-scaled '{}' must be formatted as <path>:<scale>", spec);
-    };
-    if path_str.is_empty() {
-        bail!("--lora-scaled '{}' has empty path", spec);
+impl Cli {
+    /// Effective sizing: explicit flag, then `--profile` preset, then the
+    /// bench/test defaults (131072 / 8 / 6144 / q8_0).
+    pub fn resolve_limits(&self) -> (usize, usize, usize, SwaKvType) {
+        let preset = self.profile.map(Profile::preset);
+        (
+            self.max_ctx.or_else(|| preset.map(|p| p.max_ctx)).unwrap_or(131_072),
+            self.max_slots.or_else(|| preset.map(|p| p.max_slots)).unwrap_or(8),
+            self.max_batch.or_else(|| preset.map(|p| p.max_batch)).unwrap_or(6144),
+            self.swa_kv_type.or(preset.map(|p| p.swa_kv_type)).unwrap_or_default(),
+        )
     }
-    let scale: f32 = scale_str
-        .parse()
-        .map_err(|_| anyhow::anyhow!("invalid scale '{}' in --lora-scaled '{}'", scale_str, spec))?;
-    if !scale.is_finite() {
-        bail!("non-finite scale in --lora-scaled '{}'", spec);
+}
+
+/// Parse `--lora <path>[:scale]` (default scale 1.0). A trailing
+/// `:<scale>` is only recognised after the last path separator, so a
+/// Windows drive colon (`D:\...`) is never mistaken for a scale; a
+/// recognised scale must be a finite `f32`.
+fn parse_lora(spec: &str) -> Result<LoraSpec> {
+    if spec.is_empty() {
+        bail!("--lora '' must be a <path>[:<scale>] adapter");
+    }
+    let last_sep = spec.rfind(['/', '\\']).unwrap_or(0);
+    if let Some(colon) = spec[last_sep..].find(':') {
+        let colon = last_sep + colon;
+        let (path_str, scale_str) = (&spec[..colon], &spec[colon + 1..]);
+        if path_str.is_empty() {
+            bail!("--lora '{spec}' has empty path");
+        }
+        if scale_str.is_empty() {
+            bail!("--lora '{spec}' is missing a scale after ':'");
+        }
+        let scale: f32 = scale_str.parse().map_err(|_| {
+            anyhow::anyhow!("invalid scale '{scale_str}' in --lora '{spec}'")
+        })?;
+        if !scale.is_finite() {
+            bail!("non-finite scale in --lora '{spec}'");
+        }
+        return Ok(LoraSpec {
+            path: PathBuf::from(path_str),
+            scale,
+        });
     }
     Ok(LoraSpec {
-        path: PathBuf::from(path_str),
-        scale,
+        path: PathBuf::from(spec),
+        scale: 1.0,
     })
+}
+
+fn reject_mixed_iq_lora(is_mixed: bool, lora_count: usize) -> Result<()> {
+    if is_mixed && lora_count > 0 {
+        bail!("--lora is supported for Profile 1 (Q4TC) only; incompatible with Profile 2 (MixedIq)");
+    }
+    Ok(())
 }
 
 #[derive(Subcommand)]
@@ -248,7 +339,11 @@ fn main() {
 }
 
 fn run() -> Result<()> {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    let (max_ctx, max_slots, max_batch, swa_kv_type) = cli.resolve_limits();
+    if let Cmd::Serve(args) = &mut cli.cmd {
+        args.apply_profile_defaults(cli.profile);
+    }
     // Offline export needs no model, CUDA, or VRAM checks: handle it
     // before any of those validations so `diagnostics export` works
     // on a bare diagnostics file.
@@ -259,6 +354,7 @@ fn run() -> Result<()> {
     // GLIMMER_MIN_FREE_VRAM_MIB fails fast; the CLI flag strictly
     // overrides the environment variable.
     let min_free_vram_mib = resolve_min_free_vram_mib(cli.min_free_vram_mib)?;
+    cli::validate_model_limits(max_ctx, max_slots, max_batch)?;
     let model_path = cli.model.clone().ok_or_else(|| {
         anyhow::anyhow!("missing required model path: pass --model <PATH> or set GLIMMER_MODEL")
     })?;
@@ -268,6 +364,7 @@ fn run() -> Result<()> {
     match &cli.cmd {
         Cmd::Serve(args) => {
             cli::validate_serve_args(args, cli.draft.as_deref(), cli.mmproj.as_deref())?;
+            cli::validate_serve_limits(args, max_ctx, max_slots, max_batch)?;
         }
         Cmd::SpecBench { .. } => {
             let Some(ref p) = cli.draft else {
@@ -317,24 +414,17 @@ fn run() -> Result<()> {
         };
         (cfg, tok, backend)
     };
-    let mut lora_specs: Vec<LoraSpec> = cli
-        .lora
-        .iter()
-        .map(|p| LoraSpec {
-            path: p.clone(),
-            scale: cli.lora_scale,
-        })
-        .collect();
-    for s in &cli.lora_scaled {
-        lora_specs.push(parse_lora_scaled(s)?);
-    }
+    let lora_specs: Vec<LoraSpec> = cli.lora.iter().map(|s| parse_lora(s)).collect::<Result<Vec<_>>>()?;
+    // Fail fast before any LoRA GPU allocation: MixedIq has no LoRA path
+    // (the engine check below would only fire after TargetLora::load).
+    reject_mixed_iq_lora(backend.is_mixed(), lora_specs.len())?;
     // Disk-KV fingerprint: only when --kv-cache-dir is set (zero extra file
     // I/O otherwise). Computed before TargetLora::load, from the GGUF
     // layout fields available pre-engine: global/SWA layer counts derive
     // from cfg.swa_pattern exactly as PagedKvPool::new counts them.
     let kv_disk_fingerprint: Option<u128> = match &cli.cmd {
         Cmd::Serve(args) if args.kv_cache_dir.is_some() => {
-            let swa_kv_type_str = match cli.swa_kv_type {
+            let swa_kv_type_str = match swa_kv_type {
                 SwaKvType::Q8_0 => "q8_0",
                 SwaKvType::Q4_1 => "q4_1",
             };
@@ -371,14 +461,14 @@ fn run() -> Result<()> {
         }
         _ => None,
     };
-    let lora = TargetLora::load(&lora_specs, &cfg, cli.max_batch)?;
+    let lora = TargetLora::load(&lora_specs, &cfg, max_batch)?;
     let mut eng = GlimmerEngine::new_with_lora(
         backend,
         lora,
-        cli.max_ctx,
-        cli.max_slots,
-        cli.max_batch,
-        cli.swa_kv_type,
+        max_ctx,
+        max_slots,
+        max_batch,
+        swa_kv_type,
         min_free_vram_mib,
     )?;
     if let Some(path) = &cli.control_vector_project {
@@ -387,7 +477,7 @@ fn run() -> Result<()> {
     // Clone the paths the Serve runner needs before `cli.cmd` is moved by the match.
     let serve_draft = cli.draft.clone();
     let serve_mmproj = cli.mmproj.clone();
-    let serve_max_slots = cli.max_slots;
+    let serve_max_slots = max_slots;
 
     if !matches!(cli.cmd, Cmd::Serve(_)) {
         cli::ui::startup_clear();
@@ -436,7 +526,8 @@ fn run() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_last_duration;
+    use super::{parse_last_duration, parse_lora, reject_mixed_iq_lora, Profile};
+    use std::path::PathBuf;
 
     #[test]
     fn parse_last_duration_suffixes_and_bare_seconds() {
@@ -454,5 +545,40 @@ mod tests {
             assert!(parse_last_duration(bad).is_err(), "{bad:?}");
         }
         assert!(parse_last_duration(&format!("{}m", u64::MAX)).is_err());
+    }
+
+    #[test]
+    fn parse_lora_default_and_explicit_scales() {
+        let plain = parse_lora(r"D:\models\x.gguf").unwrap();
+        assert_eq!(plain.path, PathBuf::from(r"D:\models\x.gguf"));
+        assert_eq!(plain.scale, 1.0);
+        let scaled = parse_lora("/mnt/loras/x.gguf:0.85").unwrap();
+        assert_eq!(scaled.path, PathBuf::from("/mnt/loras/x.gguf"));
+        assert!((scaled.scale - 0.85).abs() < 1e-6);
+        assert!(parse_lora("x:NaN").is_err());
+        assert!(parse_lora("x:1e39").is_err());
+        assert!(parse_lora("x:abc").is_err());
+        assert!(parse_lora("x:").is_err());
+        assert!(parse_lora(":1.0").is_err());
+    }
+
+    #[test]
+    fn reject_mixed_iq_lora_only_when_both_present() {
+        assert!(reject_mixed_iq_lora(true, 1).is_err());
+        assert!(reject_mixed_iq_lora(true, 0).is_ok());
+        assert!(reject_mixed_iq_lora(false, 1).is_ok());
+    }
+
+    #[test]
+    fn profile_presets_match_documented_values() {
+        assert_eq!(Profile::P1.preset().max_ctx, 1_048_576);
+        assert_eq!(Profile::P1.preset().max_slots, 64);
+        assert_eq!(Profile::P1.preset().max_batch, 1024);
+        assert_eq!(Profile::P1.preset().mixed_batch, 192);
+        assert_eq!(Profile::P2.preset().max_ctx, 2_097_152);
+        assert_eq!(Profile::P2.preset().max_batch, 2048);
+        assert_eq!(Profile::P2.preset().mixed_batch, 512);
+        assert_eq!(Profile::P3.preset().max_ctx, 1_048_576);
+        assert_eq!(Profile::P3.preset().max_slots, 8);
     }
 }

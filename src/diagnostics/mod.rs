@@ -9,9 +9,7 @@
 //! (`total_ms >= slow_ms`, `restore_retries > 0`, or a KV-collapse
 //! restore reason), when the ring fills, or on shutdown. Records are
 //! never written unvalidated when `sanitize` is set: enum/alias
-//! failures drop the record. `console_interval_s` is stored for the
-//! Batch 2 console-summary wiring; this module emits no console
-//! output itself.
+//! failures drop the record.
 
 pub mod export;
 pub mod sanitize;
@@ -53,7 +51,6 @@ pub struct DiagnosticsConfig {
     pub keep_files: usize,
     pub slow_ms: u64,
     pub sanitize: bool,
-    pub console_interval_s: u64,
 }
 
 impl Default for DiagnosticsConfig {
@@ -65,7 +62,6 @@ impl Default for DiagnosticsConfig {
             keep_files: 5,
             slow_ms: 1000,
             sanitize: true,
-            console_interval_s: 0,
         }
     }
 }

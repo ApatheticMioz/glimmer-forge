@@ -525,8 +525,8 @@ pub struct AnthropicReq {
     #[serde(default)]
     pub system: Option<Value>,
     pub messages: Vec<ChatMessage>,
-    #[serde(default = "default_anth_max")]
-    pub max_tokens: usize,
+    #[serde(default)]
+    pub max_tokens: Option<usize>,
     #[serde(default)]
     pub temperature: Option<f32>,
     #[serde(default)]
@@ -536,7 +536,7 @@ pub struct AnthropicReq {
     #[serde(default)]
     pub stream: Option<bool>,
     #[serde(default)]
-    pub stop_sequences: Option<Vec<String>>,
+    pub stop_sequences: Option<Value>,
     #[serde(default)]
     pub tools: Option<Vec<Value>>,
     #[serde(default)]
@@ -577,17 +577,9 @@ pub struct DetokenizeReq {
     pub tokens: Vec<u32>,
 }
 
-pub(crate) fn default_anth_max() -> usize {
-    4096
-}
-
-pub(crate) fn parse_stops(v: &Option<Value>) -> Vec<String> {
-    match v {
-        Some(Value::String(s)) => vec![s.clone()],
-        Some(Value::Array(arr)) => arr
-            .iter()
-            .filter_map(|x| x.as_str().map(|s| s.to_string()))
-            .collect(),
-        _ => Vec::new(),
-    }
+/// Omitted Anthropic `max_tokens` default: 4096, clamped to `max_ctx`
+/// so `--max-ctx < 4096` does not 400 every request that omits the
+/// field. Explicit values are validated separately and never clamped.
+pub(crate) fn anthropic_default_max_tokens(max_ctx: usize) -> usize {
+    4096.min(max_ctx)
 }

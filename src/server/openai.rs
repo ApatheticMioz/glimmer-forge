@@ -3,10 +3,16 @@
 use super::types::{
     count_reasoning_tokens, openai_error_response, openai_invalid_request,
     openai_rejection_response, openai_scheduler_error, parse_openai_logprobs_params,
-    parse_reasoning_effort_with_default,
-    parse_stops, tag_reject_reason, validate_tools, validate_unsupported_openai_params,
-    ChatCompletionReq,
+    parse_reasoning_effort_with_default, tag_reject_reason, validate_tools,
+    validate_unsupported_openai_params, ChatCompletionReq,
 };
+use super::validation::{
+    parse_stop_sequences, validate_max_tokens, ParamError, SamplingInput,
+};
+
+fn invalid_param_response(e: &ParamError, reason: &'static str) -> Response {
+    tag_reject_reason(openai_invalid_request(&e.message, Some(e.param)), reason)
+}
 use axum::http::StatusCode;
 use axum::Extension;
 use tower_http::request_id::RequestId;
@@ -24,7 +30,6 @@ use crate::chat::{
     render_muse_chat_chunks_with_replay,
 };
 use crate::scheduler::{GenRequest, StreamEvent};
-use crate::spec::SampleParams;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
@@ -106,19 +111,22 @@ pub(crate) async fn chat_completions_handler(
         Ok(j) => j,
         Err(rej) => {
             let msg = rej.body_text();
-            let param = if msg.contains("tools") {
-                Some("tools")
-            } else if msg.contains("top_logprobs") {
-                Some("top_logprobs")
-            } else if msg.contains("logprobs") {
-                Some("logprobs")
-            } else if msg.contains("reasoning_effort") {
-                Some("reasoning_effort")
-            } else if msg.contains("stream_options") {
-                Some("stream_options")
-            } else {
-                None
-            };
+            let param = [
+                "tools",
+                "top_logprobs",
+                "logprobs",
+                "reasoning_effort",
+                "stream_options",
+                "max_completion_tokens",
+                "max_tokens",
+                "temperature",
+                "top_p",
+                "min_p",
+                "top_k",
+                "stop",
+            ]
+            .into_iter()
+            .find(|name| msg.contains(name));
             return openai_rejection_response(&rej, param);
         }
     };
@@ -139,24 +147,46 @@ pub(crate) async fn chat_completions_handler(
         );
     }
 
+    // Strict sampling/stop/token validation before any prompt rendering or
+    // enqueue: invalid values are rejected 400 with the parameter name.
+    let seed = req.seed.unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(42)
+    });
+    // Meta Muse Glimmer 1.5 recommended production defaults: T=1.0, top_p=0.95, top_k=64, min_p=0.0, reasoning ON!
+    let params = match (SamplingInput {
+        temperature: req.temperature,
+        top_p: req.top_p,
+        min_p: req.min_p,
+        top_k: req.top_k,
+    })
+    .validate_and_build(seed)
+    {
+        Ok(p) => p,
+        Err(e) => return invalid_param_response(&e, "invalid_sampling"),
+    };
+    let max_ctx = st.app.sched.metrics.max_ctx;
+    if let Err(e) = validate_max_tokens(
+        "max_completion_tokens",
+        req.max_completion_tokens,
+        max_ctx,
+    ) {
+        return invalid_param_response(&e, "invalid_max_tokens");
+    }
+    if let Err(e) = validate_max_tokens("max_tokens", req.max_tokens, max_ctx) {
+        return invalid_param_response(&e, "invalid_max_tokens");
+    }
+    let stop_strings = match parse_stop_sequences("stop", req.stop.as_ref()) {
+        Ok(s) => s,
+        Err(e) => return invalid_param_response(&e, "invalid_stop"),
+    };
+
     let model_id = if req.model.is_empty() {
         st.app.sched.metrics.model_name.clone()
     } else {
         req.model.clone()
-    };
-
-    // Meta Muse Glimmer 1.5 recommended production defaults: T=1.0, top_p=0.95, top_k=64, min_p=0.0, reasoning ON!
-    let params = SampleParams {
-        temperature: req.temperature.unwrap_or(1.0),
-        top_p: req.top_p.unwrap_or(0.95),
-        top_k: req.top_k.unwrap_or(64),
-        min_p: req.min_p.unwrap_or(0.0),
-        seed: req.seed.unwrap_or_else(|| {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(42)
-        }),
     };
 
     let no_think = req
@@ -350,7 +380,6 @@ pub(crate) async fn chat_completions_handler(
         }
     };
     let max_tokens = req.max_completion_tokens.or(req.max_tokens).unwrap_or(8192);
-    let stop_strings = parse_stops(&req.stop);
     let stream_mode = req.stream.unwrap_or(false);
     let include_usage = req
         .stream_options

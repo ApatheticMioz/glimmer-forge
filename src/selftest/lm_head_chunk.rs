@@ -85,7 +85,7 @@ const MIXED_CROSS_KERNEL_TOP5_TOL: f32 = 2.00;
 /// top-1 match (`1858 == 1858`) under `GLIMMER_LORA_FAST_MAX_M=16`. On
 /// `need_lse=true`, row 0 LSE drifts `2.673860` (`14.17283` vs `16.84669`).
 /// `Q4Tc` without LoRA keeps strict `TOP5_TOL = 0.15`, `LSE_TOL = 0.05`,
-/// `CROSS_REGIME_TOP5_TOL = 1.10`, and `CROSS_REGIME_LSE_TOL = 0.85`.
+/// `CROSS_REGIME_TOP5_TOL = 1.10`, and `CROSS_REGIME_LSE_TOL = 0.85`. Diagnosis: full-forward precision floor, not an `lm_head` bug — see `lm_head_lora.rs`.
 const LORA_CROSS_KERNEL_TOP5_TOL: f32 = 4.00;
 const LORA_CROSS_KERNEL_LSE_TOL: f32 = 3.20;
 /// Cross-regime rows `64..71` of causal Check B only (see header).

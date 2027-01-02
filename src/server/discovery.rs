@@ -125,6 +125,9 @@ pub(crate) async fn anthropic_count_tokens_handler(
     if let Err(msg) = validate_tools(req.tools.as_deref()) {
         return tag_reject_reason(anthropic_invalid_request(&msg), "invalid_tools");
     }
+    if let Err(e) = super::validation::validate_anthropic_system(req.system.as_ref()) {
+        return tag_reject_reason(anthropic_invalid_request(&e.message), "invalid_system");
+    }
     let (anth_thinking, anth_strength) =
         match parse_anthropic_thinking_with_default(
             req.thinking.as_ref(),

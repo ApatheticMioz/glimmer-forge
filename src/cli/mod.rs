@@ -17,7 +17,9 @@ mod tests;
 
 pub use generate::run_generate;
 pub use long_ctx::run_long_ctx_bench;
-pub use serve::{run_serve, validate_serve_args, ServeArgs};
+pub use serve::{
+    run_serve, validate_model_limits, validate_serve_args, validate_serve_limits, ServeArgs,
+};
 pub use spec_bench::run_spec_bench;
 pub use vision::run_vision_test;
 
@@ -146,10 +148,10 @@ pub(super) fn run_spec_generate(
                 draft_calls += 1;
                 if use_planner {
                     // Backend-cost-model-aware, matching `scheduler::spec_single`:
-                    // MixedIq verify is slow at 32 nodes (cap 16/12), Q4Tc keeps 32/24.
+                    // MixedIq/Ora uses 32/24/12, Q4Tc keeps 32/24.
                     let max_n = match &eng.backend {
                         ModelBackend::MixedIq(_) => {
-                            if pos < 32768 { 16 } else { 12 }
+                            if pos < 65536 { 32 } else if pos < 131072 { 24 } else { 12 }
                         }
                         ModelBackend::Q4Tc(_) => {
                             if pos < 32768 { 32 } else { 24 }

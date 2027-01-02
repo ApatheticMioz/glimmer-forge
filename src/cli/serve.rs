@@ -52,18 +52,18 @@ pub struct ServeArgs {
     /// Model ID returned by `/v1/models` and accepted on requests.
     #[arg(long, default_value = "muse-glimmer-1.5-30b", help_heading = "Core")]
     pub alias: String,
-    /// Host-RAM budget (MiB) for SWA+DFlash prefix-cache snapshots (default 384; use 2048-4096 for multiple alternating sessions).
-    #[arg(long, env = "GLIMMER_SNAPSHOT_CACHE_MIB", help_heading = "KV Cache & Memory")]
-    pub snapshot_cache_mib: Option<usize>,
+    /// Host-RAM budget (MiB) for SWA+DFlash prefix-cache snapshots (use 2048-4096 for multiple alternating sessions).
+    #[arg(long, env = "GLIMMER_SNAPSHOT_CACHE_MIB", default_value_t = 384, help_heading = "KV Cache & Memory")]
+    pub snapshot_cache_mib: usize,
     /// Host-RAM KV tier budget in MiB beyond VRAM (0 disables).
     #[arg(long, env = "GLIMMER_KV_RAM_MIB", default_value_t = 0, help_heading = "KV Cache & Memory")]
     pub kv_ram_mib: usize,
     /// Disk KV tier directory (must be set together with `--kv-cache-disk-gib`).
-    #[arg(long, env = "GLIMMER_KV_CACHE_DIR", help_heading = "KV Cache & Memory")]
+    #[arg(long, env = "GLIMMER_KV_CACHE_DIR", requires = "kv_cache_disk_gib", help_heading = "KV Cache & Memory")]
     pub kv_cache_dir: Option<PathBuf>,
     /// Disk KV tier cap in GiB (must be set together with `--kv-cache-dir`).
-    #[arg(long, env = "GLIMMER_KV_CACHE_DISK_GIB", default_value_t = 0, help_heading = "KV Cache & Memory")]
-    pub kv_cache_disk_gib: u64,
+    #[arg(long, env = "GLIMMER_KV_CACHE_DISK_GIB", requires = "kv_cache_dir", help_heading = "KV Cache & Memory")]
+    pub kv_cache_disk_gib: Option<u64>,
     /// Minimum free volume space (GiB) the disk KV tier defends. When unset,
     /// defaults to 1/16 of the volume, clamped to [8 GiB, 32 GiB].
     #[arg(long, help_heading = "KV Cache & Memory")]
@@ -77,8 +77,8 @@ pub struct ServeArgs {
     /// Disable the vision encoder entirely.
     #[arg(long, default_value_t = false, help_heading = "Multimodal")]
     pub no_vision: bool,
-    /// Alias for `--vision-mode parked`: park vision weights in pageable host RAM.
-    #[arg(long, default_value_t = false, help_heading = "Multimodal")]
+    /// Alias for `--vision-mode parked`: park vision weights in pageable host RAM (hidden deprecated alias).
+    #[arg(long, default_value_t = false, hide = true)]
     pub mmproj_vram_swap: bool,
     /// Vision placement: `auto`, `parked`, or `resident`.
     #[arg(long, value_enum, default_value_t = VisionMode::Auto, help_heading = "Multimodal")]
@@ -95,17 +95,24 @@ pub struct ServeArgs {
     /// Disable the DFlash-2 speculative drafter.
     #[arg(long, default_value_t = false, help_heading = "Advanced")]
     pub no_draft: bool,
-    /// Concurrent DFlash-2 ring slots.
-    #[arg(long, default_value_t = 8, help_heading = "Advanced")]
-    pub draft_slots: usize,
-    /// Prefill token budget while other slots decode.
-    #[arg(long, default_value_t = 512, help_heading = "Advanced")]
-    pub mixed_batch: usize,
+    /// Concurrent DFlash-2 ring slots (must be between 1 and --max-slots; default 8, or the `--profile` preset).
+    #[arg(long, help_heading = "Advanced")]
+    pub draft_slots: Option<usize>,
+    /// Set by `apply_profile_defaults` when `draft_slots` came from a
+    /// `--profile` preset rather than an explicit `--draft-slots` flag.
+    /// A profile-derived value is clamped to `--max-slots` (see
+    /// `clamp_profile_draft_slots`); an explicit value is not.
+    #[arg(skip)]
+    pub draft_slots_from_profile: bool,
+    /// Prefill token budget while other slots decode (at least 1; effective
+    /// budget is min(--mixed-batch, --max-batch); default 512, or the `--profile` preset).
+    #[arg(long, help_heading = "Advanced")]
+    pub mixed_batch: Option<usize>,
     /// Structured JSONL diagnostics: `off` (default), `summary`, or `trace`.
     #[arg(long, value_enum, default_value_t = DiagnosticsModeArg::Off, help_heading = "Diagnostics")]
     pub diagnostics: DiagnosticsModeArg,
-    /// Diagnostics JSONL file (required unless `--diagnostics off`).
-    #[arg(long, help_heading = "Diagnostics")]
+    /// Diagnostics JSONL file (required when `--diagnostics` is summary or trace).
+    #[arg(long, required_if_eq("diagnostics", "summary"), required_if_eq("diagnostics", "trace"), help_heading = "Diagnostics") ]
     pub diagnostics_file: Option<PathBuf>,
     /// Diagnostics rotation size cap in MiB.
     #[arg(long, default_value_t = 64, help_heading = "Diagnostics")]
@@ -119,9 +126,6 @@ pub struct ServeArgs {
     /// Validate and alias diagnostics records (on by default).
     #[arg(long, default_value_t = true, help_heading = "Diagnostics")]
     pub diagnostics_sanitize: bool,
-    /// Console summary interval in seconds (0 disables; reserved for future wiring).
-    #[arg(long, default_value_t = 0, hide = true)]
-    pub diagnostics_console_interval_s: u64,
     /// Bounded request queue capacity; overflow is rejected with HTTP 503.
     #[arg(long, default_value_t = 256, help_heading = "Advanced")]
     pub max_waiting_requests: usize,
@@ -145,7 +149,38 @@ impl ServeArgs {
             keep_files: self.diagnostics_keep_files,
             slow_ms: self.diagnostics_slow_ms,
             sanitize: self.diagnostics_sanitize,
-            console_interval_s: self.diagnostics_console_interval_s,
+        }
+    }
+
+    pub fn effective_draft_slots(&self) -> usize {
+        self.draft_slots.unwrap_or(8)
+    }
+
+    pub fn effective_mixed_batch(&self) -> usize {
+        self.mixed_batch.unwrap_or(512)
+    }
+
+    /// Fill unset `--draft-slots` / `--mixed-batch` from a `--profile` preset.
+    /// Explicit values always win; without a profile, `None` keeps the
+    /// `effective_*` defaults (8 / 512).
+    /// Clamp a profile-derived `draft_slots` to `max_slots`. Explicit
+    /// `--draft-slots` values are left untouched so validation still
+    /// rejects them when they exceed `--max-slots`.
+    pub fn clamp_profile_draft_slots(&mut self, max_slots: usize) {
+        if self.draft_slots_from_profile && self.effective_draft_slots() > max_slots {
+            self.draft_slots = Some(max_slots);
+        }
+    }
+
+    pub fn apply_profile_defaults(&mut self, profile: Option<crate::Profile>) {
+        if let Some(preset) = profile.map(|p| p.preset()) {
+            if self.draft_slots.is_none() {
+                self.draft_slots = Some(preset.draft_slots);
+                self.draft_slots_from_profile = true;
+            }
+            if self.mixed_batch.is_none() {
+                self.mixed_batch = Some(preset.mixed_batch);
+            }
         }
     }
 
@@ -187,9 +222,13 @@ pub fn validate_serve_args(
     draft_path: Option<&Path>,
     mmproj_path: Option<&Path>,
 ) -> Result<()> {
-    if args.kv_cache_dir.is_some() != (args.kv_cache_disk_gib > 0) {
+    // `--kv-cache-dir` / `--kv-cache-disk-gib` pairing and
+    // `--diagnostics-file` for summary/trace are enforced by clap
+    // `requires` / `required_if_eq` at parse time; keep the backstop here
+    // for ServeArgs constructed without clap.
+    if args.kv_cache_dir.is_some() != args.kv_cache_disk_gib.is_some() {
         bail!(
-            "--kv-cache-dir and --kv-cache-disk-gib (> 0) must be set together: both are required for the disk KV tier, and neither may be set alone"
+            "--kv-cache-dir and --kv-cache-disk-gib must be set together: both are required for the disk KV tier, and neither may be set alone"
         );
     }
     if matches!(args.diagnostics, DiagnosticsModeArg::Summary | DiagnosticsModeArg::Trace)
@@ -197,11 +236,23 @@ pub fn validate_serve_args(
     {
         bail!("--diagnostics-file is required when --diagnostics is summary or trace");
     }
+    if args.kv_cache_disk_gib == Some(0) {
+        bail!("--kv-cache-disk-gib must be at least 1 GiB");
+    }
     if args.diagnostics_max_mib == 0 {
         bail!("--diagnostics-max-mib must be at least 1");
     }
     if args.max_waiting_requests == 0 {
         bail!("--max-waiting-requests must be at least 1");
+    }
+    if args.draft_slots == Some(0) {
+        bail!("--draft-slots must be at least 1");
+    }
+    if args.mixed_batch == Some(0) {
+        bail!("--mixed-batch must be at least 1 (prefill token budget while other slots decode)");
+    }
+    if args.diagnostics_keep_files == 0 {
+        bail!("--diagnostics-keep-files must be at least 1");
     }
     if let Some(gib) = args.kv_cache_disk_min_free_gib {
         if !gib.is_finite() || gib < 0.0 {
@@ -243,13 +294,48 @@ pub fn validate_serve_args(
     let _ = server::resolve_default_reasoning_effort().map_err(|e| anyhow::anyhow!(e))?;
     let _ = server::parse_thinking_answer_reserve(&args.thinking_answer_reserve)
         .map_err(|e| anyhow::anyhow!(e))?;
-    if let Some(mib) = args.snapshot_cache_mib {
-        if mib == 0 {
-            bail!("--snapshot-cache-mib / GLIMMER_SNAPSHOT_CACHE_MIB must be a positive integer (MiB)");
-        }
-        crate::radix::set_snap_budget_override_bytes(mib.saturating_mul(1024 * 1024));
+    if args.snapshot_cache_mib == 0 {
+        bail!("--snapshot-cache-mib / GLIMMER_SNAPSHOT_CACHE_MIB must be a positive integer (MiB)");
     }
+    crate::radix::set_snap_budget_override_bytes(args.snapshot_cache_mib.saturating_mul(1024 * 1024));
     let _ = crate::radix::resolve_snap_budget_bytes().map_err(|e| anyhow::anyhow!(e))?;
+    Ok(())
+}
+
+/// Validate global model/KV/scratch sizing flags before opening the model.
+pub fn validate_model_limits(max_ctx: usize, max_slots: usize, max_batch: usize) -> Result<()> {
+    if max_ctx == 0 {
+        bail!("--max-ctx must be at least 1 token");
+    }
+    if max_slots == 0 {
+        bail!("--max-slots must be at least 1 slot");
+    }
+    if max_batch == 0 {
+        bail!("--max-batch must be at least 1 token");
+    }
+    Ok(())
+}
+
+/// Validate `serve` flags against the global model limits before model open.
+/// `--draft-slots` may not exceed `--max-slots`; `--mixed-batch` is a cap and
+/// the scheduler's effective mixed budget is `min(mixed_batch, max_batch)`.
+pub fn validate_serve_limits(
+    args: &ServeArgs,
+    max_ctx: usize,
+    max_slots: usize,
+    max_batch: usize,
+) -> Result<()> {
+    validate_model_limits(max_ctx, max_slots, max_batch)?;
+    // A `--profile` preset fills `draft_slots` (8) without the user
+    // knowing; shrinking `--max-slots` below it without an explicit
+    // `--draft-slots` is clamped in `run_serve`, not an error here.
+    if !args.no_draft && !args.draft_slots_from_profile && args.effective_draft_slots() > max_slots {
+        bail!(
+            "--draft-slots ({}) must not exceed --max-slots ({})",
+            args.effective_draft_slots(),
+            max_slots
+        );
+    }
     Ok(())
 }
 
@@ -262,7 +348,7 @@ pub fn run_serve(
     draft_path: Option<PathBuf>,
     mmproj_path: Option<PathBuf>,
     max_slots: usize,
-    args: ServeArgs,
+    mut args: ServeArgs,
     kv_disk_fingerprint: Option<u128>,
     startup_t0: std::time::Instant,
     vram_before: Option<(usize, usize)>,
@@ -272,6 +358,14 @@ pub fn run_serve(
     // StartupCard weights delta isolates weights + KV + scratch + LoRA.
     let vram_at_engine: Option<(usize, usize)> = cuda::vram_info().ok();
     validate_serve_args(&args, draft_path.as_deref(), mmproj_path.as_deref())?;
+    args.clamp_profile_draft_slots(max_slots);
+    if !args.no_draft && args.effective_draft_slots() > max_slots {
+        bail!(
+            "--draft-slots ({}) must not exceed --max-slots ({})",
+            args.effective_draft_slots(),
+            max_slots
+        );
+    }
     let thinking_answer_reserve = server::parse_thinking_answer_reserve(&args.thinking_answer_reserve)
         .map_err(|e| anyhow::anyhow!(e))?;
     let control_ids = chat::MuseControlIds::require_from_tokenizer(&tok)
@@ -294,8 +388,7 @@ pub fn run_serve(
 
     let draft_swap_cfg = if !args.no_draft {
         let path = draft_path.expect("validated by validate_serve_args");
-        let ds = args.draft_slots.min(max_slots).max(1);
-        Some((path, ds))
+        Some((path, args.effective_draft_slots()))
     } else {
         None
     };
@@ -388,7 +481,7 @@ pub fn run_serve(
     let tok_arc = std::sync::Arc::new(tok);
     let telemetry = std::sync::Arc::new(server::PromTelemetry::default());
     let disk_tier: Option<(DiskKvTier, Vec<DiscoveredBlock>, Vec<u64>)> =
-        if args.kv_cache_dir.is_some() && args.kv_cache_disk_gib > 0 {
+        if args.kv_cache_dir.is_some() && args.kv_cache_disk_gib.is_some_and(|gib| gib > 0) {
             let dir = args.kv_cache_dir
                 .as_deref()
                 .expect("checked by kv_cache_dir.is_some()");
@@ -405,7 +498,7 @@ pub fn run_serve(
             let (tier, blocks, snaps) = DiskKvTier::open_with_reserve_nonblocking(
                 dir,
                 fp,
-                args.kv_cache_disk_gib.saturating_mul(1024 * 1024 * 1024),
+                args.kv_cache_disk_gib.unwrap_or(0).saturating_mul(1024 * 1024 * 1024),
                 args.kv_disk_min_free_bytes(),
             )?;
             tracing::info!(
@@ -478,14 +571,11 @@ pub fn run_serve(
         .map_err(|e| anyhow::anyhow!(e))?;
     let card_alias = args.alias.clone();
     let card_ram_kv_mib = args.kv_ram_mib;
-    let card_disk_kv_gib = if args.kv_cache_dir.is_some() && args.kv_cache_disk_gib > 0 {
-        Some(args.kv_cache_disk_gib)
-    } else {
-        None
-    };
+    let card_disk_kv_gib = args.kv_cache_disk_gib.filter(|gib| *gib > 0).filter(|_| args.kv_cache_dir.is_some());
     let card_auth_enabled = args.api_key.is_some();
     let card_listen_addr = format!("{}:{}", args.host, args.port);
     ui::startup_progress("starting", 97, "scheduler");
+    let mixed_batch = args.effective_mixed_batch();
     let sched = scheduler::spawn_scheduler(
         eng,
         drafter,
@@ -495,7 +585,7 @@ pub fn run_serve(
         draft_swap_cfg,
         tok_arc.clone(),
         args.alias,
-        args.mixed_batch,
+        mixed_batch,
         telemetry.clone(),
         args.kv_ram_mib.saturating_mul(1024 * 1024),
         disk_tier,

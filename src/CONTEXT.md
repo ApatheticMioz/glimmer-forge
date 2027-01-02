@@ -47,7 +47,9 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   `aho-corasick` + heap BPE (`tokenizer.rs`), and `ImageReader::limits`
   (`vision.rs`).
 - `server/` (via `src/server/mod.rs`): `types` (DTOs, strict validation,
-  typed errors), `openai`, `anthropic`, `stream` (SSE adapters), `health`
+  typed errors), `validation` (shared strict OpenAI/Anthropic sampling,
+  stop-sequence, token-limit, and system-prompt validation), `openai`,
+  `anthropic`, `stream` (SSE adapters), `health`
   (Prometheus `/metrics`, `/health`, `/v1/models`), `discovery` (`/props`,
   `/slots`, `/tokenize`, `/detokenize`, `/v1/messages/count_tokens`),
   `telemetry` (lock-free `PromHistogram`, `PromTelemetry`, `SlotSnapshot`;

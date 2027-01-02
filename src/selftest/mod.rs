@@ -7,6 +7,7 @@ mod gemm_iq;
 mod gemm_q4tc;
 mod global_i8;
 mod lm_head_chunk;
+mod lm_head_lora;
 mod lora;
 mod projection;
 mod swa_q4;
@@ -145,9 +146,10 @@ const SEED_SWA_Q4: u64 = 0x5aa4_0000_0000_0005;
 const SEED_QE_GLU_SPLIT_LORA: u64 = 0x9e00_0000_0000_0006;
 const SEED_ATTN_ISOLATION: u64 = 0xa770_0000_0000_0007;
 const SEED_PROJECTION: u64 = 0x9e11_0000_0000_0008;
+const SEED_LM_HEAD_LORA: u64 = 0x1a0a_0000_0000_0009;
 
 #[cfg(test)]
-const SECTION_SEEDS: [u64; 10] = [
+const SECTION_SEEDS: [u64; 11] = [
     SEED_Q4TC,
     SEED_IQ,
     SEED_DFLASH_CONV,
@@ -158,6 +160,7 @@ const SECTION_SEEDS: [u64; 10] = [
     SEED_QE_GLU_SPLIT_LORA,
     SEED_ATTN_ISOLATION,
     SEED_PROJECTION,
+    SEED_LM_HEAD_LORA,
 ];
 
 pub fn run_selftest(eng: &mut GlimmerEngine) -> Result<()> {
@@ -200,6 +203,8 @@ pub fn run_selftest(eng: &mut GlimmerEngine) -> Result<()> {
     let mut rng_projection = seeded_rng(SEED_PROJECTION);
     projection::run_projection_section(eng, &mut rng_projection)?;
     lm_head_chunk::run_lm_head_chunk_parity_section(eng)?;
+    let mut rng_lm_head_lora = seeded_rng(SEED_LM_HEAD_LORA);
+    lm_head_lora::run_lm_head_lora_section(eng, &mut rng_lm_head_lora)?;
 
     // 5. Test real model decode WITH and WITHOUT CUDA graph on "The capital of France is"!
     //    Uses identical kv_bucket=256 for eager vs graph to verify exact CUDA Graph capture parity,

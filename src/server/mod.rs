@@ -33,8 +33,11 @@ mod tests;
 #[cfg(test)]
 mod tests_answer_reserve;
 #[cfg(test)]
+mod tests_brutal;
+#[cfg(test)]
 mod tests_observability;
 mod types;
+mod validation;
 
 #[allow(unused_imports)]
 pub use telemetry::{PromHistogram, PromTelemetry, SlotSnapshot};
@@ -58,7 +61,7 @@ pub use types::{
     DetokenizeReq, StreamOptions, TokenizeReq,
 };
 #[allow(unused_imports)]
-pub(crate) use types::{openai_invalid_request, parse_stops};
+pub(crate) use types::openai_invalid_request;
 pub use crate::answer_reserve::ReservePolicy;
 #[allow(unused_imports)]
 pub(crate) use crate::answer_reserve::{

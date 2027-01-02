@@ -2,10 +2,18 @@
 
 use super::openai::atem_tool_grammar_lark;
 use super::types::{
-    anthropic_error_response, anthropic_invalid_request, anthropic_rejection_response,
-    anthropic_scheduler_error, parse_anthropic_thinking_with_default, tag_reject_reason,
-    validate_tools, AnthropicReq,
+    anthropic_default_max_tokens, anthropic_error_response, anthropic_invalid_request,
+    anthropic_rejection_response, anthropic_scheduler_error,
+    parse_anthropic_thinking_with_default, tag_reject_reason, validate_tools, AnthropicReq,
 };
+use super::validation::{
+    parse_stop_sequences, validate_anthropic_system, validate_max_tokens, ParamError,
+    SamplingInput,
+};
+
+fn anthropic_param_error(e: &ParamError, reason: &'static str) -> Response {
+    tag_reject_reason(anthropic_invalid_request(&e.message), reason)
+}
 use axum::http::StatusCode;
 use axum::Extension;
 use tower_http::request_id::RequestId;
@@ -23,7 +31,6 @@ use crate::chat::{
     ChatMessage,
 };
 use crate::scheduler::{GenRequest, StreamEvent};
-use crate::spec::SampleParams;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
@@ -46,6 +53,36 @@ pub(crate) async fn anthropic_messages_handler(
     if let Err(msg) = validate_tools(req.tools.as_deref()) {
         return tag_reject_reason(anthropic_invalid_request(&msg), "invalid_tools");
     }
+    if let Err(e) = validate_anthropic_system(req.system.as_ref()) {
+        return anthropic_param_error(&e, "invalid_system");
+    }
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(42);
+    let params = match (SamplingInput {
+        temperature: req.temperature,
+        top_p: req.top_p,
+        min_p: None,
+        top_k: req.top_k,
+    })
+    .validate_and_build(seed)
+    {
+        Ok(p) => p,
+        Err(e) => return anthropic_param_error(&e, "invalid_sampling"),
+    };
+    // Validate only an explicitly-supplied value; an omitted value gets
+    // the 4096 default clamped to max_ctx (parity with OpenAI, which
+    // validates only `Some(...)` and defaults an omitted limit later).
+    let max_ctx = st.app.sched.metrics.max_ctx;
+    if let Err(e) = validate_max_tokens("max_tokens", req.max_tokens, max_ctx) {
+        return anthropic_param_error(&e, "invalid_max_tokens");
+    }
+    let max_tokens = req.max_tokens.unwrap_or_else(|| anthropic_default_max_tokens(max_ctx));
+    let stop_strings = match parse_stop_sequences("stop_sequences", req.stop_sequences.as_ref()) {
+        Ok(s) => s,
+        Err(e) => return anthropic_param_error(&e, "invalid_stop"),
+    };
 
     let (anth_thinking, anth_strength) =
         match parse_anthropic_thinking_with_default(
@@ -75,16 +112,6 @@ pub(crate) async fn anthropic_messages_handler(
     }
     msgs.extend(req.messages);
 
-    let params = SampleParams {
-        temperature: req.temperature.unwrap_or(1.0),
-        top_p: req.top_p.unwrap_or(0.95),
-        top_k: req.top_k.unwrap_or(64),
-        min_p: 0.0,
-        seed: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(42),
-    };
     let model_id = if req.model.is_empty() {
         st.app.sched.metrics.model_name.clone()
     } else {
@@ -156,7 +183,7 @@ pub(crate) async fn anthropic_messages_handler(
             Some(tok) => match crate::answer_reserve::plan_reasoning_budget(
                 tok,
                 crate::chat::MuseControlIds::from_tokenizer(tok),
-                req.max_tokens,
+                max_tokens,
                 st.thinking_answer_reserve,
             ) {
                 Ok(plan) => (
@@ -197,9 +224,9 @@ pub(crate) async fn anthropic_messages_handler(
         GenRequest {
             id: 0,
             prompt_parts,
-            max_tokens: req.max_tokens,
+            max_tokens,
             params,
-            stop_strings: req.stop_sequences.unwrap_or_default(),
+            stop_strings,
             json_mode: false,
             grammar: compiled_grammar,
             started_in_thinking: anth_thinking,
