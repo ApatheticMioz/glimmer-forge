@@ -240,7 +240,7 @@ jobs:
           $listOut = (& cargo test --profile dev-release --locked -- --list 2>&1 | Out-String)
           if ($LASTEXITCODE -ne 0) { throw "cargo test --list failed with exit code $LASTEXITCODE" }
           foreach ($name in $skips) {
-            $pat = '(?m)(?:^|::)' + [regex]::Escape($name) + ': test$'
+            $pat = '(?m)(?:^|::)' + [regex]::Escape($name) + ': test\r?$'
             if ($listOut -notmatch $pat) { throw "GPU_TEST_SKIPS entry '$name' does not exist in cargo test --list" }
           }
           & cargo test --profile dev-release --locked -- @skipArgs
