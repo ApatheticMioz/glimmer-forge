@@ -375,6 +375,8 @@ fn brutal_sanitize_rejects_nan_inf_and_sensitive_aliases() {
 
 #[test]
 fn brutal_cuda_error_export_roundtrip_and_redaction() {
+    let _guard = crate::cuda::cuda_trace_test_lock();
+    crate::cuda::reset_cuda_trace_for_test();
     let mut rec = crate::cuda::build_cuda_error_record(700, "gemm_q4tcqe_prefill_kernel launch");
     assert_eq!(rec.event_type, "cuda_error");
     assert!(rec.error_name.contains("IllegalAddress"), "{}", rec.error_name);
@@ -540,6 +542,8 @@ fn attack_urgent_write_concurrent_threads_closed_channel_valid_json() {
 
 #[test]
 fn attack_fatal_sanitizer_fallback_never_drops_record() {
+    let _guard = crate::cuda::cuda_trace_test_lock();
+    crate::cuda::reset_cuda_trace_for_test();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fatal.jsonl");
     let sink = DiagnosticsSink::new(DiagnosticsConfig {

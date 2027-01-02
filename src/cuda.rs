@@ -802,15 +802,43 @@ pub(crate) fn gpu_test_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
+/// Process-wide serializer for tests touching the global CUDA trace ring
+/// (`TRACE_RING` / `TRACE_ENABLED`), shared by `cuda::tests::*` and
+/// `diagnostics::brutal_tests::*`. A module-local lock cannot serialize
+/// tests in another module, so parallel `cargo test` runs interleaved ring
+/// entries and `launch_ring_len` assertions flaked. Callers must hold this
+/// guard for the whole test and call [`reset_cuda_trace_for_test`] first.
+#[cfg(test)]
+pub(crate) fn cuda_trace_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Clear the global trace ring and disable trace capture, for a
+/// deterministic starting state. Must be called while holding
+/// [`cuda_trace_test_lock`]. Disables directly (rather than via
+/// `set_trace_enabled(false)`) so a `GLIMMER_CUDA_TRACE=1` environment
+/// cannot re-enable capture mid-test.
+#[cfg(test)]
+pub(crate) fn reset_cuda_trace_for_test() {
+    {
+        let mut ring = trace_ring().lock().unwrap_or_else(|e| e.into_inner());
+        ring.entries.clear();
+        ring.next_seq = 1;
+    }
+    TRACE_ENABLED.store(false, Ordering::SeqCst);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
-
     #[test]
     fn fatal_bundle_carries_trace_ring_phase_and_runtime_config() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = cuda_trace_test_lock();
+        reset_cuda_trace_for_test();
         configure_runtime(CudaRuntimeConfig {
             model_fingerprint: "0123456789abcdef0123456789abcdef".to_string(),
             model_name: "model.gguf".to_string(),
@@ -872,7 +900,8 @@ mod tests {
 
     #[test]
     fn unchecked_kernel_launch_trace_names_prior_operation() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = cuda_trace_test_lock();
+        reset_cuda_trace_for_test();
         let _ = trace_ring();
         TRACE_ENABLED.store(true, Ordering::SeqCst);
         set_request_phase(4242, "prefill");
@@ -892,7 +921,8 @@ mod tests {
 
     #[test]
     fn cuda_check_error_writes_fatal_record_immediately() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = cuda_trace_test_lock();
+        reset_cuda_trace_for_test();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fatal.jsonl");
         let sink = crate::diagnostics::DiagnosticsSink::new(crate::diagnostics::DiagnosticsConfig {

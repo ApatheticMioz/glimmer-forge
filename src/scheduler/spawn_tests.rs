@@ -323,8 +323,8 @@ fn attack_startup_post_init_setup_panic_must_not_signal_ready() {
 fn shutdown_and_join_joins_scheduler_thread_and_is_idempotent() {
     let tok = Arc::new(Tokenizer::from_test_pieces(&[
         ("hello", false),
-        ("< |image_start|>", true),
-        ("< |image_end|>", true),
+        ("<|image_start|>", true),
+        ("<|image_end|>", true),
     ]));
     let handle = spawn_scheduler(
         stub_engine(),
