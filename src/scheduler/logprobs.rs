@@ -120,6 +120,69 @@ fn compute_token_logprob(
     })
 }
 
+const THINKING_SWITCH_NEEDLE: &str = "<|start|>assistant to=";
+
+/// O(1)-in-`gen_text` thinking-switch check: a switch can only be
+/// *completed* by the bytes appended since `prev_len`, so only the
+/// window of at most `needle.len() - 1` bytes before `prev_len` plus
+/// the newly appended piece needs scanning -- never the whole history.
+/// `seen_thinking_switch` is set on the completing token, so a switch
+/// that already completed is never re-scanned here.
+fn thinking_switch_completed(gen_text: &str, prev_len: usize) -> bool {
+    let prev_len = prev_len.min(gen_text.len());
+    let mut start = prev_len.saturating_sub(THINKING_SWITCH_NEEDLE.len().saturating_sub(1));
+    while start < gen_text.len() && !gen_text.is_char_boundary(start) {
+        start += 1;
+    }
+    gen_text[start..].contains(THINKING_SWITCH_NEEDLE)
+}
+
+/// Suffix-only variant of the thinking-switch check for the `<|eot|>`
+/// path, which appends nothing before deciding. Any occurrence that
+/// completed on an earlier token already set `seen_thinking_switch`;
+/// the only occurrence that could have been missed is one ending at
+/// the current end of `gen_text` (e.g. via `emit_utf8_tail`), so
+/// checking the suffix alone is sufficient and O(needle).
+fn thinking_switch_in_suffix(gen_text: &str) -> bool {
+    gen_text.ends_with(THINKING_SWITCH_NEEDLE)
+}
+
+/// Length of the trailing bytes of `gen_text` that form a *proper*
+/// (strict) prefix of some `stop` string, at or after `floor`.
+///
+/// Those bytes may still complete a multi-token stop sequence on a
+/// later token, so they must be held back instead of streamed. The
+/// scan is bounded by the longest stop (minus one), never by
+/// `gen_text.len()`. A full stop match is not held (it is handled by
+/// `find_stop_match` first); a suffix starting before `floor` is
+/// likewise excluded, since stop matching never considers it.
+fn stop_holdback_len(gen_text: &str, floor: usize, stop_strings: &[String]) -> usize {
+    let max_proper = stop_strings
+        .iter()
+        .map(|s| s.len().saturating_sub(1))
+        .max()
+        .unwrap_or(0);
+    if max_proper == 0 || gen_text.is_empty() {
+        return 0;
+    }
+    let floor = floor.min(gen_text.len());
+    let mut len = max_proper.min(gen_text.len().saturating_sub(floor));
+    while len > 0 {
+        let start = gen_text.len() - len;
+        if gen_text.is_char_boundary(start) {
+            let suffix = &gen_text[start..];
+            if stop_strings
+                .iter()
+                .any(|stop| stop.len() > len && stop.starts_with(suffix))
+            {
+                return len;
+            }
+        }
+        len -= 1;
+    }
+    0
+}
+
 impl ActiveSeq {
     pub(super) fn decode_utf8_incremental(&mut self, bytes: &[u8]) -> String {
         if bytes.is_empty() && self.utf8_pending.is_empty() {
@@ -173,12 +236,32 @@ impl ActiveSeq {
     pub(super) fn emit_utf8_tail(&mut self) {
         if let Some(tail) = self.flush_utf8_pending() {
             self.gen_text.push_str(&tail);
+            self.emitted_text_len = self.gen_text.len();
             let _ = self.tx.send(StreamEvent::Token {
                 id: u32::MAX,
                 text: tail,
                 logprob: None,
             });
         }
+    }
+
+    /// Idempotently stream any bytes appended to `gen_text` that have not yet
+    /// been emitted (e.g. stop-prefix bytes held back by `emit_token`).
+    /// Safe to call before control/terminal appends, on `finish_seq`, or
+    /// repeatedly — calling it twice never double-emits.
+    pub(super) fn flush_stop_holdback(&mut self) {
+        let start = self.emitted_text_len.min(self.gen_text.len());
+        if start >= self.gen_text.len() || !self.gen_text.is_char_boundary(start) {
+            self.emitted_text_len = self.gen_text.len();
+            return;
+        }
+        let text = self.gen_text[start..].to_string();
+        self.emitted_text_len = self.gen_text.len();
+        let _ = self.tx.send(StreamEvent::Token {
+            id: u32::MAX,
+            text,
+            logprob: None,
+        });
     }
 
     fn emit_token<'a>(
@@ -201,12 +284,14 @@ impl ActiveSeq {
             // handling. The leading `<|eom|>` is not counted in gen_tokens
             // (existing control-token convention); the rest of the header is.
             if id == eom {
+                self.flush_stop_holdback();
                 self.emit_utf8_tail();
                 if self.started_in_thinking && !self.seen_thinking_switch {
                     self.seen_thinking_switch = true;
                 }
                 let piece = tok.decode_one(id);
                 self.gen_text.push_str(piece);
+                self.emitted_text_len = self.gen_text.len();
                 let _ = self.tx.send(StreamEvent::Token {
                     id,
                     text: piece.to_string(),
@@ -216,14 +301,16 @@ impl ActiveSeq {
                 return Ok(false);
             }
             self.gen_tokens.push(id);
+            let prev_len = self.gen_text.len();
             let bytes = tok.decode_token_bytes(id);
             let piece = self.decode_utf8_incremental(bytes);
             if !piece.is_empty() {
                 self.gen_text.push_str(&piece);
             }
+            self.emitted_text_len = self.gen_text.len();
             if self.started_in_thinking
                 && !self.seen_thinking_switch
-                && self.gen_text.contains("<|start|>assistant to=")
+                && thinking_switch_completed(&self.gen_text, prev_len)
             {
                 self.seen_thinking_switch = true;
             }
@@ -236,17 +323,20 @@ impl ActiveSeq {
             return Ok(false);
         }
         if (id == eos && !self.ignore_eos) || self.max_tokens == 0 {
+            self.flush_stop_holdback();
             self.emit_utf8_tail();
             self.stopped_by_emit = true;
             return Ok(true);
         }
         if id == eom {
+            self.flush_stop_holdback();
             self.emit_utf8_tail();
             if self.started_in_thinking && !self.seen_thinking_switch {
                 self.seen_thinking_switch = true;
             }
             let piece = tok.decode_one(id);
             self.gen_text.push_str(piece);
+            self.emitted_text_len = self.gen_text.len();
             let _ = self.tx.send(StreamEvent::Token {
                 id,
                 text: piece.to_string(),
@@ -255,12 +345,17 @@ impl ActiveSeq {
             return Ok(false);
         }
         if id == eot {
-            if self.started_in_thinking && !self.seen_thinking_switch && !self.gen_text.contains("<|start|>assistant to=") {
+            if self.started_in_thinking
+                && !self.seen_thinking_switch
+                && !thinking_switch_in_suffix(&self.gen_text)
+            {
+                self.flush_stop_holdback();
                 self.emit_utf8_tail();
                 self.seen_thinking_switch = true;
                 // First `<|eot|>` ends thinking; feed parser transition without logging control token in logprobs/gen_tokens
                 let piece = tok.decode_one(id);
                 self.gen_text.push_str(piece);
+                self.emitted_text_len = self.gen_text.len();
                 let _ = self.tx.send(StreamEvent::Token {
                     id,
                     text: piece.to_string(),
@@ -269,6 +364,7 @@ impl ActiveSeq {
                 return Ok(false);
             }
             if !self.ignore_eos {
+                self.flush_stop_holdback();
                 self.emit_utf8_tail();
                 self.stopped_by_emit = true;
                 return Ok(true);
@@ -294,45 +390,60 @@ impl ActiveSeq {
         if !self.json_guard.try_advance_token(id) {
             anyhow::bail!("grammar guard rejected emitted token id {}", id);
         }
+        let floor = self.stop_floor.unwrap_or(0);
         let prev_len = self.gen_text.len();
         let piece = self.decode_utf8_incremental(bytes);
         if !piece.is_empty() {
             self.gen_text.push_str(&piece);
         }
-        if self.started_in_thinking && !self.seen_thinking_switch && self.gen_text.contains("<|start|>assistant to=") {
+        if self.started_in_thinking && !self.seen_thinking_switch
+            && thinking_switch_completed(&self.gen_text, prev_len)
+        {
             self.seen_thinking_switch = true;
         }
-        let stop_match_pos = find_stop_match(
-            &self.gen_text,
-            prev_len,
-            &self.stop_strings,
-            self.stop_floor.unwrap_or(0),
-        );
-        let emit_piece = match stop_match_pos {
-            Some(pos) => {
-                self.gen_text.truncate(pos);
-                let keep = pos.saturating_sub(prev_len).min(piece.len());
-                &piece[..keep]
-            }
-            None => piece.as_str(),
+        let stop_match_pos = find_stop_match(&self.gen_text, prev_len, &self.stop_strings, floor);
+        let terminal = self.gen_tokens.len() >= self.max_tokens
+            || (self.json_guard.enabled && self.json_guard.finished);
+        let emit_end = match stop_match_pos {
+            Some(pos) => pos,
+            None if terminal => self.gen_text.len(),
+            None => self
+                .gen_text
+                .len()
+                .saturating_sub(stop_holdback_len(&self.gen_text, floor, &self.stop_strings)),
         };
-        if !emit_piece.is_empty() || lp_opt.is_some() {
+        let emitted_len_prev = self.emitted_text_len.min(emit_end);
+        let prefix_end = emit_end.min(prev_len);
+        let held_text = if prefix_end > emitted_len_prev {
+            Some(self.gen_text[emitted_len_prev..prefix_end].to_string())
+        } else {
+            None
+        };
+        let current_text = if emit_end > prev_len {
+            self.gen_text[prev_len..emit_end].to_string()
+        } else {
+            String::new()
+        };
+        if let Some(held_text) = held_text {
+            let _ = self.tx.send(StreamEvent::Token {
+                id: u32::MAX,
+                text: held_text,
+                logprob: None,
+            });
+        }
+        if !current_text.is_empty() || lp_opt.is_some() {
             let _ = self.tx.send(StreamEvent::Token {
                 id,
-                text: emit_piece.to_string(),
+                text: current_text,
                 logprob: lp_opt,
             });
         }
-
-        if stop_match_pos.is_some() {
-            self.stopped_by_emit = true;
-            return Ok(true);
+        self.emitted_text_len = emit_end;
+        if let Some(pos) = stop_match_pos {
+            self.gen_text.truncate(pos);
+            self.emitted_text_len = self.emitted_text_len.min(pos);
         }
-        if self.gen_tokens.len() >= self.max_tokens {
-            self.stopped_by_emit = true;
-            return Ok(true);
-        }
-        if self.json_guard.enabled && self.json_guard.finished {
+        if stop_match_pos.is_some() || terminal {
             self.stopped_by_emit = true;
             return Ok(true);
         }
@@ -420,6 +531,195 @@ mod stop_tests {
         let floor = "<|eom|><|start|>assistant to=user<|message|>".len();
         assert_eq!(find_stop_match(s, s.len() - 4, &["user".into()], floor), Some(floor));
         assert_eq!(find_stop_match(s, s.len() - 4, &["assistant".into()], floor), None);
+    }
+}
+
+#[cfg(test)]
+mod holdback_tests {
+    use super::{
+        emit_seq_token_isolated, stop_holdback_len, thinking_switch_completed,
+        thinking_switch_in_suffix, StreamEvent, THINKING_SWITCH_NEEDLE,
+    };
+    use super::super::tests::test_seq;
+    use crate::tokenizer::Tokenizer;
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    fn stop_tokenizer() -> Tokenizer {
+        Tokenizer::from_test_pieces(&[
+            ("hello ", false),
+            ("ST", false),
+            ("OP", false),
+            ("X", false),
+            ("<|eos|>", true),
+            ("<|eot|>", true),
+            ("<|eom|>", true),
+        ])
+    }
+
+    fn emit(seq: &mut super::super::state::ActiveSeq, tok: &Tokenizer, id: u32) -> bool {
+        emit_seq_token_isolated(seq, tok, id, 4, 5, 6, None, false)
+    }
+
+    fn drain_texts(rx: &mut UnboundedReceiver<StreamEvent>) -> Vec<String> {
+        let mut texts = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let StreamEvent::Token { text, .. } = ev {
+                texts.push(text);
+            }
+        }
+        texts
+    }
+
+    fn stop_seq(stop: &str) -> (super::super::state::ActiveSeq, UnboundedReceiver<StreamEvent>) {
+        let (mut seq, rx) = test_seq(Vec::new(), 1);
+        seq.logprobs_top_n = None;
+        seq.max_tokens = 100;
+        seq.started_in_thinking = false;
+        seq.stop_strings = vec![stop.to_string()];
+        (seq, rx)
+    }
+
+    #[test]
+    fn holdback_len_holds_only_proper_stop_prefixes_at_or_after_floor() {
+        let stops = vec!["STOP".to_string(), "END".to_string()];
+        assert_eq!(stop_holdback_len("abcST", 0, &stops), 2);
+        assert_eq!(stop_holdback_len("abcS", 0, &stops), 1);
+        assert_eq!(stop_holdback_len("abcSTO", 0, &stops), 3);
+        assert_eq!(stop_holdback_len("abcEN", 0, &stops), 2);
+        assert_eq!(stop_holdback_len("abcX", 0, &stops), 0);
+        assert_eq!(stop_holdback_len("abcEND", 0, &stops), 0);
+        assert_eq!(stop_holdback_len("", 0, &stops), 0);
+        assert_eq!(stop_holdback_len("héllo\u{1f680}S", 0, &stops), 1);
+        // A suffix starting before the floor cannot complete a counted stop.
+        assert_eq!(stop_holdback_len("HDRST", 3, &stops), 2);
+        assert_eq!(stop_holdback_len("HDRST", 4, &stops), 0);
+        assert_eq!(stop_holdback_len("HDRS", 3, &stops), 1);
+        // No stops, and single-character stops, have no proper prefix to hold.
+        assert_eq!(stop_holdback_len("abcS", 0, &[]), 0);
+        assert_eq!(stop_holdback_len("abc", 0, &["\n".to_string()]), 0);
+    }
+
+    #[test]
+    fn thinking_switch_only_detects_completion_in_new_window() {
+        let needle = THINKING_SWITCH_NEEDLE;
+        // Completion on the newest byte only.
+        assert!(thinking_switch_completed(needle, needle.len() - 1));
+        assert!(!thinking_switch_completed("xxx", 3));
+        // Already completed before `prev_len`: not re-detected (flag already set).
+        assert!(!thinking_switch_completed(needle, needle.len()));
+        assert!(!thinking_switch_completed("hello", 0));
+        assert!(!thinking_switch_completed("hello", 5));
+        // Long history before the needle: only the tail window is scanned.
+        let gen = needle.to_string();
+        assert!(thinking_switch_completed(&gen, gen.len() - 1));
+        assert!(thinking_switch_in_suffix(needle));
+        assert!(thinking_switch_in_suffix(&format!("x{needle}")));
+        assert!(!thinking_switch_in_suffix(&format!("{needle}x")));
+    }
+
+    #[test]
+    fn multi_token_stop_prefix_is_held_and_never_leaks() {
+        let tok = stop_tokenizer();
+        let (mut seq, mut rx) = stop_seq("STOP");
+        assert!(!emit(&mut seq, &tok, 0));
+        assert_eq!(drain_texts(&mut rx), vec!["hello ".to_string()]);
+        // "ST" is a proper prefix of the stop: held, not streamed.
+        assert!(!emit(&mut seq, &tok, 1));
+        assert_eq!(drain_texts(&mut rx), Vec::<String>::new());
+        // Completing the stop suppresses both halves and stops.
+        assert!(emit(&mut seq, &tok, 2));
+        assert_eq!(drain_texts(&mut rx), Vec::<String>::new());
+        assert!(seq.stopped_by_emit);
+        assert_eq!(seq.gen_text, "hello ");
+    }
+
+    #[test]
+    fn partial_non_matching_prefix_flushes_on_divergence() {
+        let tok = stop_tokenizer();
+        let (mut seq, mut rx) = stop_seq("STOP");
+        assert!(!emit(&mut seq, &tok, 1));
+        assert_eq!(drain_texts(&mut rx), Vec::<String>::new());
+        assert!(!emit(&mut seq, &tok, 3));
+        let texts = drain_texts(&mut rx);
+        assert_eq!(texts.concat(), "STX");
+        assert_eq!(seq.gen_text, "STX");
+    }
+
+    #[test]
+    fn held_prefix_flushes_cleanly_on_eos_without_duplication() {
+        let tok = stop_tokenizer();
+        let (mut seq, mut rx) = stop_seq("STOP");
+        assert!(!emit(&mut seq, &tok, 1));
+        assert_eq!(drain_texts(&mut rx), Vec::<String>::new());
+        assert!(emit(&mut seq, &tok, 4));
+        assert_eq!(drain_texts(&mut rx), vec!["ST".to_string()]);
+        assert!(seq.stopped_by_emit);
+        assert_eq!(seq.gen_text, "ST");
+    }
+
+    #[test]
+    fn held_prefix_flushes_on_terminal_and_is_idempotent() {
+        let tok = stop_tokenizer();
+        let (mut seq, mut rx) = stop_seq("STOP");
+        assert!(!emit(&mut seq, &tok, 1)); // "ST" held
+        assert_eq!(drain_texts(&mut rx), Vec::<String>::new());
+        // Simulate max_ctx / error finish calling flush_stop_holdback twice.
+        seq.flush_stop_holdback();
+        seq.flush_stop_holdback();
+        assert_eq!(drain_texts(&mut rx), vec!["ST".to_string()]);
+        assert_eq!(seq.emitted_text_len, seq.gen_text.len());
+    }
+
+    #[test]
+    fn eom_and_eot_with_stop_prefix_overlap_never_double_emit() {
+        let tok = stop_tokenizer();
+        let (mut seq, mut rx) = stop_seq("STOP");
+        seq.started_in_thinking = true;
+        assert!(!emit(&mut seq, &tok, 1)); // "ST" held
+        assert!(!emit(&mut seq, &tok, 6)); // `<|eom|>` flushes "ST", then emits `<|eom|>`
+        let texts = drain_texts(&mut rx);
+        assert_eq!(texts, vec!["ST".to_string(), "<|eom|>".to_string()]);
+        // Calling flush again must not re-emit "ST" or `<|eom|>`.
+        seq.flush_stop_holdback();
+        assert_eq!(drain_texts(&mut rx), Vec::<String>::new());
+
+        let (mut seq2, mut rx2) = stop_seq("STOP");
+        seq2.started_in_thinking = true;
+        assert!(!emit(&mut seq2, &tok, 1)); // "ST" held
+        assert!(!emit(&mut seq2, &tok, 5)); // first `<|eot|>` ends thinking
+        assert_eq!(
+            drain_texts(&mut rx2),
+            vec!["ST".to_string(), "<|eot|>".to_string()]
+        );
+        assert!(emit(&mut seq2, &tok, 5)); // second `<|eot|>` stops
+        assert_eq!(drain_texts(&mut rx2), Vec::<String>::new());
+    }
+
+    #[test]
+    fn held_prefix_flushes_at_max_tokens_terminal() {
+        let tok = stop_tokenizer();
+        let (mut seq, mut rx) = stop_seq("STOP");
+        seq.max_tokens = 1;
+        assert!(emit(&mut seq, &tok, 1));
+        assert_eq!(drain_texts(&mut rx).concat(), "ST");
+        assert!(seq.stopped_by_emit);
+    }
+
+    #[test]
+    fn thinking_switch_completing_across_tokens_sets_flag_once() {
+        let tok = Tokenizer::from_test_pieces(&[
+            ("<|start|>assistant t", false),
+            ("o=", false),
+        ]);
+        let (mut seq, _rx) = test_seq(Vec::new(), 1);
+        seq.logprobs_top_n = None;
+        seq.max_tokens = 100;
+        seq.started_in_thinking = true;
+        assert!(!emit_seq_token_isolated(&mut seq, &tok, 0, 99, 98, 97, None, false));
+        assert!(!seq.seen_thinking_switch);
+        assert!(!emit_seq_token_isolated(&mut seq, &tok, 1, 99, 98, 97, None, false));
+        assert!(seq.seen_thinking_switch);
+        assert_eq!(seq.gen_text, THINKING_SWITCH_NEEDLE);
     }
 }
 

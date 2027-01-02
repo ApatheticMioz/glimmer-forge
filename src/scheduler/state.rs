@@ -522,6 +522,9 @@ pub(super) struct ActiveSeq {
     pub(super) logprobs: Vec<TokenLogprob>,
     pub(super) history: Vec<u32>,
     pub(super) gen_text: String,
+    /// Byte offset into `gen_text` already flushed to `tx` (keeps
+    /// `flush_stop_holdback` idempotent across control/terminal paths).
+    pub(super) emitted_text_len: usize,
     /// Bytes of an incomplete trailing multibyte UTF-8 sequence, held across token boundaries.
     pub(super) utf8_pending: Vec<u8>,
     pub(super) max_tokens: usize,

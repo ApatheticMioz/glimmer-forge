@@ -713,7 +713,7 @@ mod tests {
             prompt_tokens: vec![10; 600], vis_images: Vec::new(), prompt_len: 600,
             cached_len: 0, pos: 0, first_eot_aligned: None, last_eot_aligned: None, prefill_done: false, anchor: 0, gen_tokens: Vec::new(),
             decode_steps: 0, logprobs_top_n: None, logprobs: Vec::new(), history: Vec::new(),
-            gen_text: String::new(), utf8_pending: Vec::new(), max_tokens: 4,
+            gen_text: String::new(), emitted_text_len: 0, utf8_pending: Vec::new(), max_tokens: 4,
             params: SampleParams { temperature: 0.0, top_p: 1.0, top_k: 64, min_p: 0.0, seed: 1 },
             stop_strings: Vec::new(), json_guard: FastJsonGuard::new(false), suffix: None,
             planner: HybridDraftPlanner::new(1), gov: SpecGovernor::default(), tx,

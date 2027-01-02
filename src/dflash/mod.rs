@@ -120,3 +120,20 @@ pub struct DFlash2Drafter {
     pub lm_screen: Mutex<Option<LmHeadScreen>>,
     pub draft_graphs: Mutex<HashMap<(usize, usize), GraphExec>>, // (batch_size, block_len)
 }
+
+impl Drop for DFlash2Drafter {
+    fn drop(&mut self) {
+        // `Drop::drop` runs before any field is dropped, so
+        // `self.tokens_dev.ptr` is still the live key used by
+        // `draft_stage_pin` / `draft_graph_lru_map`. Remove both global
+        // entries (freeing the `cudaMallocHost` staging slab via
+        // `PinnedBuf::drop`) before the `DevBuf`/`GraphExec` fields drop,
+        // so a reloaded drafter never inherits stale LRU state if CUDA
+        // reuses this address. Callers sync the stream before dropping
+        // (see `ParkedVisionSwap` in `scheduler/admission.rs`); this
+        // impl only removes bookkeeping and frees the staging buffer.
+        if !self.tokens_dev.ptr.is_null() {
+            draft::cleanup_dflash_global_state(self.tokens_dev.ptr as usize);
+        }
+    }
+}

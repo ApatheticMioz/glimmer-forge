@@ -226,6 +226,7 @@ mod tests {
             logprobs: Vec::new(),
             history: Vec::new(),
             gen_text: String::new(),
+            emitted_text_len: 0,
             utf8_pending: Vec::new(),
             max_tokens: 1024,
             params: SampleParams { temperature: 0.0, top_p: 1.0, top_k: 64, min_p: 0.0, seed: 1 },

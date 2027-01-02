@@ -54,7 +54,7 @@ use crate::vision::{ParkedVision, VisionEncoder};
 use std::collections::VecDeque;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 /// Resolve all Muse channel control IDs once from the tokenizer vocab,
@@ -111,6 +111,65 @@ fn asymmetric_interleave_plan(
     asymmetric_interleave_plan_n_prefill(any_decoding, prefill_rem, n_decoding, 1, mixed_batch_budget, max_batch)
 }
 
+
+/// Bounded graceful-shutdown drain (`GLIMMER_SHUTDOWN_DRAIN_SECS`,
+/// default 30s). Once shutdown is observed, active sequences may finish
+/// normally for at most this long; after the deadline the scheduler
+/// aborts the rest and breaks so `rkv.shutdown_checkpoint()` runs
+/// instead of the process being SIGKILLed by the supervisor mid-drain.
+/// Invalid values fall back to the default, matching the other
+/// `GLIMMER_*` numeric env knobs. `0` aborts remaining work on the
+/// first shutdown poll.
+fn shutdown_drain_deadline() -> Duration {
+    let secs = std::env::var("GLIMMER_SHUTDOWN_DRAIN_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(30);
+    // `Duration::from_secs` panics above ~122 billion years; clamp
+    // absurd operator values to a span no drain can meaningfully outlive.
+    Duration::from_secs(secs.min(u64::MAX >> 32))
+}
+
+/// Fail every participant of a piggybacked `step_batched_spec_wave` and
+/// release its pages/slots via `finish_seq`.
+///
+/// A wave error is a shared-forward failure: the prefill piggyback
+/// (`pidx`) and every `dec_spec`/`dec_plain` row ran in the same
+/// verify pass, so partial commits cannot be assumed safe for any
+/// participant. Failing only `pidx` would leave potentially
+/// corrupted peers decoding from inconsistent KV. Sequences not in
+/// `participants` are untouched. Descending order keeps the
+/// `swap_remove` in `finish_seq` from shifting a still-unvisited
+/// participant, and `errored` is set before each finish so no
+/// participant caches a prefix or emits `Done` after the `Error`.
+fn fail_wave_participants(
+    eng: &mut GlimmerEngine,
+    drafter: Option<&DFlash2Drafter>,
+    rkv: &mut RadixKvManager,
+    active: &mut Vec<ActiveSeq>,
+    free_swa: &mut Vec<usize>,
+    free_df: &mut Vec<usize>,
+    metrics: &ServerMetrics,
+    participants: &[usize],
+    label: &str,
+    e: &anyhow::Error,
+) {
+    let mut indices = participants.to_vec();
+    indices.sort_unstable_by(|a, b| b.cmp(a));
+    indices.dedup();
+    for idx in indices {
+        if idx >= active.len() {
+            continue;
+        }
+        active[idx].errored = true;
+        if !active[idx].tx.is_closed() {
+            let _ = active[idx]
+                .tx
+                .send(StreamEvent::Error(format!("{}: {}", label, e)));
+        }
+        finish_seq(eng, drafter, rkv, active, idx, free_swa, free_df, "error", metrics);
+    }
+}
 
 /// Drain pending prune events into the diagnostics sink (Trace
 /// only; `record_disk_prune` no-ops otherwise) and publish the
@@ -434,14 +493,54 @@ pub fn spawn_scheduler(
             let draft_swap_ref = draft_swap_cfg.as_ref().map(|(p, n)| (p.as_path(), *n));
             let mut drafter_reload_pending = false;
             let mut drafter_reload_last_attempt: Option<Instant> = None;
+            // Deadline starts at the first shutdown poll, not at
+            // `shutdown_and_join`: a long in-flight GPU step finishes
+            // first, then the drain is bounded by `shutdown_drain_deadline`.
+            let shutdown_drain = shutdown_drain_deadline();
+            let mut shutdown_deadline: Option<Instant> = None;
 
             loop {
                 // Shutdown drains active sequences first, rejects any
                 // waiting/queued requests explicitly (so HTTP handlers do not
-                // hang), and stops admitting new work.
+                // hang), and stops admitting new work. The drain is
+                // bounded: once `shutdown_deadline` passes, remaining
+                // active sequences are aborted with a shutdown error and
+                // the loop breaks so `rkv.shutdown_checkpoint()` below
+                // always runs before the supervisor can SIGKILL us.
                 if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
                     reject_pending_on_shutdown(&mut waiting, &mut req_rx);
                     if active.is_empty() {
+                        break;
+                    }
+                    if shutdown_deadline.is_none() {
+                        shutdown_deadline =
+                            Some(Instant::now().checked_add(shutdown_drain).unwrap_or_else(Instant::now));
+                    }
+                    if Instant::now() >= shutdown_deadline.expect("set just above") {
+                        tracing::warn!(
+                            remaining = active.len(),
+                            "shutdown drain deadline expired; aborting remaining active sequences"
+                        );
+                        while !active.is_empty() {
+                            let idx = active.len() - 1;
+                            active[idx].errored = true;
+                            if !active[idx].tx.is_closed() {
+                                let _ = active[idx]
+                                    .tx
+                                    .send(StreamEvent::Error("server shutting down".to_string()));
+                            }
+                            finish_seq(
+                                &mut eng,
+                                drafter.as_ref(),
+                                &mut rkv,
+                                &mut active,
+                                idx,
+                                &mut free_swa,
+                                &mut free_df,
+                                "error",
+                                &m_bg,
+                            );
+                        }
                         break;
                     }
                 }
@@ -494,7 +593,8 @@ pub fn spawn_scheduler(
                 //        - B in 2..=32 with drafter (n_spec >= 1 and n_spec*2 >= B or n_spec >= 4)
                 //          -> Waved Batched ZE DFlash-2 Speculation (<=16 spec seqs, M <= 64 per wave)!
                 //        - Else (incl. B > 32) -> Pure Continuous Batched Decode (up to M=128)!
-                let any_decoding = active.iter().any(|s| s.prefill_done);
+                // `any_decoding` is computed inside the prefill branch
+                // after disconnected packable sequences are retired.
                 let prefill_indices: Vec<usize> = active
                     .iter()
                     .enumerate()
@@ -508,6 +608,53 @@ pub fn spawn_scheduler(
                     // whenever >= 2 are waiting, regardless of `any_decoding`.
                     // Longer / HiDraft prompts keep the exact per-sequence
                     // `step_prefill_chunk` path below.
+                    let pack_candidates: Vec<usize> = prefill_indices
+                        .iter()
+                        .copied()
+                        .filter(|&i| {
+                            active[i].vis_images.is_empty()
+                                && !active[i].hidraft_enabled
+                                && active[i].prompt_len <= 4096
+                        })
+                        .collect();
+                    // Retire disconnected packable sequences before any
+                    // GPU work: a closed client must not waste a packed
+                    // batch or poison it for live peers. `finish_seq`
+                    // releases the sequence's pages/slots; descending
+                    // order keeps the remaining indices valid under its
+                    // `swap_remove`, and "cancelled" mirrors
+                    // `reap_finished` for closed channels.
+                    let mut disconnected: Vec<usize> = pack_candidates
+                        .iter()
+                        .copied()
+                        .filter(|&i| active[i].tx.is_closed())
+                        .collect();
+                    disconnected.sort_unstable_by(|a, b| b.cmp(a));
+                    for idx in disconnected {
+                        if idx < active.len() && active[idx].tx.is_closed() {
+                            finish_seq(
+                                &mut eng,
+                                drafter.as_ref(),
+                                &mut rkv,
+                                &mut active,
+                                idx,
+                                &mut free_swa,
+                                &mut free_df,
+                                "cancelled",
+                                &m_bg,
+                            );
+                        }
+                    }
+                    // Rebuild indices after removals: `finish_seq` may
+                    // have shifted `active`, so the pre-retirement
+                    // `prefill_indices`/`packable` vectors are stale.
+                    let any_decoding = active.iter().any(|s| s.prefill_done);
+                    let prefill_indices: Vec<usize> = active
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, s)| !s.prefill_done)
+                        .map(|(i, _)| i)
+                        .collect();
                     let mut packable: Vec<usize> = prefill_indices
                         .iter()
                         .copied()
@@ -566,7 +713,9 @@ pub fn spawn_scheduler(
                                 max_df_slots,
                             );
                         }
-                    } else {
+                    // Empty `prefill_indices` (all retired above) falls
+                    // through to reap/telemetry; live decoders run next loop.
+                    } else if !prefill_indices.is_empty() {
                         // Shortest-Remaining-Prefill-First (SRPF): prevents short 4K/16K workers from starving behind 300K prefills!
                         let pidx = *prefill_indices
                             .iter()
@@ -607,9 +756,28 @@ pub fn spawn_scheduler(
                                 Some(pidx), &tok, eos, eot, eom, &m_bg,
                             ) {
                                 tracing::error!("piggyback prefill wave error: {}", e);
-                                active[pidx].errored = true;
-                                let _ = active[pidx].tx.send(StreamEvent::Error(format!("prefill wave error: {}", e)));
-                                finish_seq(&mut eng, drafter.as_ref(), &mut rkv, &mut active, pidx, &mut free_swa, &mut free_df, "error", &m_bg);
+                                // Fail every wave participant, not only
+                                // `pidx`: the shared verify pass may have
+                                // partially committed `dec_spec`/`dec_plain`
+                                // rows, so leaving them alive risks
+                                // decoding from corrupted KV. Sequences
+                                // outside the wave are untouched.
+                                let mut participants = Vec::with_capacity(1 + dec_spec.len() + dec_plain.len());
+                                participants.push(pidx);
+                                participants.extend_from_slice(&dec_spec);
+                                participants.extend_from_slice(&dec_plain);
+                                fail_wave_participants(
+                                    &mut eng,
+                                    drafter.as_ref(),
+                                    &mut rkv,
+                                    &mut active,
+                                    &mut free_swa,
+                                    &mut free_df,
+                                    &m_bg,
+                                    &participants,
+                                    "prefill wave error",
+                                    &e,
+                                );
                             }
                         } else {
                             let n_decoding = active.iter().filter(|s| s.prefill_done).count();

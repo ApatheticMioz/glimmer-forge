@@ -61,6 +61,50 @@ fn draft_stage_pin() -> &'static Mutex<HashMap<usize, PinnedBuf>> {
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Remove one drafter's entries from both process-global caches keyed by
+/// `tokens_dev.ptr` (`draft_stage_pin` and `draft_graph_lru_map`).
+///
+/// Called from `Drop for DFlash2Drafter` (in `mod.rs`) while `tokens_dev`
+/// is still live, so the key is the address that drafter allocated. Without
+/// this, a `ParkedVisionSwap` drop/reload cycle leaked the
+/// `cudaMallocHost` staging slab in `draft_stage_pin` for the lifetime of
+/// the process, and left stale `DraftGraphState` LRU entries behind: if
+/// CUDA reused the same device address for the reloaded drafter, the new
+/// drafter would inherit the previous drafter's LRU order/cap. Removing
+/// the entries makes each reload start from a clean global state, and
+/// repeated cycles never accumulate pinned host RAM.
+///
+/// The removed `PinnedBuf` is dropped only after its map lock is
+/// released, so `cudaFreeHost` (in `PinnedBuf::drop`) runs without
+/// holding either global lock. The two locks are never held at once.
+/// Lock poisoning is recovered from rather than unwrapped: a `Drop`
+/// implementation must not panic, including while already unwinding.
+/// Idempotent: removing an absent key is a no-op, and `key == 0`
+/// (a null `tokens_dev.ptr`) never identifies a live entry.
+pub(super) fn cleanup_dflash_global_state(key: usize) {
+    if key == 0 {
+        return;
+    }
+    let removed_pin = {
+        let mut map = draft_stage_pin()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.remove(&key)
+    };
+    // RAII: `PinnedBuf::drop` calls `cudaFreeHost` for the removed
+    // `cudaMallocHost` staging buffer. No manual `cudaFreeHost` here:
+    // freeing it by hand and then dropping the `PinnedBuf` would
+    // double-free.
+    drop(removed_pin);
+    let removed_state = {
+        let mut map = draft_graph_lru_map()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.remove(&key)
+    };
+    drop(removed_state);
+}
+
 /// Async H2D copy of `elems` i32s from `pin` at element offset
 /// `elem_off` into `dev`. Mirrors `DevBuf::copy_from_pinned_async`
 /// (bounds-checked, same error shape) but with a source offset, which
@@ -767,5 +811,76 @@ impl DFlash2Drafter {
         block_len: usize,
     ) -> Result<DraftLattice> {
         self.draft_block_with_beg(eng, anchor_tok, pos0, slot, ctx_len, 0, block_len)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// CPU-only exercise of the cleanup `Drop for DFlash2Drafter`
+    /// delegates to. A real drafter needs GPU allocations, so this
+    /// seeds both global maps under a synthetic `tokens_dev.ptr` key
+    /// with a null `PinnedBuf` (its `Drop` is a no-op) and calls the
+    /// helper directly: `HashMap::remove` plus the resulting
+    /// `PinnedBuf::drop` is exactly the path a live
+    /// `cudaMallocHost` entry takes in production. Verifies both
+    /// entries for the dropped key are removed, other keys are left
+    /// untouched, key `0` is a no-op, and re-cleanup is idempotent.
+    #[test]
+    fn cleanup_dflash_global_state_removes_stage_pin_and_lru_state() {
+        const TARGET: usize = 0xDF45_0001;
+        const OTHER: usize = 0xDF45_0002;
+        // Start from a clean slate in case a prior run left entries.
+        cleanup_dflash_global_state(TARGET);
+        cleanup_dflash_global_state(OTHER);
+
+        {
+            let mut pins = draft_stage_pin().lock().unwrap();
+            pins.insert(
+                TARGET,
+                PinnedBuf {
+                    ptr: std::ptr::null_mut(),
+                    bytes: 16,
+                },
+            );
+            pins.insert(
+                OTHER,
+                PinnedBuf {
+                    ptr: std::ptr::null_mut(),
+                    bytes: 16,
+                },
+            );
+        }
+        {
+            let mut lru = draft_graph_lru_map().lock().unwrap();
+            let state = lru.entry(TARGET).or_insert_with(DraftGraphState::new);
+            state.order.put((1, 4), ());
+            lru.entry(OTHER).or_insert_with(DraftGraphState::new);
+        }
+        assert!(draft_stage_pin().lock().unwrap().contains_key(&TARGET));
+        assert!(draft_graph_lru_map().lock().unwrap().contains_key(&TARGET));
+
+        // The null sentinel never identifies a live entry.
+        cleanup_dflash_global_state(0);
+        assert!(draft_stage_pin().lock().unwrap().contains_key(&TARGET));
+        assert!(draft_graph_lru_map().lock().unwrap().contains_key(&TARGET));
+
+        cleanup_dflash_global_state(TARGET);
+        assert!(!draft_stage_pin().lock().unwrap().contains_key(&TARGET));
+        assert!(!draft_graph_lru_map().lock().unwrap().contains_key(&TARGET));
+        // A different drafter's entries are untouched.
+        assert!(draft_stage_pin().lock().unwrap().contains_key(&OTHER));
+        assert!(draft_graph_lru_map().lock().unwrap().contains_key(&OTHER));
+
+        // Re-cleanup (e.g. a second drop path) is a no-op.
+        cleanup_dflash_global_state(TARGET);
+        assert!(!draft_stage_pin().lock().unwrap().contains_key(&TARGET));
+        assert!(!draft_graph_lru_map().lock().unwrap().contains_key(&TARGET));
+
+        // Leave the process-global maps as found.
+        cleanup_dflash_global_state(OTHER);
+        assert!(!draft_stage_pin().lock().unwrap().contains_key(&OTHER));
+        assert!(!draft_graph_lru_map().lock().unwrap().contains_key(&OTHER));
     }
 }
