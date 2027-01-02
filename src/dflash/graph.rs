@@ -192,6 +192,7 @@ impl DFlash2Drafter {
         unsafe {
             match &eng.backend {
                 ModelBackend::Q4Tc(w) => {
+                    crate::cuda::trace_operation("launch", "glimmer_dflash_embd_raw");
                     glimmer_dflash_embd_raw(
                         w.tok_embd.qs.ptr,
                         w.tok_embd.sm.ptr,
@@ -202,6 +203,7 @@ impl DFlash2Drafter {
                     );
                 }
                 ModelBackend::MixedIq(w) => {
+                    crate::cuda::trace_operation("launch", "glimmer_dflash_embd_bf16_raw");
                     glimmer_dflash_embd_bf16_raw(
                         w.tok_embd_bf16.dev_ptr,
                         self.tokens_dev.as_ptr(),
@@ -216,16 +218,19 @@ impl DFlash2Drafter {
             for il in 0..self.cfg.n_layer {
                 let layer = &self.layers[il];
 
+                crate::cuda::trace_operation("launch", "glimmer_dflash_rmsnorm_f16");
                 glimmer_dflash_rmsnorm_f16(
                     self.hidden.ptr, layer.attn_norm.as_ptr(), self.norm_buf.ptr,
                     m as i32, self.cfg.rms_eps, stream,
                 );
                 let attn_dyn_f16 = match &layer.attn_conv_proj {
                     ConvProjWeights::F16(buf) => {
+                        crate::cuda::trace_operation("launch", "glimmer_dflash_f16_gemm");
                         glimmer_dflash_f16_gemm(buf.ptr, self.norm_buf.ptr, dyn_data, m as i32, 1664, 6656, stream);
                         false
                     }
                     ConvProjWeights::Qe(q) => {
+                        crate::cuda::trace_operation("launch", "glimmer_quant_half_to_qe");
                         glimmer_quant_half_to_qe(
                             self.norm_buf.ptr, self.act_xq.ptr, self.act_ratios.ptr,
                             self.act_scales.as_mut_ptr(), m as i32, 6656, m_pad as i32, stream,
@@ -241,12 +246,14 @@ impl DFlash2Drafter {
                 self.launch_draft_mat(&layer.qkv, self.qkv_buf.ptr, m, m_pad, stream);
                 pmark!("L_qkv_mm");
 
+                crate::cuda::trace_operation("launch", "glimmer_dflash_noise_qk_rope");
                 glimmer_dflash_noise_qk_rope(
                     self.qkv_buf.ptr, layer.q_norm.as_ptr(), layer.k_norm.as_ptr(),
                     self.pos_dev.as_ptr(), m as i32, self.cfg.rope_freq_base, self.cfg.rms_eps, stream,
                 );
                 pmark!("L_qkrope");
 
+                crate::cuda::trace_operation("launch", "glimmer_dflash_bidir_attn");
                 glimmer_dflash_bidir_attn(
                     self.qkv_buf.ptr, self.ring_k.ptr, self.ring_v.ptr,
                     self.slot_dev.as_ptr(), self.ctx_len_dev.as_ptr(), self.ctx_beg_dev.as_ptr(),
@@ -256,17 +263,20 @@ impl DFlash2Drafter {
                 pmark!("L_attn");
 
                 if layer.wo.is_qe() {
+                    crate::cuda::trace_operation("launch", "glimmer_quant_half_to_qe");
                     glimmer_quant_half_to_qe(
                         self.attn_out.ptr, self.act_xq.ptr, self.act_ratios.ptr,
                         self.act_scales.as_mut_ptr(), m as i32, 4096, m_pad as i32, stream,
                     );
                 } else if layer.wo.is_q4tc() {
+                    crate::cuda::trace_operation("launch", "glimmer_quant_half_to_q8");
                     glimmer_quant_half_to_q8(
                         self.attn_out.ptr, self.act_xq.ptr, self.act_ratios.as_mut_ptr(),
                         self.act_scales.as_mut_ptr(), self.act_sums.ptr,
                         m as i32, 4096, 1, 16, m_pad as i32, stream,
                     );
                 } else {
+                    crate::cuda::trace_operation("launch", "glimmer_quant_half_to_q4kqe");
                     glimmer_quant_half_to_q4kqe(
                         self.attn_out.ptr, self.act_xq.ptr, self.xs32_ptr(),
                         self.act_scales.as_mut_ptr(), m as i32, 4096, m_pad as i32, stream,
@@ -276,11 +286,13 @@ impl DFlash2Drafter {
                 pmark!("L_attn_quant_wo");
 
                 if attn_dyn_f16 {
+                    crate::cuda::trace_operation("launch", "glimmer_dflash_conv_side1_add_h");
                     glimmer_dflash_conv_side1_add_h(
                         self.proj_out.ptr, self.dyn_buf.ptr, layer.attn_conv_base.ptr as *const f32,
                         self.hidden.ptr, m as i32, block_len as i32, stream,
                     );
                 } else {
+                    crate::cuda::trace_operation("launch", "glimmer_dflash_conv_side1_add");
                     glimmer_dflash_conv_side1_add(
                         self.proj_out.ptr, dyn_data, layer.attn_conv_base.ptr as *const f32,
                         self.hidden.ptr, m as i32, block_len as i32, stream,
@@ -288,16 +300,19 @@ impl DFlash2Drafter {
                 }
                 pmark!("L_attn_side1");
 
+                crate::cuda::trace_operation("launch", "glimmer_dflash_rmsnorm_f16");
                 glimmer_dflash_rmsnorm_f16(
                     self.hidden.ptr, layer.ffn_norm.as_ptr(), self.norm_buf.ptr,
                     m as i32, self.cfg.rms_eps, stream,
                 );
                 let ffn_dyn_f16 = match &layer.ffn_conv_proj {
                     ConvProjWeights::F16(buf) => {
+                        crate::cuda::trace_operation("launch", "glimmer_dflash_f16_gemm");
                         glimmer_dflash_f16_gemm(buf.ptr, self.norm_buf.ptr, dyn_data, m as i32, 1664, 6656, stream);
                         false
                     }
                     ConvProjWeights::Qe(q) => {
+                        crate::cuda::trace_operation("launch", "glimmer_quant_half_to_qe");
                         glimmer_quant_half_to_qe(
                             self.norm_buf.ptr, self.act_xq.ptr, self.act_ratios.ptr,
                             self.act_scales.as_mut_ptr(), m as i32, 6656, m_pad as i32, stream,
@@ -314,16 +329,19 @@ impl DFlash2Drafter {
                 pmark!("L_ffn_gu");
 
                 if layer.ffn_down.is_qe() {
+                    crate::cuda::trace_operation("launch", "glimmer_swiglu_to_qe");
                     glimmer_swiglu_to_qe(
                         self.ffn_gu.ptr, self.act_xq.ptr, self.act_ratios.ptr,
                         self.act_scales.as_mut_ptr(), m as i32, m_pad as i32, std::ptr::null_mut(), stream,
                     );
                 } else if layer.ffn_down.is_q4tc() {
+                    crate::cuda::trace_operation("launch", "glimmer_swiglu_to_q8");
                     glimmer_swiglu_to_q8(
                         self.ffn_gu.ptr, self.act_xq.ptr, self.act_ratios.as_mut_ptr(),
                         self.act_scales.as_mut_ptr(), self.act_sums.ptr, m as i32, m_pad as i32, stream,
                     );
                 } else {
+                    crate::cuda::trace_operation("launch", "glimmer_swiglu_to_q4kqe");
                     glimmer_swiglu_to_q4kqe(
                         self.ffn_gu.ptr, self.act_xq.ptr, self.xs32_ptr(),
                         self.act_scales.as_mut_ptr(), m as i32, m_pad as i32,
@@ -334,11 +352,13 @@ impl DFlash2Drafter {
                 pmark!("L_ffn_down");
 
                 if ffn_dyn_f16 {
+                    crate::cuda::trace_operation("launch", "glimmer_dflash_conv_side1_add_h");
                     glimmer_dflash_conv_side1_add_h(
                         self.proj_out.ptr, self.dyn_buf.ptr, layer.ffn_conv_base.ptr as *const f32,
                         self.hidden.ptr, m as i32, block_len as i32, stream,
                     );
                 } else {
+                    crate::cuda::trace_operation("launch", "glimmer_dflash_conv_side1_add");
                     glimmer_dflash_conv_side1_add(
                         self.proj_out.ptr, dyn_data, layer.ffn_conv_base.ptr as *const f32,
                         self.hidden.ptr, m as i32, block_len as i32, stream,
@@ -351,10 +371,12 @@ impl DFlash2Drafter {
             let out_rows = batch_size * (block_len - 1);
             let out_pad = out_rows.div_ceil(8) * 8;
 
+            crate::cuda::trace_operation("launch", "glimmer_dflash_rmsnorm_non_anchor_f16");
             glimmer_dflash_rmsnorm_non_anchor_f16(
                 self.hidden.ptr, self.output_norm.as_ptr(), self.norm_buf.ptr,
                 batch_size as i32, block_len as i32, self.cfg.rms_eps, stream,
             );
+            crate::cuda::trace_operation("launch", "glimmer_dflash_f16_gemm");
             glimmer_dflash_f16_gemm(
                 self.selector_hidden.ptr, self.norm_buf.ptr, self.gate_buf.as_mut_ptr(),
                 out_rows as i32, DF_RANK as i32, 6656, stream,
@@ -367,16 +389,19 @@ impl DFlash2Drafter {
                         if let WeightMat::Qe(q) = &w.output {
                             let guard = self.lm_screen.lock().unwrap();
                             if let Some(sc) = guard.as_ref().filter(|s| s.output_ptr == q.w.ptr as usize && s.n_vocab == eng.cfg().n_vocab) {
+                                crate::cuda::trace_operation("launch", "glimmer_quant_half_to_qe");
                                 glimmer_quant_half_to_qe(
                                     self.norm_buf.ptr, self.act_xq.ptr, self.act_ratios.ptr,
                                     self.act_scales.as_mut_ptr(), out_rows as i32, 6656, out_pad as i32, stream,
                                 );
+                                crate::cuda::trace_operation("launch", "glimmer_q4tcqe_matmul");
                                 glimmer_q4tcqe_matmul(
                                     q.w.ptr, q.os.ptr, q.grid.ptr,
                                     self.act_xq.ptr, self.act_ratios.ptr, self.act_scales.as_ptr(),
                                     eng.scratch.logits_raw.ptr,
                                     out_rows as i32, SCREEN_DENSE_VOCAB as i32, 6656, out_pad as i32, stream,
                                 );
+                                crate::cuda::trace_operation("launch", "glimmer_logit_softcap_topk");
                                 glimmer_logit_softcap_topk(
                                     eng.scratch.logits_raw.ptr,
                                     eng.scratch.topk_tmp_ids.as_mut_ptr(), eng.scratch.topk_tmp_vals.as_mut_ptr(),
@@ -386,6 +411,7 @@ impl DFlash2Drafter {
                                     out_rows as i32, SCREEN_DENSE_VOCAB as i32, DF_TOP_K as i32,
                                     1.0, 0.0, stream,
                                 );
+                                crate::cuda::trace_operation("launch", "glimmer_dflash_screen_forward_q4tcqe");
                                 glimmer_dflash_screen_forward_q4tcqe(
                                     sc.w_sign.ptr, sc.row_scale.as_ptr(), sc.col_abs.as_ptr(),
                                     q.w.ptr, q.os.ptr, q.grid.as_ptr(),
@@ -416,6 +442,7 @@ impl DFlash2Drafter {
                             // IQ4_XS GEMM and reduce them to DF_TOP_K before
                             // the screen runs, so Stage 1 can skip them.
                             if out_rows >= 5 {
+                                crate::cuda::trace_operation("launch", "glimmer_iq_qe_quant_half");
                                 glimmer_iq_qe_quant_half(
                                     self.norm_buf.ptr,
                                     eng.scratch.act_xq.ptr,
@@ -426,6 +453,7 @@ impl DFlash2Drafter {
                                     out_pad as i32,
                                     stream,
                                 );
+                                crate::cuda::trace_operation("launch", "glimmer_iq_qe_matmul");
                                 glimmer_iq_qe_matmul(
                                     w.output.data.ptr,
                                     w.output.kind as i32,
@@ -443,6 +471,7 @@ impl DFlash2Drafter {
                             } else {
                                 let sx32 = eng.scratch.iq_sx32.as_ref().expect("iq_sx32").as_mut_ptr();
                                 let xsum16 = eng.scratch.iq_xsum16.as_ref().expect("iq_xsum16").ptr;
+                                crate::cuda::trace_operation("launch", "glimmer_iq_quant_half");
                                 glimmer_iq_quant_half(
                                     self.norm_buf.ptr,
                                     eng.scratch.act_xq.ptr,
@@ -453,6 +482,7 @@ impl DFlash2Drafter {
                                     out_pad as i32,
                                     stream,
                                 );
+                                crate::cuda::trace_operation("launch", "glimmer_iq_matmul");
                                 glimmer_iq_matmul(
                                     w.output.data.ptr,
                                     SCREEN_DENSE_VOCAB as i32,
@@ -468,6 +498,7 @@ impl DFlash2Drafter {
                                     stream,
                                 );
                             }
+                            crate::cuda::trace_operation("launch", "glimmer_logit_softcap_topk");
                             glimmer_logit_softcap_topk(
                                 eng.scratch.logits_raw.ptr,
                                 eng.scratch.topk_tmp_ids.as_mut_ptr(), eng.scratch.topk_tmp_vals.as_mut_ptr(),
@@ -478,6 +509,7 @@ impl DFlash2Drafter {
                                 1.0, 0.0, stream,
                             );
                             if w.output.kind == crate::iq::BlockKind::Iq3S {
+                                crate::cuda::trace_operation("launch", "glimmer_dflash_screen_forward_iq3s");
                                 glimmer_dflash_screen_forward_iq3s(
                                     sc.w_sign.ptr, sc.row_scale.as_ptr(), sc.col_abs.as_ptr(),
                                     w.output.data.ptr,
@@ -488,6 +520,7 @@ impl DFlash2Drafter {
                                     out_rows as i32, sc.n_vocab as i32, SCREEN_DENSE_VOCAB as i32, c_per_warp, stream,
                                 );
                             } else {
+                                crate::cuda::trace_operation("launch", "glimmer_dflash_screen_forward_iq4xs");
                                 glimmer_dflash_screen_forward_iq4xs(
                                     sc.w_sign.ptr, sc.row_scale.as_ptr(), sc.col_abs.as_ptr(),
                                     w.output.data.ptr,
@@ -516,6 +549,7 @@ impl DFlash2Drafter {
                     ModelBackend::Q4Tc(w) => {
                         match &w.output {
                             WeightMat::Qe(q) => {
+                                crate::cuda::trace_operation("launch", "glimmer_quant_half_to_qe");
                                 glimmer_quant_half_to_qe(
                                     self.norm_buf.ptr, self.act_xq.ptr, self.act_ratios.ptr,
                                     self.act_scales.as_mut_ptr(), out_rows as i32, 6656, out_pad as i32, stream,
@@ -523,6 +557,7 @@ impl DFlash2Drafter {
                                 self.launch_q4tc_qe(q, eng.scratch.logits_raw.ptr, out_rows, out_pad, stream);
                             }
                             WeightMat::Legacy(tc) => {
+                                crate::cuda::trace_operation("launch", "glimmer_quant_half_to_q8");
                                 glimmer_quant_half_to_q8(
                                     self.norm_buf.ptr,
                                     self.act_xq.ptr, self.act_ratios.as_mut_ptr(), self.act_scales.as_mut_ptr(), self.act_sums.ptr,
@@ -535,6 +570,7 @@ impl DFlash2Drafter {
                     ModelBackend::MixedIq(w) => {
                         debug_assert!(eng.scratch.max_batch >= out_pad);
                         if out_rows >= 5 {
+                            crate::cuda::trace_operation("launch", "glimmer_iq_qe_quant_half");
                             glimmer_iq_qe_quant_half(
                                 self.norm_buf.ptr,
                                 eng.scratch.act_xq.ptr,
@@ -545,6 +581,7 @@ impl DFlash2Drafter {
                                 out_pad as i32,
                                 stream,
                             );
+                            crate::cuda::trace_operation("launch", "glimmer_iq_qe_matmul");
                             glimmer_iq_qe_matmul(
                                 w.output.data.ptr,
                                 w.output.kind as i32,
@@ -562,6 +599,7 @@ impl DFlash2Drafter {
                         } else {
                             let sx32 = eng.scratch.iq_sx32.as_ref().expect("iq_sx32").as_mut_ptr();
                             let xsum16 = eng.scratch.iq_xsum16.as_ref().expect("iq_xsum16").ptr;
+                            crate::cuda::trace_operation("launch", "glimmer_iq_quant_half");
                             glimmer_iq_quant_half(
                                 self.norm_buf.ptr,
                                 eng.scratch.act_xq.ptr,
@@ -572,6 +610,7 @@ impl DFlash2Drafter {
                                 out_pad as i32,
                                 stream,
                             );
+                            crate::cuda::trace_operation("launch", "glimmer_iq_matmul");
                             glimmer_iq_matmul(
                                 w.output.data.ptr,
                                 w.output.rows as i32,
@@ -591,6 +630,7 @@ impl DFlash2Drafter {
                 }
 
                 pmark!("H_lmhead");
+                crate::cuda::trace_operation("launch", "glimmer_logit_softcap_topk");
                 glimmer_logit_softcap_topk(
                     eng.scratch.logits_raw.ptr,
                     eng.scratch.topk_tmp_ids.as_mut_ptr(), eng.scratch.topk_tmp_vals.as_mut_ptr(),
@@ -603,6 +643,7 @@ impl DFlash2Drafter {
                 pmark!("H_topk");
             }
 
+            crate::cuda::trace_operation("launch", "glimmer_dflash_selector_lattice");
             glimmer_dflash_selector_lattice(
                 self.tokens_dev.as_ptr(),
                 eng.scratch.topk_ids.as_ptr(),

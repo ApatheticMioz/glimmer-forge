@@ -18,10 +18,12 @@ unsigned* g_fa8_ticket     = nullptr;
 unsigned* g_fa8_flags      = nullptr;
 int       g_attn_sms       = 0;
 
+extern "C" void glimmer_cuda_fatal_hook(int err, const char* what);
+
 static inline void attn_check_cuda(cudaError_t err, const char* what) {
     if (err != cudaSuccess) {
-        std::fprintf(stderr, "FATAL CUDA error in %s: %s (%d)\n", what, cudaGetErrorString(err), (int)err);
-        std::abort();
+        glimmer_cuda_fatal_hook((int)err, what);
+        // The fatal hook writes the diagnostics record and aborts.
     }
 }
 

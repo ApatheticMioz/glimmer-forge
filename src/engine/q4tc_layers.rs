@@ -14,6 +14,7 @@ impl GlimmerEngine {
 
                 let layer = &ctx.weights.layers[il];
                 if ctx.use_w8a8 {
+                    crate::cuda::trace_operation("launch", "glimmer_w8a8_quant_act");
                     glimmer_w8a8_quant_act(
                         self.scratch.residual.ptr, std::ptr::null(), layer.attn_norm.as_ptr(),
                         self.scratch.w8a8_x_i8.as_ref().unwrap().ptr,
@@ -32,6 +33,7 @@ impl GlimmerEngine {
                         // already wrote x_buf with WRITE_LORA_X; only the
                         // legacy / W8A8 paths still need the standalone pass.
                         if !(ctx.use_qe && !ctx.use_w8a8) {
+                            crate::cuda::trace_operation("launch", "glimmer_rmsnorm_f16");
                             glimmer_rmsnorm_f16(
                                 self.scratch.residual.ptr,
                                 layer.attn_norm.as_ptr(),
@@ -64,6 +66,7 @@ impl GlimmerEngine {
                     pool_ptr
                 };
                 let store_swa_mode = if use_swa_stage { 2 } else if layer.is_swa { 1 } else { 0 };
+                crate::cuda::trace_operation("launch", "glimmer_qk_norm_rope_kv_store_tab");
                 glimmer_qk_norm_rope_kv_store_tab(
                     self.scratch.qkvg.ptr,
                     layer.q_norm.as_ptr(),
@@ -84,6 +87,7 @@ impl GlimmerEngine {
                 );
                 // Native Glimmer Forge HiDraft Q-tap at 7th of 13 global layers (il=27, pool_lidx=6, ~0.002 ms!)
                 if !layer.is_swa && pool_lidx == 6 {
+                    crate::cuda::trace_operation("launch", "glimmer_hidraft_tap_q");
                     glimmer_hidraft_tap_q(
                         self.scratch.q_buf.ptr,
                         self.scratch.cur_meta_ptr(),
@@ -106,6 +110,7 @@ impl GlimmerEngine {
                 if !ctx.use_w8a8 && (ctx.use_qe || !has_wo_lora) {
                     if ctx.use_qe {
                         if !ctx.skip_attn {
+                        crate::cuda::trace_operation("launch", "glimmer_paged_attn_gate_qe");
                         glimmer_paged_attn_gate_qe(
                             self.scratch.q_buf.ptr,
                             pool_ptr,
@@ -136,6 +141,7 @@ impl GlimmerEngine {
                         );
                         }
                     } else {
+                        crate::cuda::trace_operation("launch", "glimmer_paged_attn_gate_q8");
                         glimmer_paged_attn_gate_q8(
                             self.scratch.q_buf.ptr,
                             pool_ptr,
@@ -166,6 +172,7 @@ impl GlimmerEngine {
                         );
                     }
                 } else {
+                    crate::cuda::trace_operation("launch", "glimmer_paged_attn");
                     glimmer_paged_attn(
                         self.scratch.q_buf.ptr,
                         pool_ptr,
@@ -190,6 +197,7 @@ impl GlimmerEngine {
                     );
                 }
                 if use_swa_stage {
+                    crate::cuda::trace_operation("launch", "glimmer_swa_commit_stage");
                     glimmer_swa_commit_stage(
                         self.scratch.fa8_scratch.ptr,
                         self.kv.swa_pool.ptr,
@@ -202,6 +210,7 @@ impl GlimmerEngine {
                     );
                 }
                 if ctx.use_w8a8 {
+                    crate::cuda::trace_operation("launch", "glimmer_w8a8_quant_act");
                     glimmer_w8a8_quant_act(
                         self.scratch.attn_out.ptr, self.scratch.qkvg.ptr, std::ptr::null(),
                         self.scratch.w8a8_x_i8.as_ref().unwrap().ptr,
@@ -212,6 +221,7 @@ impl GlimmerEngine {
                     if let Some(ref lora) = self.lora {
                         let ll = &lora.layers[il];
                         if let Some(group) = &ll.wo {
+                            crate::cuda::trace_operation("launch", "glimmer_attn_gate_f16");
                             glimmer_attn_gate_f16(
                                 self.scratch.attn_out.ptr,
                                 self.scratch.qkvg.ptr,
@@ -222,6 +232,7 @@ impl GlimmerEngine {
                             self.apply_lora_group(lora, group, self.scratch.proj_out.ptr, ctx.cfg.n_embd, ctx.m);
                         }
                     }
+                    crate::cuda::trace_operation("launch", "glimmer_post_norm_add");
                     glimmer_post_norm_add(
                         self.scratch.proj_out.ptr,
                         layer.post_attn_norm.as_ptr(),
@@ -230,6 +241,7 @@ impl GlimmerEngine {
                         ctx.cfg.post_norm_eps,
                         self.stream.raw,
                     );
+                    crate::cuda::trace_operation("launch", "glimmer_w8a8_quant_act");
                     glimmer_w8a8_quant_act(
                         self.scratch.residual.ptr, std::ptr::null(), layer.ffn_norm.as_ptr(),
                         self.scratch.w8a8_x_i8.as_ref().unwrap().ptr,
@@ -240,6 +252,7 @@ impl GlimmerEngine {
                     if let Some(ref lora) = self.lora {
                         let ll = &lora.layers[il];
                         if let Some(group) = &ll.ffn_gu {
+                            crate::cuda::trace_operation("launch", "glimmer_rmsnorm_f16");
                             glimmer_rmsnorm_f16(
                                 self.scratch.residual.ptr,
                                 layer.ffn_norm.as_ptr(),
@@ -252,6 +265,7 @@ impl GlimmerEngine {
                             self.apply_lora_group(lora, group, self.scratch.ffn_gu.ptr, ctx.cfg.n_ff * 2, ctx.m);
                         }
                     }
+                    crate::cuda::trace_operation("launch", "glimmer_w8a8_quant_act");
                     glimmer_w8a8_quant_act(
                         self.scratch.ffn_gu.ptr, std::ptr::null(), std::ptr::null(),
                         self.scratch.w8a8_x_i8.as_ref().unwrap().ptr,
@@ -262,6 +276,7 @@ impl GlimmerEngine {
                     if let Some(ref lora) = self.lora {
                         let ll = &lora.layers[il];
                         if let Some(group) = &ll.ffn_down {
+                            crate::cuda::trace_operation("launch", "glimmer_swiglu_f16");
                             glimmer_swiglu_f16(
                                 self.scratch.ffn_gu.ptr,
                                 lora.x_buf.ptr,
@@ -278,6 +293,7 @@ impl GlimmerEngine {
                     // launched), where the standalone passes restore it.
                     if has_wo_lora && (!ctx.use_qe || ctx.skip_attn) {
                         if ctx.use_qe {
+                            crate::cuda::trace_operation("launch", "glimmer_attn_gate_to_qe");
                             glimmer_attn_gate_to_qe(
                                 self.scratch.attn_out.ptr,
                                 self.scratch.qkvg.ptr,
@@ -290,6 +306,7 @@ impl GlimmerEngine {
                                 self.stream.raw,
                             );
                         } else {
+                            crate::cuda::trace_operation("launch", "glimmer_attn_gate_to_q8");
                             glimmer_attn_gate_to_q8(
                                 self.scratch.attn_out.ptr,
                                 self.scratch.qkvg.ptr,
@@ -308,6 +325,7 @@ impl GlimmerEngine {
                         let ll = &lora.layers[il];
                         if let Some(group) = &ll.wo {
                             if !ctx.use_qe || ctx.skip_attn {
+                                crate::cuda::trace_operation("launch", "glimmer_attn_gate_f16");
                                 glimmer_attn_gate_f16(
                                     self.scratch.attn_out.ptr,
                                     self.scratch.qkvg.ptr,
@@ -327,6 +345,7 @@ impl GlimmerEngine {
                             Some(l) if l.layers[il].ffn_gu.is_some() => l.x_buf.ptr,
                             _ => std::ptr::null_mut(),
                         };
+                        crate::cuda::trace_operation("launch", "glimmer_post_norm_add_rmsnorm_to_qe");
                         glimmer_post_norm_add_rmsnorm_to_qe(
                             self.scratch.proj_out.ptr,
                             layer.post_attn_norm_f16.as_ptr(),
@@ -345,6 +364,7 @@ impl GlimmerEngine {
                             self.stream.raw,
                         );
                     } else {
+                        crate::cuda::trace_operation("launch", "glimmer_post_norm_add_rmsnorm_to_q8");
                         glimmer_post_norm_add_rmsnorm_to_q8(
                             self.scratch.proj_out.ptr,
                             layer.post_attn_norm.as_ptr(),
@@ -385,6 +405,7 @@ impl GlimmerEngine {
                             // QE: post_norm_add_rmsnorm_to_qe above already
                             // wrote ffn_norm F16 to x_buf (WRITE_LORA_X).
                             if !ctx.use_qe {
+                                crate::cuda::trace_operation("launch", "glimmer_rmsnorm_f16");
                                 glimmer_rmsnorm_f16(
                                     self.scratch.residual.ptr,
                                     layer.ffn_norm.as_ptr(),
@@ -406,6 +427,7 @@ impl GlimmerEngine {
                             Some(l) if l.layers[il].ffn_down.is_some() => l.x_buf.ptr,
                             _ => std::ptr::null_mut(),
                         };
+                        crate::cuda::trace_operation("launch", "glimmer_swiglu_to_qe");
                         glimmer_swiglu_to_qe(
                             self.scratch.ffn_gu.ptr,
                             self.scratch.act_xq.ptr,
@@ -417,6 +439,7 @@ impl GlimmerEngine {
                             self.stream.raw,
                         );
                     } else if ctx.use_qe {
+                        crate::cuda::trace_operation("launch", "glimmer_swiglu_gated_to_qe");
                         glimmer_swiglu_gated_to_qe(
                             self.scratch.ffn_gu.ptr,
                             self.scratch.act_xq.ptr,
@@ -428,6 +451,7 @@ impl GlimmerEngine {
                             self.stream.raw,
                         );
                     } else {
+                        crate::cuda::trace_operation("launch", "glimmer_swiglu_to_q8");
                         glimmer_swiglu_to_q8(
                             self.scratch.ffn_gu.ptr,
                             self.scratch.act_xq.ptr,
@@ -444,6 +468,7 @@ impl GlimmerEngine {
                         let ll = &lora.layers[il];
                         if let Some(group) = &ll.ffn_down {
                             if !ctx.use_qe {
+                                crate::cuda::trace_operation("launch", "glimmer_swiglu_f16");
                                 glimmer_swiglu_f16(
                                     self.scratch.ffn_gu.ptr,
                                     lora.x_buf.ptr,
@@ -479,6 +504,7 @@ impl GlimmerEngine {
                             Some(l) if l.layers[il + 1].qkvg.is_some() => l.x_buf.ptr,
                             _ => std::ptr::null_mut(),
                         };
+                        crate::cuda::trace_operation("launch", "glimmer_post_norm_add_project_rmsnorm_to_qe");
                         glimmer_post_norm_add_project_rmsnorm_to_qe(
                             self.scratch.proj_out.ptr,
                             layer.post_ffn_norm_f16.as_ptr(),
@@ -499,6 +525,7 @@ impl GlimmerEngine {
                             self.stream.raw,
                         );
                     } else {
+                        crate::cuda::trace_operation("launch", "glimmer_post_norm_add_rmsnorm_to_q8");
                         glimmer_post_norm_add_rmsnorm_to_q8(
                             self.scratch.proj_out.ptr,
                             layer.post_ffn_norm.as_ptr(),
@@ -530,6 +557,7 @@ impl GlimmerEngine {
                             Some(l) if l.lm_head.is_some() => l.x_buf.ptr,
                             _ => std::ptr::null_mut(),
                         };
+                        crate::cuda::trace_operation("launch", "glimmer_post_norm_add_project_rmsnorm_to_qe");
                         glimmer_post_norm_add_project_rmsnorm_to_qe(
                             self.scratch.proj_out.ptr,
                             layer.post_ffn_norm_f16.as_ptr(),
@@ -550,6 +578,7 @@ impl GlimmerEngine {
                             self.stream.raw,
                         );
                     } else {
+                        crate::cuda::trace_operation("launch", "glimmer_post_norm_add_rmsnorm_to_q8");
                         glimmer_post_norm_add_rmsnorm_to_q8(
                             self.scratch.proj_out.ptr,
                             layer.post_ffn_norm.as_ptr(),
@@ -571,6 +600,7 @@ impl GlimmerEngine {
                 } else {
                     if !tap_dst.is_null() {
                         // In W8A8 prefill mode with tap capture, still capture tap cleanly via fused kernel!
+                        crate::cuda::trace_operation("launch", "glimmer_post_norm_add_rmsnorm_to_q8");
                         glimmer_post_norm_add_rmsnorm_to_q8(
                             self.scratch.proj_out.ptr,
                             layer.post_ffn_norm.as_ptr(),
@@ -589,6 +619,7 @@ impl GlimmerEngine {
                             self.stream.raw,
                         );
                     } else {
+                        crate::cuda::trace_operation("launch", "glimmer_post_norm_add");
                         glimmer_post_norm_add(
                             self.scratch.proj_out.ptr,
                             layer.post_ffn_norm.as_ptr(),
@@ -598,6 +629,7 @@ impl GlimmerEngine {
                             self.stream.raw,
                         );
                         if !proj_dir.is_null() {
+                            crate::cuda::trace_operation("launch", "glimmer_residual_project");
                             glimmer_residual_project(
                                 self.scratch.residual.ptr,
                                 proj_dir,

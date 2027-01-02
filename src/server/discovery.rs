@@ -26,6 +26,7 @@ pub(crate) async fn props_handler(State(st): State<Arc<HttpState>>) -> Json<Valu
         .first()
         .cloned()
         .unwrap_or_else(|| m.model_name.clone());
+    let cuda = crate::cuda::env_info();
     Json(json!({
         "total_slots": m.max_slots,
         "model_alias": alias,
@@ -36,6 +37,13 @@ pub(crate) async fn props_handler(State(st): State<Arc<HttpState>>) -> Json<Valu
             "n_ctx": m.max_ctx,
         },
         "build_info": format!("glimmer-forge {}", env!("CARGO_PKG_VERSION")),
+        "cuda": {
+            "gpu_name": cuda.gpu_name,
+            "driver_version": cuda.driver_version,
+            "cuda_runtime_version": cuda.cuda_runtime_version,
+            "cuda_launch_blocking": cuda.cuda_launch_blocking,
+            "cuda_trace_enabled": cuda.trace_enabled,
+        },
     }))
 }
 

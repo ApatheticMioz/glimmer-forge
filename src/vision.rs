@@ -428,6 +428,8 @@ impl VisionEncoder {
     /// Encode raw image bytes (PNG/JPEG/WebP/BMP) into [n_tokens, 6656] FP16 embeddings
     /// with deterministic negative content-hashed token IDs for automatic Radix KV prefix caching!
     pub fn encode_image_bytes(&self, raw_bytes: &[u8], max_pixels: usize) -> Result<EncodedImage> {
+        crate::cuda::set_cuda_phase("vision");
+        crate::cuda::trace_operation("launch", "vision_encode");
         let t0 = std::time::Instant::now();
         let img = decode_image_checked(raw_bytes)?;
         let (orig_w, orig_h) = img.dimensions();
@@ -570,14 +572,17 @@ impl VisionEncoder {
 
         unsafe {
             // Patch projection -> FP32 + pos_embd + window permute + pre_ln
+            crate::cuda::trace_operation("launch", "glimmer_vit_gemm");
             glimmer_vit_gemm(
                 self.patch_w_f16.ptr, patch_in_dev.ptr, std::ptr::null(), patch_proj_dev.ptr,
                 n_patches as i32, VIT_D as i32, VIT_PATCH_K_PAD as i32, 2, 3, s,
             );
+            crate::cuda::trace_operation("launch", "glimmer_vit_add_pos_permute");
             glimmer_vit_add_pos_permute(
                 patch_proj_dev.as_ptr(), pos_embd_dev.as_ptr(), sp_perm_dev.as_ptr(),
                 h_dev.as_mut_ptr(), n_patches as i32, s,
             );
+            crate::cuda::trace_operation("launch", "glimmer_vit_layernorm_inplace");
             glimmer_vit_layernorm_inplace(
                 h_dev.as_mut_ptr(), self.pre_ln_w.as_ptr(), self.pre_ln_b.as_ptr(),
                 n_patches as i32, VIT_D as i32, 1e-5, s,
@@ -587,37 +592,45 @@ impl VisionEncoder {
             for (il, layer) in self.layers.iter().enumerate() {
                 let is_global = (il % 4 == 3) || (il == VIT_N_LAYER - 1);
 
+                crate::cuda::trace_operation("launch", "glimmer_vit_layernorm_f16");
                 glimmer_vit_layernorm_f16(
                     h_dev.as_ptr(), layer.ln1_w.as_ptr(), layer.ln1_b.as_ptr(),
                     x_f16.ptr, n_patches as i32, VIT_D as i32, 1e-5, s,
                 );
+                crate::cuda::trace_operation("launch", "glimmer_vit_gemm");
                 glimmer_vit_gemm(
                     layer.q_w.ptr, x_f16.ptr, layer.q_b.as_ptr(), q_dev.ptr,
                     n_patches as i32, VIT_D as i32, VIT_D as i32, layer.q_wt, 0, s,
                 );
+                crate::cuda::trace_operation("launch", "glimmer_vit_gemm");
                 glimmer_vit_gemm(
                     layer.k_w.ptr, x_f16.ptr, layer.k_b.as_ptr(), k_dev.ptr,
                     n_patches as i32, VIT_D as i32, VIT_D as i32, layer.k_wt, 0, s,
                 );
+                crate::cuda::trace_operation("launch", "glimmer_vit_gemm");
                 glimmer_vit_gemm(
                     layer.v_w.ptr, x_f16.ptr, layer.v_b.as_ptr(), v_dev.ptr,
                     n_patches as i32, VIT_D as i32, VIT_D as i32, layer.v_wt, 0, s,
                 );
+                crate::cuda::trace_operation("launch", "glimmer_vit_rope_2d");
                 glimmer_vit_rope_2d(
                     q_dev.ptr, k_dev.ptr, pos_w_dev.as_ptr(), pos_h_dev.as_ptr(),
                     n_patches as i32, 10000.0, s,
                 );
                 let wb_ptr = if is_global { std::ptr::null() } else { win_bounds_dev.ptr };
+                crate::cuda::trace_operation("launch", "glimmer_vit_flash_attn");
                 glimmer_vit_flash_attn(
                     q_dev.ptr, k_dev.ptr, v_dev.ptr, wb_ptr, attn_dev.ptr,
                     n_patches as i32, attn_scale, s,
                 );
+                crate::cuda::trace_operation("launch", "glimmer_vit_gemm");
                 glimmer_vit_gemm(
                     layer.out_w.ptr, attn_dev.ptr, layer.out_b.as_ptr(), h_dev.ptr,
                     n_patches as i32, VIT_D as i32, VIT_D as i32, layer.out_wt, 2, s,
                 );
 
                 // FFN (sliced <= 4096 patches)
+                crate::cuda::trace_operation("launch", "glimmer_vit_layernorm_f16");
                 glimmer_vit_layernorm_f16(
                     h_dev.as_ptr(), layer.ln2_w.as_ptr(), layer.ln2_b.as_ptr(),
                     x_f16.ptr, n_patches as i32, VIT_D as i32, 1e-5, s,
@@ -627,10 +640,12 @@ impl VisionEncoder {
                     let cnt = (n_patches - off).min(ffn_slice);
                     let x_sub = (x_f16.ptr as *const u8).add(off * VIT_D * 2) as *const c_void;
                     let h_sub = (h_dev.ptr as *mut u8).add(off * VIT_D * 4) as *mut c_void;
+                    crate::cuda::trace_operation("launch", "glimmer_vit_gemm");
                     glimmer_vit_gemm(
                         layer.up_w.ptr, x_sub, layer.up_b.as_ptr(), ffn_mid.ptr,
                         cnt as i32, VIT_FF as i32, VIT_D as i32, layer.up_wt, 1, s,
                     );
+                    crate::cuda::trace_operation("launch", "glimmer_vit_gemm");
                     glimmer_vit_gemm(
                         layer.dn_w.ptr, ffn_mid.ptr, layer.dn_b.as_ptr(), h_sub,
                         cnt as i32, VIT_D as i32, VIT_FF as i32, layer.dn_wt, 2, s,
@@ -640,6 +655,7 @@ impl VisionEncoder {
             }
 
             // Post-LN -> Channel-outer 2x2 pixel shuffle -> mm.0 (GELU) -> mm.1 (GELU) -> mm.2 (6656)!
+            crate::cuda::trace_operation("launch", "glimmer_vit_layernorm_inplace");
             glimmer_vit_layernorm_inplace(
                 h_dev.as_mut_ptr(), self.post_ln_w.as_ptr(), self.post_ln_b.as_ptr(),
                 n_patches as i32, VIT_D as i32, 1e-5, s,
@@ -655,18 +671,22 @@ impl VisionEncoder {
         let mm2_out  = DevBuf::alloc(n_out * 6656 * 2)?;
 
         unsafe {
+            crate::cuda::trace_operation("launch", "glimmer_vit_pixel_shuffle");
             glimmer_vit_pixel_shuffle(
                 h_dev.as_ptr(), inv_perm_dev.as_ptr(), ds_perm_dev.as_ptr(),
                 shuf_dev.ptr, n_out as i32, s,
             );
+            crate::cuda::trace_operation("launch", "glimmer_vit_gemm");
             glimmer_vit_gemm(
                 self.mm0_w.ptr, shuf_dev.ptr, std::ptr::null(), mm0_out.ptr,
                 n_out as i32, 4096, 6144, 2, 1, s,
             );
+            crate::cuda::trace_operation("launch", "glimmer_vit_gemm");
             glimmer_vit_gemm(
                 self.mm1_w.ptr, mm0_out.ptr, std::ptr::null(), mm1_out.ptr,
                 n_out as i32, 4096, 4096, 2, 1, s,
             );
+            crate::cuda::trace_operation("launch", "glimmer_vit_gemm");
             glimmer_vit_gemm(
                 self.mm2_w.ptr, mm1_out.ptr, std::ptr::null(), mm2_out.ptr,
                 n_out as i32, 6656, 4096, 2, 0, s,

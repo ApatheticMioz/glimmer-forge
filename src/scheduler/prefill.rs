@@ -549,16 +549,16 @@ pub(super) fn step_prefill_chunk(
     if seq.tx.is_closed() {
         return Ok(());
     }
+    crate::cuda::set_request_phase(seq.req_id, "prefill");
+    crate::cuda::trace_operation("launch", "prefill_chunk");
     let pb = prefill_boundary_cap(seq, chunk_budget, eot);
     if pb.save_turn_ckpt_now {
         save_prefill_checkpoint(eng, drafter, rkv, seq, true, false, false);
     }
     let deferred_ckpt = deferred_turn_ckpt_pos(seq, &pb, chunk_budget, eot);
-    let chunk = if deferred_ckpt.is_some() {
-        seq.prompt_len.saturating_sub(seq.pos)
-    } else {
-        pb.cap
-    };
+    // Snapshot anchoring/clamp decisions are owned solely by
+    // `insert_prefix_impl`; the scheduler never pre-captures.
+    let chunk = if deferred_ckpt.is_some() { seq.prompt_len.saturating_sub(seq.pos) } else { pb.cap };
     let is_last = seq.pos + chunk == seq.prompt_len;
     // Capture taps for ALL chunks when HiDraft is enabled (prompt >= 32_768), or trailing DF_RING_CAP tokens otherwise!
     let in_tail_ring = chunk_writes_ring(seq.pos, chunk, seq.prompt_len);

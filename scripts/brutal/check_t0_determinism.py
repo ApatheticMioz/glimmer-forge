@@ -201,21 +201,29 @@ def spawn_server(args, port, extra_args, env_overrides):
         args.bin,
         "--model",
         args.model,
+    ]
+    if (
+        "--draft" not in extra_args
+        and "--no-draft" not in extra_args
+        and "--draft" not in (args.serve_extra or [])
+        and "--no-draft" not in (args.serve_extra or [])
+        and not args.no_draft
+        and getattr(args, "draft", None)
+    ):
+        cmd.extend(["--draft", args.draft])
+    cmd.extend([
         "serve",
         "--host",
         "127.0.0.1",
         "--port",
         str(port),
         "--no-vision",
-    ]
+    ])
     cmd.extend(extra_args)
     if args.serve_extra:
         cmd.extend(args.serve_extra)
     if "--draft" not in cmd and "--no-draft" not in cmd:
-        if args.no_draft or not getattr(args, "draft", None):
-            cmd.append("--no-draft")
-        else:
-            cmd.extend(["--draft", args.draft])
+        cmd.append("--no-draft")
     env = os.environ.copy()
     for k in list(env):
         if k.startswith("GLIMMER_") and k in (

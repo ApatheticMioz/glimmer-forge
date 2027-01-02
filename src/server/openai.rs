@@ -106,6 +106,7 @@ pub(crate) async fn chat_completions_handler(
     Extension(request_id_ext): Extension<RequestId>,
     payload: Result<Json<ChatCompletionReq>, JsonRejection>,
 ) -> Response {
+    crate::cuda::set_endpoint("openai_chat");
     let t_http_recv = std::time::Instant::now();
     let Json(req) = match payload {
         Ok(j) => j,

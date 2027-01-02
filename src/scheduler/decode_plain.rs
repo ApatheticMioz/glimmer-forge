@@ -57,6 +57,10 @@ pub(super) fn step_batched_decode_plain(
     metrics: &ServerMetrics,
     max_df_slots: usize,
 ) -> Result<()> {
+    if let Some(&i) = indices.first() {
+        crate::cuda::set_request_phase(active[i].req_id, "decode");
+    }
+    crate::cuda::trace_operation("launch", "batched_decode_plain");
     for &idx in indices {
         ensure_seq_pages(eng, rkv, &mut active[idx], 2, metrics.max_ctx)?;
     }

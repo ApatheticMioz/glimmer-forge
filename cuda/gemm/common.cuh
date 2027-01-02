@@ -37,10 +37,12 @@ extern "C" void glimmer_qe_set_owner(int owner);
 extern "C" int  glimmer_qe_get_owner(void);
 extern "C" void glimmer_qe_init_workspace(int owner, cudaStream_t stream);
 
+extern "C" void glimmer_cuda_fatal_hook(int err, const char* what);
+
 static inline void q4tc_check_cuda(cudaError_t err, const char* what) {
     if (err != cudaSuccess) {
-        std::fprintf(stderr, "FATAL CUDA error in %s: %s (%d)\n", what, cudaGetErrorString(err), (int)err);
-        std::abort();
+        glimmer_cuda_fatal_hook((int)err, what);
+        // The fatal hook writes the diagnostics record and aborts.
     }
 }
 

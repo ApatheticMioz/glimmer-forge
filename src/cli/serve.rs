@@ -373,6 +373,9 @@ pub fn run_serve(
     // Off by default (`DiagnosticsSink::new` returns `Ok(None)`); build
     // before the scheduler so disk-prune forwarding has a live sink.
     let diagnostics_sink = args.build_diagnostics_sink()?;
+    crate::diagnostics::install_cuda_diagnostics(diagnostics_sink.clone());
+    crate::cuda::set_trace_enabled(matches!(args.diagnostics, DiagnosticsModeArg::Trace));
+    crate::cuda::set_cuda_phase("load");
     let video_cfg = args.build_video_config()?;
     tracing::debug!(
         "Video frame extraction config: max_frames={} fps={:.2} max_pixels={} ffmpeg_dir={}",

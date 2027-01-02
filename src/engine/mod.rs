@@ -392,6 +392,7 @@ impl GlimmerEngine {
                 slices,
             };
             let ok = unsafe {
+                crate::cuda::trace_operation("launch", "glimmer_lora_apply_group_fast");
                 glimmer_lora_apply_group_fast(
                     group.a_stacked.ptr,
                     lora.x_buf.ptr,
@@ -411,6 +412,7 @@ impl GlimmerEngine {
         }
         let use_tc = group.use_tensor_core(m) as i32;
         unsafe {
+            crate::cuda::trace_operation("launch", "glimmer_lora_a_stacked");
             glimmer_lora_a_stacked(
                 group.a_stacked.ptr,
                 lora.x_buf.ptr,
@@ -423,6 +425,7 @@ impl GlimmerEngine {
                 self.stream.raw,
             );
             for s in &group.slices {
+                crate::cuda::trace_operation("launch", "glimmer_lora_b_add_slice");
                 glimmer_lora_b_add_slice(
                     s.b.ptr,
                     lora.h_f16_buf.as_ptr(),
@@ -450,6 +453,7 @@ impl GlimmerEngine {
     pub(super) fn apply_lora_group_seq(&self, lora: &TargetLora, group: &LoraGroup, y_ptr: *mut c_void, y_stride: usize, m: usize) {
         let use_tc = group.use_tensor_core(m) as i32;
         unsafe {
+            crate::cuda::trace_operation("launch", "glimmer_lora_a_stacked");
             glimmer_lora_a_stacked(
                 group.a_stacked.ptr,
                 lora.x_buf.ptr,
@@ -462,6 +466,7 @@ impl GlimmerEngine {
                 self.stream.raw,
             );
             for s in &group.slices {
+                crate::cuda::trace_operation("launch", "glimmer_lora_b_add_slice");
                 glimmer_lora_b_add_slice(
                     s.b.ptr,
                     lora.h_f16_buf.as_ptr(),
@@ -488,7 +493,20 @@ impl GlimmerEngine {
 
     #[inline]
     fn launch_q4tc(&self, mat: &Q4TcMatrix, y_ptr: *mut c_void, m: usize, m_pad: usize) {
+        crate::cuda::trace_launch(
+            "q4tc_matmul",
+            (0, 0, 0),
+            (0, 0, 0),
+            0,
+            self.stream.raw,
+            m as u32,
+            m_pad as u32,
+            mat.rows as u32,
+            mat.cols as u32,
+            0,
+        );
         unsafe {
+            crate::cuda::trace_operation("launch", "glimmer_q4tc_matmul");
             glimmer_q4tc_matmul(
                 mat.w.ptr,
                 mat.s.ptr,
@@ -513,6 +531,19 @@ impl GlimmerEngine {
     fn launch_mat(&self, mat: &WeightMat, y_ptr: *mut c_void, m: usize, m_pad: usize) {
         match mat {
             WeightMat::Qe(q) => unsafe {
+                crate::cuda::trace_launch(
+                    "gemm_q4tcqe",
+                    (0, 0, 0),
+                    (0, 0, 0),
+                    0,
+                    self.stream.raw,
+                    m as u32,
+                    m_pad as u32,
+                    q.rows as u32,
+                    q.cols as u32,
+                    0,
+                );
+                crate::cuda::trace_operation("launch", "glimmer_q4tcqe_matmul");
                 glimmer_q4tcqe_matmul(
                     q.w.ptr,
                     q.os.ptr,
@@ -536,6 +567,7 @@ impl GlimmerEngine {
     fn launch_mat_glu(&self, mat: &WeightMat, y_ptr: *mut c_void, m: usize, m_pad: usize) {
         match mat {
             WeightMat::Qe(q) => unsafe {
+                crate::cuda::trace_operation("launch", "glimmer_q4tcqe_matmul_glu");
                 glimmer_q4tcqe_matmul_glu(
                     q.w.ptr,
                     q.os.ptr,
@@ -559,6 +591,7 @@ impl GlimmerEngine {
     fn launch_mat_glu_split(&self, mat: &WeightMat, y_ptr: *mut c_void, m: usize, m_pad: usize) {
         match mat {
             WeightMat::Qe(q) => unsafe {
+                crate::cuda::trace_operation("launch", "glimmer_q4tcqe_matmul_glu_split");
                 glimmer_q4tcqe_matmul_glu_split(
                     q.w.ptr,
                     q.os.ptr,
@@ -583,9 +616,22 @@ impl GlimmerEngine {
     /// dispatch aborts on M >= 5.
     #[inline]
     fn launch_iq(&self, mat: &MixedMatrix, y_ptr: *mut c_void, y_stride: usize, m: usize, m_pad: usize) {
+        crate::cuda::trace_launch(
+            "gemm_iq",
+            (0, 0, 0),
+            (0, 0, 0),
+            0,
+            self.stream.raw,
+            m as u32,
+            m_pad as u32,
+            mat.rows as u32,
+            mat.cols as u32,
+            0,
+        );
         let sx32 = self.scratch.iq_sx32.as_ref().expect("iq_sx32 allocated for MixedIq").as_ptr();
         let xsum16 = self.scratch.iq_xsum16.as_ref().expect("iq_xsum16 allocated for MixedIq").ptr;
         unsafe {
+            crate::cuda::trace_operation("launch", "glimmer_iq_matmul");
             glimmer_iq_matmul(
                 mat.data.ptr,
                 mat.rows as i32,
@@ -640,7 +686,20 @@ impl GlimmerEngine {
     /// first `m_pad` entries of `act_scales`.
     #[inline]
     fn launch_iq_qe(&self, mat: &MixedMatrix, y_ptr: *mut c_void, y_stride: usize, m: usize, m_pad: usize) {
+        crate::cuda::trace_launch(
+            "gemm_iq_qe",
+            (0, 0, 0),
+            (0, 0, 0),
+            0,
+            self.stream.raw,
+            m as u32,
+            m_pad as u32,
+            mat.rows as u32,
+            mat.cols as u32,
+            0,
+        );
         unsafe {
+            crate::cuda::trace_operation("launch", "glimmer_iq_qe_matmul");
             glimmer_iq_qe_matmul(
                 mat.data.ptr,
                 mat.kind as i32,
@@ -670,6 +729,7 @@ impl GlimmerEngine {
         );
         assert!(wk.rows == wv.rows && wk.cols == wv.cols, "launch_iq_qe_q8_kv_pair requires matching K/V shapes");
         unsafe {
+            crate::cuda::trace_operation("launch", "glimmer_iq_qe_q8_kv_pair_mma");
             glimmer_iq_qe_q8_kv_pair_mma(
                 wk.data.ptr,
                 wv.data.ptr,
@@ -690,6 +750,7 @@ impl GlimmerEngine {
     #[inline]
     fn launch_w8a8_iq(&self, mat: &MixedMatrix, y_ptr: *mut c_void, y_stride: usize, y_row_off: usize, m: usize) {
         unsafe {
+            crate::cuda::trace_operation("launch", "glimmer_w8a8_iq_matmul");
             glimmer_w8a8_iq_matmul(
                 mat.data.ptr,
                 mat.rows as i32,
@@ -717,6 +778,7 @@ impl GlimmerEngine {
             WeightMat::Qe(_) => panic!("GLIMMER_W8A8=1 requires GLIMMER_QE=0"),
         };
         unsafe {
+            crate::cuda::trace_operation("launch", "glimmer_w8a8_q4tc_matmul");
             glimmer_w8a8_q4tc_matmul(
                 mat.w.ptr,
                 mat.s.ptr,

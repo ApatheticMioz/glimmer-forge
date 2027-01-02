@@ -57,6 +57,18 @@ impl GlimmerEngine {
     ) -> Result<()> {
         let cfg = &weights.cfg;
         let m_pad = m.div_ceil(8) * 8;
+        crate::cuda::trace_launch(
+            if is_causal_prefill { "forward_q4tc_prefill" } else { "forward_q4tc_decode" },
+            (0, 0, 0),
+            (0, 0, 0),
+            0,
+            self.stream.raw,
+            m as u32,
+            m_pad as u32,
+            0,
+            0,
+            max_kv_len as u32,
+        );
         let kq_scale = 1.0f32 / (cfg.head_dim as f32).sqrt();
         let max_splits_now = (self.scratch.max_batch.max(2048) / m.max(1)).clamp(1, self.scratch.max_splits);
         let tap_t0 = (m - m.min(self.scratch.taps_rows)) as i32;
@@ -68,6 +80,7 @@ impl GlimmerEngine {
         }
 
         unsafe {
+            crate::cuda::trace_operation("launch", "glimmer_precompute_rope");
             glimmer_precompute_rope(
                 self.scratch.cur_meta_ptr(),
                 self.scratch.rope_tab.ptr,
@@ -76,6 +89,7 @@ impl GlimmerEngine {
                 self.stream.raw,
             );
             // 1. Token (or Vision) embedding + unit RMSNorm
+            crate::cuda::trace_operation("launch", "glimmer_embd_lookup_rmsnorm");
             glimmer_embd_lookup_rmsnorm(
                 weights.tok_embd.qs.ptr,
                 weights.tok_embd.sm.ptr,
@@ -97,6 +111,7 @@ impl GlimmerEngine {
                         Some(l) if l.layers[0].qkvg.is_some() => l.x_buf.ptr,
                         _ => std::ptr::null_mut(),
                     };
+                    crate::cuda::trace_operation("launch", "glimmer_rmsnorm_to_qe");
                     glimmer_rmsnorm_to_qe(
                         self.scratch.residual.ptr,
                         weights.layers[0].attn_norm_f16.as_ptr(),
@@ -110,6 +125,7 @@ impl GlimmerEngine {
                         self.stream.raw,
                     );
                 } else {
+                    crate::cuda::trace_operation("launch", "glimmer_rmsnorm_to_q8");
                     glimmer_rmsnorm_to_q8(
                         self.scratch.residual.ptr,
                         weights.layers[0].attn_norm.as_ptr(),

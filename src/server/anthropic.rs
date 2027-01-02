@@ -44,6 +44,7 @@ pub(crate) async fn anthropic_messages_handler(
     Extension(request_id_ext): Extension<RequestId>,
     payload: Result<Json<AnthropicReq>, JsonRejection>,
 ) -> Response {
+    crate::cuda::set_endpoint("anthropic_messages");
     let t_http_recv = std::time::Instant::now();
     let Json(req) = match payload {
         Ok(j) => j,

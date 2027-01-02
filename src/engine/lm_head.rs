@@ -137,6 +137,7 @@ impl GlimmerEngine {
                                 Some(l) if l.lm_head.is_some() => l.x_buf.ptr,
                                 _ => std::ptr::null_mut(),
                             };
+                            crate::cuda::trace_operation("launch", "glimmer_rmsnorm_to_qe");
                             glimmer_rmsnorm_to_qe(
                                 res_ptr,
                                 weights.output_norm_f16.as_ptr(),
@@ -150,6 +151,7 @@ impl GlimmerEngine {
                                 self.stream.raw,
                             );
                         } else {
+                            crate::cuda::trace_operation("launch", "glimmer_rmsnorm_to_q8");
                             glimmer_rmsnorm_to_q8(
                                 res_ptr,
                                 weights.output_norm.as_ptr(),
@@ -169,6 +171,7 @@ impl GlimmerEngine {
                             // No QE rmsnorm-only FFI: norm to f16 in
                             // proj_out, then quantise once into
                             // (act_xq, iq_xsum16 as xs8, act_scales as sx).
+                            crate::cuda::trace_operation("launch", "glimmer_rmsnorm_f16");
                             glimmer_rmsnorm_f16(
                                 res_ptr,
                                 mixed.output_norm.as_ptr(),
@@ -178,6 +181,7 @@ impl GlimmerEngine {
                                 cfg.rms_eps,
                                 self.stream.raw,
                             );
+                            crate::cuda::trace_operation("launch", "glimmer_iq_qe_quant_half");
                             glimmer_iq_qe_quant_half(
                                 self.scratch.proj_out.ptr,
                                 self.iq_qe_xq_ptr(),
@@ -201,6 +205,7 @@ impl GlimmerEngine {
                                 .as_ref()
                                 .expect("iq_xsum16 allocated for MixedIq")
                                 .ptr;
+                            crate::cuda::trace_operation("launch", "glimmer_iq_rmsnorm_only");
                             glimmer_iq_rmsnorm_only(
                                 res_ptr,
                                 mixed.output_norm.as_ptr(),
@@ -231,6 +236,7 @@ impl GlimmerEngine {
                             if !matches!(weights.output, WeightMat::Qe(_)) {
                                 let res_ptr = (self.scratch.residual.ptr as *const u8)
                                     .add(start_row * cfg.n_embd * 2) as *const c_void;
+                                crate::cuda::trace_operation("launch", "glimmer_rmsnorm_f16");
                                 glimmer_rmsnorm_f16(
                                     res_ptr,
                                     weights.output_norm.as_ptr(),
@@ -279,6 +285,7 @@ impl GlimmerEngine {
             } else {
                 (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut())
             };
+            crate::cuda::trace_operation("launch", "glimmer_logit_softcap_topk");
             glimmer_logit_softcap_topk(
                 self.scratch.logits_raw.ptr,
                 self.scratch.topk_tmp_ids.as_mut_ptr(),

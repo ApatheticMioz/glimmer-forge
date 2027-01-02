@@ -20,6 +20,8 @@ mod tests;
 mod answer_reserve_tests;
 #[cfg(test)]
 mod spawn_tests;
+#[cfg(test)]
+mod brutal_tests;
 
 pub(crate) use logprobs::TokenLogprob;
 #[allow(unused_imports)]
@@ -451,6 +453,11 @@ pub fn spawn_scheduler(
                     break;
                 }
                 sync_telemetry(&telemetry, &eng, &active, &m_bg, &mut slots_had_active, &mut rkv, diagnostics.as_deref());
+                crate::cuda::set_kv_runtime_state(
+                    active.iter().map(|s| s.page_tbl.len() as u64).sum(),
+                    eng.kv.max_global_pages as u64,
+                    active.len() as u64,
+                );
                 // Deferred suffix spawns (active.len() > 32 at admission)
                 // fire only once prefill_done, before the decode step.
                 spawn_deferred_suffixes(&mut active, &tok);

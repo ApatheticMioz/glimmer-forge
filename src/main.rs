@@ -1,4 +1,5 @@
 #![allow(clippy::too_many_arguments)] // CUDA launch wrappers mirror kernel argument lists 1:1.
+#![recursion_limit = "256"]
 
 mod answer_reserve;
 mod chat;
@@ -461,6 +462,76 @@ fn run() -> Result<()> {
         }
         _ => None,
     };
+    // Runtime diagnostics config for the fatal CUDA-error bundle (no user
+    // paths: sanitized file name only, opaque fingerprint).
+    let serve_diag = match &cli.cmd {
+        Cmd::Serve(args) => Some(args),
+        _ => None,
+    };
+    let raw_name = model_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "model.gguf".to_string());
+    let model_name: String = raw_name
+        .chars()
+        .map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { '?' })
+        .take(96)
+        .collect();
+    let model_len = std::fs::metadata(&model_path).map(|m| m.len()).unwrap_or(0);
+    let mut fp_bytes = model_name.as_bytes().to_vec();
+    fp_bytes.extend_from_slice(&model_len.to_le_bytes());
+    let model_fingerprint = format!("{:032x}", xxhash_rust::xxh3::xxh3_128(&fp_bytes));
+    let swa_type = match swa_kv_type {
+        SwaKvType::Q8_0 => "q8_0",
+        SwaKvType::Q4_1 => "q4_1",
+    };
+    let (vision_mode, draft_slots, snapshot_cache_mib, diagnostics_mode, lora_enabled) =
+        match serve_diag {
+            Some(args) => {
+                let vision_mode = if args.no_vision {
+                    "off"
+                } else {
+                    match args.vision_mode {
+                        cli::serve::VisionMode::Auto => "auto",
+                        cli::serve::VisionMode::Parked => "parked",
+                        cli::serve::VisionMode::Resident => "resident",
+                    }
+                };
+                let diag = match args.diagnostics {
+                    cli::serve::DiagnosticsModeArg::Off => "off",
+                    cli::serve::DiagnosticsModeArg::Summary => "summary",
+                    cli::serve::DiagnosticsModeArg::Trace => "trace",
+                };
+                (
+                    vision_mode,
+                    if args.no_draft { 0 } else { args.effective_draft_slots() as u64 },
+                    args.snapshot_cache_mib as u64,
+                    diag,
+                    !lora_specs.is_empty(),
+                )
+            }
+            None => ("off", 0, 0, "off", !lora_specs.is_empty()),
+        };
+    cuda::configure_runtime(cuda::CudaRuntimeConfig {
+        model_fingerprint,
+        model_name,
+        backend_profile: if backend.is_mixed() {
+            "profile2_mixed_iq".to_string()
+        } else {
+            "profile1_q4tc".to_string()
+        },
+        max_ctx: max_ctx as u64,
+        max_slots: max_slots as u64,
+        max_batch: max_batch as u64,
+        draft_slots,
+        swa_type: swa_type.to_string(),
+        vision_mode: vision_mode.to_string(),
+        snapshot_cache_mib,
+        lora_enabled,
+        diagnostics_mode: diagnostics_mode.to_string(),
+        build_info: format!("glimmer-forge {}", env!("CARGO_PKG_VERSION")),
+    });
+    cuda::set_cuda_phase("load");
     let lora = TargetLora::load(&lora_specs, &cfg, max_batch)?;
     let mut eng = GlimmerEngine::new_with_lora(
         backend,

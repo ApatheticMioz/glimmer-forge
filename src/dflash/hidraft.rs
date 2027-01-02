@@ -57,6 +57,7 @@ impl DFlash2Drafter {
                         ),
                         "hidraft stage H2D",
                     )?;
+                    crate::cuda::trace_operation("launch", "glimmer_hidraft_stage_q8_to_ring");
                     glimmer_hidraft_stage_q8_to_ring(
                         self.hd_stage_dev.ptr,
                         self.ring_k.ptr,
@@ -124,6 +125,7 @@ impl DFlash2Drafter {
         eng.scratch.page_tbl_dev.copy_from_host_async(bytemuck::cast_slice(page_tbl), stream)?;
         let kq_scale = 1.0f32 / (eng.cfg().head_dim as f32).sqrt();
         unsafe {
+            crate::cuda::trace_operation("launch", "glimmer_hidraft_score_pages");
             glimmer_hidraft_score_pages(
                 eng.kv.hidraft_q_ring.ptr,
                 eng.kv.hidraft_q_pos.as_ptr(),
@@ -209,6 +211,7 @@ impl DFlash2Drafter {
                         ),
                         "hidraft combined H2D",
                     )?;
+                    crate::cuda::trace_operation("launch", "glimmer_hidraft_stage_q8_to_ring");
                     glimmer_hidraft_stage_q8_to_ring(
                         self.hd_stage_dev.ptr,
                         self.ring_k.ptr,
@@ -258,6 +261,7 @@ impl DFlash2Drafter {
                             ),
                             "hidraft batch far H2D",
                         )?;
+                        crate::cuda::trace_operation("launch", "glimmer_hidraft_stage_q8_to_ring");
                         glimmer_hidraft_stage_q8_to_ring(
                             self.hd_stage_dev.ptr,
                             self.ring_k.ptr,

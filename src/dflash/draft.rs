@@ -101,6 +101,7 @@ fn copy_pinned_range_async(
 impl DFlash2Drafter {
     pub(super) fn launch_q4tc(&self, mat: &Q4TcMatrix, y_ptr: *mut c_void, m: usize, m_pad: usize, stream: *mut c_void) {
         unsafe {
+            crate::cuda::trace_operation("launch", "glimmer_q4tc_matmul");
             glimmer_q4tc_matmul(
                 mat.w.ptr, mat.s.ptr, mat.z.ptr,
                 self.act_xq.ptr, self.act_ratios.as_ptr(), self.act_scales.as_ptr(), self.act_sums.ptr,
@@ -112,6 +113,7 @@ impl DFlash2Drafter {
 
     pub(super) fn launch_q4tc_qe(&self, mat: &Q4TcQeMatrix, y_ptr: *mut c_void, m: usize, m_pad: usize, stream: *mut c_void) {
         unsafe {
+            crate::cuda::trace_operation("launch", "glimmer_q4tcqe_matmul");
             glimmer_q4tcqe_matmul(
                 mat.w.ptr, mat.os.ptr, mat.grid.ptr,
                 self.act_xq.ptr, self.act_ratios.ptr, self.act_scales.as_ptr(),
@@ -131,6 +133,7 @@ impl DFlash2Drafter {
 
     pub(super) fn launch_q4kqe(&self, mat: &Q4kQeMatrix, y_ptr: *mut c_void, m: usize, m_pad: usize, stream: *mut c_void) {
         unsafe {
+            crate::cuda::trace_operation("launch", "glimmer_q4kqe_matmul");
             glimmer_q4kqe_matmul(
                 mat.w.ptr,
                 mat.h.ptr,
@@ -170,12 +173,14 @@ impl DFlash2Drafter {
             match mat {
                 DraftWeightMat::Uniform(WeightMat::Qe(_)) => {
                     if dyn_is_f16 {
+                        crate::cuda::trace_operation("launch", "glimmer_dflash_conv_side0_to_qe_h");
                         glimmer_dflash_conv_side0_to_qe_h(
                             h_in, self.dyn_buf.ptr, conv_base.ptr as *const f32,
                             self.act_xq.ptr, self.act_ratios.ptr, self.act_scales.as_mut_ptr(),
                             m as i32, m_pad as i32, block_len as i32, stream,
                         );
                     } else {
+                        crate::cuda::trace_operation("launch", "glimmer_dflash_conv_side0_to_qe");
                         glimmer_dflash_conv_side0_to_qe(
                             h_in, self.dyn_buf.ptr as *const f32, conv_base.ptr as *const f32,
                             self.act_xq.ptr, self.act_ratios.ptr, self.act_scales.as_mut_ptr(),
@@ -185,6 +190,7 @@ impl DFlash2Drafter {
                 }
                 DraftWeightMat::Uniform(WeightMat::Legacy(_)) => {
                     debug_assert!(!dyn_is_f16, "legacy conv_side0_to_q8 requires f32 dyn buffer");
+                    crate::cuda::trace_operation("launch", "glimmer_dflash_conv_side0_to_q8");
                     glimmer_dflash_conv_side0_to_q8(
                         h_in, self.dyn_buf.ptr as *const f32, conv_base.ptr as *const f32,
                         self.act_xq.ptr, self.act_ratios.as_mut_ptr(), self.act_scales.as_mut_ptr(), self.act_sums.ptr,
@@ -193,12 +199,14 @@ impl DFlash2Drafter {
                 }
                 DraftWeightMat::Q4kQe(_) => {
                     if dyn_is_f16 {
+                        crate::cuda::trace_operation("launch", "glimmer_dflash_conv_side0_to_q4kqe_h");
                         glimmer_dflash_conv_side0_to_q4kqe_h(
                             h_in, self.dyn_buf.ptr, conv_base.ptr as *const f32,
                             self.act_xq.ptr, self.xs32_ptr(), self.act_scales.as_mut_ptr(),
                             m as i32, m_pad as i32, block_len as i32, stream,
                         );
                     } else {
+                        crate::cuda::trace_operation("launch", "glimmer_dflash_conv_side0_to_q4kqe");
                         glimmer_dflash_conv_side0_to_q4kqe(
                             h_in, self.dyn_buf.ptr as *const f32, conv_base.ptr as *const f32,
                             self.act_xq.ptr, self.xs32_ptr(), self.act_scales.as_mut_ptr(),
@@ -266,6 +274,7 @@ impl DFlash2Drafter {
             unsafe {
                 match &self.fc {
                     DraftWeightMat::Uniform(WeightMat::Qe(q)) => {
+                        crate::cuda::trace_operation("launch", "glimmer_quant_half_to_qe");
                         glimmer_quant_half_to_qe(
                             src, self.act_xq.ptr, self.act_ratios.ptr,
                             self.act_scales.as_mut_ptr(),
@@ -274,6 +283,7 @@ impl DFlash2Drafter {
                         self.launch_q4tc_qe(q, self.hidden.ptr, chunk, m_pad, stream);
                     }
                     DraftWeightMat::Uniform(WeightMat::Legacy(tc)) => {
+                        crate::cuda::trace_operation("launch", "glimmer_quant_half_to_q8");
                         glimmer_quant_half_to_q8(
                             src, self.act_xq.ptr, self.act_ratios.as_mut_ptr(),
                             self.act_scales.as_mut_ptr(), self.act_sums.ptr,
@@ -282,6 +292,7 @@ impl DFlash2Drafter {
                         self.launch_q4tc(tc, self.hidden.ptr, chunk, m_pad, stream);
                     }
                     DraftWeightMat::Q4kQe(_) => {
+                        crate::cuda::trace_operation("launch", "glimmer_quant_half_to_q4kqe");
                         glimmer_quant_half_to_q4kqe(
                             src, self.act_xq.ptr, self.xs32_ptr(),
                             self.act_scales.as_mut_ptr(),
@@ -292,6 +303,7 @@ impl DFlash2Drafter {
                 }
                 match &self.kv_ctx_all5 {
                     DraftWeightMat::Uniform(WeightMat::Qe(q)) => {
+                        crate::cuda::trace_operation("launch", "glimmer_rmsnorm_to_qe");
                         glimmer_rmsnorm_to_qe(
                             self.hidden.ptr, self.enc_output_norm_f16.as_ptr(),
                             self.act_xq.ptr, self.act_ratios.ptr,
@@ -303,6 +315,7 @@ impl DFlash2Drafter {
                         self.launch_q4tc_qe(q, self.qkv_buf.ptr, chunk, m_pad, stream);
                     }
                     DraftWeightMat::Uniform(WeightMat::Legacy(tc)) => {
+                        crate::cuda::trace_operation("launch", "glimmer_rmsnorm_to_q8");
                         glimmer_rmsnorm_to_q8(
                             self.hidden.ptr, self.enc_output_norm.as_ptr(),
                             self.act_xq.ptr, self.act_ratios.as_mut_ptr(),
@@ -313,6 +326,7 @@ impl DFlash2Drafter {
                         self.launch_q4tc(tc, self.qkv_buf.ptr, chunk, m_pad, stream);
                     }
                     DraftWeightMat::Q4kQe(_) => {
+                        crate::cuda::trace_operation("launch", "glimmer_rmsnorm_to_q4kqe");
                         glimmer_rmsnorm_to_q4kqe(
                             self.hidden.ptr, self.enc_output_norm_f16.as_ptr(),
                             self.act_xq.ptr, self.xs32_ptr(),
@@ -325,6 +339,7 @@ impl DFlash2Drafter {
                     }
                 }
                 if write_ring {
+                    crate::cuda::trace_operation("launch", "glimmer_dflash_ctx_kv_store_all5");
                     glimmer_dflash_ctx_kv_store_all5(
                         self.qkv_buf.ptr,
                         self.k_norms_all5.as_ptr(),
@@ -339,6 +354,7 @@ impl DFlash2Drafter {
                     );
                 }
                 if defer_capture || capture_out.is_some() {
+                    crate::cuda::trace_operation("launch", "glimmer_dflash_ctx_kv_capture_q8");
                     glimmer_dflash_ctx_kv_capture_q8(
                         self.qkv_buf.ptr,
                         self.k_norms_all5.as_ptr(),
@@ -433,6 +449,19 @@ impl DFlash2Drafter {
         if batch_size == 0 || !(2..=DF_MAX_BLOCK).contains(&block_len) || batch_size * block_len > self.max_m {
             bail!("invalid batched draft: B={} block_len={}", batch_size, block_len);
         }
+        crate::cuda::set_cuda_phase("draft");
+        crate::cuda::trace_launch(
+            "dflash_draft_block_batch",
+            (0, 0, 0),
+            (0, 0, 0),
+            0,
+            eng.stream.raw,
+            (batch_size * block_len) as u32,
+            self.max_m as u32,
+            batch_size as u32,
+            block_len as u32,
+            0,
+        );
         let _qe_owner = crate::ffi::QeOwnerGuard::draft();
         let stream = eng.stream.raw;
         let m = batch_size * block_len;

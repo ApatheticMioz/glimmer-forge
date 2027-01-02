@@ -18,6 +18,8 @@ pub mod writer;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod brutal_tests;
 
 pub use export::{export_jsonl, ExportOptions};
 pub use sanitize::AliasTable;

@@ -717,6 +717,7 @@ pub(super) fn admit_waiting(
         let mut restore_ext = super::state::RestoreExtras::default();
         let (mut t_restore_start, mut t_restore_done): (Option<Instant>, Option<Instant>) = (None, None);
         let (matched, mut page_tbl, df_restored, hd_restored) = if req.cache_prompt {
+            crate::cuda::set_request_phase(req.id, "restore");
             let restore_start = Instant::now();
             t_restore_start = Some(restore_start);
             match rkv.match_and_restore(

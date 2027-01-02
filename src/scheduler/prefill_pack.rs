@@ -358,6 +358,10 @@ pub(super) fn step_packed_prefill(
     if indices.is_empty() {
         return Ok(());
     }
+    if let Some(&i) = indices.first() {
+        crate::cuda::set_request_phase(active[i].req_id, "prefill");
+    }
+    crate::cuda::trace_operation("launch", "packed_prefill");
     let cap = ptbl_cap(eng);
 
     // Phase 1: 16-aligned body pass. `start` is resolved after planning
