@@ -88,6 +88,17 @@ impl CacheStateMachine {
                     push(sbest.key, &mut chosen);
                 }
             }
+            // Best turn checkpoint (tool-call step 2 shares the prefix up to
+            // the prefill TurnCkpt, which may diverge from the Reply tail).
+            if chosen.len() < max_n {
+                if let Some(tbest) = snaps
+                    .iter()
+                    .filter(|s| s.tier == SnapTier::Turn)
+                    .max_by_key(|s| (s.touch, s.block_idx, s.key))
+                {
+                    push(tbest.key, &mut chosen);
+                }
+            }
             // Geometric fallbacks from the deepest index halving downward.
             let deepest_idx = snaps
                 .iter()
@@ -116,6 +127,17 @@ impl CacheStateMachine {
                 push(pick.key, &mut chosen);
                 rest.retain(|s| s.key != pick.key);
                 limit = pick.block_idx / 2;
+            }
+            // Never discard unused `max_snaps_per_lineage` slots when a recent
+            // checkpoint sits deeper than `deepest_idx / 2`: backfill up to
+            // `max_n` by recency then depth so a Reply never immediately
+            // evicts the TurnCkpt/previous turn it just extended.
+            rest.sort_by_key(|s| std::cmp::Reverse((s.touch, s.block_idx, s.key)));
+            for s in rest {
+                if chosen.len() >= max_n {
+                    break;
+                }
+                push(s.key, &mut chosen);
             }
             keep.insert(lin, chosen);
         }
@@ -727,12 +749,53 @@ impl CacheStateMachine {
             .map(|t| RecordKey::new(t.kind, t.key))
             .collect();
         victims.extend(tails.into_iter().map(|k| (k, reason)));
-        if victims.is_empty() {
-            return Ok(0);
+        let mem_only_tails: Vec<(RecordKey, BlockKey)> = self
+            .tails
+            .values()
+            .filter(|t| {
+                !t.loc.has_durable_disk()
+                    && !needed_tails.contains(&t.key)
+                    && t.pins == 0
+                    && t.lease == 0
+            })
+            .map(|t| (RecordKey::new(t.kind, t.key), t.key))
+            .collect();
+        for (rk, key) in mem_only_tails {
+            self.tails.remove(&key);
+            self.mem_payloads.remove(&rk);
         }
-        let n = victims.len();
-        self.apply_victims_commit(&victims, Vec::new(), &[], Vec::new(), Vec::new())?;
-        Ok(n)
+        let mut removed = 0usize;
+        if !victims.is_empty() {
+            removed = victims.len();
+            self.apply_victims_commit(&victims, Vec::new(), &[], Vec::new(), Vec::new())?;
+        }
+        // Bottom-up fixpoint pruning of sourceless leaf nodes so default
+        // no-disk + no-RAM eviction never leaks zombie `PageNode` chains.
+        loop {
+            let dead_leaves: Vec<BlockKey> = self
+                .tree
+                .nodes()
+                .filter(|n| {
+                    !n.loc.has_readable_source()
+                        && n.children.is_empty()
+                        && n.pins == 0
+                        && n.lease == 0
+                        && !self.snaps.values().any(|s| s.anchor_page == n.key)
+                })
+                .map(|n| n.key)
+                .collect();
+            if dead_leaves.is_empty() {
+                break;
+            }
+            for key in dead_leaves {
+                if self.tree.remove_leaf(key) {
+                    self.mem_payloads.remove(&RecordKey::page(key));
+                    removed += 1;
+                }
+            }
+            self.bump_version();
+        }
+        Ok(removed)
     }
 
 

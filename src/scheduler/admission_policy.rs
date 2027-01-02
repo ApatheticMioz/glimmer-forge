@@ -3,13 +3,44 @@
 //! Kept separate from `admission.rs` so every branch can be unit-tested
 //! without a CUDA context while `admit_waiting` uses the exact same logic.
 use super::admission::decode_reserve_pages;
+use crate::dflash::HD_TOK_Q8_BYTES;
 use crate::engine::KV_GLOBAL_PAGE;
 use crate::radix::RadixKvManager;
 use crate::vision::EncodedImage;
 use lru::LruCache;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+pub(super) const DRAFTER_RELOAD_COOLDOWN: Duration = Duration::from_secs(30);
+pub(super) const HIDRAFT_MIN_PROMPT: usize = 32_768;
+pub(super) const HIDRAFT_AGGREGATE_CAP_BYTES: usize = 12 * 1024 * 1024 * 1024;
+
+pub(super) fn drafter_reload_attempt_allowed(last_attempt: Option<Instant>, now: Instant) -> bool {
+    last_attempt.is_none_or(|t| now.saturating_duration_since(t) >= DRAFTER_RELOAD_COOLDOWN)
+}
+
+pub(super) fn restored_hidraft_tail_cap(
+    prompt_len: usize,
+    matched: usize,
+    hd_len: usize,
+    hd_cap: usize,
+    cur_hd_bytes: usize,
+) -> Option<usize> {
+    if hd_len != matched.saturating_mul(HD_TOK_Q8_BYTES) {
+        return None;
+    }
+    let need = prompt_len.saturating_add(1024).saturating_mul(HD_TOK_Q8_BYTES);
+    if need > hd_cap || cur_hd_bytes.saturating_add(need) > HIDRAFT_AGGREGATE_CAP_BYTES {
+        return None;
+    }
+    Some(
+        prompt_len
+            .saturating_sub(matched)
+            .saturating_add(512)
+            .saturating_mul(HD_TOK_Q8_BYTES),
+    )
+}
 
 /// Encoded images (host RAM, ~13 MB each) by content hash. Byte-budgeted true
 /// LRU (512 MiB default, capped at 256 entries as a safety backstop) so long
@@ -171,6 +202,57 @@ pub(super) fn can_look_ahead_past_room_block(
     starve_limit: Duration,
 ) -> bool {
     skipped_for_room < lookahead_cap && oldest_wait < starve_limit
+}
+
+type RoomBackoff = (usize, usize, std::time::Instant);
+
+fn room_backoff_map() -> &'static std::sync::Mutex<std::collections::HashMap<u64, RoomBackoff>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static BACKOFF: OnceLock<Mutex<HashMap<u64, RoomBackoff>>> = OnceLock::new();
+    BACKOFF.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Tracks requests whose restore/alloc failed due to insufficient GPU room so
+/// `admit_waiting` does not re-run `match_and_restore` / disk reads every 2 ms
+/// while the GPU pool state is unchanged.
+pub(super) fn room_backoff_active(
+    req_id: u64,
+    free_pages: usize,
+    evictable_pages: usize,
+    now: std::time::Instant,
+) -> bool {
+    let Ok(mut guard) = room_backoff_map().lock() else {
+        return false;
+    };
+    guard.retain(|_, (_, _, until)| *until > now);
+    if let Some(&(prev_free, prev_evict, until)) = guard.get(&req_id) {
+        if until > now && free_pages <= prev_free && evictable_pages <= prev_evict {
+            return true;
+        }
+        guard.remove(&req_id);
+    }
+    false
+}
+
+pub(super) fn record_room_backoff(
+    req_id: u64,
+    free_pages: usize,
+    evictable_pages: usize,
+    now: std::time::Instant,
+) {
+    if let Ok(mut guard) = room_backoff_map().lock() {
+        guard.insert(
+            req_id,
+            (free_pages, evictable_pages, now + Duration::from_millis(50)),
+        );
+    }
+}
+
+pub(super) fn clear_room_backoff(req_id: u64) {
+    if let Ok(mut guard) = room_backoff_map().lock() {
+        guard.remove(&req_id);
+    }
 }
 
 #[cfg(test)]

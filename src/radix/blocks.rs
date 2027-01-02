@@ -11,7 +11,7 @@ use super::kvcore::components::ComponentKind;
 use super::kvcore::keys::{BlockKey, NamespaceKey};
 use super::kvcore::machine::CacheStateMachine;
 use super::kvcore::records::{
-    CoreConfig, DropReason, RecordKey, RecordKind,
+    CoreConfig, RecordKey, RecordKind,
     RestoreReport as CoreRestoreReport, SnapTier as CoreSnapTier,
 };
 use super::tier::{DiskKvTier, DiskTierStats, DiscoveredBlock};
@@ -20,14 +20,14 @@ use crate::engine::{PagedKvPool, KV_GLOBAL_PAGE};
 use anyhow::Result;
 use std::collections::VecDeque;
 use std::sync::Arc;
-use super::blocks_capture::capture_gpu_page;
 pub(crate) use super::blocks_capture::capture_gpu_page_public;
 
 pub const RADIX_SUB_ALIGN: usize = 16;
 pub const SNAP_MIN_TOKENS: usize = 512;
 pub const SNAP_SYSTEM_MIN_TOKENS: usize = 128;
 pub const SNAP_BUDGET_BYTES: usize = 384 * 1024 * 1024;
-pub const MAX_HIDRAFT_SNAP_BYTES: usize = 1024 * 1024 * 1024;
+#[allow(dead_code)]
+pub const MAX_HIDRAFT_SNAP_BYTES: usize = usize::MAX;
 const PRUNE_EVENTS_CAP: usize = 256;
 
 pub type SnapTier = CoreSnapTier;
@@ -62,7 +62,12 @@ pub fn resolve_snap_budget_bytes() -> Result<usize, String> {
     }
 }
 pub fn hidraft_snap_budget_bytes() -> usize {
-    MAX_HIDRAFT_SNAP_BYTES.min(resolve_snap_budget_bytes().unwrap_or(SNAP_BUDGET_BYTES))
+    if let Ok(raw) = std::env::var("GLIMMER_HIDRAFT_SNAP_MIB") {
+        if let Ok(bytes) = parse_snap_budget_mib(&raw) {
+            return bytes;
+        }
+    }
+    resolve_snap_budget_bytes().unwrap_or(SNAP_BUDGET_BYTES)
 }
 
 #[derive(Debug, Clone)]
@@ -92,19 +97,19 @@ pub struct RadixKvManager {
     pub miss_no_snap: u64,
     pub(crate) core: CoreFacade,
     ns: NamespaceKey,
-    page_bytes: usize,
+    pub(crate) page_bytes: usize,
     pub(crate) active_refs: Vec<u32>,
     pub(crate) block_refs: Vec<u32>,
-    ram_budget_bytes: usize,
+    pub(crate) ram_budget_bytes: usize,
     pub(crate) ram_spills: u64,
     pub(crate) ram_restores: u64,
     ram_evictions: u64,
-    disk_tier: Option<DiskKvTier>,
-    spill_stream: Option<CudaStream>,
-    snap_evictions: u64,
+    pub(crate) disk_tier: Option<DiskKvTier>,
+    pub(crate) spill_stream: Option<CudaStream>,
+    pub(crate) snap_evictions: u64,
     hidraft_strips: u64,
     pub(crate) dflash_strips: u64,
-    snap_budget: usize,
+    pub(crate) snap_budget: usize,
     pub(crate) hidraft_budget: usize,
     prune_events: VecDeque<DiskPruneEvent>,
     pub(crate) evict_select_ms: f64,
@@ -187,11 +192,14 @@ impl RadixKvManager {
             cfg.min_free_bytes = tier.reserve;
             cfg.max_snaps_per_lineage = 3;
             cfg.page_disk_hint = page_bytes as u64;
-            let machine = match CacheStateMachine::open(
+            cfg.ram_budget_bytes = ram_budget_bytes;
+            let free_space = tier.free_space_provider();
+            let machine = match CacheStateMachine::open_with_free_space(
                 &tier.namespace_dir,
                 ns.clone(),
                 cfg,
                 Arc::new(super::kvcore::files::FsOps),
+                free_space,
             ) {
                 Ok(m) => m,
                 Err(e) => {
@@ -232,6 +240,7 @@ impl RadixKvManager {
         mgr.page_bytes = page_bytes;
         mgr.core.machine_mut().cfg.page_disk_hint = page_bytes as u64;
         mgr.ram_budget_bytes = ram_budget_bytes;
+        mgr.core.machine_mut().cfg.ram_budget_bytes = ram_budget_bytes;
         if (ram_budget_bytes > 0 || mgr.disk_tier.is_some()) && page_bytes > 0 {
             mgr.spill_stream = Some(stream);
         }
@@ -369,15 +378,10 @@ impl RadixKvManager {
     }
     pub fn ram_evictions(&self) -> u64 {
         self.ram_evictions
+            .saturating_add(self.core.machine().counters.ram_evictions)
     }
     pub fn ram_used_bytes(&self) -> usize {
-        self.core
-            .machine()
-            .tree
-            .nodes()
-            .filter(|n| n.loc.ram)
-            .count()
-            * self.page_bytes
+        self.core.machine().ram_page_bytes()
     }
     pub fn clear_dflash_bindings(&mut self) {
         let keys: Vec<BlockKey> = self
@@ -401,7 +405,7 @@ impl RadixKvManager {
         self.prune_events.drain(..).collect()
     }
 
-    fn record_prune(&mut self, hash: u64, page_idx: usize, reason: &'static str, had_durable: bool, hit_turn: bool) {
+    pub(crate) fn record_prune(&mut self, hash: u64, page_idx: usize, reason: &'static str, had_durable: bool, hit_turn: bool) {
         if self.prune_events.len() >= PRUNE_EVENTS_CAP {
             self.prune_events.pop_front();
         }
@@ -434,190 +438,11 @@ impl RadixKvManager {
         }
         Ok(pages)
     }
-    fn evict_one_snapshot(&mut self) -> bool {
-        let victim = self
-            .core
-            .machine()
-            .snaps
-            .values()
-            .filter(|s| s.pins == 0 && s.lease == 0)
-            .min_by_key(|s| (s.touch, s.key))
-            .map(|s| s.key);
-        let Some(key) = victim else { return false };
-        // Only count/report success when invalidation actually happened:
-        // a DB/poisoned failure leaves the snapshot in place, and reporting
-        // `true` here would make the caller retry the same victim forever.
-        let invalidated = self
-            .core
-            .machine_mut()
-            .invalidate_snapshot(key, DropReason::EvictedCap)
-            .is_ok()
-            && !self.core.machine().snaps.contains_key(&key);
-        if !invalidated {
-            return false;
-        }
-        self.snap_evictions += 1;
-        true
-    }
-
-    fn evict_one_leaf(&mut self, kv: &mut PagedKvPool) -> bool {
-        // Iterative, bounded: each successful snapshot eviction removes
-        // exactly one snapshot, so snapshot attempts are capped at the
-        // initial snapshot count + 1. A DB/poisoned failure (or a snapshot
-        // eviction that does not remove its victim) returns `false`
-        // instead of recursing onto the same victim until stack overflow.
-        let snap_bound = self.core.machine().snaps.len() + 1;
-        let mut snapshot_attempts = 0usize;
-        loop {
-            let t_select = std::time::Instant::now();
-            let victim = {
-                let m = self.core.machine();
-                m.tree
-                    .nodes()
-                    .filter(|n| {
-                        n.children.is_empty()
-                            && n.pins == 0
-                            && n.lease == 0
-                            && n.comp(ComponentKind::Full).present
-                            && n.loc.gpu.is_some_and(|slot| {
-                                let s = slot as usize;
-                                s < self.active_refs.len() && self.active_refs[s] == 0
-                            })
-                            && !m.snaps.values().any(|sp| sp.anchor_page == n.key)
-                    })
-                    .min_by_key(|n| (n.comp(ComponentKind::Full).last_use, n.key))
-                    .map(|n| (n.key, n.block_idx, n.loc))
-            };
-            let Some((key, block_idx, loc)) = victim else {
-                self.evict_select_ms += t_select.elapsed().as_secs_f64() * 1000.0;
-                self.evict_select_count += 1;
-                if snapshot_attempts >= snap_bound {
-                    return false;
-                }
-                snapshot_attempts += 1;
-                if !self.evict_one_snapshot() {
-                    return false;
-                }
-                continue;
-            };
-            self.evict_select_ms += t_select.elapsed().as_secs_f64() * 1000.0;
-            self.evict_select_count += 1;
-            let hash = key.0 as u64;
-            let gpu = loc.gpu.unwrap() as i32;
-            let had_durable = loc.has_durable_disk();
-            let hit_turn = self
-                .core
-                .machine()
-                .snapped(key)
-                .is_some_and(|s| s.tier == SnapTier::Turn);
-            let mut spilled = false;
-            if self.disk_tier.is_some() && self.page_bytes > 0 {
-                let t_d2h = std::time::Instant::now();
-                let payload = capture_gpu_page(kv, gpu, self.page_bytes, self.spill_stream);
-                self.evict_d2h_ms += t_d2h.elapsed().as_secs_f64() * 1000.0;
-                if let Some(payload) = payload {
-                    self.evict_d2h_pages += 1;
-                    self.core
-                        .machine_mut()
-                        .store_mem_payload(RecordKey::page(key), Arc::from(payload));
-                    let t_spill = std::time::Instant::now();
-                    spilled = self
-                        .core
-                        .machine_mut()
-                        .spill_page(key, self.page_bytes as u64);
-                    self.evict_spill_ms += t_spill.elapsed().as_secs_f64() * 1000.0;
-                    if spilled {
-                        self.evict_spill_pages += 1;
-                        self.evict_spill_bytes += self.page_bytes as u64;
-                        self.ram_spills += 1;
-                    }
-                }
-            }
-            if !spilled {
-                if self.ram_budget_bytes >= self.page_bytes && self.page_bytes > 0 {
-                    self.ram_spills += 1;
-                }
-                // Drop from core tree (no disk durable copy kept).
-                let m = self.core.machine_mut();
-                m.tree.remove_leaf(key);
-                m.mem_payloads.remove(&RecordKey::page(key));
-                m.bump_version();
-            } else {
-                self.core.machine_mut().set_gpu_slot(key, None);
-            }
-            let idx = gpu as usize;
-            self.active_refs[idx] = 0;
-            self.block_refs[idx] = self.block_refs[idx].saturating_sub(1);
-            if self.active_refs[idx] == 0 && self.block_refs[idx] == 0 {
-                kv.free_pages.push(gpu);
-            }
-            self.evictions += 1;
-            self.record_prune(hash, block_idx as usize, "evicted", had_durable, hit_turn);
-            return true;
-        }
-    }
-
     pub fn active_pages(&self) -> usize {
         self.active_refs.iter().filter(|&&r| r > 0).count()
     }
     pub fn occupied_pages(&self, kv: &PagedKvPool) -> usize {
         kv.max_global_pages.saturating_sub(kv.free_pages.len())
-    }
-    pub fn count_evictable_pages(&self) -> usize {
-        let m = self.core.machine();
-        let mut sim_children: std::collections::HashMap<BlockKey, u32> =
-            std::collections::HashMap::new();
-        for n in m.tree.nodes() {
-            sim_children.entry(n.key).or_insert(0);
-        }
-        for n in m.tree.nodes() {
-            if let Some(p) = n.parent {
-                if let Some(c) = sim_children.get_mut(&p) {
-                    *c += 1;
-                }
-            }
-        }
-        let mut queue: Vec<BlockKey> = Vec::new();
-        for n in m.tree.nodes() {
-            if sim_children.get(&n.key).copied().unwrap_or(0) == 0
-                && n.comp(ComponentKind::Full).present
-                && n.loc.gpu.is_some_and(|slot| {
-                    let s = slot as usize;
-                    s < self.active_refs.len() && self.active_refs[s] == 0
-                })
-            {
-                queue.push(n.key);
-            }
-        }
-        let mut evictable = 0usize;
-        let mut peeled: std::collections::HashSet<BlockKey> = std::collections::HashSet::new();
-        while let Some(h) = queue.pop() {
-            if !peeled.insert(h) {
-                continue;
-            }
-            let Some(n) = m.tree.node(h) else { continue };
-            if n.loc.gpu.is_some() {
-                evictable += 1;
-            }
-            if let Some(p) = n.parent {
-                if let Some(c) = sim_children.get_mut(&p) {
-                    *c = c.saturating_sub(1);
-                    if *c == 0 {
-                        if let Some(pn) = m.tree.node(p) {
-                            if pn.comp(ComponentKind::Full).present
-                                && pn.loc.gpu.is_some_and(|slot| {
-                                    let s = slot as usize;
-                                    s < self.active_refs.len() && self.active_refs[s] == 0
-                                })
-                            {
-                                queue.push(p);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        evictable
     }
 
     pub fn matched_prefix_loc_counts(&self, tokens: &[u32], matched_tokens: usize) -> (usize, usize, bool) {
@@ -859,6 +684,7 @@ impl RadixKvManager {
             tracing::debug!(?snap_key, ?err, "snapshot admission rejected by core capacity policy");
             return false;
         }
+        self.enforce_snap_budget(Some(snap_key));
         true
     }
 
@@ -919,6 +745,10 @@ impl RadixKvManager {
                 drop: None,
             },
         );
+        self.core
+            .machine_mut()
+            .snap_closure_expected
+            .insert(key, Vec::new());
         self.core.machine_mut().bump_version();
     }
 

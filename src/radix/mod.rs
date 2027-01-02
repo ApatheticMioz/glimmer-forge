@@ -7,10 +7,12 @@
 mod adapter_capture;
 mod blocks;
 mod blocks_capture;
+mod blocks_evict;
 mod disk_fingerprint;
 mod namespace_lock;
 pub mod kvcore;
 mod restore;
+mod restore_insert;
 mod restore_report;
 mod restore_tails;
 mod restore_types;

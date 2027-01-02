@@ -4,10 +4,12 @@
 
 use super::keys::BlockKey;
 use super::records::RecordKind;
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 pub trait FileOps: Send + Sync {
     /// Write payload to a temp file, fsync it, then atomically rename to
@@ -134,6 +136,43 @@ impl FileOps for FsOps {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e),
         })
+    }
+}
+
+/// In-memory `FileOps` used when no disk tier (`--kv-cache-dir`) is
+/// configured: zero directory creation, zero disk writes, zero fsync stalls.
+#[derive(Default)]
+pub struct MemFileOps {
+    blobs: Mutex<HashMap<PathBuf, Vec<u8>>>,
+}
+
+impl FileOps for MemFileOps {
+    fn publish(&self, final_path: &Path, payload: &[u8]) -> std::io::Result<()> {
+        let mut guard = self
+            .blobs
+            .lock()
+            .map_err(|_| std::io::Error::other("MemFileOps lock poisoned"))?;
+        guard.insert(final_path.to_path_buf(), payload.to_vec());
+        Ok(())
+    }
+
+    fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        let guard = self
+            .blobs
+            .lock()
+            .map_err(|_| std::io::Error::other("MemFileOps lock poisoned"))?;
+        guard.get(path).cloned().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "in-memory blob not found")
+        })
+    }
+
+    fn unlink(&self, path: &Path) -> std::io::Result<()> {
+        let mut guard = self
+            .blobs
+            .lock()
+            .map_err(|_| std::io::Error::other("MemFileOps lock poisoned"))?;
+        guard.remove(path);
+        Ok(())
     }
 }
 

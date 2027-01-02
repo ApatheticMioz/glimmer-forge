@@ -500,7 +500,18 @@ impl CacheStateMachine {
     /// invalidation of corrupt snapshots and exact fallback diagnostics.
     /// There is no fixed retry ladder: every invalidation is real, driven by
     /// an actual failed asset, and loops until no deeper candidate remains.
+    #[cfg(test)]
     pub fn restore(&mut self, prompt: &[BlockKey]) -> RestoreReport {
+        self.restore_inner(prompt, false)
+    }
+
+    /// Restore while keeping the closure lease active until the caller
+    /// finishes `alloc_pages` and payload reads, then calls `release_lease`.
+    pub(crate) fn restore_holding_lease(&mut self, prompt: &[BlockKey]) -> RestoreReport {
+        self.restore_inner(prompt, true)
+    }
+
+    fn restore_inner(&mut self, prompt: &[BlockKey], hold_lease: bool) -> RestoreReport {
         if self.ensure_writable().is_err() {
             return RestoreReport {
                 correlation_id: self.state_version,
@@ -618,7 +629,12 @@ impl CacheStateMachine {
                             }
                         }
                     }
-                    self.release_lease(lease_id);
+                    let returned_lease = if hold_lease {
+                        Some(lease_id)
+                    } else {
+                        self.release_lease(lease_id);
+                        None
+                    };
                     // Touch selected snap + chain recency (recency independent
                     // of transfer pins; pins were separate lease counters).
                     let touch = self.tick;
@@ -644,7 +660,9 @@ impl CacheStateMachine {
                     for p in chain.drain(..) {
                         touch_keys.push(RecordKey::page(p));
                     }
-                    // Persist recency seq in the eviction index.
+                    // Persist recency seq in SQLite only on disk restores:
+                    // pure VRAM/RAM hits must never stall the GPU scheduler
+                    // thread with a synchronous FULL fsync.
                     let mut touches: Vec<(RecordKey, u64)> = Vec::new();
                     for k in &touch_keys {
                         if self.has_disk_slot(*k) {
@@ -653,7 +671,9 @@ impl CacheStateMachine {
                             touches.push((*k, s));
                         }
                     }
-                    let _ = self.commit_db(&[], &[], &[], &touches, &[]);
+                    if !self.in_memory && from_disk > 0 && !touches.is_empty() {
+                        let _ = self.commit_db(&[], &[], &[], &touches, &[]);
+                    }
                     // Update stored seq fields for touched records.
                     for (k, seq) in &touches {
                         match k.kind {
@@ -742,7 +762,7 @@ impl CacheStateMachine {
                         deepest_usable_page_idx: Some(idx),
                         deepest_usable_tokens: effective,
                         eviction_id,
-                        lease: None,
+                        lease: returned_lease,
                         pages_from_gpu: from_gpu,
                         pages_from_ram: from_ram,
                         pages_from_disk: from_disk,
@@ -820,13 +840,15 @@ impl CacheStateMachine {
                     let remaining: Vec<BlockKey> = new_live
                         .into_iter()
                         .filter(|k| {
-                            self.snaps
-                                .get(k)
-                                .is_some_and(|s| s.block_idx < snap.block_idx)
+                            *k != snap.key
+                                && self
+                                    .snaps
+                                    .get(k)
+                                    .is_some_and(|s| s.block_idx <= snap.block_idx)
                         })
                         .collect();
                     if !remaining.is_empty() {
-                        let sub = self.restore(prompt);
+                        let sub = self.restore_inner(prompt, hold_lease);
                         let mut merged: RestoreReport = sub;
                         merged.initial_deepest_candidate = initial_deepest;
                         merged.structural_tokens = structural_tokens.max(merged.structural_tokens);

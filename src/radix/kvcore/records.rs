@@ -540,6 +540,8 @@ pub struct CoreConfig {
     pub page_disk_hint: u64,
     /// Maximum snapshot bytes per lineage (optional quota; 0 = unlimited).
     pub max_snap_bytes_per_lineage: u64,
+    /// Host RAM page-payload budget in bytes (`--kv-ram-mib`; 0 = unbounded/disabled).
+    pub ram_budget_bytes: usize,
     pub drop_ring_cap: usize,
     pub grave_cap: u64,
 }
@@ -552,6 +554,7 @@ impl CoreConfig {
             max_snaps_per_lineage: 3,
             page_disk_hint: 2,
             max_snap_bytes_per_lineage: 0,
+            ram_budget_bytes: 0,
             drop_ring_cap: 256,
             grave_cap: 4096,
         }
@@ -573,6 +576,7 @@ pub struct Counters {
     pub snapshots_admitted: u64,
     pub snapshots_rejected: u64,
     pub delete_retries: u64,
+    pub ram_evictions: u64,
     pub restore_truncated_by_reason: Vec<(String, u64)>,
     pub restore_fallback_by_reason: Vec<(String, u64)>,
     pub restore_eviction_miss_by_reason: Vec<(String, u64)>,

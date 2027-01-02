@@ -21,3 +21,6 @@ mod recovery_port_tests;
 
 #[path = "tests_live_fixes.rs"]
 mod live_fixes_tests;
+
+#[path = "tests_invariants.rs"]
+mod invariant_tests;

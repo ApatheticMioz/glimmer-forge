@@ -89,6 +89,7 @@ pub struct CacheStateMachine {
     pub(crate) drop_ring: VecDeque<DropEvent>,
     pub(crate) ready: bool,
     pub(crate) poisoned: bool,
+    pub(crate) in_memory: bool,
     pub(crate) recovery: super::recovery::RecoveryReport,
     /// In-memory payload cache for GPU/RAM-resident records (single owner).
     pub(crate) mem_payloads: HashMap<RecordKey, Arc<[u8]>>,
@@ -99,6 +100,7 @@ pub struct CacheStateMachine {
 impl CacheStateMachine {
     /// Open a namespace, recovering from SQLite + content-addressed files
     /// before the state machine becomes `ready`.
+    #[cfg(test)]
     pub fn open(
         base_dir: &Path,
         ns: NamespaceKey,
@@ -142,6 +144,7 @@ impl CacheStateMachine {
             drop_ring: VecDeque::new(),
             ready: false,
             poisoned: false,
+            in_memory: false,
             recovery: super::recovery::RecoveryReport::default(),
             mem_payloads: HashMap::new(),
             _namespace_lock: Some(namespace_lock),
@@ -151,29 +154,27 @@ impl CacheStateMachine {
         Ok(machine)
     }
 
-    /// Open an in-memory namespace (no disk tier) using SQLite `:memory:` and a
-    /// unique scratch directory for the payload file layer.
+    /// Open an in-memory namespace (no disk tier) using SQLite `:memory:` and
+    /// an in-memory `MemFileOps` store — zero directories, zero blob writes,
+    /// zero fsyncs on disk.
     pub fn open_in_memory(ns: NamespaceKey, cfg: CoreConfig) -> Result<Self> {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let base_dir = std::env::temp_dir().join(format!("glimmer-kv-mem-{}-{seq}", std::process::id()));
-        std::fs::create_dir_all(&base_dir)?;
+        let base_dir = PathBuf::from(format!("mem://glimmer-kv-mem-{}-{seq}", std::process::id()));
         let db = super::db::MetaDb::open_in_memory(ns.fingerprint())?;
-        let mut machine = Self {
-            cfg, ns, base_dir, db, io: Arc::new(super::files::FsOps),
+        let machine = Self {
+            cfg, ns, base_dir, db, io: Arc::new(super::files::MemFileOps::default()),
             free_space: Arc::new(UnlimitedFreeSpace),
             tree: RadixTree::new(), snaps: BTreeMap::new(),
             snap_closure_expected: BTreeMap::new(), tails: BTreeMap::new(),
             graves: HashMap::new(), leases: HashMap::new(), next_lease_id: 1,
             next_gen: 1, next_seq: 1, tick: 1, state_version: 0,
             counters: Counters::default(), drop_ring: VecDeque::new(),
-            ready: false, poisoned: false,
+            ready: true, poisoned: false, in_memory: true,
             recovery: super::recovery::RecoveryReport::default(),
             mem_payloads: HashMap::new(),
             _namespace_lock: None,
         };
-        super::recovery::recover(&mut machine)?;
-        machine.ready = true;
         Ok(machine)
     }
 
@@ -188,11 +189,89 @@ impl CacheStateMachine {
         let _ = self.db.checkpoint_truncate();
     }
 
+    pub fn ram_page_bytes(&self) -> usize {
+        self.mem_payloads
+            .iter()
+            .filter(|(k, _)| k.kind == RecordKind::Page)
+            .map(|(_, v)| v.len())
+            .sum()
+    }
+
+    pub fn enforce_ram_budget(&mut self, protect: Option<RecordKey>) -> u64 {
+        let budget = self.cfg.ram_budget_bytes;
+        if budget == 0 {
+            return 0;
+        }
+        let mut evicted = 0u64;
+        loop {
+            if self.ram_page_bytes() <= budget {
+                break;
+            }
+            // Prefer evicting RAM copies that already have another readable
+            // source (GPU or durable disk) so snapshots stay restorable.
+            let pick_backed = |backed_only: bool| -> Option<RecordKey> {
+                self.mem_payloads
+                    .keys()
+                    .filter(|k| k.kind == RecordKind::Page && Some(**k) != protect)
+                    .filter_map(|k| {
+                        let n = self.tree.node(k.hash)?;
+                        if n.pins > 0 || n.lease > 0 {
+                            return None;
+                        }
+                        let backed = n.loc.gpu.is_some() || n.loc.has_durable_disk();
+                        if backed_only && !backed {
+                            return None;
+                        }
+                        if !backed_only {
+                            let snap_uses = self.snaps.values().any(|s| {
+                                self.tree
+                                    .chain_of(s.anchor_page)
+                                    .is_some_and(|c| c.contains(&n.key))
+                            });
+                            if snap_uses {
+                                return None;
+                            }
+                        }
+                        Some((*k, (n.touch, n.key)))
+                    })
+                    .min_by_key(|(_, ord)| *ord)
+                    .map(|(k, _)| k)
+            };
+            let Some(victim) = pick_backed(true).or_else(|| pick_backed(false)) else {
+                // No backed or snap-free page left (e.g. no-disk + --kv-ram-mib > 0):
+                // evict the oldest unpinned/unleased snapshot to release its chain,
+                // then retry. Stop if no snapshot can be invalidated.
+                let snap_victim = self
+                    .snaps
+                    .values()
+                    .filter(|s| s.pins == 0 && s.lease == 0)
+                    .min_by_key(|s| (s.touch, s.key))
+                    .map(|s| s.key);
+                let Some(sk) = snap_victim else {
+                    break;
+                };
+                if self.invalidate_snapshot(sk, DropReason::EvictedCap).is_err()
+                    || self.snaps.contains_key(&sk)
+                {
+                    break;
+                }
+                continue;
+            };
+            self.drop_mem_payload(victim);
+            self.counters.ram_evictions += 1;
+            evicted += 1;
+        }
+        evicted
+    }
+
     pub fn store_mem_payload(&mut self, key: RecordKey, payload: Arc<[u8]>) {
         self.mem_payloads.insert(key, payload);
         match key.kind {
             RecordKind::Page => {
                 if let Some(n) = self.tree.node_mut(key.hash) { n.loc.ram = true; }
+                if self.cfg.ram_budget_bytes > 0 {
+                    self.enforce_ram_budget(Some(key));
+                }
             }
             RecordKind::Snap => {
                 if let Some(s) = self.snaps.get_mut(&key.hash) { s.loc.ram = true; }
@@ -206,6 +285,17 @@ impl CacheStateMachine {
 
     pub fn drop_mem_payload(&mut self, key: RecordKey) {
         self.mem_payloads.remove(&key);
+        match key.kind {
+            RecordKind::Page => {
+                if let Some(n) = self.tree.node_mut(key.hash) { n.loc.ram = false; }
+            }
+            RecordKind::Snap => {
+                if let Some(s) = self.snaps.get_mut(&key.hash) { s.loc.ram = false; }
+            }
+            _ => {
+                if let Some(t) = self.tails.get_mut(&key.hash) { t.loc.ram = false; }
+            }
+        }
     }
 
     /// Read a record payload from the in-memory cache or its verified disk blob.
@@ -683,6 +773,7 @@ impl CacheStateMachine {
                 }
                 if should_remove_node {
                     self.tree.remove_leaf(key.hash);
+                    self.mem_payloads.remove(&RecordKey::page(key.hash));
                 }
             }
             RecordKind::Snap => {
@@ -693,6 +784,7 @@ impl CacheStateMachine {
             }
             _ => {
                 if let Some(t) = self.tails.remove(&key.hash) {
+                    self.mem_payloads.remove(&RecordKey::new(t.kind, key.hash));
                     if let Some(node) = self.tree.node_mut(t.anchor_page) {
                         for c in ComponentKind::ALL {
                             let cs = node.comp_mut(c);

@@ -211,6 +211,10 @@ fn attack_swa_wrap_snapshot_closure_uses_required_ring_pages_only() {
     );
     assert_eq!(pages, (1..34).collect::<Vec<u32>>());
     let mut kv2 = adapter_kv();
+    kv2.free_pages.retain(|&p| {
+        let idx = p as usize;
+        idx < rkv.active_refs.len() && rkv.active_refs[idx] == 0 && rkv.block_refs[idx] == 0
+    });
     let out = rkv
         .match_and_restore(&mut kv2, None, &tokens, 0, 0, std::ptr::null_mut())
         .unwrap();

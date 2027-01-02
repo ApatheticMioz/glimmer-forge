@@ -66,6 +66,21 @@ pub fn compute_layout_fingerprint(inp: &LayoutFingerprintInputs<'_>) -> Result<u
             hasher.update(&content.to_le_bytes());
         }
     }
+    if let Some(draft_path) = inp.draft_path {
+        let mut dfile = std::fs::File::open(draft_path)
+            .with_context(|| format!("opening draft {}", draft_path.display()))?;
+        let dlen = dfile.metadata()?.len();
+        let dsample = (1usize << 20).min(dlen as usize);
+        let dlast = dlen.saturating_sub(dsample as u64);
+        hasher.update(b"FGKV-draft-v1\0");
+        hasher.update(&dlen.to_le_bytes());
+        for offset in [0u64, dlast / 2, dlast] {
+            let mut buf = vec![0u8; dsample];
+            dfile.seek(SeekFrom::Start(offset))?;
+            dfile.read_exact(&mut buf)?;
+            hasher.update(&buf);
+        }
+    }
     Ok(hasher.digest128())
 }
 
@@ -80,6 +95,9 @@ pub struct LayoutFingerprintInputs<'a> {
     /// adapter edit cannot reuse KV cached against the old weights.
     pub loras: &'a [(String, f32, u128)],
     pub projections: &'a [(String, f32, u128)],
+    /// Optional DFlash-2 drafter GGUF; switching drafter invalidates cached
+    /// draft tail blocks.
+    pub draft_path: Option<&'a Path>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -298,6 +316,14 @@ fn probe_free_bytes(path: &Path) -> u64 {
     1u64 << 40
 }
 
+pub(crate) struct OsFreeSpace(PathBuf);
+
+impl super::kvcore::machine::FreeSpaceProvider for OsFreeSpace {
+    fn free_bytes(&self) -> u64 {
+        probe_free_bytes(&self.0)
+    }
+}
+
 /// Configuration + live telemetry handle for a disk KV namespace. The durable
 /// namespace state itself is owned by `kvcore::CacheStateMachine`.
 #[derive(Clone)]
@@ -370,6 +396,12 @@ impl DiskKvTier {
     pub fn reserve_bytes(&self) -> u64 {
         self.shared.reserve_bytes.load(Ordering::SeqCst)
     }
+    pub(crate) fn free_space_provider(
+        &self,
+    ) -> Arc<dyn super::kvcore::machine::FreeSpaceProvider> {
+        Arc::new(OsFreeSpace(self.namespace_dir.clone()))
+    }
+
     pub fn refresh_free_space(&self) -> bool {
         let free = probe_free_bytes(&self.namespace_dir);
         self.shared.free_bytes.store(free, Ordering::SeqCst);

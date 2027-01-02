@@ -3,12 +3,8 @@
 //! insertion. All cache policy, capacity checks, leases, attribution and
 //! durability live in `kvcore`.
 
-use super::blocks::{
-    capture_gpu_page_public, RadixKvManager, SnapTier,
-    RADIX_SUB_ALIGN, SNAP_MIN_TOKENS, SNAP_SYSTEM_MIN_TOKENS,
-};
-use super::kvcore::components::ComponentKind;
-use super::kvcore::keys::BlockKey;
+use super::blocks::RadixKvManager;
+use super::blocks_capture::copy_gpu_page_d2d;
 use super::kvcore::records::{RecordKey, RecordKind};
 use super::tail_blocks::{
     dflash_geom, restore_dflash_block, SWA_RING_PAGES,
@@ -18,15 +14,13 @@ use crate::cuda::{
     CUDA_MEMCPY_HOST_TO_DEVICE,
 };
 use crate::dflash::DFlash2Drafter;
-use crate::engine::{GlimmerEngine, PagedKvPool, KV_GLOBAL_LAYER_BYTES, KV_GLOBAL_PAGE};
+use crate::engine::{PagedKvPool, KV_GLOBAL_LAYER_BYTES, KV_GLOBAL_PAGE};
 use anyhow::Result;
 use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::time::Instant;
 use super::restore_types::{RestoreOutcome, RestoreReport};
-#[cfg(test)]
-use super::adapter_capture::synthetic_payload;
 
 impl RadixKvManager {
 
@@ -52,22 +46,63 @@ impl RadixKvManager {
             self.evictions,
             self.ram_spills,
         );
-        let mut peak_pending_jobs = self.core.machine().pending_jobs_snapshot();
-        let mut peak_pending_bytes = self.core.machine().reserved_bytes();
+        let peak_pending_jobs = self.core.machine().pending_jobs_snapshot();
+        let peak_pending_bytes = self.core.machine().reserved_bytes();
         let t_scan = Instant::now();
         let prompt = self.prompt_chain_for_restore(tokens);
         let t_core = Instant::now();
-        let core_report = self.core_machine_restore(&prompt);
+        let core_report = self.core.machine_mut().restore_holding_lease(&prompt);
+        let lease_id = core_report.lease;
+        let result = self.match_and_restore_leased(
+            kv,
+            drafter,
+            tokens,
+            swa_slot,
+            dflash_slot,
+            stream,
+            test_capture,
+            free_pages_before,
+            evict_base,
+            peak_pending_jobs,
+            peak_pending_bytes,
+            t_scan,
+            t_core,
+            &core_report,
+        );
+        if let Some(id) = lease_id {
+            self.core.machine_mut().release_lease(id);
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn match_and_restore_leased(
+        &mut self,
+        kv: &mut PagedKvPool,
+        drafter: Option<&DFlash2Drafter>,
+        tokens: &[u32],
+        swa_slot: usize,
+        dflash_slot: usize,
+        stream: *mut c_void,
+        test_capture: bool,
+        free_pages_before: u32,
+        evict_base: (f64, u64, f64, f64, u64, u64, u64, u64),
+        peak_pending_jobs: u64,
+        peak_pending_bytes: u64,
+        t_scan: Instant,
+        t_core: Instant,
+        core_report: &super::kvcore::records::RestoreReport,
+    ) -> Result<RestoreOutcome> {
         let snap_resolve_ms = t_core.elapsed().as_secs_f64() * 1_000.0;
         let pk = self.core.machine().pending_jobs_snapshot();
         let pb = self.core.machine().reserved_bytes();
-        peak_pending_jobs = peak_pending_jobs.max(pk);
-        peak_pending_bytes = peak_pending_bytes.max(pb);
+        let mut peak_pending_jobs = peak_pending_jobs.max(pk);
+        let mut peak_pending_bytes = peak_pending_bytes.max(pb);
         let scan_ms = t_scan.elapsed().as_secs_f64() * 1_000.0;
-        self.report_restore_diag(&core_report);
+        self.report_restore_diag(core_report);
         let Some(selected) = core_report.selected else {
             let tier = "cold";
-            let mut rep = self.restore_failure_report(&core_report, scan_ms / 1_000.0);
+            let mut rep = self.restore_failure_report(core_report, scan_ms / 1_000.0);
             rep.tier = tier;
             rep.scan_ms = scan_ms;
             rep.snap_resolve_ms = snap_resolve_ms;
@@ -130,7 +165,7 @@ impl RadixKvManager {
         };
         let page_bytes = kv.n_global_layers * KV_GLOBAL_LAYER_BYTES;
         let mut page_tbl: Vec<i32> = Vec::with_capacity(chain.len());
-        let mut report = self.restore_failure_report(&core_report, scan_ms / 1_000.0);
+        let mut report = self.restore_failure_report(core_report, scan_ms / 1_000.0);
         report.tier = "vram";
         report.reason = if core_report.final_reason == "ok_after_fallback" {
             "ok_after_fallback"
@@ -162,14 +197,15 @@ impl RadixKvManager {
         let mut disk_ms = 0.0f64;
         let t_copy = Instant::now();
         // Bulk-reserve destination pages once; on refusal fall back to lazy
-        // per-page allocation with exact counts/timing.
+        // per-page allocation with exact counts/timing. Partial GPU-resident
+        // tail pages also need a private CoW destination page.
         let need_alloc = chain
             .iter()
             .filter(|k| {
                 self.core
                     .machine()
                     .page(**k)
-                    .is_none_or(|n| n.loc.gpu.is_none())
+                    .is_none_or(|n| n.loc.gpu.is_none() || (n.block_len as usize) < KV_GLOBAL_PAGE)
             })
             .count();
         let mut bulk_left: Vec<i32> = Vec::new();
@@ -228,12 +264,46 @@ impl RadixKvManager {
                 return Ok(fail(self, kv, &mut page_tbl, &mut bulk_left, "spilled_page_missing", report));
             };
             if let Some(slot) = node.loc.gpu {
-                let dst = slot as i32;
-                if (dst as usize) >= self.active_refs.len() {
+                let src = slot as i32;
+                if (src as usize) >= self.active_refs.len() {
                     return Ok(fail(self, kv, &mut page_tbl, &mut bulk_left, "restore_error", report));
                 }
-                self.active_refs[dst as usize] += 1;
-                page_tbl.push(dst);
+                let is_partial = (node.block_len as usize) < KV_GLOBAL_PAGE;
+                if is_partial {
+                    // CoW-clone partial resident tail into a private GPU page
+                    // so concurrent or continuing prefill never overwrites a
+                    // cached/shared page in place.
+                    let dst = if let Some(p) = bulk_left.pop() {
+                        p
+                    } else {
+                        let t = Instant::now();
+                        lazy_alloc_pages += 1;
+                        let res = match self.alloc_pages(kv, 1) {
+                            Ok(v) => v[0],
+                            Err(_) => {
+                                return Ok(fail(self, kv, &mut page_tbl, &mut bulk_left, "restore_error", report));
+                            }
+                        };
+                        let ms = t.elapsed().as_secs_f64() * 1_000.0;
+                        lazy_alloc_ms += ms;
+                        alloc_ms += ms;
+                        res
+                    };
+                    let skip_test_copy = test_capture && stream.is_null();
+                    if page_bytes > 0
+                        && !skip_test_copy
+                        && copy_gpu_page_d2d(kv, src, dst, page_bytes, stream).is_err()
+                    {
+                        self.release_pages(kv, &[dst]);
+                        return Ok(fail(self, kv, &mut page_tbl, &mut bulk_left, "restore_error", report));
+                    }
+                    page_tbl.push(dst);
+                    pages_resident += 1;
+                    report.pages_attempted += 1;
+                    continue;
+                }
+                self.active_refs[src as usize] += 1;
+                page_tbl.push(src);
                 pages_resident += 1;
                 report.pages_attempted += 1;
                 continue;
@@ -302,7 +372,11 @@ impl RadixKvManager {
                     return Ok(fail(self, kv, &mut page_tbl, &mut bulk_left, "restore_error", report));
                 }
             }
-            self.bind_gpu_slot(Some(kv), *key, Some(dst as u32));
+            // Partial spilled pages are private writable destinations for this
+            // request; never bind them into the radix cache as shared pages.
+            if (node.block_len as usize) >= KV_GLOBAL_PAGE {
+                self.bind_gpu_slot(Some(kv), *key, Some(dst as u32));
+            }
             if node.loc.ram {
                 pages_ram += 1;
                 self.ram_restores += 1;
@@ -460,6 +534,10 @@ impl RadixKvManager {
         {
             return Ok(fail(self, kv, &mut page_tbl, &mut bulk_left, "restore_error", report));
         }
+        if !bulk_left.is_empty() {
+            self.release_pages(kv, &bulk_left);
+            bulk_left.clear();
+        }
         let hd_restored = menu_state.map(Arc::new);
         let matched_tokens = snap.token_end.min(tokens.len().max(1));
         self.hits_tokens += matched_tokens as u64;
@@ -536,409 +614,6 @@ impl RadixKvManager {
             df_restored,
             hd_restored,
             report,
-        })
-    }
-
-    fn core_machine_restore(
-        &mut self,
-        prompt: &[BlockKey],
-    ) -> super::kvcore::records::RestoreReport {
-        self.core.machine_mut().restore(prompt)
-    }
-
-    pub fn insert_prefix_with_tier(
-        &mut self,
-        eng: &mut GlimmerEngine,
-        drafter: Option<&DFlash2Drafter>,
-        tokens: &[u32],
-        page_tbl: &[i32],
-        swa_slot: usize,
-        df_slot: Option<usize>,
-        hidraft_arc: Option<Arc<Vec<u8>>>,
-        tier: SnapTier,
-    ) -> Result<()> {
-        self.insert_prefix_impl(
-            &mut eng.kv,
-            drafter,
-            tokens,
-            page_tbl,
-            swa_slot,
-            df_slot.unwrap_or(0),
-            hidraft_arc,
-            eng.stream.raw,
-            tier,
-        )
-    }
-
-    pub fn insert_prefix(
-        &mut self,
-        kv: &mut PagedKvPool,
-        drafter: Option<&DFlash2Drafter>,
-        tokens: &[u32],
-        page_tbl: &[i32],
-        swa_slot: usize,
-        dflash_slot: usize,
-        hidraft_arc: Option<Arc<Vec<u8>>>,
-        stream: *mut c_void,
-    ) -> Result<()> {
-        self.insert_prefix_impl(
-            kv,
-            drafter,
-            tokens,
-            page_tbl,
-            swa_slot,
-            dflash_slot,
-            hidraft_arc,
-            stream,
-            SnapTier::Reply,
-        )
-    }
-
-    fn insert_prefix_impl(
-        &mut self,
-        kv: &mut PagedKvPool,
-        drafter: Option<&DFlash2Drafter>,
-        tokens: &[u32],
-        page_tbl: &[i32],
-        swa_slot: usize,
-        dflash_slot: usize,
-        hidraft_arc: Option<Arc<Vec<u8>>>,
-        stream: *mut c_void,
-        tier: SnapTier,
-    ) -> Result<()> {
-        let aligned_len = (tokens.len() / RADIX_SUB_ALIGN) * RADIX_SUB_ALIGN;
-        if aligned_len < RADIX_SUB_ALIGN {
-            return Ok(());
-        }
-        self.tick += 1;
-        let tick = self.tick;
-        let page_bytes = kv.n_global_layers * crate::engine::KV_GLOBAL_LAYER_BYTES;
-        self.validate_insert_capture(kv, drafter, stream, page_bytes)?;
-        let mut parent: Option<BlockKey> = None;
-        let mut off = 0usize;
-        let mut bidx = 0usize;
-        let mut resident_pages: Vec<(BlockKey, i32)> = Vec::new();
-        let mut chain_keys: Vec<BlockKey> = Vec::new();
-        while off < aligned_len {
-            let blen = (aligned_len - off).min(KV_GLOBAL_PAGE);
-            if blen < KV_GLOBAL_PAGE && off + blen != aligned_len {
-                break;
-            }
-            if bidx >= page_tbl.len() {
-                break;
-            }
-            let key = self.page_key_for(parent, bidx as u32, &tokens[off..off + blen]);
-            let p_new = page_tbl[bidx];
-            let prev_gpu = self.core.machine().page(key).and_then(|n| n.loc.gpu);
-            let existed = self.core.machine().page(key).is_some();
-            if existed {
-                let _ = self.core.machine_mut().put_page_with_slot(
-                    key,
-                    parent,
-                    bidx as u32,
-                    blen as u16,
-                    "",
-                    Some(p_new as u32),
-                );
-                if let Some(node) = self.core.machine_mut().page_mut(key) {
-                    node.touch = tick;
-                    let c = node.comp_mut(ComponentKind::Full);
-                    c.present = true;
-                    c.last_use = tick;
-                }
-            } else {
-                self.core.machine_mut().put_page_with_slot(
-                    key,
-                    parent,
-                    bidx as u32,
-                    blen as u16,
-                    "",
-                    Some(p_new as u32),
-                )?;
-            }
-            if prev_gpu != Some(p_new as u32) {
-                if let Some(old_slot) = prev_gpu {
-                    let oi = old_slot as usize;
-                    if oi < self.block_refs.len() {
-                        self.block_refs[oi] = self.block_refs[oi].saturating_sub(1);
-                        if oi < self.active_refs.len()
-                            && self.active_refs[oi] == 0
-                            && self.block_refs[oi] == 0
-                        {
-                            kv.free_pages.push(old_slot as i32);
-                        }
-                    }
-                }
-                if (p_new as usize) < self.block_refs.len() {
-                    self.block_refs[p_new as usize] += 1;
-                }
-            }
-            let payload = if page_bytes == 0 {
-                Vec::new()
-            } else {
-                #[cfg(test)]
-                {
-                    if self.test_capture_mode() {
-                        synthetic_payload(key, page_bytes)
-                    } else {
-                        capture_gpu_page_public(kv, p_new, page_bytes, stream)?
-                    }
-                }
-                #[cfg(not(test))]
-                {
-                    capture_gpu_page_public(kv, p_new, page_bytes, stream)?
-                }
-            };
-            if !payload.is_empty() {
-                self.core
-                    .machine_mut()
-                    .store_mem_payload(RecordKey::page(key), Arc::from(payload));
-            }
-            resident_pages.push((key, p_new));
-            chain_keys.push(key);
-            parent = Some(key);
-            off += blen;
-            bidx += 1;
-        }
-        let min_tok = if tier == SnapTier::System {
-            SNAP_SYSTEM_MIN_TOKENS
-        } else {
-            SNAP_MIN_TOKENS
-        };
-        if aligned_len >= min_tok && off == aligned_len && !chain_keys.is_empty() {
-            // Anchor snapshots on a full 128-token page boundary so any
-            // longer prompt sharing this prefix matches the chained anchor
-            // page (partial-page anchors only match the exact same length).
-            let tick_end = aligned_len;
-            let last_anchor = *chain_keys.last().expect("non-empty");
-            let bidx_u32 = (bidx - 1) as u32;
-            let full_pages = tick_end / KV_GLOBAL_PAGE;
-            let (snap_anchor, snap_chain, snap_bidx, snap_tick_end) = if full_pages >= 1 {
-                (
-                    chain_keys[full_pages - 1],
-                    chain_keys[..full_pages].to_vec(),
-                    (full_pages - 1) as u32,
-                    full_pages * KV_GLOBAL_PAGE,
-                )
-            } else {
-                (last_anchor, chain_keys.clone(), bidx_u32, tick_end)
-            };
-            // Single authority: this insert alone decides snap token_end,
-            // tail capture horizon and required_mask. If capturing at
-            // `aligned_len` would clamp away a page required at
-            // `snap_tick_end`, publish nothing (structural pages stay).
-            let has_swa = kv.n_swa_layers * kv.swa_layer_bytes > 0;
-            let has_draft = drafter.is_some();
-            let mut snap_anchor = snap_anchor;
-            let mut snap_chain = snap_chain;
-            let mut snap_bidx = snap_bidx;
-            let mut snap_tick_end = snap_tick_end;
-            let mut clamps = super::kvcore::window::capture_clamps_required(
-                snap_tick_end,
-                aligned_len,
-                has_swa,
-                has_draft,
-            );
-            if clamps {
-                // A full-page anchor whose SWA window was overwritten by the
-                // current capture horizon cannot be captured safely. Fall back
-                // to the last (partial) page anchor at the current aligned
-                // length, whose wrapped tail closure is still resident; this
-                // keeps completed conversations cacheable instead of dropping
-                // them entirely (e.g. 2160 tokens -> partial 2160 anchor rather
-                // than a clamped 2048 full-page anchor).
-                if tick_end > full_pages * KV_GLOBAL_PAGE {
-                    let partial_clamps = super::kvcore::window::capture_clamps_required(
-                        tick_end,
-                        aligned_len,
-                        has_swa,
-                        has_draft,
-                    );
-                    if !partial_clamps {
-                        snap_anchor = last_anchor;
-                        snap_chain = chain_keys.clone();
-                        snap_bidx = bidx_u32;
-                        snap_tick_end = tick_end;
-                        clamps = false;
-                    }
-                }
-            }
-            let existing = self
-                .core
-                .machine()
-                .snaps
-                .values()
-                .find(|s| s.anchor_page == snap_anchor && s.token_end == snap_tick_end)
-                .map(|s| s.key);
-            let existing_durable = existing.is_some_and(|key| {
-                self.core
-                    .machine()
-                    .snapped(key)
-                    .is_some_and(|s| s.loc.has_durable_disk())
-            });
-            if let Some(existing_key) = existing.filter(|_| existing_durable) {
-                // Committed snapshots are immutable: tier/priority is part of
-                // the snapshot key binding and DB row, so a later insert at a
-                // different tier must never rewrite the existing record. Only
-                // recency changes; a different-tier snapshot is not fabricated
-                // under the committed key.
-                if let Some(s) = self.core.machine_mut().snaps.get_mut(&existing_key) {
-                    s.touch = tick;
-                }
-                let needs_upgrade = !clamps
-                    && self.existing_tail_missing(existing_key, RecordKind::DraftTail);
-                if needs_upgrade {
-                    if let Some(df) = drafter {
-                        let mut pending = Vec::new();
-                        let mut deps = Vec::new();
-                        let snap_rec = self.core.machine().snapped(existing_key).cloned();
-                        let (chain, snap_te) = match snap_rec
-                            .as_ref()
-                            .and_then(|s| self.core.machine().chain_of(s.anchor_page).map(|c| (c, s.token_end)))
-                        {
-                            Some((c, te)) => (c, te),
-                            None => (chain_keys.clone(), tick_end),
-                        };
-                        let preexisting: BTreeSet<BlockKey> =
-                            self.core.machine().tails.keys().copied().collect();
-                        if let Err(e) = self.build_draft_tail_blocks(
-                            df,
-                            &chain,
-                            snap_te,
-                            snap_te,
-                            dflash_slot,
-                            stream,
-                            &mut pending,
-                            &mut deps,
-                        ) {
-                            let rks: Vec<RecordKey> = pending.iter().map(|(rk, _)| *rk).collect();
-                            self.cleanup_tails(&rks, &preexisting);
-                            return Err(e);
-                        }
-                        if !pending.is_empty() && self.spill_pending_tails(&pending) {
-                            let _ = self
-                                .core
-                                .machine_mut()
-                                .attach_tails_to_snap(existing_key, &deps);
-                        } else if !pending.is_empty() {
-                            let rks: Vec<RecordKey> = pending.iter().map(|(rk, _)| *rk).collect();
-                            self.cleanup_tails(&rks, &preexisting);
-                        }
-                    }
-                }
-                self.core.machine_mut().bump_version();
-                self.restore_gpu_slots(&resident_pages);
-                return Ok(());
-            }
-            if let Some(stale_key) = existing.filter(|_| !existing_durable) {
-                // A previously rejected snapshot is retained in memory only
-                // (loc.disk=None); it must not shadow a later retry once
-                // capacity/closure conditions allow durable admission.
-                self.core.machine_mut().snaps.remove(&stale_key);
-                self.core.machine_mut().snap_closure_expected.remove(&stale_key);
-            }
-            if clamps {
-                return Ok(());
-            }
-            let snap_key = self.snap_key_for(snap_anchor, snap_tick_end, tier);
-            let lineage = format!("{}:{}", chain_keys[0].hex(), snap_anchor.hex());
-            let mut tail_deps: Vec<BlockKey> = Vec::new();
-            let mut pending_tails: Vec<(RecordKey, Arc<[u8]>)> = Vec::new();
-            let preexisting_tails: BTreeSet<BlockKey> =
-                self.core.machine().tails.keys().copied().collect();
-            if let Err(e) = self.build_swa_tail_blocks(
-                kv,
-                &snap_chain,
-                snap_tick_end,
-                snap_tick_end,
-                swa_slot,
-                stream,
-                &mut pending_tails,
-                &mut tail_deps,
-            ) {
-                let rks: Vec<RecordKey> = pending_tails.iter().map(|(rk, _)| *rk).collect();
-                self.cleanup_tails(&rks, &preexisting_tails);
-                return Err(e);
-            }
-            if let Some(df) = drafter {
-                if let Err(e) = self.build_draft_tail_blocks(
-                    df,
-                    &snap_chain,
-                    snap_tick_end,
-                    snap_tick_end,
-                    dflash_slot,
-                    stream,
-                    &mut pending_tails,
-                    &mut tail_deps,
-                ) {
-                    let rks: Vec<RecordKey> = pending_tails.iter().map(|(rk, _)| *rk).collect();
-                    self.cleanup_tails(&rks, &preexisting_tails);
-                    return Err(e);
-                }
-            }
-            if let Some(hd_arc) = hidraft_arc {
-                if !hd_arc.is_empty() && hd_arc.len() <= self.hidraft_budget {
-                    let payload: Arc<[u8]> = Arc::from(hd_arc.as_slice());
-                    let key = self.insert_tail_payload_block(
-                        ComponentKind::State,
-                        snap_anchor,
-                        snap_tick_end as u32,
-                        snap_tick_end as u32 + 1,
-                        snap_tick_end,
-                        payload.clone(),
-                    );
-                    pending_tails.push((RecordKey::new(RecordKind::StateCheckpoint, key), payload));
-                    tail_deps.push(key);
-                }
-            }
-            // Derivation failure skips publication (structural pages stay).
-            let required_mask = match self.derived_required_mask(
-                snap_anchor, snap_tick_end, &snap_chain, &tail_deps, has_swa, has_draft,
-            ) {
-                Ok(mask) => mask,
-                Err(_) => {
-                    let rks: Vec<RecordKey> = pending_tails.iter().map(|(rk, _)| *rk).collect();
-                    self.cleanup_tails(&rks, &preexisting_tails);
-                    return Ok(());
-                }
-            };
-            let spilled = self.spill_pending_tails(&pending_tails);
-            let admitted = spilled
-                && self.persist_snapshot(
-                    snap_key,
-                    snap_anchor,
-                    snap_bidx,
-                    &lineage,
-                    tier,
-                    tail_deps,
-                    required_mask,
-                );
-            if !admitted {
-                let rks: Vec<RecordKey> = pending_tails.iter().map(|(rk, _)| *rk).collect();
-                self.cleanup_tails(&rks, &preexisting_tails);
-            } else {
-                self.prune_tails_for(snap_anchor, snap_tick_end);
-                self.restore_gpu_slots(&resident_pages);
-            }
-        }
-        Ok(())
-    }
-
-    fn restore_gpu_slots(&mut self, resident_pages: &[(BlockKey, i32)]) {
-        for (key, page) in resident_pages {
-            self.bind_gpu_slot(None, *key, Some(*page as u32));
-        }
-    }
-
-    fn existing_tail_missing(&self, snap_key: BlockKey, kind: RecordKind) -> bool {
-        let Some(snap) = self.core.machine().snapped(snap_key) else {
-            return true;
-        };
-        !snap.tail_deps.iter().any(|t| {
-            self.core
-                .machine()
-                .tail(*t)
-                .is_some_and(|r| r.kind == kind)
         })
     }
 }

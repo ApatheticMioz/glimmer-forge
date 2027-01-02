@@ -69,8 +69,17 @@ fn insert(rkv: &mut RadixKvManager, tokens: &[u32]) {
     .unwrap();
 }
 
-fn restore_tokens(rkv: &mut RadixKvManager, tokens: &[u32]) -> usize {
+fn kv_pool_for(rkv: &RadixKvManager) -> crate::engine::PagedKvPool {
     let mut kv = kv_pool();
+    kv.free_pages.retain(|&p| {
+        let idx = p as usize;
+        idx < rkv.active_refs.len() && rkv.active_refs[idx] == 0 && rkv.block_refs[idx] == 0
+    });
+    kv
+}
+
+fn restore_tokens(rkv: &mut RadixKvManager, tokens: &[u32]) -> usize {
+    let mut kv = kv_pool_for(rkv);
     let out = rkv
         .match_and_restore(&mut kv, None, tokens, 0, 0, std::ptr::null_mut())
         .unwrap();
@@ -194,7 +203,7 @@ fn restore_with_drafter(
     df: &crate::dflash::DFlash2Drafter,
     tokens: &[u32],
 ) -> (usize, bool) {
-    let mut kv = kv_pool();
+    let mut kv = kv_pool_for(rkv);
     let out = rkv
         .match_and_restore(&mut kv, Some(df), tokens, 0, 0, std::ptr::null_mut())
         .unwrap();
@@ -368,7 +377,7 @@ fn swa_wrap_full_page_snapshot_falls_back_to_safe_partial_anchor_and_wrap_parity
             "no 2048 snap may survive a clamping capture: {snaps:?}"
         );
         assert_eq!(snaps, vec![2160], "2160 partial-page fallback snapshot expected");
-        let mut kv = kv_pool();
+        let mut kv = kv_pool_for(&rkv);
         let out = rkv
             .match_and_restore(&mut kv, None, &tokens, 0, 0, std::ptr::null_mut())
             .unwrap();
@@ -420,7 +429,7 @@ fn swa_wrap_full_page_snapshot_falls_back_to_safe_partial_anchor_and_wrap_parity
         let expected = super::super::super::adapter_capture::synthetic_payload(expected_key, 8);
         assert_eq!(payload, expected, "wrapped SWA tail page {} parity", rec.range_start);
     }
-    let mut kv = kv_pool();
+    let mut kv = kv_pool_for(&rkv);
     let out = rkv
         .match_and_restore(&mut kv, None, &tokens2, 0, 0, std::ptr::null_mut())
         .unwrap();
@@ -480,7 +489,7 @@ fn cached_gpu_pages_never_alias_free_pages_across_turns() {
     rkv.release_pages(&mut kv, &p_tbl);
     for &p in &p_tbl {
         assert_eq!(rkv.active_refs[p as usize], 0);
-        assert!(rkv.block_refs[p as usize] > 0, "cached page {p} missing block_ref");
+        assert_eq!(rkv.block_refs[p as usize], 1, "cached page {p} block_ref mismatch");
         assert!(!kv.free_pages.contains(&p), "cached page {p} leaked into free_pages");
     }
     // Turn 2 restores Turn 1's pages and allocates new tail pages; the sets

@@ -465,6 +465,7 @@ fn run() -> Result<()> {
                     swa_window: cfg.swa_window,
                     loras: &lora_fingerprints,
                     projections: &projection_fingerprints,
+                    draft_path: if args.no_draft { None } else { cli.draft.as_deref() },
                 },
             )?)
         }

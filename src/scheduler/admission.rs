@@ -23,43 +23,12 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 /// Tokenized prompt text and image placements ready for admission.
 pub(super) type PreparedRequest = (Vec<u32>, Vec<(usize, Arc<EncodedImage>)>);
-pub(super) use super::admission_policy::VisCache;
-pub(super) const DRAFTER_RELOAD_COOLDOWN: Duration = Duration::from_secs(30);
+pub(super) use super::admission_policy::{
+    drafter_reload_attempt_allowed, restored_hidraft_tail_cap, VisCache,
+    HIDRAFT_AGGREGATE_CAP_BYTES, HIDRAFT_MIN_PROMPT,
+};
 /// Issue #30 restore accounting, in `ActiveSeq` field order (pages_resident .. h2d_ms).
 type RestoreAccounting = (u32, u32, u32, u32, u32, u32, u64, u32, f64, f64, f64, f64, f64, f64);
-
-/// Smallest prompt that enables full-history HiDraft tap capture.
-/// Below this, prompts stay on the native 2,592-token DFlash ring:
-/// 4K-20K requests get zero HiDraft D2H capture overhead during
-/// prefill, while >=32K / 480K / 900K long-context requests keep
-/// full HiDraft. `GLIMMER_HIDRAFT=0` still forces HiDraft off at
-/// any length via `hidraft_allow` at the call sites.
-pub(super) const HIDRAFT_MIN_PROMPT: usize = 32_768;
-
-/// Aggregate host-RAM cap on active HiDraft tails (see `restored_hidraft_tail_cap`).
-pub(super) const HIDRAFT_AGGREGATE_CAP_BYTES: usize = 12 * 1024 * 1024 * 1024;
-
-/// Whether a DFlash reload attempt may start at `now`, given the last
-/// attempt. `None` (no attempt yet, or a fresh vision swap reset it)
-/// attempts immediately; a previous attempt waits the full cooldown
-/// before another `DFlash2Drafter::load` call. This gates the load
-/// itself, not just the warning log.
-pub(super) fn drafter_reload_attempt_allowed(last_attempt: Option<Instant>, now: Instant) -> bool {
-    last_attempt.is_none_or(|t| now.saturating_duration_since(t) >= DRAFTER_RELOAD_COOLDOWN)
-}
-
-/// Tail capacity for a restored HiDraft snapshot, or `None` to skip HiDraft.
-/// Mirrors the cold path exactly: the full-prompt need
-/// `(prompt_len + 1024) * HD_TOK_Q8_BYTES` must fit `hd_cap` (1 GiB
-/// default) and `cur_hd_bytes + need` must fit the 12 GiB aggregate, and
-/// the restored bytes must be exactly `matched` tokens. A long prompt
-/// matching a short snapshot therefore never allocates a multi-GB tail.
-pub(super) fn restored_hidraft_tail_cap(prompt_len: usize, matched: usize, hd_len: usize, hd_cap: usize, cur_hd_bytes: usize) -> Option<usize> {
-    if hd_len != matched.saturating_mul(HD_TOK_Q8_BYTES) { return None; }
-    let need = prompt_len.saturating_add(1024).saturating_mul(HD_TOK_Q8_BYTES);
-    if need > hd_cap || cur_hd_bytes.saturating_add(need) > HIDRAFT_AGGREGATE_CAP_BYTES { return None; }
-    Some(prompt_len.saturating_sub(matched).saturating_add(512).saturating_mul(HD_TOK_Q8_BYTES))
-}
 
 pub(super) fn prepare_request<'a>(
     eng: &mut GlimmerEngine,
@@ -484,8 +453,9 @@ pub(super) fn finish_seq(
     } else {
         reason
     };
-    // Flush held trailing multibyte bytes unconditionally (also on errored seqs, which previously
-    // dropped dangling bytes silently); Done is still sent only if !errored.
+    // Flush any held stop-prefix bytes and trailing multibyte bytes
+    // unconditionally before emitting Done (or retiring an errored seq).
+    seq.flush_stop_holdback();
     seq.emit_utf8_tail();
     if should_emit_done(&seq) {
         let logprobs = if seq.logprobs_top_n.is_some() {
@@ -726,6 +696,15 @@ pub(super) fn admit_waiting(
         let mut restore_ext = super::state::RestoreExtras::default();
         let (mut t_restore_start, mut t_restore_done): (Option<Instant>, Option<Instant>) = (None, None);
         let (matched, mut page_tbl, df_restored, hd_restored) = if req.cache_prompt {
+            if super::admission_policy::room_backoff_active(req.id, eng.kv.free_pages.len(), rkv.count_evictable_pages(), admission_start) {
+                free_swa.push(swa_slot);
+                if let Some(d) = df_slot { free_df.push(d); }
+                skipped_for_room += 1;
+                oldest_room_wait = oldest_room_wait.max(admission_start.saturating_duration_since(t_queue_enter));
+                deferred.push_back((req, ptoks, vimgs, t_queue_enter, t_prep_done));
+                if !super::admission_policy::can_look_ahead_past_room_block(skipped_for_room, oldest_room_wait, super::admission_policy::ADMISSION_LOOKAHEAD_CAP, super::admission_policy::ADMISSION_HEAD_STARVE_LIMIT) { break; }
+                continue;
+            }
             crate::cuda::set_request_phase(req.id, "restore");
             let restore_start = Instant::now();
             t_restore_start = Some(restore_start);
@@ -739,59 +718,52 @@ pub(super) fn admit_waiting(
             ) {
                 Ok(outcome) => {
                     t_restore_done = Some(Instant::now());
-                    restore_tier = outcome.report.tier;
-                    restore_initial = outcome.report.initial_structural_tokens;
-                    restore_effective = outcome.report.effective_tokens;
-                    restore_retries = outcome.report.retries;
-                    restore_reason = outcome.report.reason;
-                    restore_missing = outcome.report.missing_page_idx;
-                    restore_first_unmatched = outcome.report.first_unmatched_page_idx; restore_first_unmatched_tok = outcome.report.first_unmatched_token_pos;
-                    restore_deepest_match = outcome.report.deepest_matching_page_idx; restore_stop_reason = outcome.report.structural_stop_reason;
-                    restore_deepest_usable = outcome.report.deepest_usable_page_idx; restore_deepest_usable_tokens = outcome.report.deepest_usable_tokens; restore_eviction_id = outcome.report.eviction_id;
-                    restore_ext = super::state::RestoreExtras::from_report(&outcome.report);
                     let rp = &outcome.report;
-                    restore_accounting = (rp.pages_resident, rp.pages_ram, rp.pages_disk,
-                        rp.pages_pending_disk, rp.pages_deferred, rp.pages_dead, rp.bytes_spilled,
-                        rp.pages_attempted, rp.scan_ms, rp.snap_resolve_ms, rp.alloc_ms, rp.ram_ms,
-                        rp.disk_ms, rp.h2d_ms);
+                    (restore_tier, restore_initial, restore_effective, restore_retries, restore_reason, restore_missing) =
+                        (rp.tier, rp.initial_structural_tokens, rp.effective_tokens, rp.retries, rp.reason, rp.missing_page_idx);
+                    (restore_first_unmatched, restore_first_unmatched_tok, restore_deepest_match, restore_stop_reason) =
+                        (rp.first_unmatched_page_idx, rp.first_unmatched_token_pos, rp.deepest_matching_page_idx, rp.structural_stop_reason);
+                    (restore_deepest_usable, restore_deepest_usable_tokens, restore_eviction_id) =
+                        (rp.deepest_usable_page_idx, rp.deepest_usable_tokens, rp.eviction_id);
+                    restore_ext = super::state::RestoreExtras::from_report(rp);
+                    restore_accounting = (rp.pages_resident, rp.pages_ram, rp.pages_disk, rp.pages_pending_disk, rp.pages_deferred, rp.pages_dead, rp.bytes_spilled, rp.pages_attempted, rp.scan_ms, rp.snap_resolve_ms, rp.alloc_ms, rp.ram_ms, rp.disk_ms, rp.h2d_ms);
                     (outcome.matched_tokens, outcome.page_tbl, outcome.df_restored, outcome.hd_restored)
                 }
                 Err(e) => {
-                    free_swa.push(swa_slot);
+                    free_swa.push(swa_slot); if let Some(d) = df_slot { free_df.push(d); }
+                    let _ = req.tx.send(StreamEvent::Error(format!("radix error: {}", e))); continue;
+                }
+            }
+        } else { (0, Vec::new(), false, None) };
+        let matched = super::state::clamp_restored_prefix(ptoks.len(), matched);
+        if !page_tbl.is_empty() && matched < page_tbl.len() * KV_GLOBAL_PAGE {
+            let last_idx = page_tbl.len() - 1;
+            match rkv.cow_clone_page_if_shared(&mut eng.kv, page_tbl[last_idx], eng.stream.raw) {
+                Ok(p) => page_tbl[last_idx] = p,
+                Err(e) => {
+                    rkv.release_pages(&mut eng.kv, &page_tbl); free_swa.push(swa_slot);
                     if let Some(d) = df_slot { free_df.push(d); }
-                    let _ = req.tx.send(StreamEvent::Error(format!("radix error: {}", e)));
+                    if active.is_empty() { let _ = req.tx.send(StreamEvent::Error(format!("KV OOM CoW tail: {}", e))); continue; }
+                    super::admission_policy::record_room_backoff(req.id, eng.kv.free_pages.len(), rkv.count_evictable_pages(), Instant::now());
+                    skipped_for_room += 1; oldest_room_wait = oldest_room_wait.max(admission_start.saturating_duration_since(t_queue_enter));
+                    deferred.push_back((req, ptoks, vimgs, t_queue_enter, t_prep_done));
+                    if !super::admission_policy::can_look_ahead_past_room_block(skipped_for_room, oldest_room_wait, super::admission_policy::ADMISSION_LOOKAHEAD_CAP, super::admission_policy::ADMISSION_HEAD_STARVE_LIMIT) { break; }
                     continue;
                 }
             }
-        } else {
-            (0, Vec::new(), false, None)
-        };
-
-        let matched = super::state::clamp_restored_prefix(ptoks.len(), matched);
+        }
         let need_initial_pages = (ptoks.len() + 1).div_ceil(KV_GLOBAL_PAGE);
         let extra_needed = need_initial_pages.saturating_sub(page_tbl.len());
         match rkv.alloc_pages(&mut eng.kv, extra_needed) {
-            Ok(extra) => page_tbl.extend_from_slice(&extra),
+            Ok(extra) => { super::admission_policy::clear_room_backoff(req.id); page_tbl.extend_from_slice(&extra); }
             Err(e) => {
-                rkv.release_pages(&mut eng.kv, &page_tbl);
-                free_swa.push(swa_slot);
+                rkv.release_pages(&mut eng.kv, &page_tbl); free_swa.push(swa_slot);
                 if let Some(d) = df_slot { free_df.push(d); }
-                if active.is_empty() {
-                    let _ = req.tx.send(StreamEvent::Error(format!("KV OOM admitting request: {}", e)));
-                    continue;
-                }
-                skipped_for_room += 1;
-                oldest_room_wait =
-                    oldest_room_wait.max(admission_start.saturating_duration_since(t_queue_enter));
+                if active.is_empty() { let _ = req.tx.send(StreamEvent::Error(format!("KV OOM admitting request: {}", e))); continue; }
+                super::admission_policy::record_room_backoff(req.id, eng.kv.free_pages.len(), rkv.count_evictable_pages(), Instant::now());
+                skipped_for_room += 1; oldest_room_wait = oldest_room_wait.max(admission_start.saturating_duration_since(t_queue_enter));
                 deferred.push_back((req, ptoks, vimgs, t_queue_enter, t_prep_done));
-                if !super::admission_policy::can_look_ahead_past_room_block(
-                    skipped_for_room,
-                    oldest_room_wait,
-                    super::admission_policy::ADMISSION_LOOKAHEAD_CAP,
-                    super::admission_policy::ADMISSION_HEAD_STARVE_LIMIT,
-                ) {
-                    break;
-                }
+                if !super::admission_policy::can_look_ahead_past_room_block(skipped_for_room, oldest_room_wait, super::admission_policy::ADMISSION_LOOKAHEAD_CAP, super::admission_policy::ADMISSION_HEAD_STARVE_LIMIT) { break; }
                 continue;
             }
         }
@@ -913,6 +885,7 @@ pub(super) fn admit_waiting(
             },
             history,
             gen_text: String::new(),
+            emitted_text_len: 0,
             utf8_pending: Vec::new(),
             max_tokens: req.max_tokens,
             params: req.params,

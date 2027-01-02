@@ -82,20 +82,21 @@ impl MetaDb {
         }
         let conn = Connection::open(path)
             .with_context(|| format!("opening SQLite metadata DB {}", path.display()))?;
-        let db = Self::from_conn(conn, namespace_fp)?;
+        let db = Self::from_conn(conn, namespace_fp, false)?;
         Ok(db)
     }
 
     pub fn open_in_memory(namespace_fp: u128) -> Result<Self> {
         let conn = Connection::open_in_memory().context("opening in-memory SQLite")?;
-        Self::from_conn(conn, namespace_fp)
+        Self::from_conn(conn, namespace_fp, true)
     }
 
-    fn from_conn(conn: Connection, namespace_fp: u128) -> Result<Self> {
+    fn from_conn(conn: Connection, namespace_fp: u128, is_memory: bool) -> Result<Self> {
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
-        // WAL requires a file DB; memory DB ignores/accepts it harmlessly.
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "FULL")?;
+        if !is_memory {
+            conn.pragma_update(None, "journal_mode", "WAL")?;
+            conn.pragma_update(None, "synchronous", "FULL")?;
+        }
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value BLOB NOT NULL);

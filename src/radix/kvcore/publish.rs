@@ -199,7 +199,7 @@ impl CacheStateMachine {
         }
         if key.kind == RecordKind::Snap {
             let snap = self.snaps.get(&key.hash).cloned().expect("exists");
-            if let Some(issue) = self.check_snap_closure_impl(&snap, true, false, false) {
+            if let Some(issue) = self.check_snap_closure_impl(&snap, !self.in_memory, false, false) {
                 let rej = WriteReject::MissingDependency(format!(
                     "{}:{}",
                     issue.asset.kind.as_str(),
@@ -230,9 +230,14 @@ impl CacheStateMachine {
         let crc = crc32(payload);
         let disk = DiskSlot::durable(bytes, generation, seq, crc);
         let path = self.payload_path(key.kind, key.hash);
-        if let Err(e) = self.io.publish(&path, payload) {
-            self.counters.write_failures += 1;
-            return Err(anyhow::anyhow!("publishing payload: {e}"));
+        // In default no-disk mode (`in_memory`), avoid duplicating payload bytes
+        // into both `mem_payloads` and `MemFileOps::blobs` (2x RAM on tails).
+        let skip_blob_dup = self.in_memory && self.mem_payloads.contains_key(&key);
+        if !skip_blob_dup {
+            if let Err(e) = self.io.publish(&path, payload) {
+                self.counters.write_failures += 1;
+                return Err(anyhow::anyhow!("publishing payload: {e}"));
+            }
         }
         let row = self
             .row_for_record_virtual(key, disk, seq)
@@ -272,7 +277,7 @@ impl CacheStateMachine {
         }
         if key.kind == RecordKind::Snap {
             let snap = self.snaps.get(&key.hash).cloned().expect("exists");
-            if let Some(issue) = self.check_snap_closure_impl(&snap, true, false, false) {
+            if let Some(issue) = self.check_snap_closure_impl(&snap, !self.in_memory, false, false) {
                 let rej = WriteReject::MissingDependency(format!(
                     "{}:{}",
                     issue.asset.kind.as_str(),
@@ -420,9 +425,47 @@ impl CacheStateMachine {
         Ok(true)
     }
 
+    /// Persist a durable disk copy of a page WITHOUT clearing `loc.gpu` or
+    /// `loc.ram`. Used by `RadixKvManager` so `block_refs` always stays in
+    /// exact lockstep with `node.loc.gpu`.
+    pub(crate) fn persist_page_copy(&mut self, hash: BlockKey, bytes: u64) -> bool {
+        let _ = bytes;
+        let Some(node) = self.tree.node(hash) else {
+            return false;
+        };
+        if let Some(d) = node.loc.disk {
+            if d.phase == DiskPhase::Durable {
+                return true;
+            }
+            if d.phase == DiskPhase::Writing {
+                return false;
+            }
+        }
+        let payload = match self.mem_payloads.get(&RecordKey::page(hash)) {
+            Some(p) => p.to_vec(),
+            None => {
+                #[cfg(test)]
+                {
+                    Self::synthetic_payload(hash, bytes)
+                }
+                #[cfg(not(test))]
+                {
+                    return false;
+                }
+            }
+        };
+        let bytes = payload.len() as u64;
+        matches!(
+            self.write_now(RecordKey::page(hash), bytes, &payload),
+            Ok(ReserveOutcome::Reserved { .. }) | Ok(ReserveOutcome::Duplicate { .. })
+        )
+    }
+
     /// Spill a page to durable disk (synchronous publish, deterministic
-    /// payload for simulation). Returns false if the page is missing or the
-    /// capacity plan rejected; on rejection the live GPU/RAM copy is kept.
+    /// payload for simulation). Moves residency off GPU/RAM on success; on
+    /// rejection the live GPU/RAM copy is kept. (`RadixKvManager` uses
+    /// `persist_page_copy` + `bind_gpu_slot` instead so `block_refs` never drifts.)
+    #[cfg(test)]
     pub fn spill_page(&mut self, hash: BlockKey, bytes: u64) -> bool {
         let _ = bytes;
         let Some(node) = self.tree.node(hash) else {
@@ -451,8 +494,6 @@ impl CacheStateMachine {
                 }
                 #[cfg(not(test))]
                 {
-                    // Production must never publish synthetic page bytes under
-                    // a real content-addressed key when capture is missing.
                     if let Some(n) = self.tree.node_mut(hash) {
                         n.loc.gpu = saved_gpu;
                         n.loc.ram = saved_ram;
@@ -464,14 +505,7 @@ impl CacheStateMachine {
         let bytes = payload.len() as u64;
         match self.write_now(RecordKey::page(hash), bytes, &payload) {
             Ok(ReserveOutcome::Reserved { .. }) | Ok(ReserveOutcome::Duplicate { .. }) => true,
-            Ok(ReserveOutcome::Rejected(_)) => {
-                if let Some(n) = self.tree.node_mut(hash) {
-                    n.loc.gpu = saved_gpu;
-                    n.loc.ram = saved_ram;
-                }
-                false
-            }
-            Err(_) => {
+            Ok(ReserveOutcome::Rejected(_)) | Err(_) => {
                 if let Some(n) = self.tree.node_mut(hash) {
                     n.loc.gpu = saved_gpu;
                     n.loc.ram = saved_ram;
@@ -752,6 +786,19 @@ impl CacheStateMachine {
         }
         let mut dep_ok = true;
         for p in &precheck_chain {
+            if self.in_memory {
+                // Default no-disk mode: GPU/RAM-resident pages do not need to
+                // be copied to disk blobs (MemFileOps) just to admit a snap.
+                let readable = self
+                    .tree
+                    .node(*p)
+                    .is_some_and(|n| n.loc.has_readable_source());
+                if !readable {
+                    dep_ok = false;
+                    break;
+                }
+                continue;
+            }
             let durable = self
                 .tree
                 .node(*p)
@@ -760,7 +807,7 @@ impl CacheStateMachine {
             if durable {
                 continue;
             }
-            if !self.spill_page(*p, self.cfg.page_disk_hint) {
+            if !self.persist_page_copy(*p, self.cfg.page_disk_hint) {
                 dep_ok = false;
                 break;
             }
@@ -792,7 +839,9 @@ impl CacheStateMachine {
             touch: now,
             drop: None,
         };
-        if let Some(issue) = self.check_snap_closure_impl(&candidate_check, true, false, false) {
+        if let Some(issue) =
+            self.check_snap_closure_impl(&candidate_check, !self.in_memory, false, false)
+        {
             let rej = WriteReject::MissingDependency(format!(
                 "{}:{}",
                 issue.asset.kind.as_str(),
