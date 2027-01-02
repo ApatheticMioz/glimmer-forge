@@ -81,7 +81,7 @@ jobs:
       # runners (no #[ignore] exists). Single source of truth:
       # release.yml extracts this exact value from this file instead
       # of re-listing the names; edit the list here only.
-      GPU_TEST_SKIPS: "ista_gguf_header_731_tensors_and_real_block_parity_all_13_kinds qe_glu_split_lora_parity stage_resident_ancestors_partial_chunk_reads_exact_slots partial_resident_cow_counts_pages_resident_and_times_alloc pinned_ring_ram_restore_reports_ram_h2d_and_content rollback_restore_with_real_stream_releases_pages staged_h2d_rollback_on_later_missing_page_retries_and_keeps_h2d_time"
+      GPU_TEST_SKIPS: "ista_gguf_header_731_tensors_and_real_block_parity_all_13_kinds qe_glu_split_lora_parity"
     steps:
       - uses: actions/checkout@v7
 
@@ -125,11 +125,17 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $skips = @($env:GPU_TEST_SKIPS -split '\s+' | Where-Object { $_ })
+          if ($skips.Count -eq 0) { throw 'GPU_TEST_SKIPS is empty' }
+          if (($skips | Sort-Object -Unique).Count -ne $skips.Count) { throw 'GPU_TEST_SKIPS has duplicates' }
           $skipArgs = @()
-          foreach ($name in ($env:GPU_TEST_SKIPS -split '\s+')) {
-            if ($name) { $skipArgs += @('--skip', $name) }
+          foreach ($name in $skips) { $skipArgs += @('--skip', $name) }
+          $listOut = (& cargo test --profile dev-release --locked -- --list 2>&1 | Out-String)
+          if ($LASTEXITCODE -ne 0) { throw "cargo test --list failed with exit code $LASTEXITCODE" }
+          foreach ($name in $skips) {
+            $pat = '(?m)(?:^|::)' + [regex]::Escape($name) + ': test$'
+            if ($listOut -notmatch $pat) { throw "GPU_TEST_SKIPS entry '$name' does not exist in cargo test --list" }
           }
-          if ($skipArgs.Count -ne 14) { throw "GPU_TEST_SKIPS must list 7 tests, got $($skipArgs.Count / 2)" }
           & cargo test --profile dev-release --locked -- @skipArgs
           if ($LASTEXITCODE -ne 0) { throw "cargo test failed with exit code $LASTEXITCODE" }
 

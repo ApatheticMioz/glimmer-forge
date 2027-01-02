@@ -224,9 +224,9 @@ jobs:
             Select-String -Pattern '^\s*GPU_TEST_SKIPS:\s*"([^"]*)"\s*$' |
             Select-Object -First 1
           if (-not $line) { throw 'GPU_TEST_SKIPS definition not found in .github/workflows/ci.yml' }
-          $skips = $line.Matches[0].Groups[1].Value -split '\s+' | Where-Object { $_ }
-          if ($skips.Count -ne 7 -or ($skips | Sort-Object -Unique).Count -ne 7) {
-            throw "GPU_TEST_SKIPS in ci.yml must list exactly 7 distinct tests, got $($skips.Count)"
+          $skips = @($line.Matches[0].Groups[1].Value -split '\s+' | Where-Object { $_ })
+          if ($skips.Count -eq 0 -or ($skips | Sort-Object -Unique).Count -ne $skips.Count) {
+            throw "GPU_TEST_SKIPS in ci.yml must list distinct test names, got $($skips.Count)"
           }
           "GPU_TEST_SKIPS=$($skips -join ' ')" >> $env:GITHUB_ENV
 
@@ -234,11 +234,15 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $skips = @($env:GPU_TEST_SKIPS -split '\s+' | Where-Object { $_ })
           $skipArgs = @()
-          foreach ($name in ($env:GPU_TEST_SKIPS -split '\s+')) {
-            if ($name) { $skipArgs += @('--skip', $name) }
+          foreach ($name in $skips) { $skipArgs += @('--skip', $name) }
+          $listOut = (& cargo test --profile dev-release --locked -- --list 2>&1 | Out-String)
+          if ($LASTEXITCODE -ne 0) { throw "cargo test --list failed with exit code $LASTEXITCODE" }
+          foreach ($name in $skips) {
+            $pat = '(?m)(?:^|::)' + [regex]::Escape($name) + ': test$'
+            if ($listOut -notmatch $pat) { throw "GPU_TEST_SKIPS entry '$name' does not exist in cargo test --list" }
           }
-          if ($skipArgs.Count -ne 14) { throw "GPU_TEST_SKIPS must list 7 tests, got $($skipArgs.Count / 2)" }
           & cargo test --profile dev-release --locked -- @skipArgs
           if ($LASTEXITCODE -ne 0) { throw "cargo test failed with exit code $LASTEXITCODE" }
 
@@ -311,11 +315,33 @@ jobs:
             dist/*.zip
             dist/SHA256SUMS.txt
 
+      - name: Build release body from current RELEASE_NOTES section
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $lines = Get-Content -LiteralPath 'RELEASE_NOTES.md'
+          $out = New-Object System.Collections.Generic.List[string]
+          $seen = $false
+          $expected = '# Glimmer Forge ' + $env:RELEASE_TAG + ' Release Notes'
+          foreach ($line in $lines) {
+            if ($line -match '^# Glimmer Forge v\d+\.\d+\.\d+ Release Notes') {
+              if ($seen) { break }
+              if ($line.Trim() -ne $expected) { throw "top release-notes heading '$line' != '$expected'" }
+              $seen = $true
+            }
+            if ($seen) { $out.Add($line) }
+          }
+          if (-not $seen -or ($out -join "`n").Trim().Length -lt 80) {
+            throw 'current release-notes section missing or too short'
+          }
+          $out | Set-Content -Encoding utf8 dist/RELEASE_BODY.md
+
       - name: Create or update GitHub Release
         if: startsWith(github.ref, 'refs/tags/v') || startsWith(inputs.tag, 'v')
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.RELEASE_TAG }}
+          body_path: dist/RELEASE_BODY.md
           files: |
             dist/*.zip
             dist/SHA256SUMS.txt

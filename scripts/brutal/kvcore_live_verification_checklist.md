@@ -25,15 +25,17 @@ Run on the GPU host against a fresh build (CPU-only workspace gate first):
    <= cap and never frozen; restart recovers without orphans/errors. Replay
    recent tenant -> cache hit; replay oldest -> clean `evicted_cap`
    attribution with eviction_id (not silent `ok`).
-5. **#33 diagnostics:** run with `--diagnostics` trace and one warm disk
-   restore; parse JSONL schema v2 (export round-trip) and confirm nonzero/plausible
+5. **#33 diagnostics:** run with `--diagnostics trace --diagnostics-file <path>`
+   and one warm disk restore; parse JSONL schema v2 (export round-trip) and confirm plausible
    `restore_bulk_reserve_ok`, `restore_destination_pages_requested`,
    `restore_free_pages_before/after`, `restore_scan_ms/snap_resolve_ms/alloc_ms/
-   disk_ms/h2d_ms`, `restore_ack_reconcile_*`, `restore_lazy_alloc_*`,
-   `restore_evict_select_*`, `restore_pages_freed/spilled`, `restore_d2h_ms`,
-   `restore_backpressure_ms`, `restore_peak_pending_jobs/bytes` (and with a
-   fault-injected full-pool/writer test, verify pending/backlog > 0 is visible
-   rather than hardwired zero). Force a first-page miss; confirm
+   disk_ms/h2d_ms`, `restore_ack_reconcile_*` (already-GPU resident pre-filter count/time),
+   `restore_lazy_alloc_*`, `restore_evict_select_*`, `restore_pages_freed/spilled`,
+   `restore_bytes_spilled`, `restore_d2h_ms`, `restore_backpressure_ms` (disk spill write time).
+   The v0.4 SQLite kvcore publishes disk writes synchronously (no producer/consumer
+   queue), so `restore_peak_pending_jobs/bytes`, `restore_pages_pending_disk/deferred/dead`
+   and `restore_ram_ms` are expected to be 0 in live runs; only the CPU fault-injected
+   reservation test exercises nonzero pending. Force a first-page miss; confirm
    `restore_first_failed_page_idx/planned_tier/current_tier/eviction_id`
    correlate with drop ring/grave.
 6. **#31 CUDA trace:** start with `--diagnostics trace` /

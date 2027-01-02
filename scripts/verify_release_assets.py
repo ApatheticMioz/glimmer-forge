@@ -151,24 +151,25 @@ def check_dirs(slim_dir: Path, runtime_dir: Path) -> list[str]:
     for label, path in (("slim", slim_dir), ("runtime", runtime_dir)):
         if not path.is_dir():
             return [f"{label} directory missing: {path}"]
-    staged = {
-        p.name.lower()
+    all_files = [
+        p
         for d in (slim_dir, runtime_dir)
-        for p in d.iterdir()
+        for p in sorted(d.rglob("*"))
         if p.is_file()
-    }
-    for d in (slim_dir, runtime_dir):
-        for pe in sorted(p for p in d.iterdir()
-                         if p.is_file() and p.suffix.lower() in {".exe", ".dll"}):
-            try:
-                imports = pe_imports(pe)
-            except ValueError as exc:
-                errors.append(str(exc))
+    ]
+    staged = {p.name.lower() for p in all_files}
+    for pe in all_files:
+        if pe.suffix.lower() not in {".exe", ".dll"}:
+            continue
+        try:
+            imports = pe_imports(pe)
+        except ValueError as exc:
+            errors.append(str(exc))
+            continue
+        for dll in imports:
+            if is_system_dll(dll) or dll.lower() in staged:
                 continue
-            for dll in imports:
-                if is_system_dll(dll) or dll.lower() in staged:
-                    continue
-                errors.append(f"{pe.name}: missing dependency {dll}")
+            errors.append(f"{pe.name}: missing dependency {dll}")
     return errors
 
 
@@ -183,7 +184,7 @@ def main(argv: list[str] | None = None) -> int:
         for err in errors:
             print(f"[release-verify] FAIL: {err}", file=sys.stderr)
         return 1
-    count = sum(1 for d in (slim, runtime) for p in d.iterdir()
+    count = sum(1 for d in (slim, runtime) for p in d.rglob("*")
                 if p.is_file() and p.suffix.lower() in {".exe", ".dll"})
     print(f"[release-verify] OK: {count} PE binaries; all imports resolved in staged archives or system DLLs")
     return 0

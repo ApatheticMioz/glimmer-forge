@@ -34,6 +34,7 @@ WAIVE_RE = re.compile(r"^.*WAIVE:\s*(\S+)\s*—\s*(\S.*)$")
 PUBLIC_DOCS = (
     "README.md",
     "RELEASE_NOTES.md",
+    "docs/SERVING_PROFILES.md",
     "AGENTS.md",
     "src/CONTEXT.md",
     "cuda/CONTEXT.md",
@@ -75,6 +76,39 @@ HISTORICAL_METRICS_WORDS = ("removed", "replaced", "deprecated", "no longer")
 BANNER_SVGS = ("docs/assets/banner-dark.svg", "docs/assets/banner-light.svg")
 HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 EM_DASH = "\u2014"
+STALE_RELEASE_PATTERNS = (
+    re.compile(r"\blocal prep\b", re.I),
+    re.compile(r"\bdid not tag\b", re.I),
+    re.compile(r"\bnot tagged yet\b", re.I),
+    re.compile(r"\bmust be replaced\b", re.I),
+    re.compile(r"\bpre-tag\b", re.I),
+    re.compile(r"\blast pinned v\d", re.I),
+    re.compile(r"\bno v\d+\.\d+\.\d+ (?:release )?build\b", re.I),
+)
+LEADING_COMMIT_RE = re.compile(r"^\s*([0-9a-fA-F]{7,40})\b")
+
+
+def _stale_release_hits(text: str) -> list[str]:
+    hits: list[str] = []
+    for pat in STALE_RELEASE_PATTERNS:
+        for m in pat.finditer(text):
+            hits.append(m.group(0))
+    return hits
+
+
+def _git_tag_commit(tag: str) -> str | None:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(ROOT), "rev-parse", f"{tag}^{{commit}}"],
+            capture_output=True,
+            check=False,
+            text=True,
+        )
+    except OSError:
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip().lower() or None
 
 
 def _git_ls_files(args: list[str]) -> list[str] | None:
@@ -495,6 +529,60 @@ def check_anti_drift(allow_pending: bool) -> bool:
                                 file=sys.stderr,
                             )
                             failed = True
+                    stale = _stale_release_hits(val)
+                    if stale:
+                        print(
+                            f"FAIL: results/MANIFEST.json {path_str}: stale pre-release "
+                            f"prose {stale} in {val!r}",
+                            file=sys.stderr,
+                        )
+                        failed = True
+                tag_commit = _git_tag_commit(tag)
+                if tag_commit:
+                    src = manifest.get("release_source_commit")
+                    m_src = LEADING_COMMIT_RE.match(src) if isinstance(src, str) else None
+                    if not m_src or not tag_commit.startswith(m_src.group(1).lower()):
+                        print(
+                            f"FAIL: results/MANIFEST.json release_source_commit {src!r} "
+                            f"does not match {tag} commit {tag_commit[:7]!r}",
+                            file=sys.stderr,
+                        )
+                        failed = True
+                locked_for_size = manifest.get("locked_binary")
+                readme_path_early = ROOT / "README.md"
+                readme_for_size = (
+                    readme_path_early.read_text(encoding="utf-8", errors="replace")
+                    if readme_path_early.is_file()
+                    else ""
+                )
+                if isinstance(locked_for_size, dict) and readme_for_size:
+                    archive_bytes = locked_for_size.get("archive_bytes")
+                    m_mb = re.search(
+                        re.escape(zip_name_expected) + r"`\s*\(`~?([0-9]+(?:\.[0-9]+)?)\s*MB`\)",
+                        readme_for_size,
+                    )
+                    if not isinstance(archive_bytes, int) or archive_bytes <= 0:
+                        print(
+                            "FAIL: results/MANIFEST.json locked_binary.archive_bytes invalid",
+                            file=sys.stderr,
+                        )
+                        failed = True
+                    elif not m_mb:
+                        print(
+                            f"FAIL: README.md: missing Quickstart archive size for {zip_name_expected}",
+                            file=sys.stderr,
+                        )
+                        failed = True
+                    else:
+                        claimed_mb = float(m_mb.group(1))
+                        actual_mb = archive_bytes / 1_000_000.0
+                        if abs(claimed_mb - actual_mb) > 0.5:
+                            print(
+                                f"FAIL: README.md: archive size ~{claimed_mb} MB != "
+                                f"manifest archive_bytes {archive_bytes} ({actual_mb:.2f} MB)",
+                                file=sys.stderr,
+                            )
+                            failed = True
 
     readme_path = ROOT / "README.md"
     if readme_path.is_file():
@@ -541,6 +629,17 @@ def check_anti_drift(allow_pending: bool) -> bool:
                 elif in_hist_table:
                     break
         first_row = history_rows[0][1] if history_rows else None
+        tag_commit_row = _git_tag_commit(tag)
+        if first_row and tag_commit_row and not allow_pending:
+            m_row = re.search(r"`([0-9a-fA-F]{7,40})`", first_row)
+            if not m_row or not tag_commit_row.startswith(m_row.group(1).lower()):
+                print(
+                    f"FAIL: README.md: release history row commit "
+                    f"{m_row.group(1) if m_row else None!r} != {tag} commit "
+                    f"{tag_commit_row[:7]!r}",
+                    file=sys.stderr,
+                )
+                failed = True
         if first_row is None or not (
             first_row.lstrip().startswith(f"| {tag} |")
             or first_row.lstrip().startswith(f"| [{tag}](")
@@ -672,6 +771,20 @@ def check_anti_drift(allow_pending: bool) -> bool:
                 file=sys.stderr,
             )
             failed = True
+        if not allow_pending:
+            section: list[str] = []
+            for line in notes_lines:
+                if section and line.startswith("# Glimmer Forge v"):
+                    break
+                section.append(line)
+            stale = _stale_release_hits("\n".join(section))
+            if stale:
+                print(
+                    f"FAIL: RELEASE_NOTES.md current section: stale pre-release "
+                    f"prose {stale}",
+                    file=sys.stderr,
+                )
+                failed = True
 
     for rel in BANNER_SVGS:
         svg_path = ROOT / rel

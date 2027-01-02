@@ -993,8 +993,8 @@ def validate_diag_file(path, label):
         except Exception as e:
             bad.append(f"line {i}: invalid JSON {e}")
             continue
-        if obj.get("schema_version") != 1 or not isinstance(obj.get("event_type"), str):
-            bad.append(f"line {i}: bad envelope")
+        if obj.get("schema_version") not in (1, 2) or not isinstance(obj.get("event_type"), str):
+            bad.append(f"line {i}: bad envelope (expected schema_version 2)")
         if obj.get("event_type") == "request_summary":
             summary_count += 1
             for k in ("endpoint", "outcome", "restore_tier", "restore_reason"):
