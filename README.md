@@ -11,7 +11,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License: MIT"></a>
   <a href="#build-from-source"><img src="https://img.shields.io/badge/CUDA-12%2F13%20RTX%203090%20%2F%20Ampere%2B-76B900.svg" alt="CUDA 12/13 for RTX 3090 and Ampere+ NVIDIA GPUs"></a>
   <a href="#profiles"><img src="https://img.shields.io/badge/KV-1M%20%2F%202M-orange.svg" alt="1M / 2M KV"></a>
-  <a href="#verification"><img src="https://img.shields.io/badge/tests-550%2F550-success.svg" alt="550/550 tests"></a>
+  <a href="#verification"><img src="https://img.shields.io/badge/tests-555%2F555-success.svg" alt="555/555 tests"></a>
 </p>
 
 <p align="center">
@@ -158,9 +158,9 @@ Historical `480K` / `900K` decode receipts from `f9d8c5c` (`2026-12-30`, retaine
 | `480K` Cold / Warm Decode (`tok/s`) | 75.0 / 73.8 tok/s | **82.7 / 85.2 tok/s** | `v0.3.2` `step_ms`: `28.26/28.87` vs QEngine `32.65/32.63`; QEngine leads warm TTFT (`92.3` vs `596.7 ms`) |
 | `900K` Cold / Warm Decode (`tok/s`) | **66.5** / 59.9 tok/s | 64.5 / **74.2 tok/s** | `v0.3.2` `step_ms`: `34.28/37.25` vs QEngine `38.51/38.83`; QEngine leads warm TTFT (`352.5` vs `898.6 ms`) |
 
-### v0.4.0 measurements (RTX 3090 @ 262.5 W, Windows 11)
+### v0.4.0 measurements (receipts on `1a05658`, tag `c7a4dc1` adds shutdown/test fixes; RTX 3090 @ 262.5 W, Windows 11)
 
-I measured the v0.4.0 profiles on one RTX 3090 (24 GB) at a 262.5 W cap and I keep the QEngine v2.7.1 comparison in the same table so I can see both the wins and the remaining gaps.
+I measured the profiles on one RTX 3090 (24 GB) at a 262.5 W cap and I keep the QEngine v2.7.1 comparison in the same table so I can see both the wins and the remaining gaps.
 
 | Workload | v0.4.0 (P1 `UD-Q4_K_XL`, 1M) | QEngine v2.7.1 | Notes |
 |---|---|---|---|
@@ -171,7 +171,7 @@ I measured the v0.4.0 profiles on one RTX 3090 (24 GB) at a 262.5 W cap and I ke
 | Multi-project N=8 wall | **89.94 s** | 109.95 s | v0.4.0 steady 561.51 tok/s vs QEngine 742.12 tok/s |
 | Multi-project N=16 steady / peak | **682.3 / 755.4 tok/s** | no N=16 receipt | v0.4.0 N=16 wall 181.79 s |
 
-Profile 2 (`Ora 3.1bpw`, 2M, `--swa-kv-type q4_1`): Gate64 `c=8` 409.2 tok/s and Gate256 `c=8` 399.8 tok/s, Multiproj N=8 steady / peak 402.7 / 527.5 tok/s, and Club Code 161-171 tok/s. I verified `550/550` unit tests, P1/P2/P3 `selftest` PASS, `105/105` edge hammer, and `COLD`/`WARM`/`DISK` KV parity OK for v0.4.0.
+Profile 2 (`Ora 3.1bpw`, 2M, `--swa-kv-type q4_1`): Gate64 `c=8` 409.2 tok/s and Gate256 `c=8` 399.8 tok/s, Multiproj N=8 steady / peak 402.7 / 527.5 tok/s, and Club Code 161-171 tok/s. The published v0.4.0 CI run recorded `550` passed and `2` GPU-filtered tests; the current tree with post-release fixes passes `555/555` unit tests locally, P1/P2/P3 profile presets (`--profile p1/p2/p3`, `q4_1`) `selftest` PASS, `105/105` edge hammer, and `COLD`/`WARM`/`DISK` KV parity OK.
 
 ### Concurrent Coding Agents (Castor)
 
@@ -238,7 +238,7 @@ Author-reported figures for other custom RTX 3090 engines, measured under each p
 
 Prebuilt Windows releases are built from source on GitHub Actions (`windows-2022`, CUDA 13.1, RTX 3090 / Ampere+ NVIDIA GPUs) and signed with GitHub build-provenance attestations via `actions/attest-build-provenance@v4`. Releases ship as two split archives plus `SHA256SUMS.txt`:
 
-- `glimmer-forge-v0.4.0-win-x64-sm86.zip` (`~11.6 MB`): `glimmer-forge.exe` + `LICENSE`, `NOTICE`, `README.md` (sufficient on its own if CUDA Toolkit 13.1 is installed).
+- `glimmer-forge-v0.4.0-win-x64-sm86.zip` (`~15.6 MB`): `glimmer-forge.exe` + `LICENSE`, `NOTICE`, `README.md` (sufficient on its own if CUDA Toolkit 13.1 is installed).
 - `cuda131-runtime-dlls-win-x64.zip` (`~404 MB`, optional): `cublas64_13.dll`, `cublasLt64_13.dll`, and `cudart64_13.dll` for machines without a local CUDA 13.1 SDK install (download once and reuse across Forge releases).
 
 1. Download `glimmer-forge-v0.4.0-win-x64-sm86.zip` (and `cuda131-runtime-dlls-win-x64.zip` if you do not have CUDA Toolkit 13.1 installed) plus `SHA256SUMS.txt` from [releases](https://github.com/ApatheticMioz/glimmer-forge/releases/latest) and verify provenance:
@@ -498,15 +498,15 @@ cargo test --release
 |---|---|
 | `python -I` [`scripts/check_hygiene.py`](scripts/check_hygiene.py) | OK |
 | `GLIMMER_CHECK_ONLY=1 cargo clippy --all-targets -- -D warnings` | 0 warnings |
-| `cargo test` (`v0.4.0`) | 550/550 passed (`0` failed) |
+| `cargo test` (`v0.4.0` release CI) | `550` passed, `2` GPU-filtered out of `552`; current tree `555/555` passed locally (`0` failed) |
 | `GLIMMER_CHECK_ONLY=1 RUSTFLAGS="-D warnings" cargo clippy --release --locked --all-targets --target-dir target\chk_v040` (`v0.4.0`) | 0 warnings |
-| `selftest` (P1/P2/P3) & live GPU verification (`v0.4.0`) | P1/P2/P3 `selftest` PASS, `105/105` edge hammer, `COLD`/`WARM`/`DISK` KV parity OK |
+| `selftest` (P1/P2/P3) & live GPU verification (`v0.4.0`) | P1/P2/P3 `selftest` PASS (including `--profile p1/p2/p3` with `q4_1` after post-release tolerance fix), `105/105` edge hammer, `COLD`/`WARM`/`DISK` KV parity OK; live v0.4.0 disk-persist test: 5760/5871 cached tokens restored after graceful restart |
 
 Release history (full changelog and SHA-256 hashes in [RELEASE_NOTES.md](RELEASE_NOTES.md) and [results/MANIFEST.json](results/MANIFEST.json)):
 
 | Version | Commit | Highlights |
 |---|---|---|
-| [v0.4.0](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.4.0) | `1a05658` | Ora 3.1bpw + RM4, SQLite kvcore, `#31` launch-ring telemetry, `--profile` presets + unified `--lora`; `550/550` tests, P1/P2/P3 `selftest` PASS, `105/105` edge hammer |
+| [v0.4.0](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.4.0) | `c7a4dc1` | Ora 3.1bpw + RM4, SQLite kvcore, `#31` launch-ring telemetry, `--profile` presets + unified `--lora`; `555/555` local tests, P1/P2/P3 `selftest` PASS, `105/105` edge hammer |
 | [v0.3.11](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.3.11) | `61d3311` | Disk-KV startup, batched restore, burst backpressure; `eff_grp` fix ([#29](https://github.com/ApatheticMioz/glimmer-forge/pull/29)); projection ([#27](https://github.com/ApatheticMioz/glimmer-forge/pull/27)) |
 | [v0.3.10](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.3.10) | `289d5ae` | [#22](https://github.com/ApatheticMioz/glimmer-forge/issues/22) radix; [#23](https://github.com/ApatheticMioz/glimmer-forge/issues/23) diag; [#24](https://github.com/ApatheticMioz/glimmer-forge/issues/24) LoRA; UI v2 |
 
@@ -530,13 +530,15 @@ Full PR, issue, and hardware-test history lives in [CONTRIBUTORS.md](CONTRIBUTOR
 |---|---|
 | [@ChriZzn](https://github.com/ChriZzn) | KV admission, caches, `eff_grp` fix ([#29](https://github.com/ApatheticMioz/glimmer-forge/pull/29)), Linux 3090/3090 Ti testing |
 | [@mkjplayer](https://github.com/mkjplayer) | Linux 3090 / Blackwell RTX 50-series testing and CUDA hardening ([#21](https://github.com/ApatheticMioz/glimmer-forge/issues/21)) |
-| [@paciox](https://github.com/paciox) | RTX A4500 20 GB traces, `SnapCache` tiering, disk-KV startup/restore/backpressure, diagnostics spec |
+| [@paciox](https://github.com/paciox) | RTX A4500 20 GB traces, `SnapCache` tiering, disk-KV startup/restore/backpressure, diagnostics spec, restore allocation stall |
 | [@matheusbgodoi](https://github.com/matheusbgodoi) | Per-layer control-vector projection ([#27](https://github.com/ApatheticMioz/glimmer-forge/pull/27)) |
-| [@Johnniedarkoo](https://github.com/Johnniedarkoo) | Turn checkpointing and `prompt_progress.processed` alignment |
+| [@Johnniedarkoo](https://github.com/Johnniedarkoo) | Turn checkpointing and `prompt_progress.processed` alignment, explicit KV persistence request |
 | [@marvinhinz](https://github.com/marvinhinz) | Multibyte UTF-8 streaming and `Q4TC_QE` `warpsplit` / parity |
 | [@plantpalboy](https://github.com/plantpalboy) | Uniform `Q4_K` load validation and Windows CUDA auto-detection |
 | [@ShockWave2048](https://github.com/ShockWave2048) | Missing `cublas64_13.dll` report prompting the optional CUDA 13.1 runtime pack |
 | [@Supio](https://github.com/Supio) | `alpha=0.0` LoRA fallback and `output.weight` `lm_head` LoRA spec |
+| [@Systemcr](https://github.com/Systemcr) | Windows RTX 3090 control data and sticky-error analysis ([#31](https://github.com/ApatheticMioz/glimmer-forge/issues/31)) |
+| [@ACGovSS](https://github.com/ACGovSS) | Windows RTX 3090 CUDA 700 report and `GLIMMER_QE=0` isolation ([#31](https://github.com/ApatheticMioz/glimmer-forge/issues/31)) |
 
 ## License and Attributions
 

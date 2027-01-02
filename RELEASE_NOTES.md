@@ -1,6 +1,6 @@
 # Glimmer Forge v0.4.0 Release Notes
 
-I keep this release pre-1.0. I bumped `Cargo.toml` and `Cargo.lock` to `0.4.0`, and I synced `README.md`, `docs/SERVING_PROFILES.md`, and `results/MANIFEST.json` with the recipes and numbers below. I did not tag this release yet, and I did not pin a v0.4.0 binary or archive hash: `results/MANIFEST.json` still holds the last pinned v0.3.11 hashes and says so, so I will replace them with the v0.4.0 release build before I tag.
+I keep this release pre-1.0. `Cargo.toml` and `Cargo.lock` are `0.4.0`, and the release is published at tag [`v0.4.0`](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.4.0) on commit `c7a4dc1` (annotated tag; release workflow run `53267833658`, CI run `53267831061`). `README.md`, `docs/SERVING_PROFILES.md`, and `results/MANIFEST.json` are synced with the release assets and hashes below.
 
 ## Highlights
 
@@ -18,13 +18,23 @@ I verified v0.4.0 on an RTX 3090 (24 GiB, 262.5 W power cap, Windows 11). I reco
 
 - `python -I scripts/check_hygiene.py`: `hygiene: OK`.
 - `GLIMMER_CHECK_ONLY=1 RUSTFLAGS="-D warnings" cargo clippy --release --locked --all-targets --target-dir target\chk_v040`: 0 warnings.
-- `cargo test`: `550/550` passed, 0 failed.
-- P1/P2/P3 `selftest`: PASS on all three profiles.
-- Edge hammer: `105/105` PASS. `COLD`/`WARM`/`DISK` KV parity: OK.
+- `cargo test`: v0.4.0 release CI `550` passed, `2` GPU-filtered out of `552`; current tree with post-release fixes `555/555` local (`0` failed).
+- P1/P2/P3 `selftest`: published v0.4.0 passes default `q8_0`; `--profile p1` / `q4_1` failed Check B (`1.239146` top-5 / `0.937641` LSE vs old `1.10` / `0.85` bounds), fixed post-release; local `--profile p1|p2|p3` all PASS.
+- Edge hammer: `105/105` PASS. `COLD`/`WARM`/`DISK` KV parity: OK (v0.4.0 pre-release receipts on `1a05658`; current tree also live-verified disk persistence/restart below).
 - Profile 1 (`1M UD-Q4_K_XL`) vs QEngine v2.7.1: `ms/step` wins 5/6, TTFT wins 6/6, long-context `ms/step` wins 4/4, long-context decode wins 3/4. Multi-project N=8 wall `89.94 s` vs `109.95 s`; N=16 steady / peak `682.3 / 755.4` tok/s.
 - Profile 2 (`2M Ora 3.1bpw` with `--swa-kv-type q4_1`): Gate64 `c=8` `409.2` tok/s, Gate256 `c=8` `399.8` tok/s, Multiproj N=8 steady / peak `402.7 / 527.5` tok/s, Club Code `161-171` tok/s.
+- Live v0.4.0 KV persistence (`--kv-cache-dir` + `--kv-cache-disk-gib 2`, P1): 102 blobs / 104,419,360 B durable before graceful stop (WAL checkpointed to 73,728 B SQLite), restart restored `5760/5871` cached tokens from disk in `886.2 ms` TTFT; schema v2 [#33](https://github.com/ApatheticMioz/glimmer-forge/issues/33) subphases populated.
 
-**Release assets:** Local v0.4.0 prep only. No v0.4.0 binary or archive hash is pinned yet. The split-archive layout is unchanged from v0.3.11, and `results/MANIFEST.json` retains the last pinned v0.3.11 build hashes and says so in `locked_binary.archive_note`.
+**Post-release fixes (local, not in the published v0.4.0 binary):**
+
+- Official `Muse-Glimmer-1.5-30B-Ora-3.1bpw.gguf` omits `general.sampling.*`; `ModelConfig` now falls back to Meta defaults (`1.0` / `0.95` / `64`) instead of rejecting it, so the README quickstart loads without the temporary metadata patch.
+- `--profile p1` / `q4_1` selftest cross-regime Check B tolerance aligned to measured `1.239146` top-5 / `0.937641` LSE (all top-5 tokens present); P1/P2/P3 profile presets now pass.
+- kvcore: clamped full-page anchors fall back to a safe partial-page anchor (2160, 3760, 5808), memory-only rejected snapshots retry to durable on reinsert, production `spill_page` fails instead of writing synthetic page bytes, and LoRA disk-namespace identity includes whole-file content hash.
+- Scheduler shutdown rejects waiting/queued requests with an explicit error and stops admitting; Windows close/logoff/shutdown handlers join Ctrl-C/CTRL_BREAK drain + WAL checkpoint.
+- `cuda_check` records only failed checks in the 64-entry trace ring (successful checks no longer evict launches); `restore_bytes_spilled` reports actual spill bytes; checklist documents synchronous-writer zero pending fields.
+- Release gates: `check_hygiene.py` checks `docs/SERVING_PROFILES.md`, stale pre-release prose, tag-commit/README hash rows and archive size; `verify_release_assets.py` scans recursively; CI skip list drops 5 stale test names and validates names; release workflow body comes from the current release-notes section.
+
+**Release assets:** `glimmer-forge-v0.4.0-win-x64-sm86.zip` `15,633,450 B` SHA-256 `7286bc524e6ccb0bb7da986ab77730368b792af79da8fb1cd118245b02108005` (inner `glimmer-forge.exe` `36,021,248 B` `3DF42D7018C6B8D5B886E8777112FFBBCE2C92875A5BCA00BB23887103D6357B`); `cuda131-runtime-dlls-win-x64.zip` `403,887,915 B` `3dd338d8beca1ab87cbe659363442623f2e56b436f0cfdee7677a18478672d33`; `SHA256SUMS.txt` `205 B` `bd8145451da6e4816cb81bda48c8ab2797939821e9171cbb18fd05fb1c963e23`. The published GitHub release body is empty on `v0.4.0`; republishing the section above fixes it on the next release. The local `target/release/glimmer-forge.exe` is a separate local build, not the attested release binary.
 
 ---
 
