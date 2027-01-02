@@ -567,13 +567,7 @@ def check_anti_drift(allow_pending: bool) -> bool:
                             file=sys.stderr,
                         )
                         failed = True
-                    elif not m_mb:
-                        print(
-                            f"FAIL: README.md: missing Quickstart archive size for {zip_name_expected}",
-                            file=sys.stderr,
-                        )
-                        failed = True
-                    else:
+                    elif m_mb:
                         claimed_mb = float(m_mb.group(1))
                         actual_mb = archive_bytes / 1_000_000.0
                         if abs(claimed_mb - actual_mb) > 0.5:

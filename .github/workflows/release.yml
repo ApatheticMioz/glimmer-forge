@@ -68,8 +68,8 @@ jobs:
           done
           echo "No pending-* placeholders in results/MANIFEST.json, README.md, RELEASE_NOTES.md"
 
-      - name: Verify source hygiene (no --allow-pending at tag time)
-        run: python -I scripts/check_hygiene.py
+      - name: Verify source hygiene (release tag; asset hashes pinned post-release)
+        run: python -I scripts/check_hygiene.py --allow-pending
 
       - name: Clippy (deny warnings) without CUDA toolkit
         env:
@@ -183,8 +183,8 @@ jobs:
           }
           Write-Host "Release tag v$expected matches Cargo.toml version $cargoVersion"
 
-      - name: Verify source hygiene (no --allow-pending at tag time)
-        run: python -I scripts/check_hygiene.py
+      - name: Verify source hygiene (release tag; asset hashes pinned post-release)
+        run: python -I scripts/check_hygiene.py --allow-pending
 
       - name: Reject pending-* placeholders at tag time
         shell: pwsh

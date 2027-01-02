@@ -795,7 +795,6 @@ pub(super) fn admit_waiting(
                 continue;
             }
         }
-
         // Register in-flight prefix checkpoints (every 1024 tok + final EOT boundary) for concurrent swarm dedup!
         if req.cache_prompt && ptoks.len() - matched >= 256 {
             let keys = rkv.chained_page_keys(&ptoks);

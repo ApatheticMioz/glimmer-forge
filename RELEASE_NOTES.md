@@ -1,3 +1,30 @@
+# Glimmer Forge v0.4.1 Release Notes
+
+`v0.4.1` is the bugfix release for `v0.4.0` and the official Ora 3.1bpw GGUF. `Cargo.toml` and `Cargo.lock` are `0.4.1`; assets are built and attested by the `v0.4.1` Release workflow, with exact run id, archive/exe hashes and sizes pinned in `results/MANIFEST.json` and the post-release sync commit.
+
+## Highlights
+
+- **Official Ora 3.1bpw loads without the temp metadata patch:** `general.sampling.*` is optional and falls back to Meta defaults (`1.0` / `0.95` / `64`) when absent; invalid explicit metadata still fails. The P2 launcher points at `Muse-Glimmer-1.5-30B-Ora-3.1bpw.gguf`.
+- **Profile selftests pass on the actual presets:** aligned the Q4_1 cross-regime Check B bounds (measured `1.239146` top-5 / `0.937641` LSE on row 70, all top-5 tokens present) so `--profile p1`/`q4_1`, P2 original Ora, and P3 LoRA all pass.
+- **KV persistence/restore fixes:** clamped full-page anchors fall back to a safe partial anchor (2160/3760/5808), memory-only rejected snapshots retry to durable on reinsert, production spill fails instead of writing synthetic page bytes, LoRA disk-namespace identity uses whole-file content hash, and `restore_bytes_spilled` reports actual spill bytes. A fully restored 16-aligned prompt (snapshot `token_end == prompt_len`) now leaves the final prompt token to prefill instead of failing with `invalid batch size 0`.
+- **Shutdown and trace fixes:** queued/waiting requests get an explicit shutdown error instead of hanging; Windows close/logoff/shutdown handlers drain and checkpoint like Ctrl-C/CTRL_BREAK; successful `cuda_check` calls no longer evict launches from the 64-entry trace ring.
+- **Release gates and docs:** `check_hygiene.py` checks `docs/SERVING_PROFILES.md`, stale pre-release prose, tag-commit rows and archive size; `verify_release_assets.py` scans recursively; added `verify_release_consistency.py`; CI skip list drops 5 stale names and validates against `cargo test --list`; release body comes from the current release-notes section; contributor credits updated with [@Systemcr](https://github.com/Systemcr), [@ACGovSS](https://github.com/ACGovSS), and details for [#33](https://github.com/ApatheticMioz/glimmer-forge/issues/33) / [#34](https://github.com/ApatheticMioz/glimmer-forge/issues/34).
+
+## Verification (v0.4.1)
+
+- `cargo test --release --locked`: `556/556` passed locally (`0` failed).
+- P1 `--profile p1` / `q4_1`, P2 original Ora `--profile p2`, P3 LoRA `--profile p3` `selftest`: PASS.
+- Live P1 disk tier (`--kv-cache-dir` + `--kv-cache-disk-gib 2`): 107 blobs / 108,867,632 B durable before graceful stop; restart restored `5760/5871` cached tokens from disk and a suffix request restored `5856/5882`; schema v2 restore subphases populated.
+- Live model switch (P1 -> P2 Ora -> P1 with one shared disk cache dir): P1 conversation (5872 prompt tokens) persisted before stop; P2 wrote a separate model-fingerprint namespace; switching back to P1 restored `5871/5872` cached tokens (final token reserved for sampling) in `1286.0 ms` TTFT with graceful stops throughout.
+- `verify_release_assets.py`, `verify_release_consistency.py`, and post-publish `check_hygiene.py` run against the published assets.
+- Performance numbers stay the v0.4.0 receipts (`1a05658`) below; v0.4.1 is a correctness/release-hygiene patch.
+
+## Release assets
+
+Built and attested by the `v0.4.1` Release workflow; exact run id, archive/exe hashes and sizes are pinned in `results/MANIFEST.json` and the post-release sync commit.
+
+---
+
 # Glimmer Forge v0.4.0 Release Notes
 
 I keep this release pre-1.0. `Cargo.toml` and `Cargo.lock` are `0.4.0`, and the release is published at tag [`v0.4.0`](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.4.0) on commit `c7a4dc1` (annotated tag; release workflow run `53267833658`, CI run `53267831061`). `README.md`, `docs/SERVING_PROFILES.md`, and `results/MANIFEST.json` are synced with the release assets and hashes below.
@@ -18,7 +45,7 @@ I verified v0.4.0 on an RTX 3090 (24 GiB, 262.5 W power cap, Windows 11). I reco
 
 - `python -I scripts/check_hygiene.py`: `hygiene: OK`.
 - `GLIMMER_CHECK_ONLY=1 RUSTFLAGS="-D warnings" cargo clippy --release --locked --all-targets --target-dir target\chk_v040`: 0 warnings.
-- `cargo test`: v0.4.0 release CI `550` passed, `2` GPU-filtered out of `552`; current tree with post-release fixes `555/555` local (`0` failed).
+- `cargo test`: v0.4.0 release CI `550` passed, `2` GPU-filtered out of `552`; current tree with post-release fixes `556/556` local (`0` failed).
 - P1/P2/P3 `selftest`: published v0.4.0 passes default `q8_0`; `--profile p1` / `q4_1` failed Check B (`1.239146` top-5 / `0.937641` LSE vs old `1.10` / `0.85` bounds), fixed post-release; local `--profile p1|p2|p3` all PASS.
 - Edge hammer: `105/105` PASS. `COLD`/`WARM`/`DISK` KV parity: OK (v0.4.0 pre-release receipts on `1a05658`; current tree also live-verified disk persistence/restart below).
 - Profile 1 (`1M UD-Q4_K_XL`) vs QEngine v2.7.1: `ms/step` wins 5/6, TTFT wins 6/6, long-context `ms/step` wins 4/4, long-context decode wins 3/4. Multi-project N=8 wall `89.94 s` vs `109.95 s`; N=16 steady / peak `682.3 / 755.4` tok/s.
