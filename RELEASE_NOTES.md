@@ -1,6 +1,6 @@
 # Glimmer Forge v0.4.2 Release Notes
 
-`v0.4.2` fixes critical `v0.4.0`/`v0.4.1` KV-cache, memory, and scheduler regressions. `Cargo.toml` and `Cargo.lock` are `0.4.2`, tagged `v0.4.2`. I keep this release pre-1.0, and the published assets are built and attested by the `v0.4.2` Release workflow, with exact run id, archive/exe hashes, and sizes pinned in `results/MANIFEST.json` and the post-release sync commit.
+`v0.4.2` fixes critical `v0.4.0`/`v0.4.1` KV-cache, memory, and scheduler regressions. `Cargo.toml` and `Cargo.lock` are `0.4.2`, tagged [`v0.4.2`](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.4.2) on commit `9d270f8` (release workflow run `53312345243`). I keep this release pre-1.0.
 
 **Upgrade note for `v0.4.0`/`v0.4.1` users:** if you ran without `--kv-cache-dir`, stop the server and remove `%TEMP%\glimmer-kv-mem-*` (Windows) or `/tmp/glimmer-kv-mem-*` (Linux) to reclaim leaked temp blobs.
 
@@ -15,7 +15,7 @@
 
 I verified `v0.4.2` on an RTX 3090 (24 GiB, 262.5 W power cap, Windows 11):
 
-- `cargo test --release --locked`: `577/577` passed locally (`0` failed; includes randomized multi-seed `RadixKvManager` state-machine invariant tests and loopback HTTP/SSE integration tests).
+- `cargo test --release --locked`: `577/577` passed locally (`0` failed; includes randomized multi-seed `RadixKvManager` state-machine invariant tests and loopback HTTP/SSE integration tests); `v0.4.2` release CI (`53312345243`): `575` passed, `2` GPU-filtered (`577` total).
 - `GLIMMER_CHECK_ONLY=1 cargo clippy --all-targets -- -D warnings`: `0` warnings.
 - Hardware `selftest`: P1 (`UD-Q4_K_XL` `q4_1`, `15.7s`), P2 (original Ora 3.1bpw `q4_1`, `15.8s`), P3 (Unbound + Spellbreak LoRA `q4_1`, `15.4s`) -- `3/3` PASS (`16/16` exact graph parity, `0.00000` max logit diff).
 - Live `opencode v2.7.0` verification (`4/4` core + `4/4` unhappy-path scenarios; `0` OOM, `0` HTTP 500, `0` CUDA errors):
@@ -28,7 +28,9 @@ I verified `v0.4.2` on an RTX 3090 (24 GiB, 262.5 W power cap, Windows 11):
 
 ## Release assets
 
-Built and attested by the `v0.4.2` Release workflow; exact run id, archive/exe hashes, and sizes are pinned in `results/MANIFEST.json` and the post-release sync commit.
+- `glimmer-forge-v0.4.2-win-x64-sm86.zip` `15,659,550 B` SHA-256 `5ef05c749b51a6f40bda262e9305535102d0a27fe8c6732ea6c3518215b1675a` (inner `glimmer-forge.exe` `36,082,688 B` `D6A3B3909ED1C2FA5796C4235888D6D3F519416C1F16A21AAC67BD5CB62C390F`)
+- `cuda131-runtime-dlls-win-x64.zip` `403,887,915 B` SHA-256 `3dd338d8beca1ab87cbe659363442623f2e56b436f0cfdee7677a18478672d33`
+- `SHA256SUMS.txt` `205 B` SHA-256 `cd78afd93873882c0f1732d1319e70a26cc77ba0fd7bd925dadcfd10ea10646c`
 
 ---
 

@@ -498,7 +498,7 @@ cargo test --release
 |---|---|
 | `python -I` [`scripts/check_hygiene.py`](scripts/check_hygiene.py) | OK |
 | `GLIMMER_CHECK_ONLY=1 cargo clippy --all-targets -- -D warnings` | 0 warnings |
-| `cargo test` (`v0.4.2`) | `577/577` passed locally (`0` failed; randomized KV invariants + loopback HTTP/SSE); CI metadata in [`results/MANIFEST.json`](results/MANIFEST.json) |
+| `cargo test` (`v0.4.2`) | `577/577` passed locally (`0` failed; randomized KV invariants + loopback HTTP/SSE); `575` passed, `2` GPU-filtered in release CI (`53312345243`) |
 | `GLIMMER_CHECK_ONLY=1 RUSTFLAGS="-D warnings" cargo clippy --all-targets` | 0 warnings |
 | `selftest` (P1/P2/P3) & live GPU verification (`v0.4.2`) | P1/P2/P3 (`q4_1`, `15.7s`/`15.8s`/`15.4s`) PASS (`16/16` exact graph parity, `0.00000` max logit diff); live `opencode v2.7.0` `4/4` core + `4/4` unhappy-path (`0` OOM, `0` HTTP 500, `0` CUDA errors) |
 
@@ -506,7 +506,7 @@ Release history (full changelog and SHA-256 hashes in [RELEASE_NOTES.md](RELEASE
 
 | Version | Commit | Highlights |
 |---|---|---|
-| [v0.4.2](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.4.2) | `v0.4.2` | [#35](https://github.com/ApatheticMioz/glimmer-forge/issues/35) eviction leak, pure in-memory no-disk mode, CoW/RAM/snap/disk hardening, DFlash Drop, stop-seq buffering; `577/577` local tests |
+| [v0.4.2](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.4.2) | `9d270f8` | [#35](https://github.com/ApatheticMioz/glimmer-forge/issues/35) eviction leak, pure in-memory no-disk mode, CoW/RAM/snap/disk hardening, DFlash Drop, stop-seq buffering; `577/577` local tests |
 | [v0.4.1](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.4.1) | `cbec19a` | Official Ora metadata fallback, P1/`q4_1` selftest bounds, kvcore persistence/restore fixes, shutdown/trace fixes, synced release gates; `556/556` local tests |
 | [v0.4.0](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.4.0) | `c7a4dc1` | Ora 3.1bpw + RM4, SQLite kvcore, `#31` launch-ring telemetry, `--profile` presets + unified `--lora`; `550` passed + `2` filtered CI |
 
