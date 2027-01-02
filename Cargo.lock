@@ -489,6 +489,7 @@ dependencies = [
  "base64",
  "bytemuck",
  "clap",
+ "crc32fast",
  "data-url",
  "fancy-regex",
  "half",
