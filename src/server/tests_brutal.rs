@@ -496,6 +496,8 @@ async fn brutal_queue_full_returns_503_and_burns_ids_without_reuse() {
             req_tx: tx,
             metrics: base_state.sched.metrics.clone(),
             next_req_id: AtomicU64::new(initial_req_id()),
+            thread: std::sync::Mutex::new(None),
+            shutdown: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         },
         aliases: vec!["muse-test".to_string()],
         raw_turn_cache: RwLock::new(crate::chat::RawTurnCache::default()),

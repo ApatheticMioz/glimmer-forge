@@ -465,8 +465,11 @@ pub async fn run_http_server_with_options(
 /// Resolve when `Ctrl-C` is pressed, or when SIGTERM arrives on Unix, or
 /// when `CTRL_BREAK_EVENT` arrives on Windows.
 /// `axum::serve(...).with_graceful_shutdown(shutdown_signal())` stops
-/// accepting new connections and drains in-flight requests, after which
-/// the caller's `DiagnosticsSink` / `DiskKvTier` drop cleanly.
+/// accepting new connections and drains in-flight requests. The caller
+/// (`cli::run_serve`) then `shutdown_and_join`s the GPU scheduler --
+/// releasing CUDA graphs/buffers/streams and checkpointing/closing the
+/// SQLite disk tier on the scheduler thread -- before flushing
+/// diagnostics and returning from `main()`.
 pub async fn shutdown_signal() {
     #[cfg(unix)]
     {

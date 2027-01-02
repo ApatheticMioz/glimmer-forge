@@ -7,8 +7,8 @@ use crate::engine::GlimmerEngine;
 use crate::planner::HybridDraftPlanner;
 use crate::spec::{AsyncSuffixDrafter, SampleParams, SpecGovernor};
 use crate::vision::EncodedImage;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use anyhow::Result;
 use tokio::sync::mpsc;
@@ -842,6 +842,11 @@ pub struct EngineSchedulerHandle {
     pub req_tx: mpsc::Sender<GenRequest>,
     pub metrics: Arc<ServerMetrics>,
     pub next_req_id: AtomicU64,
+    /// Owning handle for the detached `glimmer-gpu-sched` thread, plus the
+    /// flag that wakes it out of the idle `try_recv` poll. `None` for the
+    /// hand-built handles used by server unit tests (no thread to join).
+    pub(crate) thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    pub(crate) shutdown: Arc<AtomicBool>,
 }
 
 /// Seed for the request-id counter, sampled once at process start.
@@ -873,5 +878,34 @@ impl EngineSchedulerHandle {
         self.req_tx.try_send(req)?;
         self.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
         Ok(id)
+    }
+
+    /// Signal the scheduler thread and join it, draining in-flight
+    /// sequences first. Idempotent: a second call is a no-op. Callers must
+    /// invoke this (or drop the handle) before `main()` returns, so the
+    /// thread's CUDA-graph/buffer/stream and SQLite drops run on a live
+    /// process instead of racing CRT/DLL teardown (Windows
+    /// `0xC0000005`).
+    pub fn shutdown_and_join(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        let thread = self
+            .thread
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(thread) = thread {
+            if thread.join().is_err() {
+                tracing::error!("scheduler thread panicked during shutdown");
+            }
+        }
+    }
+}
+
+impl Drop for EngineSchedulerHandle {
+    fn drop(&mut self) {
+        // Safety net for every path that forgets `shutdown_and_join`
+        // (including tests that just `drop(handle)`): never leave the
+        // GPU thread detached past handle ownership.
+        self.shutdown_and_join();
     }
 }

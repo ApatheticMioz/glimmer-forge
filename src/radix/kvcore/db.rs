@@ -212,6 +212,16 @@ impl MetaDb {
         Ok(Self { conn })
     }
 
+    /// Flush committed WAL frames into the main DB file before the
+    /// connection is dropped at shutdown, so a clean exit leaves no
+    /// `-wal` sidecar depending on SQLite's close-time checkpoint.
+    /// `TRUNCATE` also resets the WAL file for the next open. Errors are
+    /// best-effort: `synchronous=FULL` already made every commit durable.
+    pub fn checkpoint_truncate(&mut self) -> Result<()> {
+        self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        Ok(())
+    }
+
     #[cfg(test)]
     pub fn conn(&self) -> &Connection {
         &self.conn

@@ -537,6 +537,7 @@ pub(super) fn admit_waiting(
     metrics: &ServerMetrics,
     drafter_reload_pending: &mut bool,
     drafter_reload_last_attempt: &mut Option<Instant>,
+    shutdown: &std::sync::atomic::AtomicBool,
 ) -> bool {
     // Retry a DFlash reload that failed after a vision swap, but only
     // when the scheduler is idle (0 active seqs) and no drafter is
@@ -579,18 +580,23 @@ pub(super) fn admit_waiting(
         }
     }
     let mut dflash_swapped: Option<(&std::path::Path, usize)> = None;
-    // 1. Drain newly arrived requests (block when completely idle -> 0.000 CPU cores!)
+    // 1. Drain newly arrived requests when completely idle. Polling
+    // `try_recv` (not `blocking_recv`) lets `shutdown_and_join` wake us.
     if active.is_empty() && waiting.is_empty() {
-        match req_rx.blocking_recv() {
-            Some(req) => {
-                if !req.tx.is_closed() {
+        loop {
+            if shutdown.load(std::sync::atomic::Ordering::SeqCst) { return true; }
+            match req_rx.try_recv() {
+                Ok(req) if !req.tx.is_closed() => {
                     match prepare_request(&mut *eng, &req, tok, vision, parked_vision, mmproj_swap_path, draft_swap_ref, &mut dflash_swapped, drafter_reload_pending, drafter_reload_last_attempt, drafter, active, free_df, rkv, vis_cache, img_start_id, img_end_id) {
                         Ok((ptoks, vimgs)) => { let t_prep_done = Instant::now(); waiting.push_back((req, ptoks, vimgs, Instant::now(), t_prep_done)); }
                         Err(e) => { let _ = req.tx.send(StreamEvent::Error(format!("{}", e))); }
                     }
+                    break;
                 }
+                Ok(_) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => return true,
+                Err(mpsc::error::TryRecvError::Empty) => std::thread::sleep(std::time::Duration::from_millis(2)),
             }
-            None => return true,
         }
     }
     while let Ok(req) = req_rx.try_recv() {

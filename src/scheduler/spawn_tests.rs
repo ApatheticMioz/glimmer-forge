@@ -318,3 +318,67 @@ fn attack_startup_post_init_setup_panic_must_not_signal_ready() {
         panicked.load(Ordering::SeqCst)
     );
 }
+
+#[test]
+fn shutdown_and_join_joins_scheduler_thread_and_is_idempotent() {
+    let tok = Arc::new(Tokenizer::from_test_pieces(&[
+        ("hello", false),
+        ("< |image_start|>", true),
+        ("< |image_end|>", true),
+    ]));
+    let handle = spawn_scheduler(
+        stub_engine(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        tok,
+        "test".to_string(),
+        1,
+        Arc::new(PromTelemetry::default()),
+        0,
+        None,
+        None,
+        8,
+    )
+    .unwrap();
+    // Idle thread is polling try_recv; joining must
+    // return promptly (regression: the JoinHandle was discarded, so a
+    // detached thread raced process exit).
+    handle.shutdown_and_join();
+    handle.shutdown_and_join();
+    assert!(handle.shutdown.load(Ordering::SeqCst));
+    // After the join, the thread's locals are gone and submits still
+    // reach the (now-closed) channel through the live handle.
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let req = GenRequest {
+        id: 0,
+        prompt_parts: Vec::new(),
+        max_tokens: 4,
+        params: crate::spec::SampleParams {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 16,
+            min_p: 0.0,
+            seed: 1,
+        },
+        stop_strings: Vec::new(),
+        json_mode: false,
+        grammar: None,
+        logprobs_top_n: None,
+        return_progress: false,
+        ignore_eos: false,
+        cache_prompt: true,
+        started_in_thinking: false,
+        reserve_policy: crate::answer_reserve::ReservePolicy::Fixed(0),
+        reasoning_limit: 0,
+        reasoning_close_tokens: Vec::new(),
+        tx,
+        t_http_recv: std::time::Instant::now(),
+        endpoint: "openai_chat",
+    };
+    assert!(handle.submit(req).is_err());
+    // Drop must be a no-op join (no double-join panic).
+    drop(handle);
+}

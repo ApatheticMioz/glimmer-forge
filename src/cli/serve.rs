@@ -667,10 +667,16 @@ pub fn run_serve(
         .worker_threads(2)
         .enable_all()
         .build()?;
-    let http_result = rt.block_on(server::run_http_server_with_options(addr, state, opts));
-    // Drain the Trace ring and join the writer before exiting, on
-    // success and on error alike (`Drop` would do it too, too late
-    // to guarantee ordering against process exit).
+    let http_result = rt.block_on(server::run_http_server_with_options(addr, state.clone(), opts));
+    // Join the GPU scheduler before anything else tears down: the
+    // thread still owns the engine, CUDA graphs/buffers/streams and
+    // the SQLite disk tier, and may forward disk-prune events into
+    // `diagnostics_sink`. Joining here (while `rt` and `state` are
+    // still alive) guarantees those drops run on a live process
+    // instead of racing CRT/CUDA-DLL teardown in `main()` -- the
+    // Windows graceful-shutdown `0xC0000005`. Only then drain the
+    // diagnostics writer, on success and on error alike.
+    state.sched.shutdown_and_join();
     if let Some(sink) = &diagnostics_sink {
         sink.flush_and_shutdown();
     }

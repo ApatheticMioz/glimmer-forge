@@ -128,7 +128,8 @@ fn bounded_enqueue_rejects_when_full_without_counting_or_reusing_id() {
     let sched = EngineSchedulerHandle {
         req_tx,
         metrics: metrics.clone(),
-        next_req_id: AtomicU64::new(1_000_000),
+        next_req_id: AtomicU64::new(1_000_000),        thread: std::sync::Mutex::new(None),
+        shutdown: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let mk_req = || {
         let (tx, _) = mpsc::unbounded_channel();

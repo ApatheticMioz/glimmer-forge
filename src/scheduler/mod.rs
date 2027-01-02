@@ -352,8 +352,14 @@ pub fn spawn_scheduler(
         anyhow::anyhow!("tokenizer missing required <|image_end|> special token")
     })?;
     let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    // Owned by the returned handle: `shutdown_and_join` sets this flag
+    // (waking the idle `try_recv` poll) and joins the thread
+    // before `main()` returns. Previously the `JoinHandle` was discarded,
+    // so the detached thread raced CRT/CUDA-DLL teardown on shutdown.
+    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let shutdown_thread = shutdown.clone();
 
-    std::thread::Builder::new()
+    let thread = std::thread::Builder::new()
         .name("glimmer-gpu-sched".into())
         .spawn(move || {
             // Initialize (namespace lock, DB open, recovery) before any
@@ -426,7 +432,12 @@ pub fn spawn_scheduler(
             let mut drafter_reload_last_attempt: Option<Instant> = None;
 
             loop {
-
+                // Shutdown drains in-flight sequences first: only break
+                // once nothing is active (waiting-but-unadmitted requests
+                // are dropped with the HTTP layer already drained).
+                if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) && active.is_empty() {
+                    break;
+                }
                 // 1+2. Drain newly arrived requests, admit waiting requests, and
                 // promote free DFlash slots (see admission::admit_waiting).
                 if admit_waiting(
@@ -449,6 +460,7 @@ pub fn spawn_scheduler(
                     &m_bg,
                     &mut drafter_reload_pending,
                     &mut drafter_reload_last_attempt,
+                    &shutdown_thread,
                 ) {
                     break;
                 }
@@ -753,21 +765,38 @@ pub fn spawn_scheduler(
                 rebalance_draft_slots(&mut active, &mut free_df, max_df_slots);
 
             }
+            // Clean shutdown, reached only via `shutdown_and_join` (or
+            // channel close): quiesce CUDA first so graph/buffer/stream
+            // drops below run against a settled stream, then checkpoint
+            // the SQLite WAL and drop the radix manager (closing the DB
+            // connection) before the engine's CUDA handles drop.
+            let _ = eng.stream.sync();
+            eng.clear_graphs();
+            rkv.shutdown_checkpoint();
+            drop(rkv);
         })
         .map_err(|e| anyhow::anyhow!("failed to spawn scheduler thread: {e}"))?;
 
     match init_rx.recv() {
         Ok(Ok(())) => {}
-        Ok(Err(msg)) => return Err(anyhow::anyhow!("{msg}")),
+        Ok(Err(msg)) => {
+            // Join before propagating: the failed thread owns `eng` /
+            // `rkv` and must finish dropping them while the process lives.
+            let _ = thread.join();
+            return Err(anyhow::anyhow!("{msg}"));
+        }
         Err(_) => {
+            let _ = thread.join();
             return Err(anyhow::anyhow!(
                 "scheduler thread exited during initialization"
-            ))
+            ));
         }
     }
     Ok(EngineSchedulerHandle {
         req_tx,
         metrics,
         next_req_id: AtomicU64::new(state::initial_req_id()),
+        thread: std::sync::Mutex::new(Some(thread)),
+        shutdown,
     })
 }

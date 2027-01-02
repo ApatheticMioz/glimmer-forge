@@ -182,6 +182,12 @@ impl CacheStateMachine {
         Self::open(base_dir, ns, cfg, Arc::new(FsOps))
     }
 
+    /// Checkpoint the SQLite WAL (best-effort) at clean shutdown, before
+    /// `self.db` drops and closes the connection.
+    pub fn checkpoint(&mut self) {
+        let _ = self.db.checkpoint_truncate();
+    }
+
     pub fn store_mem_payload(&mut self, key: RecordKey, payload: Arc<[u8]>) {
         self.mem_payloads.insert(key, payload);
         match key.kind {

@@ -238,6 +238,12 @@ impl RadixKvManager {
         Ok(mgr)
     }
 
+    /// Best-effort WAL checkpoint before the scheduler thread drops this
+    /// manager (and with it the SQLite connection) at clean shutdown.
+    pub(crate) fn shutdown_checkpoint(&mut self) {
+        self.core.machine_mut().checkpoint();
+    }
+
     #[cfg(test)]
     pub(crate) fn enable_test_capture(&mut self) {
         self.test_capture = true;
