@@ -257,10 +257,18 @@ Present-state contract for `src/` only. See `AGENTS.md` for global rules and
   hold under cap pressure. SWA/DFlash/State state is paged reachable tail
   blocks, never a whole-ring snapshot blob; restore validates a lease over
   the complete closure before GPU allocation and reports exact attribution.
-- **Custom code boundary:** hand-rolled code belongs strictly to CUDA kernels,
-  paged KV/radix/`SnapCache`, and the speculative scheduler; non-kernel
-  plumbing (grammars, XML, data URLs, LRU caches, tempfiles, subprocess
-  timeouts, multi-pattern matching, image limits) uses standard Rust crates.
+- **Custom code boundary:** restrict hand-rolled code to CUDA kernels,
+  paged KV/radix/`SnapCache`, and the speculative scheduler; use maintained
+  upstream crates for all HTTP/SSE/protocol/utility plumbing (Axum, grammars,
+  XML, SQLite, hashing, data URLs, LRU caches, tempfiles, subprocess timeouts,
+  multi-pattern matching, image limits).
+- **Property-based state-machine testing:** stateful subsystems
+  (`radix`/`kvcore`, `scheduler`, `spec`) require `proptest` / randomized
+  operation-sequence tests checking `check_invariants()`, cross-tier state,
+  ref counts, page conservation, and eviction completeness after every step,
+  rather than mock-heavy example tests or synthetic HTTP harnesses. End-to-end
+  validation runs against real OpenAI/Anthropic clients and
+  `glimmer-forge selftest` on target hardware.
 - Zero silent fallbacks: incompatible drafters, projectors, LoRA scales, or
   invalid `logprobs` requests fail loudly (see `README.md` strict contract).
   No silent CPU fallback or wrong-format acceptance.
@@ -287,6 +295,9 @@ python -I scripts/check_hygiene.py --rust-only
 GLIMMER_CHECK_ONLY=1 cargo clippy --all-targets -- -D warnings
 cargo test --release
 ```
+
+Run `glimmer-forge selftest` and real OpenAI/Anthropic client validation on
+target hardware for CUDA, KV-cache, or scheduler changes.
 
 ## KV core / diagnostics / CUDA trace contracts (2027-01)
 
@@ -321,7 +332,6 @@ cargo test --release
   only read on snapshot restore). Suspects needing live A/B evidence are GPU
   run-to-run reduction/scheduling nondeterminism in persistent/split kernels
   or DFlash speculative path logit row selection, plus any accidental warm
-  prefix reuse (pre-old-L1 partial hits). Use
-  `scripts/brutal/check_t0_determinism.py` (draft on/off, fresh cache) to
-  capture the first differing token/logprob; do not claim bit-exact until it
-  passes.
+  prefix reuse. Reproduce with repeated identical `temperature=0` requests
+  (draft on/off, fresh cache dir) capturing the first differing token and
+  logprob; do not claim bit-exact until confirmed on target hardware.

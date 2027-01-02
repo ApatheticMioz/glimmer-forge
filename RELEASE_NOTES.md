@@ -1,3 +1,37 @@
+# Glimmer Forge v0.4.2 Release Notes
+
+`v0.4.2` fixes critical `v0.4.0`/`v0.4.1` KV-cache, memory, and scheduler regressions. `Cargo.toml` and `Cargo.lock` are `0.4.2`, tagged `v0.4.2`. I keep this release pre-1.0, and the published assets are built and attested by the `v0.4.2` Release workflow, with exact run id, archive/exe hashes, and sizes pinned in `results/MANIFEST.json` and the post-release sync commit.
+
+**Upgrade note for `v0.4.0`/`v0.4.1` users:** if you ran without `--kv-cache-dir`, stop the server and remove `%TEMP%\glimmer-kv-mem-*` (Windows) or `/tmp/glimmer-kv-mem-*` (Linux) to reclaim leaked temp blobs.
+
+## Highlights
+
+- **KV eviction leak and parent-stranding fix ([#35](https://github.com/ApatheticMioz/glimmer-forge/issues/35)):** single-source-of-truth GPU slot / `block_refs` tracking (`persist_page_copy` writes durable disk copies without detaching `loc.gpu`), GPU-only leaf eviction frontier (off-GPU RAM/disk children no longer strand GPU-resident parents; GPU eviction never invalidates durable disk snapshots), multi-leaf peeling for aliased partial-page leaves, and exact `count_evictable_pages` parity.
+- **Pure in-memory no-disk mode and zero VRAM-hit fsync stalls:** when `--kv-cache-dir` is unset, `open_in_memory` uses pure in-memory `MemFileOps` with zero `%TEMP%\glimmer-kv-mem-*` writes, zero disk fsync stalls on the GPU scheduler thread, zero 2x tail duplication, and automatic sourceless tree/snapshot cleanup. Pure VRAM/RAM cache hits no longer run synchronous `synchronous=FULL` SQLite fsyncs.
+- **Partial-page CoW, RAM/snapshot budgets, and disk tier hardening:** restored CoW cloning on shared partial and clamped exact-match tail pages; enforced `--kv-ram-mib` and `--snapshot-cache-mib` with real LRU evictions; un-clamped HiDraft snapshot budget above 1 GiB; held restore leases across GPU allocation and blob reads; wired real OS free-space checks for `--kv-cache-disk-min-free-gib`; fixed multi-turn branch `lineage` retention (reserving `Turn` checkpoints and backfilling up to `max_snaps_per_lineage`) and same-`block_idx` fallback recursion; included DFlash drafter identity in the disk layout fingerprint; added admission room backoff.
+- **Scheduler, DFlash, stop-sequence, and testing fixes:** implemented `Drop` on `DFlash2Drafter` to free pinned host staging RAM and clear global CUDA graph LRU entries on `ParkedVisionSwap`; isolated piggyback wave errors across all wave participants; skipped disconnected clients before packed prefill; added bounded graceful shutdown drain (`GLIMMER_SHUTDOWN_DRAIN_SECS`, default 30s); replaced O(N^2) thinking-switch scan and added stateful holdback buffering for multi-token stop sequences; replaced synthetic Python scripts (`scripts/brutal/`) with Rust randomized state-machine invariant tests (`check_invariants()`) and loopback HTTP/SSE integration tests.
+
+## Verification (v0.4.2)
+
+I verified `v0.4.2` on an RTX 3090 (24 GiB, 262.5 W power cap, Windows 11):
+
+- `cargo test --release --locked`: `577/577` passed locally (`0` failed; includes randomized multi-seed `RadixKvManager` state-machine invariant tests and loopback HTTP/SSE integration tests).
+- `GLIMMER_CHECK_ONLY=1 cargo clippy --all-targets -- -D warnings`: `0` warnings.
+- Hardware `selftest`: P1 (`UD-Q4_K_XL` `q4_1`, `15.7s`), P2 (original Ora 3.1bpw `q4_1`, `15.8s`), P3 (Unbound + Spellbreak LoRA `q4_1`, `15.4s`) -- `3/3` PASS (`16/16` exact graph parity, `0.00000` max logit diff).
+- Live `opencode v2.7.0` verification (`4/4` core + `4/4` unhappy-path scenarios; `0` OOM, `0` HTTP 500, `0` CUDA errors):
+  - [#35](https://github.com/ApatheticMioz/glimmer-forge/issues/35) 1-slot (`--max-slots 1`, `--max-ctx 49152`) and 4-slot (`--max-slots 4`, `--max-ctx 49152`) overflow: `13/13` HTTP 200 each past the eviction cliff (`0` OOMs; disk grew cleanly to `849-852 MB` with `0` drops); live [#33](https://github.com/ApatheticMioz/glimmer-forge/issues/33) full-pool RAM restores completed in `569-580 ms` (`alloc 4.1-22.1 ms`).
+  - Tight cap churn (`128 MiB` RAM / `256 MiB` snap / `1 GiB` disk): `12/12` HTTP 200, `0` OOMs, `0` `snap_missing_dependency`, tool-result step-2 prefix reuse `69.8%-82.1%`, RAM peak `127.97 MiB <= 128 MiB` (`948` evictions), SWA peak `255.41 MiB <= 256 MiB` (`18` evictions).
+  - Abrupt mid-stream client kill (`taskkill /F /T` at `active_seqs=2`): surviving peer completed HTTP 200, `active_seqs=0`, follow-up `99.6%` cache hit in `480.3 ms`.
+  - Corrupt disk blob (byte-flip + 13-byte truncation) restart recovery: booted cleanly in `7s`, `HTTP 200`, step-2 `77.9%` hit, probes `99.9%`.
+  - No-disk mode (`--kv-cache-dir` unset, `384 MiB` snap cap, `GLIMMER_SHUTDOWN_DRAIN_SECS=3`): `0` `%TEMP%\glimmer-kv-mem-*` dirs, SWA peak `347.9 MiB <= 384 MiB`, GPU `98-100%`, tool-step hits `69.8%-70.5%`, active-load `CTRL_BREAK` shutdown `rc=0` in `3.009s`.
+  - [#34](https://github.com/ApatheticMioz/glimmer-forge/issues/34) restart disk persistence: `19,984/20,060` (`99.6%`) disk restore in `1570.8 ms`.
+
+## Release assets
+
+Built and attested by the `v0.4.2` Release workflow; exact run id, archive/exe hashes, and sizes are pinned in `results/MANIFEST.json` and the post-release sync commit.
+
+---
+
 # Glimmer Forge v0.4.1 Release Notes
 
 `v0.4.1` is the bugfix release for `v0.4.0` and the official Ora 3.1bpw GGUF. `Cargo.toml` and `Cargo.lock` are `0.4.1`, tagged [`v0.4.1`](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.4.1) on commit `cbec19a` (release workflow run `53299933722`).

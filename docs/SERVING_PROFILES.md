@@ -50,7 +50,7 @@ the environment variable).
 
 ## 2. Serving recipes
 
-### Recommended profiles (v0.4.1), 24 GiB
+### Recommended profiles (v0.4.2), 24 GiB
 
 Preset form (same sizing as the explicit recipes below):
 
@@ -210,8 +210,10 @@ resident` to keep vision on the GPU.
 
 ## 3. Snapshot cache and tiered KV
 
-In v0.4.1 the RAM and disk KV tiers run on the canonical SQLite `kvcore`;
-`COLD`/`WARM`/`DISK` KV parity is OK in the v0.4.1 verification pass.
+In v0.4.2 the RAM and disk KV tiers run on the canonical SQLite `kvcore`;
+when `--kv-cache-dir` is unset, `open_in_memory` uses pure in-memory
+`MemFileOps` with zero temp-file writes, and the `v0.4.2` verification pass
+covers no-disk, tight-cap, overflow, corrupt-blob, and disk-persist cases.
 The default `SnapCache` budget is 384 MiB of host RAM. Stripping the DFlash
 K/V halves (~25.3 MiB each) from a snapshot leaves only the SWA part, so a
 Q8_0 snapshot is about 42.7 MiB and a Q4_1 snapshot about 25.1 MiB. That
