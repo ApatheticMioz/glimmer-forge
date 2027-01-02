@@ -20,6 +20,18 @@ use tokio::sync::mpsc;
 pub(super) type PendingRequest =
     (GenRequest, Vec<u32>, Vec<(usize, Arc<EncodedImage>)>, Instant, Instant);
 
+/// A restored prefix must leave at least the final prompt token to prefill:
+/// with a 16-aligned prompt length a snapshot at token_end == prompt_len
+/// otherwise leaves chunk size 0 and fails `forward_step_mixed_with_lse`
+/// ("invalid batch size 0"). Keep the last token as the sampled frontier.
+pub(super) fn clamp_restored_prefix(prompt_len: usize, matched: usize) -> usize {
+    if prompt_len == 0 {
+        0
+    } else {
+        matched.min(prompt_len - 1)
+    }
+}
+
 pub struct GenRequest {
     pub id: u64,
     pub prompt_parts: Vec<PromptPart>,

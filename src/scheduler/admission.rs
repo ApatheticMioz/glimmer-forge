@@ -767,6 +767,7 @@ pub(super) fn admit_waiting(
             (0, Vec::new(), false, None)
         };
 
+        let matched = super::state::clamp_restored_prefix(ptoks.len(), matched);
         let need_initial_pages = (ptoks.len() + 1).div_ceil(KV_GLOBAL_PAGE);
         let extra_needed = need_initial_pages.saturating_sub(page_tbl.len());
         match rkv.alloc_pages(&mut eng.kv, extra_needed) {

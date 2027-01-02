@@ -943,6 +943,15 @@ fn record_final_sample_marks_prefill_done_only_on_success() {
 }
 
 #[test]
+fn restored_prefix_never_consumes_final_prompt_token() {
+    use super::state::clamp_restored_prefix;
+    assert_eq!(clamp_restored_prefix(5872, 5872), 5871);
+    assert_eq!(clamp_restored_prefix(5871, 5760), 5760);
+    assert_eq!(clamp_restored_prefix(1, 1), 0);
+    assert_eq!(clamp_restored_prefix(0, 0), 0);
+}
+
+#[test]
 fn build_request_timings_uses_admit_decision_and_restore_span() {
     let base = Instant::now();
     let metrics = zero_metrics();
