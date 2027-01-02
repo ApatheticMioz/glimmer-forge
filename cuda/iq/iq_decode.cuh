@@ -53,11 +53,6 @@ static __device__ __forceinline__ void iq_bar_init(uint64_t* bar, int count) {
     asm volatile("mbarrier.init.shared.b64 [%0], %1;\n" :: "r"(a), "r"(count) : "memory");
 }
 
-static __device__ __forceinline__ void iq_bar_inval(uint64_t* bar) {
-    uint32_t addr = iq_smem_addr(bar);
-    asm volatile("mbarrier.inval.shared.b64 [%0];\n" :: "r"(addr) : "memory");
-}
-
 static __device__ __forceinline__ void iq_bar_wait(uint64_t* bar, int parity) {
     uint32_t a = iq_smem_addr(bar);
     uint32_t ok;

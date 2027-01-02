@@ -19,7 +19,7 @@ use crate::spec::{build_ze_tree, verify_ze_tree, DraftTree};
 use crate::spec_grow::{
     batch_max_m_for, canonical_pad_m_cap, choose_grow_k_draft_for, dummy_token_meta,
     fill_bucket_free_slots, grow_tail_lambda_for, grow_together, suffix_cap_for,
-    DraftGrowthCursor,
+    DraftGrowthCursor, truncate_tree_to,
 };
 use crate::tokenizer::Tokenizer;
 use anyhow::Result;
@@ -126,8 +126,13 @@ fn spec_wave_prof() -> &'static Mutex<SpecWaveProf> {
 }
 
 /// Split decodable sequences into spec-eligible and plain-only indices.
-/// Only sequences whose reasoning budget is within one speculative burst
-/// (or already forcing) are routed to the plain path; peers keep speculating.
+/// Sequences at the reasoning limit (`rem == 0`), mid forced
+/// close-header (`reasoning_force_active`), or with an effective draft
+/// budget < 2 (`reasoning_remaining() == Some(1)` or one `max_tokens`
+/// left) go plain: a draft block has a 2-node minimum and
+/// `draft_block_batch_with_beg` rejects `block_len < 2`. Every other
+/// sequence speculates with its node budget clamped to its budget, so
+/// peers with budget >= 2 keep speculating in the same wave.
 pub(super) fn partition_spec_plain(
     active: &[ActiveSeq],
     max_ctx: usize,
@@ -139,6 +144,7 @@ pub(super) fn partition_spec_plain(
             continue;
         }
         if !s.reasoning_force_active()
+            && !s.spec_budget_too_small()
             && s.dflash_slot.is_some()
             && s.df_taps_seeded >= 1
             && s.pos.saturating_add(17) < max_ctx
@@ -176,7 +182,7 @@ pub(super) fn step_batched_spec(
     }
     let mut plain_cursor = 0usize;
     for chunk in spec_idx.chunks(spec_wave_chunk_for(eng.backend.is_mixed())) {
-        let max_verify_m = batch_max_m_for(chunk.len());
+        let max_verify_m = batch_max_m_for(eng.backend.is_mixed(), chunk.len());
         let chunk_max_pos = chunk.iter().map(|&i| active[i].pos).max().unwrap_or(0);
         let remaining_plain = plain_idx.len().saturating_sub(plain_cursor);
         let k_blk = choose_batched_k_blk_with_cap(eng.backend.is_mixed(), chunk.len(), remaining_plain, chunk_max_pos, df.max_m, max_verify_m);
@@ -207,14 +213,36 @@ pub(super) fn step_batched_spec_wave(
     eom: u32,
     metrics: &ServerMetrics,
 ) -> Result<()> {
+    // Defence in depth for direct callers (`mod.rs` piggyback waves
+    // build `dec_spec` with only the `reasoning_force_active` check):
+    // demote any sequence with effective draft budget < 2 to this
+    // wave's plain rows instead of speculating. `partition_spec_plain`
+    // already does this for `step_batched_spec`, so this is a no-op
+    // there. Peers with budget >= 2 keep the wave's `k_blk`.
+    let mut spec_idx = spec_idx.to_vec();
+    let mut plain_idx = plain_idx.to_vec();
+    let mut demoted: Vec<usize> = Vec::new();
+    spec_idx.retain(|&i| {
+        if active[i].reasoning_force_active() || active[i].spec_budget_too_small() {
+            demoted.push(i);
+            false
+        } else {
+            true
+        }
+    });
+    plain_idx.extend(demoted);
     let n_spec = spec_idx.len();
     let n_plain = plain_idx.len();
     if n_spec == 0 {
-        return Ok(());
+        if n_plain == 0 {
+            return Ok(());
+        }
+        flush_all_hidraft_pending(eng, Some(df), active, true)?;
+        return step_batched_decode_plain(eng, Some(df), rkv, active, &plain_idx, tok, eos, eot, eom, metrics, df.max_slots);
     }
     let prof_wave = spec_wave_prof_enabled();
     let t_wave0 = if prof_wave { Some(Instant::now()) } else { None };
-    let max_verify_m = batch_max_m_for(n_spec);
+    let max_verify_m = batch_max_m_for(eng.backend.is_mixed(), n_spec);
 
     static USE_ZE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let use_ze = *USE_ZE.get_or_init(|| std::env::var("GLIMMER_TREE_MODE").ok().as_deref() == Some("ze"));
@@ -225,11 +253,15 @@ pub(super) fn step_batched_spec_wave(
         && avg_ema < BATCH_MIN_EMA;
     if low_ema_fallback {
         flush_all_hidraft_pending(eng, Some(df), active, true)?;
-        let mut wave_idx = spec_idx.to_vec();
-        wave_idx.extend_from_slice(plain_idx);
+        let mut wave_idx = spec_idx.clone();
+        wave_idx.extend_from_slice(&plain_idx);
         return step_batched_decode_plain(eng, Some(df), rkv, active, &wave_idx, tok, eos, eot, eom, metrics, df.max_slots);
     }
-    let use_grow = piggy_pf.is_some() || (!use_ze && !eng.backend.is_mixed() && n_spec >= 2);
+    // MixedIq/Ora joins Q4TC on grow_together: every Ora kind has a
+    // valid M=33..64 persistent/warpsplit path (IQ3 persistent, split
+    // persistent, other warpsplit; RM4 declines M>32), so the MixedIq
+    // M=64 K=8 wave is safe at the same batch_max_m_for(true, n>=5) cap.
+    let use_grow = piggy_pf.is_some() || (!use_ze && n_spec >= 2);
     let max_spec_pos = spec_idx.iter().map(|&i| active[i].pos).max().unwrap_or(0);
 
     let k_blk = if use_grow {
@@ -237,9 +269,11 @@ pub(super) fn step_batched_spec_wave(
     } else {
         choose_batched_k_blk_with_cap(eng.backend.is_mixed(), n_spec, n_plain, max_spec_pos, df.max_m, max_verify_m)
     };
-    if k_blk == 0 {
-        let mut wave_idx = spec_idx.to_vec();
-        wave_idx.extend_from_slice(plain_idx);
+    // Choosers return 0 or >= 4; < 2 is an invariant guard so
+    // `draft_block_batch_with_beg` is never called with block_len < 2.
+    if k_blk < 2 {
+        let mut wave_idx = spec_idx.clone();
+        wave_idx.extend_from_slice(&plain_idx);
         return step_batched_decode_plain(eng, Some(df), rkv, active, &wave_idx, tok, eos, eot, eom, metrics, df.max_slots);
     }
 
@@ -273,33 +307,42 @@ pub(super) fn step_batched_spec_wave(
     let mut ctx_begs = Vec::with_capacity(n_spec);
 
     let mut hd_ms = 0.0f64;
-    for &si in spec_idx {
+    for &si in &spec_idx {
         let seq = &mut active[si];
         let rem_ctx = metrics.max_ctx.saturating_sub(seq.pos + 1);
-        let rem_tok = seq.max_tokens.saturating_sub(seq.gen_tokens.len()).max(1);
-        let max_nodes = if use_grow {
+        // Demoted above, so every remaining spec sequence has budget
+        // >= 2; use the shared helper instead of masking with `.max(1)`.
+        let rem_tok = seq.remaining_output_budget();
+        let reasoning_rem = seq.reasoning_remaining();
+        let base_cap = if use_grow {
             // Fair for `n_spec >= 5` (see `suffix_cap_for`): a suffix hit may
-            // reserve at most `((max_verify_m / n_spec) + 3).min(8)` rows
-            // (8 at `M=40, N=8`), not the legacy 14, so it cannot starve
+            // reserve at most `((max_verify_m / n_spec) + 3)` rows, capped
+            // at 8 for `M <= 48` (8 at `M=40, N=8`) and 12 for `M >= 64`
+            // (12 at `M=96, N=8`), not the legacy 14, so it cannot starve
             // the other streams. Legacy tiers are kept for `n_spec <= 4`.
             let suf_cap = suffix_cap_for(n_spec, max_verify_m);
-            let cap = if seq.suffix.is_some() {
+            if seq.suffix.is_some() {
                 suf_cap
             } else if seq.pos >= 32768 {
                 12.min(max_verify_m)
             } else {
                 k_blk.min(16)
-            };
-            cap.min(rem_ctx).min(rem_tok).max(1)
+            }
         } else {
             k_blk
         };
+        // Never emit more than the reasoning tokens left: a `rem`-node
+        // tree emits at most `rem` tokens (accepted + bonus). The
+        // grow cursors and the non-grow truncation below honour this.
+        let max_nodes = super::state::clamp_node_budget(base_cap.min(rem_ctx).min(rem_tok), reasoning_rem);
         seq_max_nodes.push(max_nodes);
         ensure_seq_pages(eng, rkv, seq, max_nodes + 1, metrics.max_ctx)?;
         let suf_hit = if use_grow {
             try_suffix_for_limit(seq, max_nodes, k_blk)
         } else {
-            seq.suffix.as_mut().and_then(|sf| sf.try_draft(&seq.history, seq.anchor, k_blk - 1))
+            seq.suffix.as_mut().and_then(|sf| {
+                sf.try_draft(&seq.history, seq.anchor, max_nodes.saturating_sub(1))
+            })
         };
         if suf_hit.is_some() {
             suf_drafts.push(suf_hit);
@@ -307,7 +350,7 @@ pub(super) fn step_batched_spec_wave(
         } else {
             suf_drafts.push(None);
             used_suf.push(false);
-            let hd_room = if use_grow { max_nodes.min(16) } else { k_blk };
+            let hd_room = if use_grow { max_nodes.min(16) } else { max_nodes.max(1).min(k_blk) };
             let t_hd0 = if prof_wave { Some(Instant::now()) } else { None };
             let (df_pos0, df_ctx_len, df_ctx_beg) = prepare_hidraft_ctx(eng, df, seq, hd_room)?;
             if let Some(t0) = t_hd0 {
@@ -320,7 +363,7 @@ pub(super) fn step_batched_spec_wave(
             ctx_begs.push(df_ctx_beg);
         }
     }
-    for &pi in plain_idx {
+    for &pi in &plain_idx {
         ensure_seq_pages(eng, rkv, &mut active[pi], 2, metrics.max_ctx)?;
     }
 
@@ -354,8 +397,18 @@ pub(super) fn step_batched_spec_wave(
                     cursors.push(DraftGrowthCursor::from_ze_tree(zt, df_max));
                 } else {
                     used_planner.push(true);
+                    // Grow path uses the same tuned floors as the
+                    // single-stream path (Q4TC `[0.01, 0.10, 0.24]` /
+                    // long `[0.01, 0.08, 0.25]`, MixedIq `[0.01, 0.14,
+                    // 0.32]`, GLIMMER_Q4TC_FLOORS override included).
+                    // df_max <= 16, so only the 8-node gate can fire;
+                    // worth <= 0.01 is negligible either way. The
+                    // non-grow path below keeps `[0.0; 3]` because its
+                    // `tokens.len() == k_blk` check falls back to ZE.
                     let (pt, worths) = seq.planner.build_tree_with_worths(
-                        seq.anchor, lat, &seq.params, df_max, [0.0, 0.0, 0.0], &seq.history,
+                        seq.anchor, lat, &seq.params, df_max,
+                        super::spec_single::planner_tree_floors_for(eng.backend.is_mixed(), max_spec_pos),
+                        &seq.history,
                         crate::spec::draft_min_joint_p(),
                     );
                     cursors.push(DraftGrowthCursor::from_planner_tree(pt, worths, df_max));
@@ -378,19 +431,23 @@ pub(super) fn step_batched_spec_wave(
                 df_cursor += 1;
                 if use_ze {
                     used_planner.push(false);
-                    build_ze_tree(seq.anchor, lat, seq.pos + 1, &seq.params, k_blk, seq.pos)
+                    build_ze_tree(seq.anchor, lat, seq.pos + 1, &seq.params, seq_max_nodes[k], seq.pos)
                 } else {
-                    let planned = seq.planner.build_tree(seq.anchor, lat, &seq.params, k_blk, [0.0, 0.0, 0.0], &seq.history);
-                    if planned.tokens.len() == k_blk {
+                    let planned = seq.planner.build_tree(seq.anchor, lat, &seq.params, seq_max_nodes[k], [0.0, 0.0, 0.0], &seq.history);
+                    if planned.tokens.len() == seq_max_nodes[k] {
                         used_planner.push(true);
                         planned
                     } else {
                         used_planner.push(false);
-                        build_ze_tree(seq.anchor, lat, seq.pos + 1, &seq.params, k_blk, seq.pos)
+                        build_ze_tree(seq.anchor, lat, seq.pos + 1, &seq.params, seq_max_nodes[k], seq.pos)
                     }
                 }
             };
-            trees.push(tree);
+            // Tree builders enforce a 2-node minimum and the suffix
+            // draft above was already length-capped; enforce the
+            // per-sequence node budget explicitly (no-op when the
+            // builder already stayed within it).
+            trees.push(truncate_tree_to(tree, seq_max_nodes[k]));
         }
     }
 
@@ -426,7 +483,7 @@ pub(super) fn step_batched_spec_wave(
         max_kv = max_kv.max(seq.pos + n_nodes);
     }
 
-    for &pi in plain_idx {
+    for &pi in &plain_idx {
         let seq = &active[pi];
         let p_off = flat_ptbl.len() as i32;
         flat_ptbl.extend_from_slice(&seq.page_tbl);
@@ -589,16 +646,15 @@ pub(super) fn step_batched_spec_wave(
 
         seq.history.push(seq.anchor);
         let mut stopped = false;
+        // As in `spec_single`: the node budget was clamped to `rem`, so
+        // hitting the limit mid-commit is unreachable in practice.
+        // Suppress further emissions instead of erroring; `bonus`
+        // stays the unfed anchor for the next plain/forced step.
+        let mut reasoning_exhausted = false;
         let want_seq_lp = seq.logprobs_top_n.is_some();
         for (acc_i, &t) in accepted.iter().enumerate() {
             if seq.spec_reasoning_boundary_reached() {
-                let _ = seq.tx.send(StreamEvent::Error(
-                    "reasoning budget reached inside speculative emission".into(),
-                ));
-                seq.errored = true;
-                seq.stopped_by_emit = true;
-                seq.anchor = eos;
-                stopped = true;
+                reasoning_exhausted = true;
                 break;
             }
             seq.history.push(t);
@@ -648,16 +704,12 @@ pub(super) fn step_batched_spec_wave(
             }
         }
         seq.df_ema = seq.gov.ema_committed;
-        if !stopped && seq.spec_reasoning_boundary_reached() {
-            let _ = seq.tx.send(StreamEvent::Error(
-                "reasoning budget reached inside speculative emission".into(),
-            ));
-            seq.errored = true;
-            seq.stopped_by_emit = true;
-            seq.anchor = eos;
-            stopped = true;
+        if !stopped && !reasoning_exhausted && seq.spec_reasoning_boundary_reached() {
+            reasoning_exhausted = true;
         }
-        if !stopped {
+        if reasoning_exhausted {
+            seq.anchor = bonus;
+        } else if !stopped {
             seq.anchor = bonus;
             let last_node = *path.last().unwrap();
             let rids = &ti_seq[last_node * MAX_TOPK..(last_node + 1) * MAX_TOPK];

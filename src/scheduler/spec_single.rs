@@ -3,7 +3,7 @@
 use super::json_rows::GuardedTreeRows;
 use super::logprobs::{emit_seq_token_isolated, LogitRow};
 use super::prefill::{ensure_seq_pages, sample_with_guard};
-use super::state::{flush_hidraft_pending, ActiveSeq, ServerMetrics, StreamEvent};
+use super::state::{flush_hidraft_pending, ActiveSeq, ServerMetrics};
 use crate::dflash::{DFlash2Drafter, DF_RING_CAP};
 use crate::engine::{GlimmerEngine, MAX_TOPK};
 use crate::ffi::{glimmer_compact_tree, glimmer_hidraft_commit_q_path, TokenMeta};
@@ -14,10 +14,11 @@ use anyhow::Result;
 use std::sync::atomic::Ordering;
 
 pub(super) fn warmup_draft_graphs(eng: &mut GlimmerEngine, drafter: &DFlash2Drafter, rkv: &mut RadixKvManager) {
-    // Pre-capture hottest canonical tree-verify graphs (M=8,12,16,24,32 @ 256, 1024 & 16384)
-    // so short/med/long requests hit peak decode with zero WDDM stalls and minimal short-ctx splits!
-    // The >=16K graph bucket covers every long-context decode: M=8 at >=128K
-    // (fast8; also M=12/16/24/32 for 16K..128K trees and batched waves).
+    // Pre-capture hottest canonical tree-verify graphs (M=8,12,16,24,32 @ 256, 1024 & 16384;
+    // M=40,48,56,64 @ 16384 only) so short/med/long requests hit peak decode with zero
+    // WDDM stalls and minimal short-ctx splits! The >=16K graph bucket covers every
+    // long-context decode: M=12 at >=128K (fast12; also M=8/16/24/32 for 16K..128K trees
+    // and batched waves) plus the M=40..64 batched-wave shapes at kv=16384.
     if let Ok(wp) = rkv.alloc_pages(&mut eng.kv, 1) {
         for &wm in &[8usize, 12, 16, 24, 32] {
             let wtoks = vec![1i32; wm];
@@ -36,6 +37,26 @@ pub(super) fn warmup_draft_graphs(eng: &mut GlimmerEngine, drafter: &DFlash2Draf
             let _ = eng.forward_step_ex(&wtoks, &wmeta, &wp, 1024, wm, true, true);
             let _ = eng.forward_step_ex(&wtoks, &wmeta, &wp, 16384, wm, true, true);
         }
+        // Batched-wave shapes (M=40/48/56/64) only need the >=16K bucket:
+        // capturing them at 256/1024 would triple warmup cost for no new
+        // graph (the kv bucket, not the shape alone, keys the cache).
+        for &wm in &[40usize, 48, 56, 64] {
+            let wtoks = vec![1i32; wm];
+            let wmeta: Vec<TokenMeta> = (0..wm)
+                .map(|j| TokenMeta {
+                    pos: j as i32,
+                    kv_pos: j as i32,
+                    kv_len: wm as i32,
+                    page_off: 0,
+                    swa_slot: 0,
+                    tree_base_kv: 0,
+                    // `1u64 << 64` would overflow at wm=64; the all-ones mask
+                    // is the correct limit for the last row.
+                    tree_mask: if j + 1 >= 64 { u64::MAX } else { (1u64 << (j + 1)) - 1 },
+                })
+                .collect();
+            let _ = eng.forward_step_ex(&wtoks, &wmeta, &wp, 16384, wm, true, true);
+        }
         for &dk in &[4usize, 8, 12, 16] {
             let _ = drafter.draft_block(eng, 1, 16, 0, 16, dk);
         }
@@ -46,13 +67,43 @@ pub(super) fn warmup_draft_graphs(eng: &mut GlimmerEngine, drafter: &DFlash2Draf
     }
 }
 
+/// Cached `GLIMMER_Q4TC_FLOORS` override (`"f1,f2,f3"`, each finite in
+/// `0.0..=1.0`). Applied to Q4TC only, at every position, so paired GPU
+/// A/B runs can sweep the 16/24-node gates without a rebuild; unset or
+/// malformed values fall back to the baked defaults.
+fn q4tc_floors_env() -> Option<[f32; 3]> {
+    static V: std::sync::OnceLock<Option<[f32; 3]>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let s = std::env::var("GLIMMER_Q4TC_FLOORS").ok()?;
+        let mut parts = s.split(',');
+        let mut out = [0.0f32; 3];
+        for slot in out.iter_mut() {
+            *slot = parts.next()?.trim().parse().ok()?;
+            if !slot.is_finite() || !(0.0..=1.0).contains(slot) {
+                return None;
+            }
+        }
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(out)
+    })
+}
+
 /// Growth floors for `HybridDraftPlanner::build_tree` (per-size worth
 /// thresholds for growing the hybrid tree through 8/16/24/32 nodes).
-/// Q4TC uses `[0.01, 0.14, 0.32]` (Slice 3A/3B make M=24/32 fast on short/mid ctx);
-/// MixedIq keeps the conservative `[0.01, 0.5, 0.8]` floors.
+/// Q4TC short/mid uses `[0.01, 0.10, 0.24]` — the 16/24-node gates are
+/// loosened vs the earlier `[0.14, 0.32]` so code chains grow past 16/24
+/// nodes on weaker marginal branches instead of pruning at the first
+/// soft branch; the 8-node gate is unchanged. MixedIq keeps the eager
+/// `[0.01, 0.14, 0.32]` floors (its M=24/32 verify is slower than Q4TC's,
+/// so the steeper 16/24 gates protect long-ctx step latency).
 pub(super) fn planner_tree_floors(is_mixed: bool) -> [f32; 3] {
-    if is_mixed {
-        [0.01, 0.5, 0.8]
+    if !is_mixed {
+        if let Some(f) = q4tc_floors_env() {
+            return f;
+        }
+        [0.01, 0.10, 0.24]
     } else {
         [0.01, 0.14, 0.32]
     }
@@ -60,24 +111,48 @@ pub(super) fn planner_tree_floors(is_mixed: bool) -> [f32; 3] {
 
 /// Position-aware variant of `planner_tree_floors`. At `pos >= 131_072` Q4TC
 /// uses the long-context floors `[0.01, 0.08, 0.25]` so growth past the first
-/// 8 nodes stays productive (the fast8 default, or the 12/16 verify overrides);
-/// short-context Q4TC keeps `[0.01, 0.14, 0.32]` and MixedIq keeps
-/// `[0.01, 0.5, 0.8]` at every position.
+/// 8 nodes stays productive; short-context Q4TC keeps the tuned floors above
+/// and MixedIq keeps `[0.01, 0.14, 0.32]` at every position. A
+/// `GLIMMER_Q4TC_FLOORS` override replaces both Q4TC tiers.
 pub(super) fn planner_tree_floors_for(is_mixed: bool, pos: usize) -> [f32; 3] {
-    if !is_mixed && pos >= 131_072 {
-        [0.01, 0.08, 0.25]
-    } else {
-        planner_tree_floors(is_mixed)
+    if !is_mixed {
+        if let Some(f) = q4tc_floors_env() {
+            return f;
+        }
+        if pos >= 131_072 {
+            return [0.01, 0.08, 0.25];
+        }
     }
+    planner_tree_floors(is_mixed)
 }
 
-/// Long-context (`pos >= 131_072`) Q4TC verify cap: the zero-spill 1-launch
-/// TILE=64 fast8 kernel (8 query rows sharing ONE global KV scan, `m_pad=8`).
-/// Baked constant from the long-context A/B: 12/16 did not beat 8 at 480K/900K.
+/// Long-context (`pos >= 131_072`) Q4TC verify cap: M=8 stays on the
+/// zero-spill 1-launch TILE=64 fast8 kernel (single-seq shared-KV,
+/// `M <= 8`). The default is 8 so 480K/900K decode actually runs fast8;
+/// `GLIMMER_LONG_CTX_CAP=12` restores the fast12 width for A/B.
 const LONG_CTX_Q4TC_MAX_N: usize = 8;
-/// Long-context (`pos >= 131_072`) Q4TC draft-block cap. Baked constant from
-/// the long-context A/B: 12/16 draft blocks did not beat 8 at 480K/900K.
+/// Long-context (`pos >= 131_072`) Q4TC draft-block cap matching the
+/// M=8 verify cap. The runtime value comes from `long_ctx_q4tc_cap()`;
+/// this const is the baked default asserted by tests.
+/// `#[allow(dead_code)]`: only referenced by tests in non-test builds.
+#[allow(dead_code)]
 const LONG_CTX_Q4TC_DRAFT_K: usize = 8;
+
+/// Runtime long-context Q4TC cap (`GLIMMER_LONG_CTX_CAP=8|12`, cached).
+/// Unset, malformed, or any other value falls back to the baked `8`, so
+/// paired GPU A/B runs can reproduce the fast12 regime (via `=12`)
+/// without a rebuild. MixedIq's own 12-node long-ctx cap does not use
+/// this knob.
+fn long_ctx_q4tc_cap() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        match std::env::var("GLIMMER_LONG_CTX_CAP").ok().as_deref() {
+            Some("8") => 8,
+            Some("12") => 12,
+            _ => LONG_CTX_Q4TC_MAX_N,
+        }
+    })
+}
 
 /// Longest linear suffix draft attempted by single-seq speculation; the
 /// verify emission is at most `SINGLE_SUFFIX_MAX_DRAFT + 1` bursts (draft +
@@ -87,27 +162,28 @@ const SINGLE_SUFFIX_MED_DRAFT: usize = 31;
 const SINGLE_SUFFIX_SHORT_DRAFT: usize = 15;
 
 /// Base maximum tree size for single-stream speculative verify.
-/// MixedIq: 16 below 32K, 12 at/above 32K. Q4TC: 32 below 64K, 24 in [64K, 128K),
-/// and `LONG_CTX_Q4TC_MAX_N` (8) at/above 128K so 480K/900K verify uses the
-/// zero-spill 1-launch TILE=64 fast8 kernel (8 query rows sharing ONE global
-/// KV scan, `m_pad=8`).
+/// Both backends: 32 below 64K, 24 in [64K, 128K), and 12 at/above 128K
+/// for MixedIq. For Q4TC the 128K+ cap is `GLIMMER_LONG_CTX_CAP`
+/// (default `LONG_CTX_Q4TC_MAX_N` = 8, the fast8 kernel; `=12` selects
+/// fast12 for A/B) so 480K/900K verify stays on the zero-spill
+/// 1-launch TILE=64 fast8 kernel.
 pub(super) fn single_spec_base_max_n(is_mixed: bool, pos: usize) -> usize {
-    if is_mixed {
-        if pos < 32768 { 16 } else { 12 }
-    } else if pos < 65536 {
+    if pos < 65536 {
         32
     } else if pos < 131072 {
         24
+    } else if is_mixed {
+        12
     } else {
-        LONG_CTX_Q4TC_MAX_N
+        long_ctx_q4tc_cap()
     }
 }
 
 /// Verify width (`logit_rows` / `M`) for a single-seq tree: the real node
 /// count, padded with `dummy_token_meta()` rows to the next size in
 /// `{8, 12, 16, 24, 32}` when `n_nodes` is not already in
-/// `{1, 8, 12, 16, 24, 32}` and does not exceed the backend limit
-/// (`32` for Q4TC, `16` for MixedIq). Sizes above the limit (e.g. large
+/// `{1, 8, 12, 16, 24, 32}` and does not exceed the shared 32-node
+/// limit. Sizes above the limit (e.g. large
 /// suffix trees) are returned unchanged.
 ///
 /// Non-canonical `M` values miss every pre-captured CUDA Graph in
@@ -123,12 +199,11 @@ pub(super) fn single_spec_base_max_n(is_mixed: bool, pos: usize) -> usize {
 /// strict no-ops in every KV store and attention kernel, so the extra
 /// rows add no KV writes. Callers must still slice top-k / LSE results
 /// back to the real `0..n_nodes` rows.
-pub(super) fn single_verify_pad_m(n_nodes: usize, is_mixed: bool) -> usize {
+pub(super) fn single_verify_pad_m(n_nodes: usize, _is_mixed: bool) -> usize {
     if n_nodes == 0 || matches!(n_nodes, 1 | 8 | 12 | 16 | 24 | 32) {
         return n_nodes;
     }
-    let limit = if is_mixed { 16 } else { 32 };
-    if n_nodes > limit {
+    if n_nodes > 32 {
         return n_nodes;
     }
     [8usize, 12, 16, 24, 32]
@@ -144,10 +219,11 @@ pub(super) fn single_verify_pad_m(n_nodes: usize, is_mixed: bool) -> usize {
 /// Only the remaining token/context budget can quantize `K` down to 4/8.
 ///
 /// Q4TC below 131072: K=16 when `ema_committed >= 2.0`, else 12.
-/// Q4TC at/above 131072: capped at `LONG_CTX_Q4TC_DRAFT_K` (8); the EMA
-/// tier (K=12 when `ema_committed >= 1.8`, else the K=8 floor) is then
-/// clamped to that cap, so EMA alone never drops K below 8.
-/// MixedIq: cap 12 at `pos >= 32768`, 16 below; EMA tiers floor at 8
+/// Q4TC at/above 131072: capped at `long_ctx_q4tc_cap()` (default 8,
+/// `GLIMMER_LONG_CTX_CAP=12` for the fast12 A/B); the EMA tier (K=12 when
+/// `ema_committed >= 1.8`, else the K=8 floor) is then clamped to that
+/// cap, so EMA alone never drops K below 8.
+/// MixedIq: cap 12 at `pos >= 65536`, 16 below; EMA tiers floor at 8
 /// (`< 3.5` -> 8, `< 4.5` -> 12, else 16).
 pub(super) fn adaptive_draft_k(
     ema_committed: f64,
@@ -157,7 +233,7 @@ pub(super) fn adaptive_draft_k(
     rem_ctx: usize,
 ) -> usize {
     let (base_cap, ema_k) = if is_mixed {
-        let cap = if pos >= 32_768 { 12 } else { 16 };
+        let cap = if pos >= 65_536 { 12 } else { 16 };
         let k = if ema_committed < 3.5 {
             8
         } else if ema_committed < 4.5 {
@@ -167,10 +243,11 @@ pub(super) fn adaptive_draft_k(
         };
         (cap, k)
     } else if pos >= 131_072 {
-        // Cap is the baked 8; the 12 tier clamps to it, preserving the
-        // >= 8 starvation floor (only the rem budget below can go lower).
+        // Cap is `long_ctx_q4tc_cap()` (8 default, 12 via env); the 12
+        // tier clamps to it, preserving the >= 8 starvation floor (only
+        // the rem budget below can go lower).
         let k = if ema_committed >= 1.8 { 12 } else { 8 };
-        (LONG_CTX_Q4TC_DRAFT_K, k)
+        (long_ctx_q4tc_cap(), k)
     } else {
         (16, if ema_committed >= 2.0 { 16 } else { 12 })
     };
@@ -198,10 +275,15 @@ pub(super) fn step_single_spec(
     eom: u32,
     metrics: &ServerMetrics,
 ) -> Result<()> {
-    // Defence in depth: a sequence within the speculative burst of its
-    // reasoning limit must run the plain decode path so the forced close
-    // lands exactly on the token boundary.
-    if seq.reasoning_force_active() {
+    // Plain M=1 decode when the reasoning limit is exactly reached
+    // (`rem == 0`), the forced close-header queue is in progress, or
+    // the effective draft budget is < 2 (`reasoning_remaining() ==
+    // Some(1)` or one `max_tokens` left): a draft block has a 2-node
+    // minimum and `draft_block_batch_with_beg` rejects `block_len < 2`
+    // (the `B=1 block_len=1` HTTP 500 via `draft_block_with_beg`).
+    // For budget >= 2 speculation stays active and the budgets below
+    // are clamped to it so a step never overshoots a hard cap.
+    if seq.reasoning_force_active() || seq.spec_budget_too_small() {
         return super::decode_plain::step_batched_decode_plain(
             eng,
             Some(df),
@@ -217,6 +299,9 @@ pub(super) fn step_single_spec(
         );
     }
     let dslot = seq.dflash_slot.unwrap();
+    // Reasoning tokens left (`None` once the reasoning phase is over).
+    // `reasoning_force_active` above guarantees this is `None` or `> 0`.
+    let reasoning_rem = seq.reasoning_remaining();
     let rem_ctx = metrics.max_ctx.saturating_sub(seq.pos);
     static PROF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let prof = *PROF.get_or_init(|| std::env::var_os("GLIMMER_PROFILE").is_some());
@@ -229,40 +314,31 @@ pub(super) fn step_single_spec(
     let tree_opt: Option<DraftTree> = if seq.df_taps_seeded == 0 {
         None
     } else if let Some(ref mut sf) = seq.suffix {
-        if rem_ctx > SINGLE_SUFFIX_MAX_DRAFT + 1
-            && seq.gen_tokens.len().saturating_add(SINGLE_SUFFIX_MAX_DRAFT) < seq.max_tokens
-        {
-            if let Some(d63) = sf.try_draft(&seq.history, seq.anchor, SINGLE_SUFFIX_MAX_DRAFT) {
-                used_suffix = true;
-                Some(DraftTree::from_linear(seq.anchor, &d63))
-            } else if let Some(d31) = sf.try_draft(&seq.history, seq.anchor, SINGLE_SUFFIX_MED_DRAFT) {
-                used_suffix = true;
-                Some(DraftTree::from_linear(seq.anchor, &d31))
-            } else if let Some(d15) = sf.try_draft(&seq.history, seq.anchor, SINGLE_SUFFIX_SHORT_DRAFT) {
-                used_suffix = true;
-                Some(DraftTree::from_linear(seq.anchor, &d15))
-            } else {
-                None
+        // Try the longest draft that fits the context, the output cap,
+        // and — in reasoning — `rem` (a `want`-token draft is a
+        // `want + 1` node tree, so `want` is clamped to `rem - 1`).
+        // Budget < 2 already returned plain above; the clamp below is
+        // defence in depth so no suffix draft fits at `rem <= 1`.
+        let mut found: Option<DraftTree> = None;
+        for want in [SINGLE_SUFFIX_MAX_DRAFT, SINGLE_SUFFIX_MED_DRAFT, SINGLE_SUFFIX_SHORT_DRAFT] {
+            if want > super::state::clamp_draft_len(want, reasoning_rem) {
+                continue;
             }
-        } else if let Some(d31) = sf.try_draft(&seq.history, seq.anchor, SINGLE_SUFFIX_MED_DRAFT) {
-            if rem_ctx > SINGLE_SUFFIX_MED_DRAFT + 1
-                && seq.gen_tokens.len().saturating_add(SINGLE_SUFFIX_MED_DRAFT) < seq.max_tokens
+            if rem_ctx <= want + 1 {
+                continue;
+            }
+            if want != SINGLE_SUFFIX_SHORT_DRAFT
+                && seq.gen_tokens.len().saturating_add(want) >= seq.max_tokens
             {
-                used_suffix = true;
-                Some(DraftTree::from_linear(seq.anchor, &d31))
-            } else {
-                None
+                continue;
             }
-        } else if let Some(d15) = sf.try_draft(&seq.history, seq.anchor, SINGLE_SUFFIX_SHORT_DRAFT) {
-            if rem_ctx > SINGLE_SUFFIX_SHORT_DRAFT + 1 {
+            if let Some(d) = sf.try_draft(&seq.history, seq.anchor, want) {
                 used_suffix = true;
-                Some(DraftTree::from_linear(seq.anchor, &d15))
-            } else {
-                None
+                found = Some(DraftTree::from_linear(seq.anchor, &d));
+                break;
             }
-        } else {
-            None
         }
+        found
     } else {
         None
     };
@@ -271,11 +347,16 @@ pub(super) fn step_single_spec(
     let use_ze = *USE_ZE.get_or_init(|| std::env::var("GLIMMER_TREE_MODE").ok().as_deref() == Some("ze"));
     let tree_opt = if tree_opt.is_some() {
         tree_opt
-    } else if seq.df_taps_seeded >= 1 && seq.gov.should_speculate() && rem_ctx > 32 {
-        let rem_tokens = seq.max_tokens.saturating_sub(seq.gen_tokens.len());
+    } else if seq.df_taps_seeded >= 1 && seq.gov.should_speculate() && rem_ctx > 32 && seq.remaining_output_budget() >= 2 {
+        // Budget < 2 returned plain above (the tree builders enforce a
+        // 2-node minimum, which would overshoot a single remaining
+        // token); this re-check keeps `draft_k` from ever being < 2.
+        // For budget >= 2 the node budgets below are clamped to it.
+        let rem_tokens = seq.remaining_output_budget();
         let draft_k = adaptive_draft_k(
             seq.gov.ema_committed, seq.pos, eng.backend.is_mixed(), rem_tokens, rem_ctx,
-        );
+        )
+        .min(rem_tokens);
         // HiDraft only once the native ring can no longer hold the full
         // history: below `DF_RING_CAP - 128` the ring already holds it with
         // zero scoring/H2D overhead.
@@ -310,12 +391,10 @@ pub(super) fn step_single_spec(
         } else {
             // Dynamic 8/16/24/32 hybrid tree. `planner_tree_floors_for`
             // uses the long-context Q4TC floors at pos >= 131072 so all
-            // `single_spec_base_max_n` slots stay productive; MixedIq keeps
-            // the conservative [0.01, 0.5, 0.8] floors.
+            // `single_spec_base_max_n` slots stay productive; MixedIq uses
+            // the eager [0.01, 0.14, 0.32] floors at every position.
             let base_max_n = single_spec_base_max_n(eng.backend.is_mixed(), seq.pos);
-            let max_n = base_max_n
-                .min(rem_tokens.max(1))
-                .min(rem_ctx.max(1));
+            let max_n = base_max_n.min(rem_tokens).min(rem_ctx);
             prof_max_n = max_n;
             seq.planner.build_tree(seq.anchor, &lat, &seq.params, max_n, planner_tree_floors_for(eng.backend.is_mixed(), seq.pos), &seq.history)
         };
@@ -460,15 +539,15 @@ pub(super) fn step_single_spec(
         // to the real `0..n_nodes` prefix (path indices are real nodes).
         let real_lse: &[f32] = if need_lse { &eng.last_topk_lse[..n_nodes] } else { &[] };
         let mut stopped = false;
+        // Defence in depth: the node budget was clamped to `rem`, so
+        // reaching the limit here is unreachable in practice. If it
+        // ever happens, suppress further emissions (never overshoot)
+        // and leave `bonus` as the unfed anchor: the next plain step
+        // feeds it once, then emits the forced close.
+        let mut reasoning_exhausted = false;
         for (acc_i, &t) in accepted.iter().enumerate() {
             if seq.spec_reasoning_boundary_reached() {
-                let _ = seq.tx.send(StreamEvent::Error(
-                    "reasoning budget reached inside speculative emission".into(),
-                ));
-                seq.errored = true;
-                seq.stopped_by_emit = true;
-                seq.anchor = eos;
-                stopped = true;
+                reasoning_exhausted = true;
                 break;
             }
             seq.history.push(t);
@@ -505,16 +584,12 @@ pub(super) fn step_single_spec(
         if !used_suffix { seq.gov.record(n_keep); }
         seq.df_ema = seq.gov.ema_committed;
 
-        if !stopped && seq.spec_reasoning_boundary_reached() {
-            let _ = seq.tx.send(StreamEvent::Error(
-                "reasoning budget reached inside speculative emission".into(),
-            ));
-            seq.errored = true;
-            seq.stopped_by_emit = true;
-            seq.anchor = eos;
-            stopped = true;
+        if !stopped && !reasoning_exhausted && seq.spec_reasoning_boundary_reached() {
+            reasoning_exhausted = true;
         }
-        if !stopped {
+        if reasoning_exhausted {
+            seq.anchor = bonus;
+        } else if !stopped {
             seq.anchor = bonus;
             let last_node = *path.last().unwrap();
             let rids = &ti[last_node * MAX_TOPK..(last_node + 1) * MAX_TOPK];
@@ -612,13 +687,15 @@ mod tests {
         // Boundary: still short-context rules at 131071.
         assert_eq!(adaptive_draft_k(1.5, 131_071, false, 128, 1024), 12);
         assert_eq!(adaptive_draft_k(2.4, 131_071, false, 128, 1024), 16);
-        // MixedIq: floor 8, cap 12 at pos >= 32768, 16 below.
+        // MixedIq: floor 8, cap 16 below 64K, 12 at >= 64K.
         assert_eq!(adaptive_draft_k(0.0, 100, true, 128, 1024), 8);
         assert_eq!(adaptive_draft_k(3.4, 100, true, 128, 1024), 8);
         assert_eq!(adaptive_draft_k(3.5, 100, true, 128, 1024), 12);
         assert_eq!(adaptive_draft_k(4.5, 100, true, 128, 1024), 16);
         assert_eq!(adaptive_draft_k(7.0, 32_767, true, 128, 1024), 16);
-        assert_eq!(adaptive_draft_k(7.0, 32_768, true, 128, 1024), 12);
+        assert_eq!(adaptive_draft_k(7.0, 32_768, true, 128, 1024), 16);
+        assert_eq!(adaptive_draft_k(7.0, 65_535, true, 128, 1024), 16);
+        assert_eq!(adaptive_draft_k(7.0, 65_536, true, 128, 1024), 12);
         // Remaining budget (only) clamps down to nearest {4, 8, 12, 16}.
         assert_eq!(adaptive_draft_k(7.0, 100, false, 10, 1024), 8);
         assert_eq!(adaptive_draft_k(7.0, 100, false, 5, 1024), 4);
@@ -629,32 +706,35 @@ mod tests {
 
     #[test]
     fn adaptive_draft_k_long_ctx_caps_and_floor() {
-        // Baked caps: verify and draft-K both pinned at 8 (fast8).
+        // Default caps: verify and draft-K both at 8 (fast8);
+        // GLIMMER_LONG_CTX_CAP=12 reproduces the fast12 regime.
         assert_eq!(LONG_CTX_Q4TC_MAX_N, 8);
         assert_eq!(LONG_CTX_Q4TC_DRAFT_K, 8);
-        // At/above 131072 Q4TC: EMA never drops K below 8 (the 12 tier
-        // clamps to the cap of 8) and never raises it above 8.
+        // At/above 131072 Q4TC (default cap 8): every EMA tier clamps
+        // to 8, so 480K/900K runs fast8; only the remaining budget
+        // can quantize K below 8.
         assert_eq!(adaptive_draft_k(0.0, 131_072, false, 128, 1024), 8);
         assert_eq!(adaptive_draft_k(1.79, 480_000, false, 128, 1024), 8);
         assert_eq!(adaptive_draft_k(1.8, 480_000, false, 128, 1024), 8);
         assert_eq!(adaptive_draft_k(7.0, 900_000, false, 128, 1024), 8);
-        // Only the remaining budget can quantize K below 8.
         assert_eq!(adaptive_draft_k(7.0, 480_000, false, 10, 1024), 8);
         assert_eq!(adaptive_draft_k(7.0, 480_000, false, 5, 1024), 4);
     }
 
     #[test]
     fn planner_tree_floors_tuned_per_backend() {
-        assert_eq!(planner_tree_floors(false), [0.01, 0.14, 0.32]);
-        assert_eq!(planner_tree_floors(true), [0.01, 0.5, 0.8]);
+        // Q4TC 16/24-node gates loosened for code chains; MixedIq keeps
+        // the eager 0.14/0.32 gates. (Assumes no GLIMMER_Q4TC_FLOORS.)
+        assert_eq!(planner_tree_floors(false), [0.01, 0.10, 0.24]);
+        assert_eq!(planner_tree_floors(true), [0.01, 0.14, 0.32]);
     }
 
     #[test]
     fn planner_tree_floors_for_long_ctx_q4tc() {
-        assert_eq!(planner_tree_floors_for(true, 0), [0.01, 0.5, 0.8]);
-        assert_eq!(planner_tree_floors_for(true, 480_000), [0.01, 0.5, 0.8]);
-        assert_eq!(planner_tree_floors_for(false, 0), [0.01, 0.14, 0.32]);
-        assert_eq!(planner_tree_floors_for(false, 131_071), [0.01, 0.14, 0.32]);
+        assert_eq!(planner_tree_floors_for(true, 0), [0.01, 0.14, 0.32]);
+        assert_eq!(planner_tree_floors_for(true, 480_000), [0.01, 0.14, 0.32]);
+        assert_eq!(planner_tree_floors_for(false, 0), [0.01, 0.10, 0.24]);
+        assert_eq!(planner_tree_floors_for(false, 131_071), [0.01, 0.10, 0.24]);
         assert_eq!(planner_tree_floors_for(false, 131_072), [0.01, 0.08, 0.25]);
         assert_eq!(planner_tree_floors_for(false, 480_000), [0.01, 0.08, 0.25]);
         assert_eq!(planner_tree_floors_for(false, 900_000), [0.01, 0.08, 0.25]);
@@ -662,17 +742,20 @@ mod tests {
 
     #[test]
     fn single_spec_base_max_n_boundaries() {
-        // MixedIq: 16 below 32K, 12 at/above 32K (public, cap-independent).
-        assert_eq!(single_spec_base_max_n(true, 0), 16);
-        assert_eq!(single_spec_base_max_n(true, 32767), 16);
-        assert_eq!(single_spec_base_max_n(true, 32768), 12);
+        // MixedIq: 32 below 64K, 24 in [64K, 128K), 12 at/above 128K.
+        assert_eq!(single_spec_base_max_n(true, 0), 32);
+        assert_eq!(single_spec_base_max_n(true, 65_535), 32);
+        assert_eq!(single_spec_base_max_n(true, 65_536), 24);
+        assert_eq!(single_spec_base_max_n(true, 131_071), 24);
+        assert_eq!(single_spec_base_max_n(true, 131_072), 12);
         assert_eq!(single_spec_base_max_n(true, 480_000), 12);
         // Q4TC short/mid boundaries (cap-independent).
         assert_eq!(single_spec_base_max_n(false, 0), 32);
         assert_eq!(single_spec_base_max_n(false, 65535), 32);
         assert_eq!(single_spec_base_max_n(false, 65536), 24);
         assert_eq!(single_spec_base_max_n(false, 131071), 24);
-        // Q4TC long-context: baked fast8 cap at every >= 131072 position.
+        // Q4TC long-context: fast8 default cap at every >= 131072
+        // position (GLIMMER_LONG_CTX_CAP=12 is the fast12 A/B).
         assert_eq!(single_spec_base_max_n(false, 131_072), LONG_CTX_Q4TC_MAX_N);
         assert_eq!(single_spec_base_max_n(false, 480_000), LONG_CTX_Q4TC_MAX_N);
         assert_eq!(single_spec_base_max_n(false, 900_000), LONG_CTX_Q4TC_MAX_N);
@@ -706,8 +789,7 @@ mod tests {
         assert_eq!(single_verify_pad_m(32, false), 32);
         assert_eq!(single_verify_pad_m(33, false), 33);
         assert_eq!(single_verify_pad_m(64, false), 64);
-        // MixedIq (limit 16): pad only up to 16; canonical sizes stay,
-        // and sizes above the limit are returned unchanged.
+        // MixedIq now shares the 32-node pad limit.
         assert_eq!(single_verify_pad_m(1, true), 1);
         for n in 2..=7 {
             assert_eq!(single_verify_pad_m(n, true), 8, "n={n}");
@@ -721,11 +803,14 @@ mod tests {
         }
         assert_eq!(single_verify_pad_m(16, true), 16);
         for n in 17..=23 {
-            assert_eq!(single_verify_pad_m(n, true), n, "n={n}");
+            assert_eq!(single_verify_pad_m(n, true), 24, "n={n}");
         }
         assert_eq!(single_verify_pad_m(24, true), 24);
-        assert_eq!(single_verify_pad_m(31, true), 31);
+        for n in 25..=31 {
+            assert_eq!(single_verify_pad_m(n, true), 32, "n={n}");
+        }
         assert_eq!(single_verify_pad_m(32, true), 32);
+        assert_eq!(single_verify_pad_m(33, true), 33);
     }
 
     #[test]

@@ -5,7 +5,7 @@
 use crate::config::ModelConfig;
 use crate::cuda::{vram_info, Event, GraphExec, Stream};
 use crate::ffi::*;
-use crate::gguf::GgufFile;
+use crate::gguf::{ggml_type_name, GgufFile};
 use crate::iq::{BlockKind, MixedIqWeights, MixedMatrix};
 use crate::weights::{LoraGroup, Q4TcMatrix, ResidualProjection, TargetLora, TargetWeights, WeightMat};
 use anyhow::{bail, Result};
@@ -150,8 +150,16 @@ impl ModelBackend {
             .raw_type;
 
         let mut all_q4k = emb_raw == 12 && out_raw == 12;
+        let emb_supported = emb_raw == 30 || BlockKind::from_raw_type(emb_raw).is_some();
         let mut all_mixed_supported =
-            (emb_raw == 30 || emb_raw == 18) && BlockKind::from_raw_type(out_raw).is_some();
+            emb_supported && BlockKind::from_raw_type(out_raw).is_some();
+        let mut first_unsupported: Option<(String, u32)> = if !emb_supported {
+            Some(("token_embd.weight".to_string(), emb_raw))
+        } else if BlockKind::from_raw_type(out_raw).is_none() {
+            Some(("output.weight".to_string(), out_raw))
+        } else {
+            None
+        };
 
         for il in 0..cfg.n_layer {
             let p = format!("blk.{}", il);
@@ -178,6 +186,9 @@ impl ModelBackend {
                     && (rt == 13 || rt == 14);
                 if BlockKind::from_raw_type(rt).is_none() && !kv_transcode {
                     all_mixed_supported = false;
+                    if first_unsupported.is_none() {
+                        first_unsupported = Some((tname, rt));
+                    }
                 }
             }
         }
@@ -189,11 +200,23 @@ impl ModelBackend {
             tracing::debug!("Detected Profile 2 (MixedIq host BF16 embd + mixed IQ/K) model backend");
             Ok(Self::MixedIq(MixedIqWeights::load(g, cfg)?))
         } else {
+            let detail = match &first_unsupported {
+                Some((name, rt)) => format!(
+                    "; unsupported tensor '{}' type {} (raw_type={})",
+                    name,
+                    ggml_type_name(*rt),
+                    rt
+                ),
+                None => String::new(),
+            };
             bail!(
                 "unsupported GGUF weight layout (token_embd raw_type={}, output raw_type={}): \
-                 expected either Profile 1 (uniform Q4_K across all tensors) or Profile 2 (BF16/IQ3_XXS token_embd + supported IQ/K layer matrices)",
+                 expected either Profile 1 (uniform Q4_K across all tensors) or Profile 2 (BF16 or \
+                 supported quantized token_embd with a MixedIq BlockKind + supported IQ/K layer \
+                 matrices; Q5_K/Q6_K are accepted only on attn_k/attn_v){}",
                 emb_raw,
-                out_raw
+                out_raw,
+                detail
             );
         }
     }

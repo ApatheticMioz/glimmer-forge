@@ -281,7 +281,15 @@ pub fn spawn_scheduler(
     diagnostics: Option<Arc<DiagnosticsSink>>,
     max_waiting_requests: usize,
 ) -> EngineSchedulerHandle {
-    let (req_tx, mut req_rx) = mpsc::channel::<GenRequest>(max_waiting_requests.max(1));
+    assert!(
+        mixed_batch_budget >= 1,
+        "mixed_batch_budget must be at least 1 (--mixed-batch is validated before model load)"
+    );
+    assert!(
+        max_waiting_requests >= 1,
+        "max_waiting_requests must be at least 1 (--max-waiting-requests is validated before model load)"
+    );
+    let (req_tx, mut req_rx) = mpsc::channel::<GenRequest>(max_waiting_requests);
     let metrics = Arc::new(ServerMetrics {
         requests_total: AtomicU64::new(0),
         active_seqs: AtomicU64::new(0),

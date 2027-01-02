@@ -3,6 +3,42 @@
 use crate::cuda::CudaStream;
 use std::ffi::{c_int, c_void};
 
+/// Whether the drafter gets its own persistent-QE workspace (owner 1).
+/// `GLIMMER_QE_SPLIT_WS=0` disables the separate 32 MiB owner-1 allocation
+/// (owner 1 aliases owner 0 in `qe_workspace_get`); unset or any other value
+/// is the default `1` (per-owner isolation). Mirrors the CUDA-side check in
+/// `cuda/gemm/dispatch.cu`.
+pub(crate) fn qe_split_ws_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("GLIMMER_QE_SPLIT_WS").map(|v| v.trim() != "0").unwrap_or(true))
+}
+
+/// Scoped switch to the DFlash drafter's own persistent-QE workspace
+/// (owner 1). Restores the previous owner on drop so target launches always
+/// use owner 0; nested guards restore correctly. When
+/// `GLIMMER_QE_SPLIT_WS=0` the owner is left unchanged: the CUDA side
+/// aliases owner 1 onto owner 0, so there is no separate workspace to
+/// switch to.
+pub(crate) struct QeOwnerGuard {
+    prev: c_int,
+}
+
+impl QeOwnerGuard {
+    pub(crate) fn draft() -> Self {
+        let prev = unsafe { glimmer_qe_get_owner() };
+        if qe_split_ws_enabled() {
+            unsafe { glimmer_qe_set_owner(1) };
+        }
+        Self { prev }
+    }
+}
+
+impl Drop for QeOwnerGuard {
+    fn drop(&mut self) {
+        unsafe { glimmer_qe_set_owner(self.prev) };
+    }
+}
+
 extern "C" {
 
     pub fn glimmer_q4tc_matmul(
@@ -78,6 +114,11 @@ extern "C" {
         stream: CudaStream,
     );
     pub fn glimmer_q4tcqe_init(stream: CudaStream);
+    /// Select the persistent-QE workspace owner for this thread (0 = target,
+    /// 1 = DFlash drafter). Separate ticket/flags/K-split workspace per owner.
+    pub fn glimmer_qe_set_owner(owner: c_int);
+    pub fn glimmer_qe_get_owner() -> c_int;
+    pub fn glimmer_qe_init_workspace(owner: c_int, stream: CudaStream);
     pub fn glimmer_q4tcqe_matmul(
         w: *const c_void,
         os: *const c_void,

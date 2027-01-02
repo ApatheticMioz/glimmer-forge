@@ -483,7 +483,11 @@ pub(super) struct ActiveSeq {
 
 /// Maximum tokens any single speculative verify step can emit for one
 /// sequence: the longest linear suffix draft (`SINGLE_SUFFIX_MAX_DRAFT`)
-/// plus its bonus token, and the batched wave row cap.
+/// plus its bonus token, and the batched wave row cap. Retained as the
+/// documented burst ceiling the reasoning clamp must stay under; the
+/// forced-close gate itself is `reasoning_force_active` (rem == 0 only).
+/// `#[allow(dead_code)]`: exercised by the CPU burst-invariant tests.
+#[allow(dead_code)]
 pub(super) const SPEC_MAX_BURST: usize = {
     let single = super::spec_single::SINGLE_SUFFIX_MAX_DRAFT + 1;
     let batch = crate::spec_grow::SPEC_BATCH_MAX_M;
@@ -512,31 +516,101 @@ pub(super) fn reap_finish_reason(
     }
 }
 
-impl ActiveSeq {
-    /// True while this sequence must run the plain decode path so the
-    /// reasoning-budget close sequence is emitted exactly on the token
-    /// boundary, or while the close sequence itself is being forced.
-    /// Zero-margin safe: a speculative burst can add at most `SPEC_MAX_BURST`
-    /// tokens, so spec is still safe when `gen + SPEC_MAX_BURST == limit`.
-    pub(super) fn reasoning_force_active(&self) -> bool {
-        self.reasoning_force_idx.is_some()
-            || (self.reasoning_limit > 0
-                && !self.reasoning_close_tokens.is_empty()
-                && self.started_in_thinking
-                && !self.seen_thinking_switch
-                && !self.reasoning_budget_finished
-                && self.gen_tokens.len().saturating_add(SPEC_MAX_BURST) > self.reasoning_limit)
+/// Clamp a speculative *node* budget (tree size, i.e. the maximum number
+/// of tokens a verify step can emit: accepted tokens plus the bonus token)
+/// to the reasoning tokens still available. `None` (not in reasoning, a
+/// natural switch already happened, or the forced close already
+/// finished) leaves the budget unbounded; `Some(0)` caps at one node so
+/// the commit loop suppresses the bonus and the next plain step emits
+/// the forced close (see the commit loops in `spec_single`/`spec_batch`).
+pub(super) fn clamp_node_budget(budget: usize, rem: Option<usize>) -> usize {
+    match rem {
+        Some(r) => budget.min(r.max(1)),
+        None => budget,
     }
+}
 
-    /// True when a spec path must stop emitting sampled tokens because the
-    /// reasoning limit has been reached (defence in depth for invalid routing).
-    pub(super) fn spec_reasoning_boundary_reached(&self) -> bool {
+/// Clamp a suffix draft *length* (draft tokens excluding the anchor root)
+/// to the reasoning tokens still available: a draft of `d` tokens forms a
+/// `d + 1` node tree, so `d` must be at most `rem - 1`. `None` leaves the
+/// length unbounded.
+pub(super) fn clamp_draft_len(draft_len: usize, rem: Option<usize>) -> usize {
+    match rem {
+        Some(r) => draft_len.min(r.saturating_sub(1)),
+        None => draft_len,
+    }
+}
+
+impl ActiveSeq {
+    /// True while the sequence is still in its reasoning phase: a reserve
+    /// plan is installed, it started in thinking, no natural thinking
+    /// switch (`< |eom|>` / `< |eot|>` / close header) has been emitted,
+    /// and the forced close has not finished.
+    pub(super) fn reasoning_in_progress(&self) -> bool {
         self.reasoning_limit > 0
             && !self.reasoning_close_tokens.is_empty()
             && self.started_in_thinking
             && !self.seen_thinking_switch
             && !self.reasoning_budget_finished
-            && self.gen_tokens.len() >= self.reasoning_limit
+    }
+
+    /// Reasoning tokens still available before `reasoning_limit`, counted
+    /// in `gen_tokens` (the same counted-token accounting `take_forced_
+    /// reasoning_token` uses). `Some(0)` means the limit is exactly
+    /// reached; `None` means the reasoning phase no longer applies, so
+    /// speculation is unclamped. Once a natural switch is emitted this
+    /// returns `None`: remaining verified tokens in the same burst are
+    /// answer tokens, not reasoning tokens.
+    pub(super) fn reasoning_remaining(&self) -> Option<usize> {
+        if self.reasoning_in_progress() {
+            Some(self.reasoning_limit.saturating_sub(self.gen_tokens.len()))
+        } else {
+            None
+        }
+    }
+
+    /// Tokens this sequence may still emit without overshooting either
+    /// hard cap: the remaining `max_tokens` and, while in reasoning,
+    /// `reasoning_remaining()`. Speculation needs at least 2 such
+    /// tokens: a draft block / tree has a 2-node minimum and
+    /// `draft_block_batch_with_beg` rejects `block_len < 2` (the
+    /// `B=1 block_len=1` HTTP 500). Below 2 the sequence must take
+    /// plain M=1 decode, which emits exactly one token. This is the
+    /// single budget definition shared by `spec_single` and
+    /// `spec_batch`; `reasoning_force_active` alone is not enough,
+    /// because `reasoning_remaining() == Some(1)` and a remaining
+    /// `max_tokens` of 1 are both `rem > 0` yet cannot draft.
+    pub(super) fn remaining_output_budget(&self) -> usize {
+        let mut rem = self.max_tokens.saturating_sub(self.gen_tokens.len());
+        if let Some(reasoning) = self.reasoning_remaining() {
+            rem = rem.min(reasoning);
+        }
+        rem
+    }
+
+    /// True when `remaining_output_budget() < 2`: no draft block can
+    /// be formed, so the sequence routes to plain M=1 decode.
+    pub(super) fn spec_budget_too_small(&self) -> bool {
+        self.remaining_output_budget() < 2
+    }
+
+    /// True only when the plain decode path must emit a token: the
+    /// reasoning limit is exactly reached (`rem == 0`), or the forced
+    /// close-header queue is in progress (`reasoning_force_idx` set).
+    /// `rem == 1` is also plain, but via `spec_budget_too_small`;
+    /// for every `rem >= 2` the spec paths clamp their node/draft
+    /// budgets to `rem` so a step can never overshoot
+    /// `reasoning_limit`.
+    pub(super) fn reasoning_force_active(&self) -> bool {
+        self.reasoning_force_idx.is_some() || matches!(self.reasoning_remaining(), Some(0))
+    }
+
+    /// True when the reasoning limit has been reached (defence in depth
+    /// for invalid routing): a spec commit loop must not emit another
+    /// sampled token; the bonus token is left as the unfed anchor so the
+    /// next plain step feeds it once and emits the forced close.
+    pub(super) fn spec_reasoning_boundary_reached(&self) -> bool {
+        matches!(self.reasoning_remaining(), Some(0))
     }
 
     /// Return the next forced closing token when the reasoning budget is

@@ -26,6 +26,101 @@ fn is_kv_transcode_raw_type(raw: u32) -> bool {
     raw == 13 || raw == 14
 }
 
+/// Classify a `token_embd.weight` raw type for the MixedIq host-BF16
+/// embedding buffer. BF16 (raw_type=30) is copied unchanged; every other
+/// accepted type must map to a `BlockKind` whose exact CPU reference decoder
+/// (`dequantize_row_ref`) backs the row-wise dequantization at load time.
+pub(super) fn token_embd_kind(raw_type: u32) -> Result<Option<BlockKind>> {
+    if raw_type == 30 {
+        return Ok(None);
+    }
+    BlockKind::from_raw_type(raw_type).map(Some).ok_or_else(|| {
+        anyhow!(
+            "MixedIqWeights expects BF16 (raw_type=30) or a quantized GGUF type with a MixedIq BlockKind \
+             for token_embd.weight, got {} (raw_type={})",
+            ggml_type_name(raw_type),
+            raw_type
+        )
+    })
+}
+
+/// GGUF 2-D matrix shape check for `[cols, rows]` with optional trailing unit
+/// dimensions (some exporters emit 4-D shapes such as `[6656, 202048, 1, 1]`).
+pub(super) fn matrix_2d_dims_ok(dims: &[usize], cols: usize, rows: usize) -> bool {
+    dims.len() >= 2 && dims[0] == cols && dims[1] == rows && dims[2..].iter().all(|&d| d == 1)
+}
+
+/// Dequantize a quantized `token_embd.weight` row-wise in parallel from its
+/// native GGUF blocks into the existing host BF16 embedding buffer layout.
+/// Each row is decoded with the exact CPU reference (`dequantize_row_ref`) and
+/// converted to BF16; dimensions/byte lengths are validated before writing.
+pub(super) fn dequantize_token_embd_to_bf16(
+    kind: BlockKind,
+    raw: &[u8],
+    n_vocab: usize,
+    n_embd: usize,
+    dst: &mut [u8],
+) -> Result<()> {
+    if n_vocab == 0 || n_embd == 0 {
+        bail!(
+            "invalid token_embd.weight dimensions for {}: n_embd={}, n_vocab={}",
+            kind.name(),
+            n_embd,
+            n_vocab
+        );
+    }
+    if !n_embd.is_multiple_of(IQ_GROUP) {
+        bail!(
+            "token_embd.weight n_embd {} is not a multiple of {} for {}",
+            n_embd,
+            IQ_GROUP,
+            kind.name()
+        );
+    }
+    let row_raw = (n_embd / IQ_GROUP)
+        .checked_mul(kind.native_bytes_per_256())
+        .ok_or_else(|| anyhow!("token_embd.weight raw row byte size overflow"))?;
+    let raw_expected = n_vocab
+        .checked_mul(row_raw)
+        .ok_or_else(|| anyhow!("token_embd.weight raw byte size overflow"))?;
+    if raw.len() != raw_expected {
+        bail!(
+            "token_embd.weight raw byte length {} != expected {} (n_vocab={}, n_embd={}, kind={})",
+            raw.len(),
+            raw_expected,
+            n_vocab,
+            n_embd,
+            kind.name()
+        );
+    }
+    let row_bf16 = n_embd
+        .checked_mul(2)
+        .ok_or_else(|| anyhow!("token_embd.weight BF16 row byte size overflow"))?;
+    let bf16_expected = n_vocab
+        .checked_mul(row_bf16)
+        .ok_or_else(|| anyhow!("token_embd.weight BF16 byte size overflow"))?;
+    if dst.len() != bf16_expected {
+        bail!(
+            "token_embd.weight BF16 buffer byte length {} != expected {} (n_vocab={}, n_embd={})",
+            dst.len(),
+            bf16_expected,
+            n_vocab,
+            n_embd
+        );
+    }
+    dst.par_chunks_mut(row_bf16)
+        .zip(raw.par_chunks_exact(row_raw))
+        .try_for_each(|(dst_row, src_row)| -> Result<()> {
+            let mut f32_row = vec![0f32; n_embd];
+            dequantize_row_ref(kind, src_row, &mut f32_row)?;
+            for (j, v) in f32_row.iter().enumerate() {
+                dst_row[2 * j..2 * j + 2].copy_from_slice(&bf16::from_f32(*v).to_le_bytes());
+            }
+            Ok(())
+        })
+        .context("failed to dequantize token_embd.weight to host BF16")
+}
+
 fn check_mixed_tensor_kind(g: &GgufFile, name: &str) -> Result<BlockKind> {
     let info = g
         .tensors
@@ -113,7 +208,7 @@ pub(super) fn dequant_q6_k_block(blk: &[u8], y: &mut [f32]) {
         let yb = &mut y[n * 128..n * 128 + 128];
         for l in 0..32 {
             let is = l / 16;
-            let q1 = ((ql[l] & 0x0F) | (((qh[l] >> 0) & 3) << 4)) as i32 - 32;
+            let q1 = ((ql[l] & 0x0F) | ((qh[l] & 3) << 4)) as i32 - 32;
             let q2 = ((ql[l + 32] & 0x0F) | (((qh[l] >> 2) & 3) << 4)) as i32 - 32;
             let q3 = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) as i32 - 32;
             let q4 = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) as i32 - 32;
@@ -373,25 +468,18 @@ impl MixedIqWeights {
     pub fn load(g: &GgufFile, cfg: &ModelConfig) -> Result<Self> {
         let t0 = std::time::Instant::now();
 
-        // 1. Validate embedding (BF16 raw_type 30 or IQ3_XXS raw_type 18, dequantized to host BF16),
-        //    norms (F32 = 0), and all mixed matrix tensors up front.
+        // 1. Validate embedding (BF16 raw_type 30 or any quantized GGUF type
+        //    with a MixedIq BlockKind, dequantized to host BF16), norms
+        //    (F32 = 0), and all mixed matrix tensors up front.
         let emb_info = g
             .tensors
             .get("token_embd.weight")
             .ok_or_else(|| anyhow!("missing tensor: token_embd.weight"))?;
-        let emb_kind = match emb_info.raw_type {
-            30 => None,
-            18 => Some(BlockKind::Iq3Xxs),
-            other => bail!(
-                "MixedIqWeights expects BF16 (raw_type=30) or IQ3_XXS (raw_type=18) token_embd.weight, got {} (raw_type={})",
-                ggml_type_name(other),
-                other
-            ),
-        };
+        let emb_kind = token_embd_kind(emb_info.raw_type)?;
         let expected_emb_bytes = cfg.n_vocab * cfg.n_embd * 2;
-        if emb_info.dims != vec![cfg.n_embd, cfg.n_vocab] {
+        if !matrix_2d_dims_ok(&emb_info.dims, cfg.n_embd, cfg.n_vocab) {
             bail!(
-                "token_embd.weight dims mismatch: {:?}, expected [{}, {}]",
+                "token_embd.weight dims mismatch: {:?}, expected [{}, {}] with optional trailing unit dims",
                 emb_info.dims,
                 cfg.n_embd,
                 cfg.n_vocab
@@ -399,6 +487,18 @@ impl MixedIqWeights {
         }
 
         let out_kind = check_mixed_tensor_kind(g, "output.weight")?;
+        let out_info = g
+            .tensors
+            .get("output.weight")
+            .ok_or_else(|| anyhow!("missing tensor: output.weight"))?;
+        if !matrix_2d_dims_ok(&out_info.dims, cfg.n_embd, cfg.n_vocab) {
+            bail!(
+                "output.weight dims mismatch: {:?}, expected [{}, {}] with optional trailing unit dims",
+                out_info.dims,
+                cfg.n_embd,
+                cfg.n_vocab
+            );
+        }
         check_f32_tensor(g, "output_norm.weight")?;
 
         let q_dim = cfg.n_head * cfg.head_dim;
@@ -464,22 +564,11 @@ impl MixedIqWeights {
                 let row_raw = (cfg.n_embd / IQ_GROUP) * kind.native_bytes_per_256();
                 let raw_exp = cfg.n_vocab * row_raw;
                 let raw = read_tensor_bytes_checked(g, "token_embd.weight", raw_exp)?;
-                let row_bf16 = cfg.n_embd * 2;
                 let buf = MappedPinnedBuf::alloc(expected_emb_bytes)
                     .context("failed to pin dequantized BF16 token_embd.weight on host")?;
                 // SAFETY: `alloc` guarantees `host_ptr` is writable for `expected_emb_bytes`.
                 let dst = unsafe { std::slice::from_raw_parts_mut(buf.host_ptr, expected_emb_bytes) };
-                dst.par_chunks_mut(row_bf16)
-                    .zip(raw.par_chunks_exact(row_raw))
-                    .try_for_each(|(dst_row, src_row)| -> Result<()> {
-                        let mut f32_row = vec![0f32; cfg.n_embd];
-                        dequantize_row_ref(kind, src_row, &mut f32_row)?;
-                        for (j, v) in f32_row.iter().enumerate() {
-                            dst_row[2 * j..2 * j + 2].copy_from_slice(&bf16::from_f32(*v).to_le_bytes());
-                        }
-                        Ok(())
-                    })
-                    .context("failed to dequantize token_embd.weight to host BF16")?;
+                dequantize_token_embd_to_bf16(kind, &raw, cfg.n_vocab, cfg.n_embd, dst)?;
                 drop(raw);
                 buf
             }
@@ -582,48 +671,52 @@ pub struct MixedGgufSummary {
     pub file_len: usize,
     pub gpu_weight_bytes: usize,
     pub host_embd_bytes: usize,
-    pub type_counts: [(u32, usize, usize); 15],
+    pub type_counts: Vec<(u32, usize, usize)>
 }
 
 #[cfg(test)]
 pub fn inspect_mixed_gguf_header<P: AsRef<Path>>(path: P) -> Result<(GgufFile, MixedGgufSummary)> {
+    use crate::gguf::GgmlType;
     let file_len = std::fs::metadata(path.as_ref())?.len() as usize;
     let g = GgufFile::open(path.as_ref(), false)?;
-    let raw_types: [u32; 15] = [0, 8, 10, 11, 12, 16, 17, 18, 19, 21, 22, 23, 29, 30, 42];
-    let mut type_counts = [(0u32, 0usize, 0usize); 15];
-    for (i, &rt) in raw_types.iter().enumerate() {
-        type_counts[i].0 = rt;
-    }
+    // Canonical order for the 15 ISTA BlockKind/BF16 types plus the Q5_K/Q6_K
+    // transcode types (13/14) present in Unsloth/Ora GGUFs; any other known
+    // GGML type is appended lazily instead of failing.
+    let canonical_types: [u32; 18] =
+        [0, 1, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 21, 22, 23, 29, 30, 42];
+    let mut type_counts: Vec<(u32, usize, usize)> =
+        canonical_types.iter().map(|&rt| (rt, 0usize, 0usize)).collect();
 
     let mut gpu_weight_bytes = 0usize;
     let mut host_embd_bytes = 0usize;
 
     for (name, info) in &g.tensors {
         let n_elems: usize = info.dims.iter().product();
-        let nbytes = match info.raw_type {
-            0 => n_elems * 4,
-            1 | 30 => n_elems * 2,
-            other => {
-                let kind = BlockKind::from_raw_type(other).ok_or_else(|| {
-                    anyhow!(
-                        "tensor '{}' has unsupported raw_type {} ({})",
-                        name,
-                        other,
-                        ggml_type_name(other)
-                    )
-                })?;
-                let (bs, bb) = kind.block_size_and_bytes();
-                if !n_elems.is_multiple_of(bs) {
-                    bail!("tensor '{}' elems {} not divisible by {}", name, n_elems, bs);
-                }
-                (n_elems / bs) * bb
-            }
-        };
+        let ggml_type = GgmlType::from_u32(info.raw_type);
+        let (bs, bb) = ggml_type.block_size_and_bytes().ok_or_else(|| {
+            anyhow!(
+                "tensor '{}' has unsupported raw_type {} ({})",
+                name,
+                info.raw_type,
+                ggml_type_name(info.raw_type)
+            )
+        })?;
+        if !n_elems.is_multiple_of(bs) {
+            bail!("tensor '{}' elems {} not divisible by {}", name, n_elems, bs);
+        }
+        let nbytes = (n_elems / bs)
+            .checked_mul(bb)
+            .ok_or_else(|| anyhow!("tensor '{}' byte size overflow", name))?;
 
-        let slot = type_counts
+        let slot = if let Some(slot) = type_counts
             .iter_mut()
             .find(|e| e.0 == info.raw_type)
-            .ok_or_else(|| anyhow!("unexpected raw_type {}", info.raw_type))?;
+        {
+            slot
+        } else {
+            type_counts.push((info.raw_type, 0, 0));
+            type_counts.last_mut().unwrap()
+        };
         slot.1 += 1;
         slot.2 += nbytes;
 

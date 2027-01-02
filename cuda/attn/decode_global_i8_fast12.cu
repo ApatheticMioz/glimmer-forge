@@ -7,8 +7,10 @@
 //   - fast12  (M=9..12): 12W + 4LD, A_S=4, 1 CTA/SM,  512 thr, 128 regs,
 //              0 B stack / 0 B spills on sm_86, sm_89, and sm_120
 //              (98,688 B SMEM <= 101,376 B; grid = sms).
-//   - fast8   (M=5..8) :  8W + 4LD, A_S=4, 1 CTA/SM,  384 thr, 168 regs,
-//              8 B stack / 4 B spills on sm_86/sm_89 (8 B on sm_120; grid = sms).
+//   - fast8   (M=5..8) :  8W + 4LD, A_S=4, 1 CTA/SM,  384 thr, REG_LO=false
+//              (SMEM-backed L/off, as fast12), 88,192 B SMEM (<= 101,376 B;
+//              grid = sms). 168 regs, 0 B stack / 0 B spills on sm_86
+//              (was 168 regs with 8 B stack / 4 B spills).
 //   - fast4x2 (M=1..4) :  4W + 4LD, A_S=2, 2 CTAs/SM, 256 thr, 128 regs,
 //              0 B stack / 0 B spills on sm_86 (grid = 2*sms).
 //
@@ -48,7 +50,7 @@ struct PlanCfg {
 };
 
 using Cfg12  = PlanCfg<12, 4, 1, false>;
-using Cfg8   = PlanCfg< 8, 4, 1, true>;
+using Cfg8   = PlanCfg< 8, 4, 1, false>; // REG_LO=false: L/off in SMEM (was true: 168 regs, 4 B spills)
 using Cfg4x2 = PlanCfg< 4, 2, 2, false>;
 
 __device__ __forceinline__ void mma_s8(uint32_t (&c)[4], const uint4& a, uint32_t b0, uint32_t b1) {
@@ -635,7 +637,7 @@ gqa16_global_i8_fast_combine_kernel(
 
 void global_i8_fast12_configure_attrs(int* out_smem_bytes, int* out_active_blocks) {
     auto k12 = gqa16_global_i8_fast_kernel<12, 4, 1, false>;
-    auto k8  = gqa16_global_i8_fast_kernel< 8, 4, 1, true>;
+    auto k8  = gqa16_global_i8_fast_kernel< 8, 4, 1, false>;
     auto k4  = gqa16_global_i8_fast_kernel< 4, 2, 2, false>;
     cudaFuncSetAttribute(k12, cudaFuncAttributeMaxDynamicSharedMemorySize, gi8f::Cfg12::SMEM_BYTES);
     cudaFuncSetAttribute(k12, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
@@ -668,7 +670,7 @@ void launch_gqa16_global_i8_fast12(
         );
     } else if (M <= 8) {
         const int grid = (grid_sms & ~1);
-        gqa16_global_i8_fast_kernel<8, 4, 1, true><<<grid, gi8f::Cfg8::THREADS, gi8f::Cfg8::SMEM_BYTES, stream>>>(
+        gqa16_global_i8_fast_kernel<8, 4, 1, false><<<grid, gi8f::Cfg8::THREADS, gi8f::Cfg8::SMEM_BYTES, stream>>>(
             Q, kv_pool, page_tbl, meta, part_O, part_L,
             M, layer_idx, n_layers, k_mul
         );

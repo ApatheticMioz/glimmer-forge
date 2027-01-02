@@ -1,7 +1,7 @@
 //! CPU tests for the thinking answer reserve and forced-close state machine.
 
 use super::logprobs::{emit_seq_token_isolated, LogitRow};
-use super::state::{ActiveSeq, StreamEvent, SPEC_MAX_BURST};
+use super::state::{clamp_draft_len, clamp_node_budget, ActiveSeq, StreamEvent, SPEC_MAX_BURST};
 use super::tests::test_seq;
 use crate::answer_reserve::{
     plan_reasoning_budget, auto_answer_reserve, ReservePolicy, MUSE_REASONING_CLOSE,
@@ -52,7 +52,7 @@ fn spec_burst_constant_is_derived_from_component_limits() {
 }
 
 #[test]
-fn force_active_boundary_is_zero_margin_safe() {
+fn force_active_only_at_reasoning_limit() {
     let (_tok, _ctrl, close) = reserve_tokenizer();
     let (mut seq, _rx) = test_seq(Vec::new(), 1);
     seq.prefill_done = true;
@@ -61,22 +61,140 @@ fn force_active_boundary_is_zero_margin_safe() {
     seq.started_in_thinking = true;
     seq.reasoning_limit = 1_000;
     seq.reasoning_close_tokens = close;
-    for _ in 0..(1_000 - SPEC_MAX_BURST) {
-        seq.gen_tokens.push(THINK);
+    // `force_active` is only `rem == 0` (the `rem == 1` plain route is
+    // `spec_budget_too_small`, not this flag); the node budget is
+    // clamped to `rem` instead of disabling forcing a burst early.
+    for rem in [SPEC_MAX_BURST, SPEC_MAX_BURST - 1, 2, 1] {
+        seq.gen_tokens.resize(seq.reasoning_limit - rem, THINK);
+        assert_eq!(seq.reasoning_remaining(), Some(rem), "rem={rem}");
+        assert!(!seq.reasoning_force_active(), "rem={rem}");
+        assert!(!seq.spec_reasoning_boundary_reached(), "rem={rem}");
     }
-    // gen + SPEC_MAX_BURST == reasoning_limit is exactly enough room for one
-    // max-size burst; spec remains allowed (zero margin).
-    assert_eq!(seq.gen_tokens.len() + SPEC_MAX_BURST, seq.reasoning_limit);
-    assert!(!seq.reasoning_force_active());
-    assert!(!seq.spec_reasoning_boundary_reached());
-    seq.gen_tokens.push(THINK);
-    assert!(seq.reasoning_force_active());
-    assert!(!seq.spec_reasoning_boundary_reached());
-    while seq.gen_tokens.len() < seq.reasoning_limit {
-        seq.gen_tokens.push(THINK);
-    }
+    seq.gen_tokens.resize(seq.reasoning_limit, THINK);
+    assert_eq!(seq.reasoning_remaining(), Some(0));
     assert!(seq.reasoning_force_active());
     assert!(seq.spec_reasoning_boundary_reached());
+}
+
+#[test]
+fn speculation_stays_enabled_and_never_overshoots_for_1_lt_rem_lt_64() {
+    let (_tok, _ctrl, close) = reserve_tokenizer();
+    let (mut seq, _rx) = test_seq(vec![1; 16], 10);
+    seq.prefill_done = true;
+    seq.logprobs_top_n = None;
+    seq.max_tokens = 10_000;
+    seq.dflash_slot = Some(0);
+    seq.df_taps_seeded = 1;
+    seq.started_in_thinking = true;
+    seq.reasoning_limit = 1_000;
+    seq.reasoning_close_tokens = close;
+    for rem in 2..SPEC_MAX_BURST {
+        seq.gen_tokens.resize(seq.reasoning_limit - rem, THINK);
+        assert_eq!(seq.reasoning_remaining(), Some(rem), "rem={rem}");
+        assert!(!seq.reasoning_force_active(), "rem={rem}");
+        assert!(!seq.spec_reasoning_boundary_reached(), "rem={rem}");
+        // Batched partition keeps the sequence on the spec path.
+        let (spec, plain) = super::spec_batch::partition_spec_plain(std::slice::from_ref(&seq), 100_000);
+        assert_eq!(spec, vec![0], "rem={rem}");
+        assert!(plain.is_empty(), "rem={rem}");
+        // A max-size (64-node) budget clamps to exactly `rem` nodes, so
+        // emitting accepted + bonus can never pass the limit.
+        assert_eq!(clamp_node_budget(SPEC_MAX_BURST, Some(rem)), rem, "rem={rem}");
+        assert!(seq.gen_tokens.len() + clamp_node_budget(SPEC_MAX_BURST, Some(rem)) <= seq.reasoning_limit);
+        // A suffix draft of `d` tokens is a `d + 1` node tree.
+        assert_eq!(clamp_draft_len(super::spec_single::SINGLE_SUFFIX_MAX_DRAFT, Some(rem)), rem - 1, "rem={rem}");
+        assert!(clamp_draft_len(63, Some(rem)) < rem);
+    }
+    // `rem == 1`: no draft block fits (2-node minimum), so the
+    // sequence routes to plain M=1 — `remaining_output_budget() < 2`
+    // in `spec_single` / `partition_spec_plain` — even though
+    // `reasoning_force_active` stays false; no suffix draft fits.
+    seq.gen_tokens.resize(seq.reasoning_limit - 1, THINK);
+    assert_eq!(seq.reasoning_remaining(), Some(1));
+    assert!(!seq.reasoning_force_active());
+    assert_eq!(seq.remaining_output_budget(), 1);
+    assert!(seq.spec_budget_too_small());
+    let (spec, plain) = super::spec_batch::partition_spec_plain(std::slice::from_ref(&seq), 100_000);
+    assert!(spec.is_empty());
+    assert_eq!(plain, vec![0]);
+    assert_eq!(clamp_node_budget(SPEC_MAX_BURST, Some(1)), 1);
+    assert_eq!(clamp_draft_len(63, Some(1)), 0);
+    // `rem == 0`: forced/plain only, and the clamp never asks for more
+    // than the 1-node commit-loop-suppressed shape.
+    seq.gen_tokens.resize(seq.reasoning_limit, THINK);
+    assert!(seq.reasoning_force_active());
+    assert_eq!(clamp_node_budget(SPEC_MAX_BURST, Some(0)), 1);
+}
+
+
+#[test]
+fn clamp_helpers_leave_unbounded_and_disabled_reserves_alone() {
+    assert_eq!(clamp_node_budget(64, None), 64);
+    assert_eq!(clamp_node_budget(32, Some(100)), 32);
+    assert_eq!(clamp_draft_len(63, None), 63);
+    assert_eq!(clamp_draft_len(15, Some(100)), 15);
+}
+
+#[test]
+fn natural_switch_ends_reasoning_accounting_in_same_burst() {
+    let (tok, _ctrl, close) = reserve_tokenizer();
+    let (mut seq, _rx) = test_seq(Vec::new(), 1);
+    seq.prefill_done = true;
+    seq.logprobs_top_n = None;
+    seq.max_tokens = 100;
+    seq.started_in_thinking = true;
+    seq.reasoning_limit = 10;
+    seq.reasoning_close_tokens = close;
+    seq.gen_tokens = vec![THINK; 8]; // rem == 2
+    assert_eq!(seq.reasoning_remaining(), Some(2));
+    // A natural `< |eom|>` is uncounted and switches phases: accounting
+    // stops immediately, so later tokens are answer tokens, not
+    // reasoning tokens against the limit.
+    assert!(!emit_for(&mut seq, &tok, EOM, false));
+    assert!(seq.seen_thinking_switch);
+    assert_eq!(seq.reasoning_remaining(), None);
+    assert!(!seq.reasoning_force_active());
+    assert!(!seq.spec_reasoning_boundary_reached());
+    assert!(!emit_for(&mut seq, &tok, ANSWER, false));
+    assert!(!emit_for(&mut seq, &tok, ANSWER, false));
+    assert_eq!(seq.gen_tokens.len(), 10);
+    assert!(!seq.reasoning_force_active());
+}
+
+#[test]
+fn speculating_up_to_limit_then_forced_close_resumes_spec() {
+    let (tok, _ctrl, close) = reserve_tokenizer();
+    let (mut seq, _rx) = test_seq(vec![1; 16], 10);
+    seq.prefill_done = true;
+    seq.logprobs_top_n = None;
+    seq.max_tokens = 100;
+    seq.dflash_slot = Some(0);
+    seq.df_taps_seeded = 1;
+    seq.started_in_thinking = true;
+    seq.reasoning_limit = 5;
+    seq.reasoning_close_tokens = close.clone();
+    // Emit reasoning one token at a time: force never engages early.
+    for _ in 0..5 {
+        assert!(!seq.reasoning_force_active());
+        assert!(!emit_for(&mut seq, &tok, THINK, false));
+        assert!(seq.gen_tokens.len() <= seq.reasoning_limit);
+    }
+    assert_eq!(seq.gen_tokens.len(), seq.reasoning_limit);
+    assert!(seq.reasoning_force_active());
+    // Exactly the forced close-header tokens in this tokenizer.
+    for id in close {
+        assert_eq!(seq.take_forced_reasoning_token(), Some(id));
+        assert!(!emit_for(&mut seq, &tok, id, true));
+    }
+    assert!(seq.reasoning_budget_finished);
+    assert_eq!(seq.reasoning_remaining(), None);
+    // Answer phase: normal speculation resumes immediately.
+    assert!(!seq.reasoning_force_active());
+    let (spec, plain) = super::spec_batch::partition_spec_plain(std::slice::from_ref(&seq), 100_000);
+    assert_eq!(spec, vec![0]);
+    assert!(plain.is_empty());
+    assert!(!emit_for(&mut seq, &tok, ANSWER, false));
+    assert!(!seq.reasoning_force_active());
 }
 
 #[test]
@@ -427,10 +545,22 @@ fn auto_reserve_threshold_keeps_spec_path_for_short_caps() {
             let (spec, plain) = super::spec_batch::partition_spec_plain(std::slice::from_ref(&seq), 100_000);
             assert_eq!(spec, vec![0], "cap {cap} token 0 must stay on spec path");
             assert!(plain.is_empty());
+            // `rem == SPEC_MAX_BURST` still speculates (node budget
+            // clamped to `rem`); `rem == 1` goes plain M=1 (budget < 2),
+            // as does `rem == 0`.
             seq.gen_tokens.resize(plan.reasoning_limit - SPEC_MAX_BURST, THINK);
-            assert!(!seq.reasoning_force_active(), "cap {cap} zero-margin still spec");
-            seq.gen_tokens.push(THINK);
-            assert!(seq.reasoning_force_active(), "cap {cap} inside forced-close window");
+            assert!(!seq.reasoning_force_active(), "cap {cap} rem={SPEC_MAX_BURST} still spec");
+            let (spec, plain) = super::spec_batch::partition_spec_plain(std::slice::from_ref(&seq), 100_000);
+            assert_eq!(spec, vec![0], "cap {cap} rem={SPEC_MAX_BURST}");
+            assert!(plain.is_empty());
+            seq.gen_tokens.resize(plan.reasoning_limit - 1, THINK);
+            assert!(!seq.reasoning_force_active(), "cap {cap} rem=1 plain via budget, not force");
+            assert!(seq.spec_budget_too_small(), "cap {cap} rem=1");
+            let (spec, plain) = super::spec_batch::partition_spec_plain(std::slice::from_ref(&seq), 100_000);
+            assert!(spec.is_empty(), "cap {cap} rem=1");
+            assert_eq!(plain, vec![0], "cap {cap} rem=1");
+            seq.gen_tokens.resize(plan.reasoning_limit, THINK);
+            assert!(seq.reasoning_force_active(), "cap {cap} rem=0 is plain");
             let (spec, plain) = super::spec_batch::partition_spec_plain(std::slice::from_ref(&seq), 100_000);
             assert!(spec.is_empty());
             assert_eq!(plain, vec![0]);
@@ -518,4 +648,97 @@ fn auto_plan_and_fixed_plan_handle_boundaries() {
     // Fixed 0 disables regardless of cap.
     let disabled = plan_reasoning_budget(&tok, ctrl, 8192, ReservePolicy::Fixed(0)).unwrap();
     assert!(!disabled.is_enabled());
+}
+
+#[test]
+fn single_spec_budget_too_small_at_rem1_or_last_max_token() {
+    // The gate `step_single_spec` uses before any draft: budget < 2
+    // (reasoning `rem == 1`, last `max_tokens` token, or both caps
+    // binding) must never reach `draft_block_with_beg` (B=1 block_len=1).
+    let (_tok, _ctrl, close) = reserve_tokenizer();
+    let (mut seq, _rx) = test_seq(vec![1; 16], 10);
+    seq.prefill_done = true;
+    seq.max_tokens = 10_000;
+    seq.started_in_thinking = true;
+    seq.reasoning_limit = 1_000;
+    seq.reasoning_close_tokens = close;
+
+    seq.gen_tokens.resize(999, THINK); // reasoning rem == 1, max_tokens ample
+    assert_eq!(seq.reasoning_remaining(), Some(1));
+    assert_eq!(seq.remaining_output_budget(), 1);
+    assert!(seq.spec_budget_too_small());
+
+    seq.gen_tokens.resize(998, THINK); // reasoning rem == 2: draftable again
+    assert_eq!(seq.reasoning_remaining(), Some(2));
+    assert_eq!(seq.remaining_output_budget(), 2);
+    assert!(!seq.spec_budget_too_small());
+
+    seq.gen_tokens.resize(1_000, THINK); // reasoning rem == 0
+    assert_eq!(seq.remaining_output_budget(), 0);
+    assert!(seq.spec_budget_too_small());
+
+    // No reasoning reserve: the remaining `max_tokens` alone decides.
+    let (mut plain_seq, _rx) = test_seq(vec![1; 16], 10);
+    plain_seq.max_tokens = 10;
+    plain_seq.gen_tokens.resize(9, THINK); // one max_tokens token left
+    assert_eq!(plain_seq.reasoning_remaining(), None);
+    assert_eq!(plain_seq.remaining_output_budget(), 1);
+    assert!(plain_seq.spec_budget_too_small());
+    plain_seq.gen_tokens.resize(8, THINK); // two left: draftable
+    assert_eq!(plain_seq.remaining_output_budget(), 2);
+    assert!(!plain_seq.spec_budget_too_small());
+    plain_seq.gen_tokens.resize(10, THINK); // exhausted
+    assert_eq!(plain_seq.remaining_output_budget(), 0);
+    assert!(plain_seq.spec_budget_too_small());
+
+    // The tighter of the two caps wins.
+    seq.gen_tokens.resize(990, THINK); // reasoning rem == 10
+    seq.max_tokens = 991; // one max_tokens token left
+    assert_eq!(seq.remaining_output_budget(), 1);
+    assert!(seq.spec_budget_too_small());
+}
+
+#[test]
+fn mixed_batched_wave_routes_rem1_plain_and_peers_spec() {
+    let (_tok, _ctrl, close) = reserve_tokenizer();
+    let mut peer = test_seq(vec![1; 16], 10).0;
+    let mut rem1 = test_seq(vec![1; 16], 10).0;
+    let mut rem2 = test_seq(vec![1; 16], 10).0;
+    let mut last_max = test_seq(vec![1; 16], 10).0;
+    for seq in [&mut peer, &mut rem1, &mut rem2, &mut last_max] {
+        seq.prefill_done = true;
+        seq.logprobs_top_n = None;
+        seq.max_tokens = 10_000;
+        seq.dflash_slot = Some(0);
+        seq.df_taps_seeded = 1;
+    }
+    peer.started_in_thinking = true;
+    peer.reasoning_limit = 1_000;
+    peer.reasoning_close_tokens = close.clone();
+    peer.gen_tokens = vec![THINK; 5]; // reasoning rem == 995
+    rem1.started_in_thinking = true;
+    rem1.reasoning_limit = 1_000;
+    rem1.reasoning_close_tokens = close.clone();
+    rem1.gen_tokens = vec![THINK; 999]; // reasoning rem == 1
+    rem2.started_in_thinking = true;
+    rem2.reasoning_limit = 1_000;
+    rem2.reasoning_close_tokens = close;
+    rem2.gen_tokens = vec![THINK; 998]; // reasoning rem == 2
+    // last_max: no reasoning reserve, one max_tokens token left.
+    last_max.reasoning_limit = 0;
+    last_max.reasoning_close_tokens = Vec::new();
+    last_max.max_tokens = 10;
+    last_max.gen_tokens = vec![THINK; 9];
+
+    assert_eq!(peer.remaining_output_budget(), 995);
+    assert_eq!(rem1.remaining_output_budget(), 1);
+    assert_eq!(rem2.remaining_output_budget(), 2);
+    assert_eq!(last_max.remaining_output_budget(), 1);
+    assert!(rem1.spec_budget_too_small() && last_max.spec_budget_too_small());
+    assert!(!peer.spec_budget_too_small() && !rem2.spec_budget_too_small());
+
+    let seqs = vec![peer, rem1, rem2, last_max];
+    let (spec, plain) = super::spec_batch::partition_spec_plain(&seqs, 100_000);
+    assert_eq!(spec, vec![0, 2], "budget >= 2 peers keep speculating");
+    assert_eq!(plain, vec![1, 3], "rem == 1 sequences route to plain M=1");
 }

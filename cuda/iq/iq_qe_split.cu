@@ -2,8 +2,15 @@
 #include "iq_qe_split.cuh"
 
 // IQ2_S / Q3K / IQ2_XS IQ-QE dispatch for Worker 3 (iq_qe_iq3.cu).
-// Persistent shapes (RW=4, TW=2, 256 threads, MIN_BLK=1):
-//   128x64  <4,2,2,4,5,1>   256x64 <4,2,4,4,4,1>   128x128 <4,2,2,8,4,1>
+// Persistent shapes (256 threads, MIN_BLK=1):
+//   128x64 TW1 <8,1,1,8,5,1>  total_nt 5..8 (M=33..64): one warp per
+//     16 rows, NT=8 -- one decode per k4 reused for both nt halves
+//     (nt 0..3 and 4..7), instead of the TW=2 shapes where the second
+//     token-warp re-decoded every weight and, at total_nt=5, wasted
+//     3/4 of its decodes/MMAs on invalid nt. ROWS=128, TOK=64,
+//     MR*NT=8 (same SMEM/accumulators as the old 128x64), ntb=1.
+//   256x64 <4,2,4,4,4,1>  128x128 <4,2,2,8,4,1>  (legacy TW=2 shapes:
+//     128x128 still serves total_nt > 8; 256x64 kept registered)
 // SMEM = NS*(ROWS*TILE_U4 + TOK*64) + 2*NS*8 + LUT_BYTES, TILE_U4 = 20
 // (IQ2_S) / 28 (Q3K k4 block) / 18 (IQ2_XS), LUT_BYTES = 32768 / 0 / 32768:
 //   IQ2_S:  66,128 / 69,696 / 75,840 B    Q3K: 38,480 / 45,120 / 47,168 B
@@ -38,12 +45,15 @@ void iq_qe_split_register_all(cudaStream_t stream) {
         }
         glimmer_q4tcqe_init(stream);
     }
+    iq_qe_split_register_persistent<IQ_KIND_IQ2_S, 8, 1, 1, 8, 5, 1>("iq2s_128x64_tw1");
     iq_qe_split_register_persistent<IQ_KIND_IQ2_S, 4, 2, 2, 4, 5, 1>("iq2s_128x64");
     iq_qe_split_register_persistent<IQ_KIND_IQ2_S, 4, 2, 4, 4, 4, 1>("iq2s_256x64");
     iq_qe_split_register_persistent<IQ_KIND_IQ2_S, 4, 2, 2, 8, 4, 1>("iq2s_128x128");
+    iq_qe_split_register_persistent<IQ_KIND_Q3K, 8, 1, 1, 8, 5, 1>("q3k_128x64_tw1");
     iq_qe_split_register_persistent<IQ_KIND_Q3K, 4, 2, 2, 4, 5, 1>("q3k_128x64");
     iq_qe_split_register_persistent<IQ_KIND_Q3K, 4, 2, 4, 4, 4, 1>("q3k_256x64");
     iq_qe_split_register_persistent<IQ_KIND_Q3K, 4, 2, 2, 8, 4, 1>("q3k_128x128");
+    iq_qe_split_register_persistent<IQ_KIND_IQ2_XS, 8, 1, 1, 8, 5, 1>("iq2xs_128x64_tw1");
     iq_qe_split_register_persistent<IQ_KIND_IQ2_XS, 4, 2, 2, 4, 5, 1>("iq2xs_128x64");
     iq_qe_split_register_persistent<IQ_KIND_IQ2_XS, 4, 2, 4, 4, 4, 1>("iq2xs_256x64");
     iq_qe_split_register_persistent<IQ_KIND_IQ2_XS, 4, 2, 2, 8, 4, 1>("iq2xs_128x128");
@@ -63,6 +73,7 @@ static void launch_iq_qe_split_persistent_cfg(
         }
     }
     iq_qe_split_register_all(stream);
+    const QeWorkspace qws = qe_workspace_get(stream);
     constexpr int CTA_TILES = RW * MR, ROWS = CTA_TILES * 16, TOK = TW * NT * 8, NTC = TOK / 8;
     constexpr int WB = ROWS * iq_qe_split_tile_u4(KIND), ST = WB + TOK * 64;
     constexpr int SMEM_BYTES = NS * ST + 2 * NS * 8 + iq_qe_split_lut_bytes(KIND);
@@ -105,7 +116,7 @@ static void launch_iq_qe_split_persistent_cfg(
     gemm_iq_qe_split_persistent_kernel<KIND, RW, TW, MR, NT, NS, MIN_BLK><<<grid, 256, SMEM_BYTES, stream>>>(
         (const uint4*)W, (const uint4*)xq, sx, (half*)Y,
         M, rows, n_groups, m_pad, n_tiles,
-        g_qe_ticket, g_qe_flags, g_qe_ws,
+        qws.ticket, qws.flags, qws.ws,
         n_units, full_units, k_q, total_work, nrb, ntb, rgrp, y_stride);
     q4tc_check_cuda(cudaGetLastError(), "gemm_iq_qe_split_persistent_kernel launch");
 }
@@ -131,18 +142,23 @@ bool iq_qe_split_dispatch(const void* W, int kind, const void* xq, const float* 
         if (kind == IQ_KIND_IQ2_S) launch_iq_qe_split_warpsplit<IQ_KIND_IQ2_S>(W, xq, sx, Y_f16, M, rows, cols, m_pad, y_stride, stream);
         else if (kind == IQ_KIND_Q3K) launch_iq_qe_split_warpsplit<IQ_KIND_Q3K>(W, xq, sx, Y_f16, M, rows, cols, m_pad, y_stride, stream);
         else launch_iq_qe_split_warpsplit<IQ_KIND_IQ2_XS>(W, xq, sx, Y_f16, M, rows, cols, m_pad, y_stride, stream);
-    } else if (total_nt <= 8) {  // M = 33..64: persistent 128x64 / 256x64
-        const bool use_256x64 = ((rows % 256) == 0);
-        if (kind == IQ_KIND_IQ2_S) {
-            if (use_256x64) launch_iq_qe_split_persistent_cfg<IQ_KIND_IQ2_S, 4, 2, 4, 4, 4, 1>(W, xq, sx, Y_f16, M, rows, cols, m_pad, y_stride, stream);
-            else launch_iq_qe_split_persistent_cfg<IQ_KIND_IQ2_S, 4, 2, 2, 4, 5, 1>(W, xq, sx, Y_f16, M, rows, cols, m_pad, y_stride, stream);
-        } else if (kind == IQ_KIND_Q3K) {
-            if (use_256x64) launch_iq_qe_split_persistent_cfg<IQ_KIND_Q3K, 4, 2, 4, 4, 4, 1>(W, xq, sx, Y_f16, M, rows, cols, m_pad, y_stride, stream);
-            else launch_iq_qe_split_persistent_cfg<IQ_KIND_Q3K, 4, 2, 2, 4, 5, 1>(W, xq, sx, Y_f16, M, rows, cols, m_pad, y_stride, stream);
-        } else {
-            if (use_256x64) launch_iq_qe_split_persistent_cfg<IQ_KIND_IQ2_XS, 4, 2, 4, 4, 4, 1>(W, xq, sx, Y_f16, M, rows, cols, m_pad, y_stride, stream);
-            else launch_iq_qe_split_persistent_cfg<IQ_KIND_IQ2_XS, 4, 2, 2, 4, 5, 1>(W, xq, sx, Y_f16, M, rows, cols, m_pad, y_stride, stream);
+    } else if (total_nt <= 8) {  // M = 33..64 (TN 5..8)
+        // 64-row RM4 Ora first for IQ2_S / IQ2_XS (128 thr, MINB=3,
+        // plain / KSPLIT as in iq_qe_ora.cu). Persistent TW1
+        // <8,1,1,8,5,1> below is only a fallback for rows % 64 != 0 /
+        // kp < 2 / workspace overflow; Q3_K has no Ora kind and stays
+        // on the persistent shape.
+        if ((kind == IQ_KIND_IQ2_S || kind == IQ_KIND_IQ2_XS) &&
+            iq_qe_ora_try_launch(W, kind, xq, sx, Y_f16, rows, cols, M, m_pad, y_stride, stream)) {
+            q4tc_check_cuda(cudaGetLastError(), "iq_qe_split_dispatch launch");
+            return true;
         }
+        if (kind == IQ_KIND_IQ2_S)
+            launch_iq_qe_split_persistent_cfg<IQ_KIND_IQ2_S, 8, 1, 1, 8, 5, 1>(W, xq, sx, Y_f16, M, rows, cols, m_pad, y_stride, stream);
+        else if (kind == IQ_KIND_Q3K)
+            launch_iq_qe_split_persistent_cfg<IQ_KIND_Q3K, 8, 1, 1, 8, 5, 1>(W, xq, sx, Y_f16, M, rows, cols, m_pad, y_stride, stream);
+        else
+            launch_iq_qe_split_persistent_cfg<IQ_KIND_IQ2_XS, 8, 1, 1, 8, 5, 1>(W, xq, sx, Y_f16, M, rows, cols, m_pad, y_stride, stream);
     } else {  // M >= 65: persistent 128x128
         if (kind == IQ_KIND_IQ2_S) launch_iq_qe_split_persistent_cfg<IQ_KIND_IQ2_S, 4, 2, 2, 8, 4, 1>(W, xq, sx, Y_f16, M, rows, cols, m_pad, y_stride, stream);
         else if (kind == IQ_KIND_Q3K) launch_iq_qe_split_persistent_cfg<IQ_KIND_Q3K, 4, 2, 2, 8, 4, 1>(W, xq, sx, Y_f16, M, rows, cols, m_pad, y_stride, stream);
@@ -159,12 +175,15 @@ bool iq_qe_split_dispatch(const void* W, int kind, const void* xq, const float* 
         int M, int rows, int n_groups, int m_pad, int n_tiles, \
         unsigned* __restrict__ ticket, unsigned* __restrict__ flags, int32_t* __restrict__ ws, \
         int n_units, int full_units, int k_q, int total_work, int nrb, int ntb, int rgrp, int y_stride)
+IQ_QE_SPLIT_P_INST(IQ_KIND_IQ2_S, 8, 1, 1, 8, 5, 1);
 IQ_QE_SPLIT_P_INST(IQ_KIND_IQ2_S, 4, 2, 2, 4, 5, 1);
 IQ_QE_SPLIT_P_INST(IQ_KIND_IQ2_S, 4, 2, 4, 4, 4, 1);
 IQ_QE_SPLIT_P_INST(IQ_KIND_IQ2_S, 4, 2, 2, 8, 4, 1);
+IQ_QE_SPLIT_P_INST(IQ_KIND_Q3K, 8, 1, 1, 8, 5, 1);
 IQ_QE_SPLIT_P_INST(IQ_KIND_Q3K, 4, 2, 2, 4, 5, 1);
 IQ_QE_SPLIT_P_INST(IQ_KIND_Q3K, 4, 2, 4, 4, 4, 1);
 IQ_QE_SPLIT_P_INST(IQ_KIND_Q3K, 4, 2, 2, 8, 4, 1);
+IQ_QE_SPLIT_P_INST(IQ_KIND_IQ2_XS, 8, 1, 1, 8, 5, 1);
 IQ_QE_SPLIT_P_INST(IQ_KIND_IQ2_XS, 4, 2, 2, 4, 5, 1);
 IQ_QE_SPLIT_P_INST(IQ_KIND_IQ2_XS, 4, 2, 4, 4, 4, 1);
 IQ_QE_SPLIT_P_INST(IQ_KIND_IQ2_XS, 4, 2, 2, 8, 4, 1);

@@ -13,6 +13,112 @@ unsigned* g_qe_flags    = nullptr;
 int32_t*  g_qe_ws       = nullptr;
 int       g_qe_sms      = 0;
 
+// Per-owner QE workspaces: owner 0 target, owner 1 DFlash drafter. The legacy
+// g_qe_* globals above mirror owner 0 for init guards.
+static QeWorkspace g_qe_ws_owner[2] = { {nullptr, nullptr, nullptr}, {nullptr, nullptr, nullptr} };
+static thread_local int t_qe_owner = 0;
+
+// GLIMMER_QE_SPLIT_WS=0 disables the separate owner-1 (drafter) workspace,
+// aliasing owner 1 onto owner 0's single 32 MiB allocation instead of paying
+// for a second one. Default (unset or any value other than "0") is 1:
+// per-owner isolation. Cached like GLIMMER_QE_EXT_PERSIST; the Rust
+// QeOwnerGuard / drafter init apply the same rule.
+static int qe_split_ws_enabled() {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char* e = getenv("GLIMMER_QE_SPLIT_WS");
+        enabled = (e && e[0] == '0') ? 0 : 1;
+    }
+    return enabled;
+}
+
+extern "C" void glimmer_qe_set_owner(int owner) {
+    if (owner != 0 && owner != 1) {
+        q4tc_check_cuda(cudaErrorInvalidValue, "glimmer_qe_set_owner: owner must be 0 or 1");
+    }
+    t_qe_owner = owner;
+}
+
+extern "C" int glimmer_qe_get_owner(void) { return t_qe_owner; }
+
+static void qe_ensure_sms() {
+    if (g_qe_sms == 0) {
+        int dev = 0;
+        q4tc_check_cuda(cudaGetDevice(&dev), "cudaGetDevice(q4tcqe)");
+        int sms = 0;
+        q4tc_check_cuda(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev), "cudaDevAttrMultiProcessorCount(q4tcqe)");
+        g_qe_sms = (sms > 0) ? sms : 82;
+    }
+}
+
+static void qe_init_workspace_impl(int owner, cudaStream_t stream) {
+    // Disabled split workspace: owner 1 shares owner 0's allocation, so
+    // there is nothing to allocate (and no capture guard to trip on).
+    if (owner == 1 && !qe_split_ws_enabled()) return;
+    qe_ensure_sms();
+    QeWorkspace& w = g_qe_ws_owner[owner];
+    const bool need_ticket = !w.ticket, need_flags = !w.flags, need_ws = !w.ws;
+    if (!need_ticket && !need_flags && !need_ws) return;
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    cudaError_t ce = cudaStreamIsCapturing(stream, &cap);
+    if (ce == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
+        q4tc_check_cuda(cudaErrorStreamCaptureInvalidated,
+                        "glimmer_qe_init_workspace must be called before CUDA graph capture");
+    }
+    if (need_ticket) {
+        q4tc_check_cuda(cudaMalloc(&w.ticket, sizeof(unsigned)), "cudaMalloc(g_qe_ticket)");
+        q4tc_check_cuda(cudaMemsetAsync(w.ticket, 0, sizeof(unsigned), stream), "cudaMemsetAsync(g_qe_ticket)");
+    }
+    if (need_flags) {
+        q4tc_check_cuda(cudaMalloc(&w.flags, (size_t)g_qe_sms * sizeof(unsigned)), "cudaMalloc(g_qe_flags)");
+        q4tc_check_cuda(cudaMemsetAsync(w.flags, 0, (size_t)g_qe_sms * sizeof(unsigned), stream), "cudaMemsetAsync(g_qe_flags)");
+    }
+    if (need_ws) {
+        // 32 MiB exactly. The persistent launcher caps K-slice pieces at
+        // 8192/(MR*NT) so a piece (MR*NT*256 uint4) never overflows it
+        // (341 pieces of 96 KiB at 256x96, 512 of 64 KiB at MR*NT=16);
+        // the M=1 split-K GEMV checks its xq_tc + partials fit here too.
+        const size_t ws_bytes = (size_t)512 * 256 * 64 * sizeof(int32_t);
+        q4tc_check_cuda(cudaMalloc(&w.ws, ws_bytes), "cudaMalloc(g_qe_ws)");
+    }
+    if (owner == 0) {
+        g_qe_ticket = w.ticket;
+        g_qe_flags  = w.flags;
+        g_qe_ws     = w.ws;
+    }
+}
+
+extern "C" void glimmer_qe_init_workspace(int owner, cudaStream_t stream) {
+    if (owner != 0 && owner != 1) {
+        q4tc_check_cuda(cudaErrorInvalidValue, "glimmer_qe_init_workspace: owner must be 0 or 1");
+    }
+    qe_init_workspace_impl(owner, stream);
+}
+
+QeWorkspace qe_workspace_get(cudaStream_t stream) {
+    const int owner = t_qe_owner;
+    if (owner != 0 && owner != 1) {
+        q4tc_check_cuda(cudaErrorInvalidValue, "qe_workspace_get: invalid owner");
+    }
+    if (owner == 1 && !qe_split_ws_enabled()) {
+        qe_init_workspace_impl(0, stream);
+        return g_qe_ws_owner[0];
+    }
+    qe_init_workspace_impl(owner, stream);
+    return g_qe_ws_owner[owner];
+}
+
+// Launchers defined in q4tc_qe_decode.cu (declared locally so common.cuh and
+// q4tc_qe_decode_persistent.cu stay untouched): TOK=96 persistent tiles and
+// the M=1 split-K TC GEMV. Signatures must match those definitions exactly.
+void launch_gemm_q4tcqe_decode_tok96(const void* W, const void* OS, const void* GRID,
+    const void* xq, const void* xs, const float* sx, void* Y,
+    int M, int rows, int cols, int m_pad, int total_nt, int n_tiles,
+    bool use256, int glu, cudaStream_t stream);
+bool launch_gemv_q4tcqe_tc_splitk(const void* W, const void* OS, const void* GRID,
+    const void* xq, const void* xs, const float* sx, void* Y,
+    int rows, int n_groups, int m_pad, int glu, cudaStream_t stream);
+
 // ============================================================================
 // C FFI Entry Point: Unified Full-82-SM Q4G256_TC Matmul Dispatch (M = 1..4096+)
 // ============================================================================
@@ -146,13 +252,7 @@ static void qe_register_persistent(const char* name) {
 }
 
 extern "C" void glimmer_q4tcqe_init(cudaStream_t stream) {
-    if (g_qe_sms == 0) {
-        int dev = 0;
-        q4tc_check_cuda(cudaGetDevice(&dev), "cudaGetDevice(q4tcqe)");
-        int sms = 0;
-        q4tc_check_cuda(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev), "cudaDevAttrMultiProcessorCount(q4tcqe)");
-        g_qe_sms = (sms > 0) ? sms : 82;
-    }
+    qe_ensure_sms();
     if (!g_qe_attr) {
         qe_register_persistent<4, 2, 2, 8, 7>("cudaFuncSetAttribute(prefill_128x128)");
         qe_register_persistent<4, 2, 4, 4, 7>("cudaFuncSetAttribute(prefill_256x64)");
@@ -165,21 +265,12 @@ extern "C" void glimmer_q4tcqe_init(cudaStream_t stream) {
         qe_register_persistent<8, 1, 1, 5, 8>("cudaFuncSetAttribute(decode_128x40_ns8)");
         qe_register_persistent<4, 2, 4, 2, 8>("cudaFuncSetAttribute(decode_256x32)");
         qe_register_persistent<4, 2, 4, 1, 8>("cudaFuncSetAttribute(decode_256x16)");
+        // TOK=96 (M=65..96): 256x96 NS=5 = 77,392 B; 128x96 NS=8 = 85,632 B.
+        qe_register_persistent<4, 2, 4, 6, 5>("cudaFuncSetAttribute(decode_256x96_ns5)");
+        qe_register_persistent<4, 2, 2, 6, 8>("cudaFuncSetAttribute(decode_128x96_ns8)");
         g_qe_attr = true;
     }
-    if (!g_qe_ticket) {
-        q4tc_check_cuda(cudaMalloc(&g_qe_ticket, sizeof(unsigned)), "cudaMalloc(g_qe_ticket)");
-        q4tc_check_cuda(cudaMemsetAsync(g_qe_ticket, 0, sizeof(unsigned), stream), "cudaMemsetAsync(g_qe_ticket)");
-    }
-    if (!g_qe_flags) {
-        q4tc_check_cuda(cudaMalloc(&g_qe_flags, (size_t)g_qe_sms * sizeof(unsigned)), "cudaMalloc(g_qe_flags)");
-        q4tc_check_cuda(cudaMemsetAsync(g_qe_flags, 0, (size_t)g_qe_sms * sizeof(unsigned), stream), "cudaMemsetAsync(g_qe_flags)");
-    }
-    if (!g_qe_ws) {
-        // 512 K-slice workspace slots (64 KB each = 32 MiB) so wave-tail splitting can cover rem*k <= 512
-        const size_t ws_bytes = (size_t)512 * 256 * 64 * sizeof(int32_t);
-        q4tc_check_cuda(cudaMalloc(&g_qe_ws, ws_bytes), "cudaMalloc(g_qe_ws)");
-    }
+    qe_init_workspace_impl(0, stream);
 }
 
 static void q4tcqe_matmul_impl(
@@ -193,6 +284,16 @@ static void q4tcqe_matmul_impl(
     const int n_tiles  = rows / 16;
 
     if (M == 1) {
+        // INT8-TC split-K GEMV for the large rows (ffn_gu/ffn_down/lm_head);
+        // DP4A is kept for n_tiles<=600, where it already wins. The
+        // launcher returns false on any guard/workspace miss and the
+        // DP4A paths below then run unchanged.
+        if (rows > 8704 && n_tiles > 600 &&
+            launch_gemv_q4tcqe_tc_splitk(W, OS, GRID, xq, xs, sx, Y,
+                                          rows, n_groups, m_pad, glu, stream)) {
+            q4tc_check_cuda(cudaGetLastError(), "gemv_q4tcqe_tc_splitk launch");
+            return;
+        }
         if (n_tiles <= 600 && glu == 0) {
             launch_gemv_q4tcqe_dp4a_warpsplit(W, OS, GRID, xq, xs, sx, Y, rows, n_groups, m_pad, stream);
         } else {
@@ -261,6 +362,19 @@ static void q4tcqe_matmul_impl(
         return;
     }
 
+    if (total_nt >= 9 && total_nt <= 12 && (rows % 128) == 0) {
+        // M=65..96 (m_pad 72..96): native TOK=96 decode tiles, ks_ov=2.0,
+        // instead of the prefill-tuned 128x128/256x64 path below. M>=97
+        // (total_nt>=13) still uses prefill. Default to 128x96 (183 regs,
+        // 0 spills): 256x96 has MR*NT=24 accumulators, which ptxas caps at
+        // 255 regs with 152/340 B spills, so it is only selected when
+        // GLIMMER_QE_GEOM=2 is set explicitly (rows256 && qe_geom==256).
+        const bool use256 = rows256 && (qe_geom == 256);
+        launch_gemm_q4tcqe_decode_tok96(W, OS, GRID, xq, xs, sx, Y,
+                                         M, rows, cols, m_pad, total_nt, n_tiles,
+                                         use256, glu, stream);
+        return;
+    }
     if (total_nt > 8 && (rows % 128) == 0) {
         // 128x128 tiles, unless the last one would be at most half full: M = 129..192 costs three
         // 256x64 tiles instead of the time of 256 rows.

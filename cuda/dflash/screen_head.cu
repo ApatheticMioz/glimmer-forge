@@ -1,22 +1,15 @@
 #include "dflash/common.cuh"
+#include "../iq/iq_decode.cuh" // c_iq3s_grid, apply_sign4, half2_to_floats
 #include <cstdio>
 #include <cstdlib>
 
-// Two-stage 1-bit bmma (xor.popc) vocabulary screen head for DFlash-2 drafting.
-// Eliminates the 694 MB full-vocab Q4TC_QE lm_head read per draft block:
-//   - Pack once at load time directly on GPU from Q4TcQeMatrix (or CPU for MixedIq):
-//     W_sign [n_vtiles][26][32][16 B] = 160.3 MiB (mma.m16n8k256.b1 A-fragment layout).
-//   - Pre: 3-bitplane greedy residual binary coding of (h * col_abs) (<5 us).
-//   - Stage 1: mma.sync.aligned.m16n8k256.row.col.s32.b1.b1.s32.xor.popc streams
-//     W_sign ONCE (round-robin interleaved tiles) and keeps top-C_w per warp/row.
-//   - Stage 2: exact FP32 dot products on Q4TcQeMatrix ONLY for the V_cand candidates.
-//   - Stage 3: fused per-row top-16 selection into scratch topk_ids / topk_vals.
-//
-// Stage 1 keeps only C_w tokens per warp and row, so tokens of one tile (16 neighbouring ids) evict
-// each other. The most frequent tokens have the lowest ids and sit side by side (punctuation, common
-// words); on both the Q4TC_QE and IQ4_XS paths the caller therefore scores ids < 16 * first_tile
-// exactly with the native GEMM + top-k and stage 3 merges that top-16 (`dense_ids` / `dense_vals`)
-// with the screened tail.
+// Two-stage 1-bit bmma (xor.popc) vocabulary screen head for DFlash-2
+// drafting: pack W_sign [n_vtiles][26][32][16 B] once, 3-bitplane quant of
+// (h * col_abs), Stage 1 bmma streams W_sign once keeping top-C_w per
+// warp/row, Stage 2 exact FP32 dots on V_cand candidates only, Stage 3
+// fused top-16. Stage 1 keeps only C_w tokens per warp/row, so the caller
+// scores ids < 16 * first_tile exactly (dense GEMM + top-k) and Stage 3
+// merges that top-16 with the screened tail.
 
 static constexpr int SC_NG = 26; // 6656 / 256
 static constexpr int SC_K = 6656;
@@ -51,10 +44,7 @@ __device__ __forceinline__ uint64_t sc_warp_max_u64(uint64_t v) {
     return v;
 }
 
-// ----------------------------------------------------------------------------
-// 0. GPU Packer: Q4TcQeMatrix -> W_sign [n_vtiles][26][32 lanes][uint4], row_scale, col_abs
-//    Grid: (n_vtiles, 26), Block: 32 (1 warp per (tile, group))
-// ----------------------------------------------------------------------------
+// 0. GPU Packer: Q4TcQeMatrix -> W_sign, row_scale, col_abs. Grid (n_vtiles, 26), Block 32.
 __global__ void __launch_bounds__(32)
 dflash_screen_pack_q4tcqe_kernel(
     const uint4* __restrict__ W,
@@ -155,11 +145,8 @@ dflash_screen_pack_q4tcqe_kernel(
     }
 }
 
-// ----------------------------------------------------------------------------
-// 1. Pre-kernel: 3-bitplane greedy residual binary coding of (h * col_abs)
-//    Grid: (out_rows), Block: 256 (8 warps)
-//    Writes h_bits[p][bt][g][lane] = uint2(lo_128, hi_128) in bmma B-fragment layout.
-// ----------------------------------------------------------------------------
+// 1. Pre-kernel: 3-bitplane greedy residual binary coding of (h * col_abs).
+//    Grid (out_rows), Block 256; writes h_bits[p][bt][g][lane] in bmma layout.
 __global__ void __launch_bounds__(256)
 dflash_screen_quant_b1_kernel(
     const half* __restrict__ h_in,       // [out_rows, 6656]
@@ -753,6 +740,108 @@ dflash_screen_rescore_iq4xs_kernel(
     }
 }
 
+// 0C. IQ3_S packer (1760 B slab): [0..32) d[8] half2, [32..96) uint2 scales[8],
+//     k4 blocks at 96+k4*416: lows uint32[lane][sub], s16 uint16[lane][sub],
+//     hb byte[lane] (sub0 low nibble, sub1 high). idx9 = low | ((h4>>b)<<8);
+//     byte b -> a-order b (lo chunk0, lo chunk1, hi chunk0, hi chunk1).
+__global__ void __launch_bounds__(32)
+dflash_screen_pack_iq3s_kernel(const uint8_t* __restrict__ W, uint4* __restrict__ w_sign,
+    float* __restrict__ row_scale, float* __restrict__ col_abs, int n_vocab) {
+    const int tile = blockIdx.x, g = blockIdx.y, lane = threadIdx.x, r = lane >> 2, c = lane & 3;
+    const int v_lo = tile * 16 + r;
+    const bool ok_lo = v_lo < n_vocab, ok_hi = v_lo + 8 < n_vocab;
+    const uint8_t* slab = W + ((size_t)tile * SC_NG + g) * 1760;
+    float dr, dhi; half2_to_floats(reinterpret_cast<const uint32_t*>(slab)[r], dr, dhi);
+    const uint2 sc = reinterpret_cast<const uint2*>(slab + 32)[r];
+    uint32_t a[4] = {0, 0, 0, 0}; float sums[2] = {0.0f, 0.0f};
+    #pragma unroll
+    for (int k4 = 0; k4 < 4; ++k4) {
+        const uint8_t* blk = slab + 96 + k4 * 416;
+        #pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            const int k32 = 2 * k4 + sub;
+            const uint32_t lows = __ldg(reinterpret_cast<const uint32_t*>(blk + lane * 8 + sub * 4));
+            const uint32_t s16 = __ldg(reinterpret_cast<const uint16_t*>(blk + 256 + lane * 4 + sub * 2));
+            const uint32_t hb = blk[384 + lane];
+            const uint32_t h4 = sub ? (hb >> 4) : (hb & 0xFu);
+            const float s[2] = {dr * (float)(1 + 2 * ((sc.x >> (4 * k32)) & 0xFu)),
+                                dhi * (float)(1 + 2 * ((sc.y >> (4 * k32)) & 0xFu))};
+            uint32_t bits[2] = {0, 0};
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                const uint32_t base = apply_sign4(c_iq3s_grid[((lows >> (8 * b)) & 0xFFu) | (((h4 >> b) & 1u) << 8)], (s16 >> (4 * b)) & 0xFu);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float v = s[b >> 1] * (float)(int8_t)(base >> (8 * j));
+                    if (v >= 0.0f) bits[b >> 1] |= (1u << (((b & 1) << 4) | (c << 2) | j));
+                    sums[b >> 1] += fabsf(v);
+                    if (col_abs && ((tile & 127) == 0))
+                        atomicAdd(&col_abs[g * 256 + k4 * 64 + sub * 32 + (b & 1) * 16 + c * 4 + j], fabsf(v));
+                }
+            }
+            bits[0] |= __shfl_xor_sync(0xffffffffu, bits[0], 1); bits[0] |= __shfl_xor_sync(0xffffffffu, bits[0], 2);
+            bits[1] |= __shfl_xor_sync(0xffffffffu, bits[1], 1); bits[1] |= __shfl_xor_sync(0xffffffffu, bits[1], 2);
+            if (k32 == c) { a[0] = bits[0]; a[1] = bits[1]; } else if (k32 == c + 4) { a[2] = bits[0]; a[3] = bits[1]; }
+        }
+    }
+    w_sign[((size_t)tile * SC_NG + g) * 32 + lane] = make_uint4(a[0], a[1], a[2], a[3]);
+    sums[0] += __shfl_xor_sync(0xffffffffu, sums[0], 2); sums[0] += __shfl_xor_sync(0xffffffffu, sums[0], 1);
+    sums[1] += __shfl_xor_sync(0xffffffffu, sums[1], 2); sums[1] += __shfl_xor_sync(0xffffffffu, sums[1], 1);
+    if (c == 0) {
+        if (ok_lo) atomicAdd(&row_scale[v_lo], sums[0] * (1.0f / (float)SC_K));
+        if (ok_hi) atomicAdd(&row_scale[v_lo + 8], sums[1] * (1.0f / (float)SC_K));
+    }
+}
+
+// Stage 2C: exact IQ3_S row dot product ONLY on V_cand candidates.
+__global__ void __launch_bounds__(256)
+dflash_screen_rescore_iq3s_kernel(const uint8_t* __restrict__ W, const half* __restrict__ h_in,
+    const int32_t* __restrict__ cand_ids, float* __restrict__ cand_vals, int out_rows, int v_cand) {
+    const int row = blockIdx.y; if (row >= out_rows) return;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    __shared__ half s_x[SC_K]; __shared__ __align__(16) uint32_t s_grid[512];
+    for (int i = tid * 8; i < SC_K; i += 256 * 8) *reinterpret_cast<uint4*>(&s_x[i]) = *reinterpret_cast<const uint4*>(h_in + (size_t)row * SC_K + i);
+    for (int i = tid; i < 512; i += 256) s_grid[i] = c_iq3s_grid[i];
+    __syncthreads();
+    const int ci_base = blockIdx.x * 32 + warp * 4;
+    #pragma unroll
+    for (int cc = 0; cc < 4; ++cc) {
+        const int ci = ci_base + cc; if (ci >= v_cand) break;
+        const int vid = cand_ids[(size_t)row * v_cand + ci];
+        const int tile = vid >> 4, r8 = vid & 7; const bool is_hi = (vid & 8) != 0;
+        float acc = 0.0f;
+        #pragma unroll 1
+        for (int idx = lane; idx < SC_NG * 16; idx += 32) {
+            const int g = idx >> 4, k4 = (idx >> 2) & 3, c = idx & 3;
+            const uint8_t* slab = W + ((size_t)tile * SC_NG + g) * 1760;
+            float d_lo, d_hi; half2_to_floats(reinterpret_cast<const uint32_t*>(slab)[r8], d_lo, d_hi);
+            const uint2 sc = reinterpret_cast<const uint2*>(slab + 32)[r8];
+            const uint8_t* blk = slab + 96 + k4 * 416; const int ln = r8 * 4 + c;
+            #pragma unroll
+            for (int sub = 0; sub < 2; ++sub) {
+                const int k32 = 2 * k4 + sub;
+                const uint32_t lows = __ldg(reinterpret_cast<const uint32_t*>(blk + ln * 8 + sub * 4));
+                const uint32_t s16 = __ldg(reinterpret_cast<const uint16_t*>(blk + 256 + ln * 4 + sub * 2));
+                const uint32_t hb = blk[384 + ln]; const uint32_t h4 = sub ? (hb >> 4) : (hb & 0xFu);
+                float p[2] = {0.0f, 0.0f};
+                #pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    const uint32_t base = apply_sign4(s_grid[((lows >> (8 * b)) & 0xFFu) | (((h4 >> b) & 1u) << 8)], (s16 >> (4 * b)) & 0xFu);
+                    const int bk = g * 256 + k32 * 32 + (b & 1) * 16 + c * 4;
+                    const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&s_x[bk]));
+                    const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&s_x[bk + 2]));
+                    p[b >> 1] += fmaf((float)(int8_t)(base), f0.x, fmaf((float)(int8_t)(base >> 8), f0.y, fmaf((float)(int8_t)(base >> 16), f1.x, (float)(int8_t)(base >> 24) * f1.y)));
+                }
+                const float scf = is_hi ? d_hi * (float)(1 + 2 * ((sc.y >> (4 * k32)) & 0xFu))
+                                        : d_lo * (float)(1 + 2 * ((sc.x >> (4 * k32)) & 0xFu));
+                acc = fmaf(scf, is_hi ? p[1] : p[0], acc);
+            }
+        }
+        acc = warp_reduce_sum(acc);
+        if (lane == 0) cand_vals[(size_t)row * v_cand + ci] = acc;
+    }
+}
+
 static void sc_launch_bmma(
     const void* w_sign, const float* row_scale, const void* h_bits, const float* h_alpha,
     int32_t* cand_ids, int first_tile, int n_vtiles, int n_vocab, int out_rows, int n_bt, int c_per_warp, cudaStream_t stream
@@ -882,4 +971,24 @@ extern "C" void glimmer_dflash_screen_forward_iq4xs(
     dflash_screen_topk16_kernel<<<out_rows, 256, 0, stream>>>(
         cand_ids, cand_vals, dense_ids, dense_vals, topk_ids, topk_vals, out_rows, v_cand
     );
+}
+
+extern "C" void glimmer_dflash_screen_pack_iq3s(const void* w, void* w_sign, float* row_scale, float* col_abs,
+    int n_vocab, cudaStream_t stream) {
+    dflash_screen_pack_iq3s_kernel<<<dim3((n_vocab + 15) / 16, SC_NG), 32, 0, stream>>>(
+        (const uint8_t*)w, (uint4*)w_sign, row_scale, col_abs, n_vocab);
+}
+
+extern "C" void glimmer_dflash_screen_forward_iq3s(const void* w_sign, const float* row_scale, const float* col_abs,
+    const void* w_iq, const void* h_in, void* h_bits, float* h_alpha, int32_t* cand_ids, float* cand_vals,
+    const int32_t* dense_ids, const float* dense_vals, int32_t* topk_ids, float* topk_vals,
+    int out_rows, int n_vocab, int n_dense, int c_per_warp, cudaStream_t stream) {
+    const int n_vtiles = (n_vocab + 15) / 16, n_bt = (out_rows <= 16) ? 2 : ((out_rows + 7) >> 3);
+    const int v_cand = SC_N_WARPS_TOT * c_per_warp;
+    dflash_screen_quant_b1_kernel<<<out_rows, 256, 0, stream>>>((const half*)h_in, col_abs, (uint2*)h_bits, h_alpha, out_rows, n_bt);
+    sc_launch_bmma(w_sign, row_scale, h_bits, h_alpha, cand_ids, n_dense / 16, n_vtiles, n_vocab, out_rows, n_bt, c_per_warp, stream);
+    dflash_screen_rescore_iq3s_kernel<<<dim3((v_cand + 31) / 32, out_rows), 256, 0, stream>>>(
+        (const uint8_t*)w_iq, (const half*)h_in, cand_ids, cand_vals, out_rows, v_cand);
+    dflash_screen_topk16_kernel<<<out_rows, 256, 0, stream>>>(
+        cand_ids, cand_vals, dense_ids, dense_vals, topk_ids, topk_vals, out_rows, v_cand);
 }

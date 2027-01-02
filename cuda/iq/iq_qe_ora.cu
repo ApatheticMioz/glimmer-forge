@@ -1,26 +1,32 @@
 #include "common.cuh"
 #include "iq_qe_ora.cuh"
 
-// Ora 3.1bpw 64-row RM4 launcher (kernel in iq_qe_ora.cuh). Called by the
+// Ora 3.1bpw 64-row RM4 launcher (kernel in iq_qe_ora.cuh, TN=1..8).
+// Called by the
 // iq_qe_iq3.cu / iq_qe_split.cu / iq_qe_other.cu dispatchers for the six
 // Ora kinds:
 //   rows % 64 == 0 and rows / 64 >= 164      -> plain RM4 (one wave of
-//     >= 164 CTAs at 4 CTAs/SM on 82 SMs; rows = 19968, output 202048);
+//     >= 164 CTAs at 4 CTAs/SM on 82 SMs; rows = 19968, output 202048).
+//     M = 33..64 (total_nt 5..8) uses the same plain path, MINB = 3;
+//     dispatchers try it before the persistent shapes, which are now
+//     only a fallback for rows % 64 != 0 / kp < 2 / workspace overflow;
 //   rows % 64 == 0, rows / 64 < 164, long K  -> RM4 with KSPLIT = true:
 //     blockIdx.y selects one of kp equal n_groups slices, written as fp32
 //     partials to a launcher workspace and summed by
 //     iq_qe_ora_ks_reduce_kernel. kp = ceil(300 / tiles) capped at
 //     n_groups / 16 (at least 16 groups per piece), at least 2; IQ3_S /
-//     IQ3_XXS use it only for total_nt == 4 (their LB6 warpsplit kernel
-//     wins at total_nt 2/3). Microbench rows=6656 cols=19968 M=32:
+//     IQ3_XXS use it only for total_nt == 4 at TN <= 4 (their LB6
+//     warpsplit kernel wins at total_nt 2/3); at TN 5..8 all six kinds
+//     KSPLIT here. Microbench rows=6656 cols=19968 M=32:
 //     IQ2_S +33%, IQ2_XS +32%, IQ4_XS +30%, IQ2_XXS +26%, IQ3_S +16%;
 //     short-K shapes (n_groups < 32) keep the 16-row warpsplit kernels,
 //     whose dispatch (IQ2_S split_ora, IQ4_XS/IQ2_XXS other_ora, LB6 rule)
 //     stays unchanged;
 //   anything else -> false, committed 16-row warpsplit dispatch.
 // Workspace: g_ora_ws (8 MiB, allocated once by iq_qe_ora_register, called
-// from glimmer_iq_qe_init before graph capture; max needed is ~5.4 MiB at
-// rows = 10432, kp = 4, M = 32).
+// from glimmer_iq_qe_init before graph capture). KSPLIT returns false
+// (persistent / warpsplit fallback) when kp*M*rows*4 exceeds it, so no
+// partial write can overflow g_ora_ws at M = 64.
 
 static float* g_ora_ws = nullptr;
 static constexpr size_t IQ_QE_ORA_WS_BYTES = (size_t)8 << 20;
@@ -61,15 +67,15 @@ static void iq_qe_ora_launch_tn(
         do { \
             if constexpr ((TN) >= 2) { \
                 if (kp > 1) \
-                    gemm_iq_qe_ora_kernel<KIND, TN, 4, true><<<grid, 128, 0, stream>>>( \
+                    gemm_iq_qe_ora_kernel<KIND, TN, ((TN) <= 4 ? 4 : 3), true><<<grid, 128, 0, stream>>>( \
                         W, xq, sx, Y, M, rows, n_groups, m_pad, y_stride, kp, ws); \
                 else \
-                    gemm_iq_qe_ora_kernel<KIND, TN, 4, false><<<grid, 128, 0, stream>>>( \
+                    gemm_iq_qe_ora_kernel<KIND, TN, ((TN) <= 4 ? 4 : 3), false><<<grid, 128, 0, stream>>>( \
                         W, xq, sx, Y, M, rows, n_groups, m_pad, y_stride, 1, nullptr); \
             } else { \
                 q4tc_check_cuda(kp > 1 ? cudaErrorInvalidValue : cudaSuccess, \
                                 "iq_qe_ora: KSPLIT requires total_nt >= 2"); \
-                gemm_iq_qe_ora_kernel<KIND, TN, 4, false><<<grid, 128, 0, stream>>>( \
+                gemm_iq_qe_ora_kernel<KIND, TN, ((TN) <= 4 ? 4 : 3), false><<<grid, 128, 0, stream>>>( \
                     W, xq, sx, Y, M, rows, n_groups, m_pad, y_stride, 1, nullptr); \
             } \
         } while (0)
@@ -78,8 +84,12 @@ static void iq_qe_ora_launch_tn(
         case 2: IQ_QE_ORA_LAUNCH(2); break;
         case 3: IQ_QE_ORA_LAUNCH(3); break;
         case 4: IQ_QE_ORA_LAUNCH(4); break;
+        case 5: IQ_QE_ORA_LAUNCH(5); break;
+        case 6: IQ_QE_ORA_LAUNCH(6); break;
+        case 7: IQ_QE_ORA_LAUNCH(7); break;
+        case 8: IQ_QE_ORA_LAUNCH(8); break;
         default:
-            q4tc_check_cuda(cudaErrorInvalidValue, "iq_qe_ora_launch_tn: total_nt must be 1..4");
+            q4tc_check_cuda(cudaErrorInvalidValue, "iq_qe_ora_launch_tn: total_nt must be 1..8");
             break;
     }
     #undef IQ_QE_ORA_LAUNCH
@@ -100,7 +110,7 @@ bool iq_qe_ora_try_launch(const void* W, int kind, const void* xq, const float* 
         default: return false;
     }
     if (rows <= 0 || (rows % 64) != 0) return false;
-    if (M < 2 || M > 32 || cols <= 0 || (cols % 256) != 0 || m_pad < 8 || m_pad > 32 ||
+    if (M < 2 || M > 64 || cols <= 0 || (cols % 256) != 0 || m_pad < 8 || m_pad > 64 ||
         (m_pad % 8) != 0 || m_pad < ((M + 7) / 8) * 8 || y_stride < rows)
         return false;
     if (!W || !xq || !sx || !Y)
@@ -109,10 +119,11 @@ bool iq_qe_ora_try_launch(const void* W, int kind, const void* xq, const float* 
     int kp = 1;
     if (tiles < 164) {
         if (total_nt < 2) return false;
-        if ((kind == IQ_KIND_IQ3_S || kind == IQ_KIND_IQ3_XXS) && total_nt != 4) return false;
+        if ((kind == IQ_KIND_IQ3_S || kind == IQ_KIND_IQ3_XXS) && total_nt <= 4 && total_nt != 4) return false;
         const int kp_t = (300 + tiles - 1) / tiles;
         kp = kp_t < (n_groups / 16) ? kp_t : (n_groups / 16);
         if (kp < 2) return false;
+        if ((size_t)kp * (size_t)M * (size_t)rows * 4u > IQ_QE_ORA_WS_BYTES) return false;
         iq_qe_ora_register(stream);
     }
     const uint8_t* W8 = reinterpret_cast<const uint8_t*>(W);
@@ -138,7 +149,7 @@ bool iq_qe_ora_try_launch(const void* W, int kind, const void* xq, const float* 
 }
 
 #define IQ_QE_ORA_INST(KIND, TN, KS) \
-    template __global__ void gemm_iq_qe_ora_kernel<KIND, TN, 4, KS>( \
+    template __global__ void gemm_iq_qe_ora_kernel<KIND, TN, ((TN) <= 4 ? 4 : 3), KS>( \
         const uint8_t* __restrict__ W, const uint4* __restrict__ xq4, \
         const float* __restrict__ sx, half* __restrict__ Y, \
         int M, int rows, int n_groups, int m_pad, int y_stride, \
@@ -147,7 +158,11 @@ bool iq_qe_ora_try_launch(const void* W, int kind, const void* xq, const float* 
     IQ_QE_ORA_INST(KIND, 1, false); IQ_QE_ORA_INST(KIND, 2, false); \
     IQ_QE_ORA_INST(KIND, 3, false); IQ_QE_ORA_INST(KIND, 4, false); \
     IQ_QE_ORA_INST(KIND, 2, true);  IQ_QE_ORA_INST(KIND, 3, true); \
-    IQ_QE_ORA_INST(KIND, 4, true)
+    IQ_QE_ORA_INST(KIND, 4, true);  \
+    IQ_QE_ORA_INST(KIND, 5, false); IQ_QE_ORA_INST(KIND, 6, false); \
+    IQ_QE_ORA_INST(KIND, 7, false); IQ_QE_ORA_INST(KIND, 8, false); \
+    IQ_QE_ORA_INST(KIND, 5, true);  IQ_QE_ORA_INST(KIND, 6, true); \
+    IQ_QE_ORA_INST(KIND, 7, true);  IQ_QE_ORA_INST(KIND, 8, true)
 IQ_QE_ORA_INST_KIND(IQ_KIND_IQ3_S);
 IQ_QE_ORA_INST_KIND(IQ_KIND_IQ3_XXS);
 IQ_QE_ORA_INST_KIND(IQ_KIND_IQ2_S);

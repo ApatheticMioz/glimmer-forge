@@ -418,6 +418,15 @@ gemm_iq_qe_persistent_kernel(
 
 extern "C" void glimmer_iq_qe_init(cudaStream_t stream);
 
+// The kernel above is generic in RW/TW/MR/NT: the M=33..64 fix is the
+// dispatch instantiation <RW=8, TW=1, MR=1, NT=8, NS=5> (iq_qe_iq3.cu /
+// iq_qe_split.cu), not a kernel change. TW=1 puts one warp on each
+// 16-row tile and NT=8 reuses that warp's one-per-k4 decode for both
+// nt halves (nt 0..3 and 4..7), where the old TW=2 <4,2,2,4> shape
+// re-decoded every weight in a second token-warp (3/4 of its work
+// wasted at total_nt=5: the 65.8 ms M=40 cliff vs 32.0 ms at M=32).
+// ROWS=128, TOK=64, MR*NT=8, so SMEM and accumulator count match the
+// old 128x64; NTC=TOK/8=8 gives ntb=1 for total_nt 5..8 (line below).
 template <int KIND, int RW, int TW, int MR, int NT, int NS, int MIN_BLK = 1>
 inline void launch_iq_qe_persistent_cfg(
     const void* W, const void* xq, const float* sx, void* Y,
@@ -432,6 +441,7 @@ inline void launch_iq_qe_persistent_cfg(
         }
     }
     glimmer_iq_qe_init(stream);
+    const QeWorkspace qws = qe_workspace_get(stream);
     constexpr int CTA_TILES = RW * MR;
     constexpr int ROWS = CTA_TILES * 16;
     constexpr int TOK = TW * NT * 8;
@@ -490,7 +500,7 @@ inline void launch_iq_qe_persistent_cfg(
     gemm_iq_qe_persistent_kernel<KIND, RW, TW, MR, NT, NS, MIN_BLK><<<grid, 256, SMEM_BYTES, stream>>>(
         (const uint4*)W, (const uint4*)xq, sx, (half*)Y,
         M, rows, n_groups, m_pad, n_tiles,
-        g_qe_ticket, g_qe_flags, g_qe_ws,
+        qws.ticket, qws.flags, qws.ws,
         n_units, full_units, k_q, total_work, nrb, ntb, rgrp, y_stride
     );
     q4tc_check_cuda(cudaGetLastError(), "gemm_iq_qe_persistent_kernel launch");

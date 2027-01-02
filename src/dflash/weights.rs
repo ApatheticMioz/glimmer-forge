@@ -424,6 +424,13 @@ impl DFlash2Drafter {
         if any_qe {
             unsafe { crate::ffi::glimmer_q4tcqe_init(std::ptr::null_mut()); }
         }
+        // Allocate the drafter's own persistent-QE workspace (owner 1) up
+        // front, before any CUDA graph capture; target keeps owner 0.
+        // Skipped when GLIMMER_QE_SPLIT_WS=0 (owner 1 then aliases owner 0,
+        // so the second 32 MiB allocation is not paid for).
+        if crate::ffi::qe_split_ws_enabled() {
+            unsafe { crate::ffi::glimmer_qe_init_workspace(1, std::ptr::null_mut()); }
+        }
         let (free, total) = vram_info()?;
         const MIN_FREE_AFTER_DRAFTER: usize = 768 * 1024 * 1024;
         if free < MIN_FREE_AFTER_DRAFTER {

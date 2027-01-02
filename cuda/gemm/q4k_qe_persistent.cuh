@@ -395,6 +395,7 @@ inline void launch_q4kqe_persistent_cfg(
         }
     }
     glimmer_q4kqe_init(stream);
+    const QeWorkspace qws = qe_workspace_get(stream);
     constexpr int CTA_TILES = RW * MR;
     constexpr int ROWS = CTA_TILES * 16;
     constexpr int TOK = TW * NT * 8;
@@ -443,7 +444,7 @@ inline void launch_q4kqe_persistent_cfg(
     gemm_q4kqe_persistent_kernel<RW, TW, MR, NT, NS><<<grid, 256, SMEM_BYTES, stream>>>(
         (const uint4*)W, (const uint4*)H, (const uint4*)xq, xs32, sx, (half*)Y,
         M, rows, n_groups, m_pad,
-        g_qe_ticket, g_qe_flags, g_qe_ws,
+        qws.ticket, qws.flags, qws.ws,
         n_units, full_units, k_q, total_work, nrb, ntb, rgrp, y_stride
     );
     q4tc_check_cuda(cudaGetLastError(), "gemm_q4kqe_persistent_kernel launch");

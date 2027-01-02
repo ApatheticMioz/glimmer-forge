@@ -2,18 +2,22 @@
 #include "common.cuh"
 
 // Shared QEngine-style Persistent cp.async.cg + mbarrier Kernel (sm_86)
-//   - Used by both prefill (q4tc_qe_prefill.cu) and decode (q4tc_qe_decode_persistent.cu)
-//   - Supports ROWS in {128, 256} and TOK in {16, 32, 40, 48, 64, 128}
+//   - Used by both prefill (q4tc_qe_prefill.cu) and decode (q4tc_qe_decode_persistent.cu,
+//     plus the TOK=96 specializations in q4tc_qe_decode.cu)
+//   - Supports ROWS in {128, 256} and TOK in {16, 32, 40, 48, 64, 96, 128}
 //   - Guards partial-tile loads (WB/16, XB/16 < 256; min ROWS=128, TOK<64) in ptr init & issue
 //   - Activation layout: uint4 [g][nt][4 k4][32 lanes] = two k32 B fragments per LDS.128
 //   - 4-slot SMEM record ring for per-group scale/offset + activation sums (safe up to NS=11)
 //   - Prefill audit (M=512/1024/2048, 82 SMs): 128x128 (MR=2, NT=8) and
 //     256x64 (MR=4, NT=4), both NS=7, both MR*NT=16, use 90,224 B and
 //     91,248 B of SMEM respectively (<= 101,376 B, 1 CTA/SM). K-slice
-//     workspace is capped at rem*k <= 512 pieces, each at most 16*256
-//     uint4 = 64 KiB, inside the 32 MiB g_qe_ws allocation. Register
-//     pressure is bounded by the MR*NT<=16 static_assert below, so no
-//     layout change is needed.
+//     workspace is capped at rem*k <= 8192/(MR*NT) pieces (see
+//     launch_q4tcqe_persistent_cfg): a piece holds MR*NT*256 uint4, so
+//     the cap keeps total workspace <= 32 MiB g_qe_ws for every MR*NT
+//     (512 pieces at MR*NT=16, 341 at 24 for 256x96, 682 at 12 for
+//     128x96). MR*NT<=24 is the widest tile the accumulator arrays
+//     support (256x96 NS=5: 77,392 B; 128x96 NS=8: 85,632 B); a
+//     128x128 NS=8 tile would need 102,528 B and is not used.
 
 template <int RW, int TW, int MR, int NT, int NS>
 __global__ void __launch_bounds__(256, 1)
@@ -47,7 +51,9 @@ gemm_q4tcqe_prefill_kernel(
     constexpr int NW = (NW_TOTAL + 255) / 256;
     constexpr int NX = (NX_TOTAL + 255) / 256;
     static_assert(NRW + NRX <= 256, "record copy threads exceed block");
-    static_assert(MR * NT <= 16, "K-split workspace assumes MR*NT <= 16");
+    static_assert(MR * NT <= 24, "accumulators/workspace cap assumes MR*NT <= 24");
+    static_assert(NS * ST + 2 * NS * 8 + 4 * RB <= 101376,
+                   "persistent SMEM exceeds sm_86/sm_120 101,376 B cap");
 
     extern __shared__ __align__(128) char sm[];
     const uint32_t s0 = chunk_smem_addr(sm);
@@ -408,6 +414,7 @@ inline void launch_q4tcqe_persistent_cfg(
         }
         glimmer_q4tcqe_init(stream);
     }
+    const QeWorkspace qws = qe_workspace_get(stream);
     constexpr int CTA_TILES = RW * MR;
     constexpr int ROWS = CTA_TILES * 16;
     constexpr int TOK = TW * NT * 8;
@@ -421,13 +428,18 @@ inline void launch_q4tcqe_persistent_cfg(
     const int nrb = n_tiles / CTA_TILES;
     const int n_units = nrb * ntb;
     const int rem = n_units % g_qe_sms;
+    // One K-slice piece stores MR*NT*256 uint4 = MR*NT*4096 B; g_qe_ws is
+    // 512*256*64 int32 = 32 MiB, so at most 8192/(MR*NT) pieces fit
+    // (341 for 256x96, whose MR*NT=24 piece is 96 KiB, not 64 KiB).
+    constexpr int max_pieces = 8192 / (MR * NT);
+    static_assert(max_pieces >= 1, "MR*NT too large for the 32 MiB g_qe_ws");
     int k_q = 1;
     if (rem > 0 && max_k >= 2) {
         const int full_rounds = (n_units - rem) / g_qe_sms;
         const double full_cost = (double)full_rounds * (double)n_groups;
         double best_cost = full_cost + (double)n_groups;   // k = 1
         for (int k = 2; k <= max_k; ++k) {
-            if (rem * k > 512) break;
+            if (rem * k > max_pieces) break;
             const int piece_waves = (rem * k + g_qe_sms - 1) / g_qe_sms;
             const double piece_groups = (double)((n_groups + k - 1) / k) + ks_ov;
             const double cost = full_cost + (double)piece_waves * piece_groups;
@@ -444,7 +456,7 @@ inline void launch_q4tcqe_persistent_cfg(
         const char* r = getenv("GLIMMER_QE_RGRP");
         qe_rgrp_env = (r && r[0]) ? atoi(r) : -1;
     }
-    if (qe_kq_env > 0 && rem > 0 && qe_kq_env <= 16) k_q = qe_kq_env;
+    if (qe_kq_env > 0 && rem > 0 && qe_kq_env <= 16 && rem * qe_kq_env <= max_pieces) k_q = qe_kq_env;
     const int tail_cnt = (k_q > 1) ? rem : 0;
     const int full_units = n_units - tail_cnt;
     const int total_work = full_units + tail_cnt * k_q;
@@ -457,7 +469,7 @@ inline void launch_q4tcqe_persistent_cfg(
         (const uint4*)W, (const uint2*)OS, (const float*)GRID,
         (const uint4*)xq, (const float*)xs, sx, (half*)Y,
         M, rows, n_groups, m_pad,
-        g_qe_ticket, g_qe_flags, g_qe_ws,
+        qws.ticket, qws.flags, qws.ws,
         n_units, full_units, k_q, total_work,
         nrb, ntb, rgrp, glu
     );

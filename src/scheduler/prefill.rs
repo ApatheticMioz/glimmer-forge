@@ -133,7 +133,23 @@ pub(super) fn eot_checkpoint_positions(prompt: &[u32], eot: u32) -> (Option<usiz
 /// Compute the safe chunk cap stopping at 16-aligned vision-end, shared `<|eot|>`,
 /// or pre-assistant-header turn-checkpoint boundaries for Radix reuse.
 pub(super) fn prefill_boundary_cap(seq: &ActiveSeq, max_len: usize, eot: u32) -> PrefillBoundary {
-    let mut eff_chunk = (seq.prompt_len.saturating_sub(seq.pos)).min(max_len);
+    let remain = seq.prompt_len.saturating_sub(seq.pos).min(max_len);
+    if !seq.cache_prompt {
+        // Every checkpoint tier is rejected when caching is off
+        // (checkpoint_tier(..., false) == None), so capping chunks at
+        // vision/EOT/turn/thin checkpoint positions only creates synthetic
+        // splits. In particular a turn-ckpt cap can leave a tiny (M<16)
+        // terminal chunk on the token-0 path; keep the natural budget chunks.
+        return PrefillBoundary {
+            cap: remain,
+            save_turn_ckpt_now: false,
+            is_boundary: false,
+            is_turn_ckpt: false,
+            is_system_end: false,
+            is_thin_ckpt: false,
+        };
+    }
+    let mut eff_chunk = remain;
     let mut is_boundary = false;
     let mut is_turn_ckpt = false;
     let mut is_system_end = false;
@@ -909,6 +925,39 @@ mod tests {
         // A zero-length chunk never seeds anything.
         note_chunk_taps(&mut seq, 0, true);
         assert_eq!(seq.df_ring_seeded, chunk);
+    }
+
+    #[test]
+    fn uncached_prefill_skips_checkpoint_splits_and_tiny_terminal_chunk() {
+        // 28,535-token prompt ending in the 6-token generation header; the
+        // turn/EOT checkpoint sits at 28,528 (7-token remainder).
+        let mut prompt = vec![10u32; 28_529];
+        prompt.push(EOT);
+        prompt.extend_from_slice(&[1, 2, 3, 4, 5]);
+        assert_eq!(prompt.len(), 28_535);
+        let mut seq = seq_at(prompt, 0);
+        seq.cache_prompt = false;
+        let pb = prefill_boundary_cap(&seq, 1024, EOT);
+        assert_eq!(pb.cap, 1024);
+        assert!(!pb.is_boundary && !pb.is_turn_ckpt && !pb.is_system_end && !pb.is_thin_ckpt);
+        assert!(!pb.save_turn_ckpt_now);
+        let mut pos = 0usize;
+        let mut last = 0usize;
+        while pos < seq.prompt_len {
+            seq.pos = pos;
+            let c = prefill_boundary_cap(&seq, 1024, EOT).cap;
+            assert_eq!(c, 1024.min(seq.prompt_len - pos));
+            last = c;
+            pos += c;
+        }
+        assert_eq!(last, 28_535 - 27 * 1024);
+        assert!(last >= 128, "terminal chunk must not fall into tiny M<16 path, got {last}");
+        // Cached prompts still split at the checkpoint.
+        let mut cached = seq_at(seq.prompt_tokens, 0);
+        cached.cache_prompt = true;
+        let pb_c = prefill_boundary_cap(&cached, 30_000, EOT);
+        assert_eq!(pb_c.cap, 28_528);
+        assert!(pb_c.is_boundary && pb_c.is_turn_ckpt);
     }
 
     #[test]

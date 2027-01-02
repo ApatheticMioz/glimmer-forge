@@ -1,8 +1,11 @@
     use super::dequant_ref::dequantize_repacked_slab_row;
     use super::pack::{read_u16_le, write_u16_le};
     use super::*;
-    use half::f16;
-    use super::loader::inspect_mixed_gguf_header;
+    use half::{bf16, f16};
+    use super::loader::{
+        dequantize_token_embd_to_bf16, inspect_mixed_gguf_header, matrix_2d_dims_ok,
+        token_embd_kind,
+    };
     use crate::gguf::{GgufFile, TensorInfo};
     use std::io::Write;
     #[cfg(windows)]
@@ -333,8 +336,8 @@
 
         // Q6_K synthetic block: d=1, all scales=1, ql pattern, qh=0 -> q = nibble - 32.
         let mut q6 = vec![0u8; 210];
-        for i in 0..128 {
-            q6[i] = (i % 16) as u8 | (((i / 16) as u8 & 0xF) << 4);
+        for (i, q6_i) in q6.iter_mut().enumerate().take(128) {
+            *q6_i = (i % 16) as u8 | (((i / 16) as u8 & 0xF) << 4);
         }
         for i in 0..16 {
             q6[192 + i] = 1;
@@ -480,6 +483,144 @@
             let g = GgufFile::open(&path, false).unwrap();
             assert!(validate_dflash_q4k_compat(&g).is_err());
         }
+    }
+
+    #[test]
+    fn token_embd_generic_blockkind_dequant_to_bf16_matches_reference() {
+        // BF16 (raw_type=30) is copied as-is; every quantized GGUF type with
+        // a MixedIq BlockKind (notably IQ4_XS raw_type=23) must decode through
+        // dequantize_row_ref into BF16 with exact bit parity per row.
+        assert_eq!(token_embd_kind(30).unwrap(), None);
+        assert_eq!(token_embd_kind(23).unwrap(), Some(BlockKind::Iq4Xs));
+        assert_eq!(token_embd_kind(18).unwrap(), Some(BlockKind::Iq3Xxs));
+        for bad in [0u32, 1, 2, 3, 13, 14, 306] {
+            let err = token_embd_kind(bad).unwrap_err().to_string();
+            assert!(
+                err.contains("token_embd.weight"),
+                "bad raw_type {} error must name token_embd.weight: {}",
+                bad,
+                err
+            );
+        }
+
+        assert!(matrix_2d_dims_ok(&[256, 16], 256, 16));
+        assert!(matrix_2d_dims_ok(&[256, 16, 1, 1], 256, 16));
+        assert!(!matrix_2d_dims_ok(&[128, 16], 256, 16));
+        assert!(!matrix_2d_dims_ok(&[256, 8], 256, 16));
+        assert!(!matrix_2d_dims_ok(&[256, 16, 2], 256, 16));
+        assert!(!matrix_2d_dims_ok(&[256], 256, 16));
+
+        let n_vocab = 16usize;
+        let n_embd = 256usize;
+        for kind in BlockKind::ALL {
+            let raw = make_valid_synthetic_tile_bytes(kind, 4242);
+            let row_raw = (n_embd / IQ_GROUP) * kind.native_bytes_per_256();
+            assert_eq!(raw.len(), n_vocab * row_raw, "{} fixture size", kind.name());
+            let mut dst = vec![0u8; n_vocab * n_embd * 2];
+            dequantize_token_embd_to_bf16(kind, &raw, n_vocab, n_embd, &mut dst)
+                .unwrap_or_else(|e| panic!("{} dequant failed: {}", kind.name(), e));
+            for r in 0..n_vocab {
+                let mut ref_row = vec![0f32; n_embd];
+                dequantize_row_ref(kind, &raw[r * row_raw..(r + 1) * row_raw], &mut ref_row)
+                    .unwrap();
+                for (j, ref_val) in ref_row.iter().enumerate().take(n_embd) {
+                    let off = (r * n_embd + j) * 2;
+                    let got = u16::from_le_bytes([dst[off], dst[off + 1]]);
+                    let want = bf16::from_f32(*ref_val).to_bits();
+                    assert_eq!(
+                        got, want,
+                        "{} row {} col {} BF16 mismatch: got 0x{:04x} want 0x{:04x}",
+                        kind.name(),
+                        r,
+                        j,
+                        got,
+                        want
+                    );
+                }
+            }
+            // Byte-length and dimension rejection for the same kind.
+            let mut dst = vec![0u8; n_vocab * n_embd * 2];
+            assert!(dequantize_token_embd_to_bf16(kind, &raw[..raw.len() - 1], n_vocab, n_embd, &mut dst)
+                .unwrap_err()
+                .to_string()
+                .contains("raw byte length"));
+            let short_dst = dst.len() - 2;
+            assert!(dequantize_token_embd_to_bf16(kind, &raw, n_vocab, n_embd, &mut dst[..short_dst])
+                .unwrap_err()
+                .to_string()
+                .contains("BF16 buffer byte length"));
+            assert!(dequantize_token_embd_to_bf16(kind, &raw, n_vocab, 255, &mut dst)
+                .unwrap_err()
+                .to_string()
+                .contains("not a multiple"));
+            assert!(dequantize_token_embd_to_bf16(kind, &raw, 0, n_embd, &mut dst)
+                .unwrap_err()
+                .to_string()
+                .contains("invalid token_embd.weight dimensions"));
+        }
+    }
+
+    #[test]
+    fn inspect_mixed_gguf_header_counts_transcode_and_iq4xs_raw_types() {
+        let mut p = std::env::temp_dir();
+        p.push(format!("glimmer_iq_head_types_{}.gguf", std::process::id()));
+        struct Guard(std::path::PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _g = Guard(p.clone());
+
+        let tensors: [(&str, u32, Vec<u64>, u64); 4] = [
+            ("token_embd.weight", 23, vec![256, 16, 1, 1], 0),
+            ("output.weight", 12, vec![256, 16], 2176),
+            ("blk.0.attn_k.weight", 13, vec![256, 16], 4480),
+            ("blk.0.attn_v.weight", 14, vec![256, 16], 7296),
+        ];
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(b"GGUF");
+        hdr.extend_from_slice(&3u32.to_le_bytes());
+        hdr.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        hdr.extend_from_slice(&0u64.to_le_bytes());
+        for (name, rt, dims, off) in &tensors {
+            hdr.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            hdr.extend_from_slice(name.as_bytes());
+            hdr.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for d in dims {
+                hdr.extend_from_slice(&d.to_le_bytes());
+            }
+            hdr.extend_from_slice(&rt.to_le_bytes());
+            hdr.extend_from_slice(&off.to_le_bytes());
+        }
+        while hdr.len() % 32 != 0 {
+            hdr.push(0);
+        }
+        let data_offset = hdr.len();
+        let mut f = std::fs::File::create(&p).unwrap();
+        f.write_all(&hdr).unwrap();
+        drop(f);
+
+        let (gf, sum) = inspect_mixed_gguf_header(&p).unwrap();
+        assert_eq!(gf.tensors["token_embd.weight"].raw_type, 23);
+        assert_eq!(sum.n_tensors, 4);
+        assert_eq!(sum.data_offset, data_offset);
+        let count_of = |rt: u32| {
+            let e = sum.type_counts.iter().find(|e| e.0 == rt).unwrap();
+            (e.1, e.2)
+        };
+        assert_eq!(count_of(23), (1, 16 * 136));
+        assert_eq!(count_of(12), (1, 16 * 144));
+        assert_eq!(count_of(13), (1, 16 * 176));
+        assert_eq!(count_of(14), (1, 16 * 210));
+        assert_eq!(sum.host_embd_bytes, 16 * 136);
+        assert_eq!(
+            sum.gpu_weight_bytes,
+            16 * (144 + 176 + 210)
+        );
+        // Types absent from this synthetic file stay present with zero counts.
+        assert_eq!(count_of(8), (0, 0));
+        assert_eq!(count_of(30), (0, 0));
     }
 
     #[test]

@@ -2,7 +2,7 @@
 #include "../gemm/common.cuh"
 #include "iq_decode.cuh"
 
-// Ora 3.1bpw 64-row RM4 IQ-QE GEMM for M = 2..32 (TN = total_nt in 1..4).
+// Ora 3.1bpw 64-row RM4 IQ-QE GEMM for M = 2..64 (TN = total_nt in 1..8).
 // Large-row shapes only (rows % 64 == 0 and rows / 64 >= 164 CTAs; see
 // iq_qe_ora_try_launch in iq_qe_ora.cu); long-K small-row shapes run this
 // kernel with KSPLIT = true (blockIdx.y = K slice, fp32 partials reduced by
@@ -13,7 +13,8 @@
 // One CTA = 64 rows x 32 tokens, 128 threads (4 warps): warp w owns the
 // 16-row tile w and all n_groups (no split-K, no s_red reduction). x is
 // staged per group in SMEM via cp.async.cg (uint4 [g][nt][4 k4][32 lanes]
-// layout, TN*128 uint4 = 8 KiB per buffer at TN=4, double buffered, shared
+// layout, TN*128 uint4 = 16 KiB per buffer at TN=8 (8 KiB at TN=4),
+// double buffered, shared
 // by all 4 warps). Weight planes are prefetched one k4 ahead from the
 // committed lane-major slabs (same layouts as pack.rs: IQ3_S 1760 B,
 // IQ3_XXS 1632 B, IQ2_S 1312 B, IQ2_XS 1184 B, IQ2_XXS 1056 B, IQ4_XS
@@ -29,8 +30,10 @@
 //     per-k16 integer scale fold.
 //   IQ2_XXS / IQ2_XS: apply_ksigns7 replaced by a 128 x 2 SMEM table of
 //     parity-adjusted 4-bit sign masks (m01 byte flags), 1 KiB.
-// TN = 4 MINB = 4 is the measured best config on sm_86 (LB4 wins over
-// MINB 3/5/6 for every kind here).
+// TN <= 4 MINB = 4 is the measured best config on sm_86 (LB4 wins over
+// MINB 3/5/6 for every kind here). TN 5..8 use MINB = 3 and stream B
+// per tn (see bv_of below): sq+acc[TN][4] alone is 64 regs at TN=8, so
+// hoisting bvv[TN] (32 regs) on top would spill / lose occupancy.
 
 struct IqQeOraSlotIQ3S  { uint2 gv; uint32_t sv; uint32_t hv; };
 struct IqQeOraSlotIQ3X  { uint2 gv; uint32_t sv; uint32_t hv; };
@@ -188,8 +191,8 @@ gemm_iq_qe_ora_kernel(
                   KIND == IQ_KIND_IQ2_S || KIND == IQ_KIND_IQ2_XS ||
                   KIND == IQ_KIND_IQ2_XXS || KIND == IQ_KIND_IQ4_XS,
                   "iq_qe_ora_kernel: Ora 3.1bpw kinds only");
-    static_assert(TN >= 1 && TN <= 4, "TN 1..4");
-    static_assert(MINB == 4, "Ora RM4 kernel is tuned/validated at MINB == 4");
+    static_assert(TN >= 1 && TN <= 8, "TN 1..8");
+    static_assert(MINB == 3 || MINB == 4, "Ora RM4 kernel: MINB 3 or 4");
     using Tr = IqQeOraTrait<KIND>;
     using Slot = typename Tr::type;
     constexpr int SLAB = Tr::SLAB;
@@ -199,6 +202,10 @@ gemm_iq_qe_ora_kernel(
     __shared__ __align__(16) uint4 s_x[2][TN * 128];
     __shared__ __align__(16) uint32_t s_grid[GRID_N];
     __shared__ __align__(16) uint32_t s_sgn[USE_SGN ? 256 : 1];
+    // TN=8 worst case: 2*8*128*16 (s_x) + 2048*4 (s_grid) + 256*4 (s_sgn)
+    // = 41984 B < 48 KiB static-SMEM limit; 3 CTAs/SM fit in 164 KiB.
+    static_assert(2 * TN * 128 * 16 + GRID_N * 4 + (USE_SGN ? 256 : 1) * 4 <= 49152,
+                  "Ora static SMEM over 48 KiB");
 
     const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
     const int r = lane >> 2, c = lane & 3;
@@ -296,10 +303,20 @@ gemm_iq_qe_ora_kernel(
             } else if (g + 1 < g_end) {
                 nxt = Tr::load(wtile + (size_t)(g + 1) * SLAB, 0, lane, r);
             }
-            uint4 bvv[TN];
-            #pragma unroll
-            for (int tn = 0; tn < TN; ++tn)
-                bvv[tn] = chunk_lds4(xbase + (uint32_t)((tn * 4 + k4) * 32 + lane) * 16u);
+            // TN<=4: hoist bvv[TN] (<=16 regs) while decoding a0..a3.
+            // TN>4: no hoist (bvv[TN] would be 32 regs at TN=8 on top of
+            // sq+acc[TN][4] = 64 regs); bv_of() issues one chunk_lds4 per
+            // tn inside the sub loop, keeping one live uint4 B vector.
+            [[maybe_unused]] uint4 bvv[TN];
+            if constexpr (TN <= 4) {
+                #pragma unroll
+                for (int tn = 0; tn < TN; ++tn)
+                    bvv[tn] = chunk_lds4(xbase + (uint32_t)((tn * 4 + k4) * 32 + lane) * 16u);
+            }
+            auto bv_of = [&](int tn) -> uint4 {
+                if constexpr (TN <= 4) return bvv[tn];
+                return chunk_lds4(xbase + (uint32_t)((tn * 4 + k4) * 32 + lane) * 16u);
+            };
 
             #pragma unroll
             for (int sub = 0; sub < 2; ++sub) {
@@ -320,8 +337,9 @@ gemm_iq_qe_ora_kernel(
                     const int32_t usc_hi = static_cast<int32_t>(1 + 2 * ((sc2.y >> (4 * k32)) & 0xFu));
                     #pragma unroll
                     for (int tn = 0; tn < TN; ++tn) {
-                        const uint32_t bv0 = sub ? bvv[tn].z : bvv[tn].x;
-                        const uint32_t bv1 = sub ? bvv[tn].w : bvv[tn].y;
+                        const uint4 bv = bv_of(tn);
+                        const uint32_t bv0 = sub ? bv.z : bv.x;
+                        const uint32_t bv1 = sub ? bv.w : bv.y;
                         int32_t d0, d1, d2, d3;
                         iq_qe_ora_mma32_zero(d0, d1, d2, d3, a0, a1, a2, a3, bv0, bv1);
                         sq[tn][0] += usc_lo * d0; sq[tn][1] += usc_lo * d1;
@@ -339,8 +357,9 @@ gemm_iq_qe_ora_kernel(
                     const int32_t usc_hi = static_cast<int32_t>(2 * (ubute >> 4) + 1);
                     #pragma unroll
                     for (int tn = 0; tn < TN; ++tn) {
-                        const uint32_t bv0 = sub ? bvv[tn].z : bvv[tn].x;
-                        const uint32_t bv1 = sub ? bvv[tn].w : bvv[tn].y;
+                        const uint4 bv = bv_of(tn);
+                        const uint32_t bv0 = sub ? bv.z : bv.x;
+                        const uint32_t bv1 = sub ? bv.w : bv.y;
                         int32_t d0, d1, d2, d3;
                         iq_qe_ora_mma32_zero(d0, d1, d2, d3, a0, a1, a2, a3, bv0, bv1);
                         sq[tn][0] += usc_lo * d0; sq[tn][1] += usc_lo * d1;
@@ -366,8 +385,9 @@ gemm_iq_qe_ora_kernel(
                     const int32_t u_hi1 = 1 + 2 * static_cast<int32_t>(schi >> 4);
                     #pragma unroll
                     for (int tn = 0; tn < TN; ++tn) {
-                        const uint32_t bl = sub ? bvv[tn].z : bvv[tn].x;
-                        const uint32_t bh = sub ? bvv[tn].w : bvv[tn].y;
+                        const uint4 bv = bv_of(tn);
+                        const uint32_t bl = sub ? bv.z : bv.x;
+                        const uint32_t bh = sub ? bv.w : bv.y;
                         int32_t d0, d1, d2, d3, e0, e1, e2, e3;
                         iq_qe_ora_mma16_zero(d0, d1, d2, d3, a0, a1, bl);
                         iq_qe_ora_mma16_zero(e0, e1, e2, e3, a2, a3, bh);
@@ -393,8 +413,9 @@ gemm_iq_qe_ora_kernel(
                     const int32_t u_hi1 = 1 + 2 * static_cast<int32_t>(schi >> 4);
                     #pragma unroll
                     for (int tn = 0; tn < TN; ++tn) {
-                        const uint32_t bl = sub ? bvv[tn].z : bvv[tn].x;
-                        const uint32_t bh = sub ? bvv[tn].w : bvv[tn].y;
+                        const uint4 bv = bv_of(tn);
+                        const uint32_t bl = sub ? bv.z : bv.x;
+                        const uint32_t bh = sub ? bv.w : bv.y;
                         int32_t d0, d1, d2, d3, e0, e1, e2, e3;
                         iq_qe_ora_mma16_zero(d0, d1, d2, d3, a0, a1, bl);
                         iq_qe_ora_mma16_zero(e0, e1, e2, e3, a2, a3, bh);
@@ -414,8 +435,9 @@ gemm_iq_qe_ora_kernel(
                     const int32_t usc_hi = static_cast<int32_t>(2 * (aux.w >> 28) + 1);
                     #pragma unroll
                     for (int tn = 0; tn < TN; ++tn) {
-                        const uint32_t bv0 = sub ? bvv[tn].z : bvv[tn].x;
-                        const uint32_t bv1 = sub ? bvv[tn].w : bvv[tn].y;
+                        const uint4 bv = bv_of(tn);
+                        const uint32_t bv0 = sub ? bv.z : bv.x;
+                        const uint32_t bv1 = sub ? bv.w : bv.y;
                         int32_t d0, d1, d2, d3;
                         iq_qe_ora_mma32_zero(d0, d1, d2, d3, a0, a1, a2, a3, bv0, bv1);
                         sq[tn][0] += usc_lo * d0; sq[tn][1] += usc_lo * d1;
@@ -436,8 +458,9 @@ gemm_iq_qe_ora_kernel(
                                                                (((sh_hi >> (2 * k32)) & 3u) << 4)) - 32;
                     #pragma unroll
                     for (int tn = 0; tn < TN; ++tn) {
-                        const uint32_t bv0 = sub ? bvv[tn].z : bvv[tn].x;
-                        const uint32_t bv1 = sub ? bvv[tn].w : bvv[tn].y;
+                        const uint4 bv = bv_of(tn);
+                        const uint32_t bv0 = sub ? bv.z : bv.x;
+                        const uint32_t bv1 = sub ? bv.w : bv.y;
                         int32_t d0, d1, d2, d3;
                         iq_qe_ora_mma32_zero(d0, d1, d2, d3, a0, a1, a2, a3, bv0, bv1);
                         sq[tn][0] += usc_lo * d0; sq[tn][1] += usc_lo * d1;

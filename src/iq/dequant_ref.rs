@@ -619,7 +619,7 @@ pub fn dequantize_repacked_slab_row(
                 for c in 0..4 {
                     let g = c >> 1;
                     let half = c & 1;
-                    let qh_g = ((hdr >> (8 * g)) & 0xFF) as u32;
+                    let qh_g = (hdr >> (8 * g)) & 0xFF;
                     let (hi0, hi1) = if is_hi {
                         ((qh_g >> 4) & 3, (qh_g >> 6) & 3)
                     } else {

@@ -19,11 +19,32 @@ pub const DF_MAX_BLOCK: usize = 16;
 
 // Native Glimmer Forge HiDraft (arXiv:2612.14420) constants — zero WDDM Shared GPU bloat!
 pub const HD_PAGE: usize = 64;
-pub const HD_TOP_PAGES: usize = 23;
+/// Default far-page count staged by HiDraft. 31 far pages (1984 tokens)
+/// + 512 local tokens = 2496 tokens exceed the single combined
+///   `HD_STAGE_CHUNK_TOKS` transfer, so the far pages stage in one
+///   1984-token chunk (<= 2048) and the local window stages separately;
+///   see `hidraft_score_and_stage`.
+pub const HD_TOP_PAGES: usize = 31;
 pub const HD_LOCAL_TOKENS: usize = 512;
 pub const HD_TOK_Q8_BYTES: usize = 5 * 2 * 8 * 136; // 10,880 B/tok (Q8_G32 pre-RoPE K+V all 5 layers)
 pub const HD_PAGE_Q8_BYTES: usize = HD_PAGE * HD_TOK_Q8_BYTES; // 696,320 B = 680 KiB / 64-tok page
-pub const HD_STAGE_CHUNK_TOKS: usize = 2048; // All 23 far pages (1472) + 512 local = 1984 tokens in 1 transfer!
+pub const HD_STAGE_CHUNK_TOKS: usize = 2048; // One far batch: <= 32 pages (2048 toks), local window staged separately!
+
+/// Runtime HiDraft far-page count: `GLIMMER_HD_TOP_PAGES` (cached).
+/// Unset or malformed values fall back to `HD_TOP_PAGES` (31), so
+/// paired GPU A/B runs can reproduce the 23-page regime without a
+/// rebuild. Values are clamped to `1..=32` (`32 * HD_PAGE = 2048`
+/// fits one `HD_STAGE_CHUNK_TOKS` far batch).
+pub fn hd_top_pages() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("GLIMMER_HD_TOP_PAGES")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&v| (1..=32).contains(&v))
+            .unwrap_or(HD_TOP_PAGES)
+    })
+}
 pub const HD_MAX_SCORE_PAGES: usize = 32768; // Supports up to 2,097,152 tokens (2M)!
 
 pub(crate) const DFLASH_N_EMBD: usize = 6656;

@@ -242,6 +242,7 @@ impl DFlash2Drafter {
         if total == 0 {
             return Ok(0);
         }
+        let _qe_owner = crate::ffi::QeOwnerGuard::draft();
         if defer_capture && total > self.max_m {
             bail!("deferred hidraft capture length {} exceeds max_m {}", total, self.max_m);
         }
@@ -432,6 +433,7 @@ impl DFlash2Drafter {
         if batch_size == 0 || !(2..=DF_MAX_BLOCK).contains(&block_len) || batch_size * block_len > self.max_m {
             bail!("invalid batched draft: B={} block_len={}", batch_size, block_len);
         }
+        let _qe_owner = crate::ffi::QeOwnerGuard::draft();
         let stream = eng.stream.raw;
         let m = batch_size * block_len;
         let prof = prof_enabled();
@@ -626,6 +628,17 @@ impl DFlash2Drafter {
         let sc_p = self.scores_host.lock().unwrap();
         let ids_bytes = out_rows * DF_TOP_K * 4;
         let sc_bytes = out_rows * 256 * 4;
+        // Split the former unconditional `eng.stream.sync()`: enqueue the
+        // ids D2H, record an event, enqueue the (larger) scores D2H, then
+        // wait only on the ids event. `cand_ids` assembly then runs on
+        // the CPU while the scores copy is still in flight; scores are
+        // read only after the scores event fires. Both pinned buffers
+        // stay locked throughout, the copies remain stream-ordered, and
+        // no graph capture is involved (these D2Hs run after launch), so
+        // the resulting `DraftLattice` values are byte-identical to the
+        // single-sync version.
+        let ids_done = Event::new(false)?;
+        let scores_done = Event::new(false)?;
         unsafe {
             cuda_check(
                 cudaMemcpyAsync(
@@ -637,6 +650,7 @@ impl DFlash2Drafter {
                 ),
                 "dflash pinned ids D2H",
             )?;
+            ids_done.record(stream)?;
             cuda_check(
                 cudaMemcpyAsync(
                     sc_p.ptr as *mut c_void,
@@ -647,27 +661,37 @@ impl DFlash2Drafter {
                 ),
                 "dflash pinned lattice D2H",
             )?;
+            scores_done.record(stream)?;
         }
         let t_d2hq = std::time::Instant::now();
-        eng.stream.sync()?;
-        let t_sync = std::time::Instant::now();
+        ids_done.synchronize()?;
         let ids_h: &[i32] = bytemuck::cast_slice(&ids_p.as_slice()[..ids_bytes]);
-        let sc_h: &[f32] = bytemuck::cast_slice(&sc_p.as_slice()[..sc_bytes]);
         let mut out = Vec::with_capacity(batch_size);
         for b in 0..batch_size {
             let mut cand_ids = [[0u32; DF_TOP_K]; 15];
-            let mut scores = [[[-1e30f32; DF_TOP_K]; DF_TOP_K]; 15];
-            for e in 0..n_slots {
+            for (e, cand) in cand_ids.iter_mut().enumerate().take(n_slots) {
                 let row = b * n_slots + e;
                 for c in 0..DF_TOP_K {
-                    cand_ids[e][c] = ids_h[row * DF_TOP_K + c] as u32;
-                }
-                let sr = &sc_h[row * 256..(row + 1) * 256];
-                for p in 0..DF_TOP_K {
-                    scores[e][p].copy_from_slice(&sr[p * DF_TOP_K..(p + 1) * DF_TOP_K]);
+                    cand[c] = ids_h[row * DF_TOP_K + c] as u32;
                 }
             }
-            out.push(DraftLattice { block_len, cand_ids, scores });
+            out.push(DraftLattice {
+                block_len,
+                cand_ids,
+                scores: [[[-1e30f32; DF_TOP_K]; DF_TOP_K]; 15],
+            });
+        }
+        scores_done.synchronize()?;
+        let t_sync = std::time::Instant::now();
+        let sc_h: &[f32] = bytemuck::cast_slice(&sc_p.as_slice()[..sc_bytes]);
+        for (b, lattice) in out.iter_mut().enumerate() {
+            for (e, scores) in lattice.scores.iter_mut().enumerate().take(n_slots) {
+                let row = b * n_slots + e;
+                let sr = &sc_h[row * 256..(row + 1) * 256];
+                for p in 0..DF_TOP_K {
+                    scores[p].copy_from_slice(&sr[p * DF_TOP_K..(p + 1) * DF_TOP_K]);
+                }
+            }
         }
         if prof && !prof_ops {
             let gpu_ms = match (&ev_g0, &ev_g1) {

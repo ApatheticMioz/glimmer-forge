@@ -17,10 +17,25 @@
 extern unsigned* g_q4tc_ticket;
 extern float*    g_q4tc_ws;
 extern int       g_q4tc_sms;
+// Owner 0 = target model, owner 1 = DFlash drafter. Each owner gets its own
+// ticket/flags/K-split workspace so draft `inject_taps` / draft graphs can
+// never interleave with target prefill/decode reductions on shared state.
 extern unsigned* g_qe_ticket;
 extern unsigned* g_qe_flags;
 extern int32_t*  g_qe_ws;
 extern int       g_qe_sms;
+struct QeWorkspace {
+    unsigned* ticket;
+    unsigned* flags;
+    int32_t*  ws;
+};
+// Thread-local owner selection (`glimmer_qe_set_owner`) + lazy/init
+// allocation of the owner's workspace; returns the pointers to pass to the
+// persistent QE kernels.
+QeWorkspace qe_workspace_get(cudaStream_t stream);
+extern "C" void glimmer_qe_set_owner(int owner);
+extern "C" int  glimmer_qe_get_owner(void);
+extern "C" void glimmer_qe_init_workspace(int owner, cudaStream_t stream);
 
 static inline void q4tc_check_cuda(cudaError_t err, const char* what) {
     if (err != cudaSuccess) {

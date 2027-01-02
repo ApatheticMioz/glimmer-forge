@@ -1,7 +1,9 @@
-//! Profile 2 (`2M` pool, mixed IQ/K quant: ISTA GSQ-RCO IQ3_XXS or Ora 3.1bpw) standalone
-//! mixed-quant weight container, exact `ggml-quants.c` CPU reference decoders, and Option 1+
-//! fragment-major lossless repack. Ora's IQ3_XXS `token_embd` is dequantized to host BF16 at
-//! load, and its Q5_K/Q6_K K/V tensors are transcoded to Q8_0 (`loader.rs`).
+//! Profile 2 (`2M` pool, mixed IQ/K quant: ISTA GSQ-RCO IQ3_XXS, Ora 3.1bpw, or
+//! quantized-token-embedding GGUFs such as Unsloth UD-IQ4_XS) standalone mixed-quant
+//! weight container, exact `ggml-quants.c` CPU reference decoders, and Option 1+
+//! fragment-major lossless repack. Any quantized `token_embd` whose raw type maps to a
+//! `BlockKind` (e.g. IQ3_XXS or IQ4_XS) is dequantized row-wise to host BF16 at load,
+//! and Q5_K/Q6_K K/V tensors are transcoded to Q8_0 (`loader.rs`).
 
 pub mod dequant_ref;
 pub mod loader;
@@ -282,5 +284,5 @@ pub struct MixedIqWeights {
     pub tok_embd_bf16: MappedPinnedBuf, // [202048, 6656] BF16 on pinned mapped host RAM (zero VRAM)
     pub layers: Vec<MixedLayerWeights>,
     pub output_norm: DevBuf,            // [6656] f32
-    pub output: MixedMatrix,            // [202048, 6656] (IQ4_XS in ISTA)
+    pub output: MixedMatrix,            // [202048, 6656] (IQ4_XS in ISTA, Q4_K in UD-IQ4_XS)
 }

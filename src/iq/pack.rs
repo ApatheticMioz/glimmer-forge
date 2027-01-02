@@ -374,7 +374,7 @@ fn pack_slab_256(kind: BlockKind, rows: &[&[u8]; 16], slab: &mut [u8]) {
                         let n3 = (hmy >> (16 + 4 * c)) & 0xF;
                         let hw = (n0 | (n2 << 4) | (n1 << 8) | (n3 << 12)) as u16;
                         write_u16_le(slab, blk + 256 + sub * 64 + lane * 2, hw);
-                        let byte = |w: u32| ((w >> (8 * c)) & 0xFF) as u32;
+                        let byte = |w: u32| (w >> (8 * c)) & 0xFF;
                         let word =
                             byte(qx) | (byte(qy) << 8) | (byte(qz) << 16) | (byte(qw) << 24);
                         write_u32_le(slab, blk + sub * 128 + lane * 4, word);
@@ -493,12 +493,12 @@ fn pack_slab_256(kind: BlockKind, rows: &[&[u8]; 16], slab: &mut [u8]) {
                         write_u16_le(slab, base + 128 + sub * 64 + (r * 4 + cc) * 2, s16);
                     }
                     let mut qh = [0u32; 2];
-                    for g in 0..2 {
+                    for (g, qh_g) in qh.iter_mut().enumerate() {
                         let h_a0 = (qhr >> (2 * g)) & 3;
                         let h_a2 = (qhr >> (4 + 2 * g)) & 3;
                         let h_a1 = (qhhi >> (2 * g)) & 3;
                         let h_a3 = (qhhi >> (4 + 2 * g)) & 3;
-                        qh[g] = h_a0 | (h_a2 << 2) | (h_a1 << 4) | (h_a3 << 6);
+                        *qh_g = h_a0 | (h_a2 << 2) | (h_a1 << 4) | (h_a3 << 6);
                     }
                     let hdr = qh[0] | (qh[1] << 8) | (scr << 16) | (schi << 24);
                     write_u32_le(slab, base + 256 + sub * 32 + r * 4, hdr);
@@ -559,7 +559,7 @@ fn pack_slab_256(kind: BlockKind, rows: &[&[u8]; 16], slab: &mut [u8]) {
                         let qy = read_u32_le(&old, q_off + 4);
                         let qz = read_u32_le(&old, q_off + 8);
                         let qw = read_u32_le(&old, q_off + 12);
-                        let byte = |w: u32| ((w >> (8 * c)) & 0xFF) as u32;
+                        let byte = |w: u32| (w >> (8 * c)) & 0xFF;
                         let idxs = byte(qx) | (byte(qy) << 8) | (byte(qz) << 16) | (byte(qw) << 24);
                         let ubyte = ((ax >> 28) & 0xF) as u8 | ((((ay >> 28) & 0xF) as u8) << 4);
                         let k4 = k32 >> 1;
@@ -636,7 +636,7 @@ fn pack_slab_256(kind: BlockKind, rows: &[&[u8]; 16], slab: &mut [u8]) {
                             | (((qhr >> (4 + c)) & 1) << 1)
                             | (((qhhi >> c) & 1) << 2)
                             | (((qhhi >> (4 + c)) & 1) << 3);
-                        let byte = |w: u32| ((w >> (8 * c)) & 0xFF) as u32;
+                        let byte = |w: u32| (w >> (8 * c)) & 0xFF;
                         let lows = byte(qx) | (byte(qy) << 8) | (byte(qz) << 16) | (byte(qw) << 24);
                         let s16 = ((sx >> (c * 4)) & 0xF) as u16
                             | (((sx >> (16 + c * 4)) & 0xF) as u16) << 4

@@ -1,6 +1,6 @@
 //! HiDraft host tap staging and GPU page scoring/staging into the draft ring.
 
-use super::{DF_RING_CAP, HD_LOCAL_TOKENS, HD_MAX_SCORE_PAGES, HD_PAGE, HD_PAGE_Q8_BYTES, HD_STAGE_CHUNK_TOKS, HD_TOP_PAGES, HD_TOK_Q8_BYTES, DFlash2Drafter};
+use super::{hd_top_pages, DF_RING_CAP, HD_LOCAL_TOKENS, HD_MAX_SCORE_PAGES, HD_PAGE, HD_PAGE_Q8_BYTES, HD_STAGE_CHUNK_TOKS, HD_TOK_Q8_BYTES, DFlash2Drafter};
 use crate::cuda::{
     cudaMemcpyAsync, cudaStreamSynchronize, cuda_check, CUDA_MEMCPY_DEVICE_TO_HOST,
     CUDA_MEMCPY_HOST_TO_DEVICE,
@@ -80,7 +80,7 @@ impl DFlash2Drafter {
     /// Native Glimmer Forge HiDraft (arXiv:2612.14420):
     ///   1. Score all far `HD_PAGE`-token pages using target layer-27 NoPE
     ///      Q-ring against global Q4_1 KV.
-    ///   2. Select the top `HD_TOP_PAGES` far pages in ascending position
+    ///   2. Select the top `hd_top_pages()` far pages in ascending position
     ///      order; skip the far H2D when the top-page set is unchanged
     ///      (`far_unchanged`).
     ///   3. Stage selected far pages followed by the trailing
@@ -91,7 +91,7 @@ impl DFlash2Drafter {
     /// that the native draft ring already holds the full history with zero
     /// scoring or H2D overhead, so this returns `Ok(0)` and the caller
     /// falls back to the ring path. Returns `n_staged`
-    /// (`<= HD_TOP_PAGES * HD_PAGE + HD_LOCAL_TOKENS`) so the caller can
+    /// (`<= hd_top_pages() * HD_PAGE + HD_LOCAL_TOKENS`) so the caller can
     /// lazy-append new tokens before the next rescore.
     pub fn hidraft_score_and_stage(
         &self,
@@ -164,7 +164,7 @@ impl DFlash2Drafter {
             .enumerate()
             .map(|(i, &s)| (i as i32, if s.is_finite() { s } else { 0.0 }))
             .collect();
-        let take = HD_TOP_PAGES.min(ranked.len());
+        let take = hd_top_pages().min(ranked.len());
         ranked.select_nth_unstable_by(take.saturating_sub(1), |a, b| {
             b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
         });

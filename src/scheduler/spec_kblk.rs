@@ -7,8 +7,9 @@
 ///
 /// Q4TC (fast Tensor-Core verify): `k_blk=16` for `n_spec <= 8` when it
 /// fits and `max_pos < 32768`, else `k_blk=8` for `n_spec <= 8`, else
-/// `k_blk=4` for `n_spec <= 16`. MixedIq: `k_blk=8` only for
-/// `n_spec <= 4` or long-ctx (`max_pos >= 32768`) `n_spec <= 8`, else 4.
+/// `k_blk=4` for `n_spec <= 16`. MixedIq: `k_blk=8` for `n_spec <= 4`,
+/// or for `n_spec <= 8` at long-ctx (`max_pos >= 32768`) or at a
+/// `max_verify_m >= 64` cap (the MixedIq `n>=5` batch cap), else 4.
 pub(super) fn choose_batched_k_blk_with_cap(
     is_mixed: bool,
     n_spec: usize,
@@ -21,7 +22,7 @@ pub(super) fn choose_batched_k_blk_with_cap(
         return 0;
     }
     if is_mixed {
-        if (n_spec <= 4 || (n_spec <= 8 && max_pos >= 32768))
+        if (n_spec <= 4 || (n_spec <= 8 && (max_pos >= 32768 || max_verify_m >= 64)))
             && n_spec * 8 + n_plain <= max_verify_m
             && n_spec * 8 <= df_max_m
         {
@@ -47,10 +48,10 @@ pub(super) fn choose_batched_k_blk_with_cap(
 }
 
 /// Maximum speculating sequences per batched verify wave. Q4TC grows one
-/// `M<=40` wave across up to 16 streams; MixedIq's fixed-k path only fits
-/// 8 streams at `k_blk=4` (`8*4=32 <= 40`), so larger MixedIq batches must
-/// split into 8-stream waves instead of hitting `k_blk=0` and falling back
-/// to unspeculated plain decode for all streams.
+/// wave (up to `M=96` for `n_spec >= 5`) across up to 16 streams;
+/// MixedIq splits into 8-stream waves so each chunk fits the fixed-k
+/// `M=64` wave at `k_blk=8` (`8*8=64`) instead of hitting `k_blk=0`
+/// and falling back to unspeculated plain decode for all streams.
 pub(super) fn spec_wave_chunk_for(is_mixed: bool) -> usize {
     if is_mixed { 8 } else { 16 }
 }
@@ -109,13 +110,20 @@ mod tests {
     }
 
     #[test]
-    fn mixediq_keeps_k8_only_for_n4_or_long_ctx_n8() {
+    fn mixediq_k8_tiers_follow_cap_and_long_ctx() {
         assert_eq!(choose_batched_k_blk(true, 4, 0, 0, 64), 8);
         assert_eq!(choose_batched_k_blk(true, 4, 0, 40000, 64), 8);
-        assert_eq!(choose_batched_k_blk(true, 8, 0, 0, 64), 4);
-        assert_eq!(choose_batched_k_blk(true, 8, 0, 32767, 64), 4);
+        // `choose_batched_k_blk` pins max_verify_m=64, so n_spec<=8
+        // takes k=8 at every ctx; at an M=48 cap only k=4 fits for n=8.
+        assert_eq!(choose_batched_k_blk(true, 8, 0, 0, 64), 8);
+        assert_eq!(choose_batched_k_blk(true, 8, 0, 32767, 64), 8);
         assert_eq!(choose_batched_k_blk(true, 8, 0, 32768, 64), 8);
+        assert_eq!(choose_batched_k_blk_with_cap(true, 8, 0, 0, 64, 48), 4);
+        assert_eq!(choose_batched_k_blk_with_cap(true, 6, 0, 0, 64, 64), 8);
         assert_eq!(choose_batched_k_blk(true, 16, 0, 0, 64), 4);
         assert_eq!(choose_batched_k_blk(true, 2, 0, 0, 64), 8);
+        // Below the M=64 cap, k=8 cannot fit 8 streams (8*8=64 > 40).
+        assert_eq!(choose_batched_k_blk_with_cap(true, 8, 0, 0, 64, 40), 4);
+        assert_eq!(choose_batched_k_blk_with_cap(true, 8, 0, 32768, 64, 40), 4);
     }
 }

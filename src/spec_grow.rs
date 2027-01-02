@@ -8,15 +8,47 @@ use crate::spec::DraftTree;
 /// avoiding low-value tail nodes that bloat `M`.
 pub const GROW_TAIL_LAMBDA: f32 = 0.04;
 
-/// Maximum verify batch size for speculative waves: `64` for `n_spec <= 4`
-/// (exact 1:1 with `k_blk=16`/`8`; paired with the 2-CTA/SM `Cfg<8,8>` global
-/// attention and `256x64`/`128x64` persistent GEMM) and `40` for `n_spec >= 5`
-/// (the `M=40 K=6` A/B winner on `multiproj N=8`).
+/// Maximum verify batch size for speculative waves, smart by
+/// concurrency (the `M=33..64` IQ-QE cliff is fixed by the
+/// single-token-warp `<8,1,1,8,5,1>` persistent shape, but `M=32`
+/// RM4 remains the cheapest shape, so small waves stay narrow):
+/// Q4TC: `64` for `n_spec <= 4`, `40` for `5..=8` (K=6 tier), `96`
+/// for `n_spec >= 9` (TOK=96 decode wave, K=12/8).
+/// MixedIq: `32` for `n_spec <= 4` (RM4), `48` for `n_spec >= 5`
+/// (K=6, TW1 persistent). `GLIMMER_BATCH_MAX_M=32|40|48|64|96`
+/// (cached) overrides the `n_spec >= 5` tiers for both backends so
+/// paired GPU A/B runs can sweep 32 vs 48 vs 64 without a rebuild;
+/// unset/malformed/other values fall back to the defaults above and
+/// `n_spec <= 4` keeps its default.
 /// Maximum rows in a batched speculative verify wave.
 pub const SPEC_BATCH_MAX_M: usize = 64;
 
-pub fn batch_max_m_for(n_spec: usize) -> usize {
-    if n_spec <= 4 { SPEC_BATCH_MAX_M } else { 40 }
+fn batch_max_m_env() -> Option<usize> {
+    static V: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("GLIMMER_BATCH_MAX_M").ok().as_deref() {
+        Some("32") => Some(32),
+        Some("40") => Some(40),
+        Some("48") => Some(48),
+        Some("64") => Some(64),
+        Some("96") => Some(96),
+        _ => None,
+    })
+}
+
+pub fn batch_max_m_for(is_mixed: bool, n_spec: usize) -> usize {
+    if n_spec <= 4 {
+        // Q4TC keeps the 64-row wave; MixedIq stays on the cheap M=32
+        // RM4 shape for small waves.
+        if is_mixed { 32 } else { SPEC_BATCH_MAX_M }
+    } else if let Some(cap) = batch_max_m_env() {
+        cap
+    } else if is_mixed {
+        48
+    } else if n_spec <= 8 {
+        40
+    } else {
+        96
+    }
 }
 
 /// Tail-marginal floor for `grow_together`: `GROW_TAIL_LAMBDA` (`0.04`) for
@@ -44,11 +76,12 @@ pub fn grow_tail_lambda_for(n_spec: usize) -> f32 {
 /// For `n_spec <= 4` the legacy `max_verify_m` tiers are preserved exactly
 /// (`10` / `14` / `24`): the `M=64` wave has enough budget for a long suffix
 /// continuation. For `n_spec >= 5` a single stream may reserve at most
-/// `((max_verify_m / n_spec) + 3).min(8)` rows — one fair share plus a
-/// small surplus, hard-capped at 8 — instead of the legacy `14` at
-/// `M <= 48`. At the `M=40`, `N=8` point this is `8` (not `14`), so one
-/// suffix hit cannot take `14/40` rows and starve the other seven streams
-/// to `~3.7` rows on average.
+/// `((max_verify_m / n_spec) + 3)` rows — one fair share plus a small
+/// surplus — hard-capped at `8` for `M <= 48` (the A/B-proven fairness
+/// tier: at `M=40`, `N=8` this is `8`, not the legacy `14`, so one suffix
+/// hit cannot take `14/40` rows and starve the other seven streams) and
+/// at `12` for `M >= 64`, so a code/suffix stream unlocks 12 rows at
+/// `M=96`, `N=8` instead of being capped at 8 while peers use the wave.
 pub fn suffix_cap_for(n_spec: usize, max_verify_m: usize) -> usize {
     if n_spec <= 4 {
         if max_verify_m <= 32 {
@@ -60,7 +93,8 @@ pub fn suffix_cap_for(n_spec: usize, max_verify_m: usize) -> usize {
         }
     } else {
         // `n_spec >= 5` here, so the division is safe.
-        (max_verify_m / n_spec + 3).min(8)
+        let cap = if max_verify_m >= 64 { 12 } else { 8 };
+        (max_verify_m / n_spec + 3).min(cap)
     }
 }
 
@@ -103,9 +137,13 @@ pub fn dummy_token_meta() -> TokenMeta {
 /// Draft-lattice block length for `grow_together` waves.
 /// For `5..=8` streams: `4` when `max_verify_m <= 32` (exact `8 * 4 = 32` 1:1,
 /// the `M=32 K=4` A/B tier), else `6` when `max_verify_m <= 48` (the `M=40/48 K=6`
-/// tier), each only when `n_spec * k` fits inside `df_max_m`; else `16` when
-/// `n_spec <= 8` and `n_spec * 16` fits inside `df_max_m` and `max_verify_m`,
-/// else `8` for `n_spec <= 8`, else `4` for `n_spec <= 16`.
+/// tier), else `12` at `M >= 96` when 12 fits the verify budget but 16
+/// would overflow it (7..=8 streams: `7*12=84`, `8*12=96`; 5..=6 keep
+/// `16` since `6*16=96`), else `16` when `n_spec <= 8` and
+/// `n_spec * 16` fits inside `df_max_m` and `max_verify_m`, else `8` for
+/// `n_spec <= 8`, else `8` for `n_spec > 8` at `M >= 96` (wide-wave
+/// TOK=96 scaling: `16*8=128 = df_max_m`), else `4` for `n_spec <= 16`.
+/// Each tier only applies when `n_spec * k` fits inside `df_max_m`.
 pub fn choose_grow_k_draft_for(n_spec: usize, df_max_m: usize, max_verify_m: usize) -> usize {
     if n_spec == 0 || n_spec > 16 {
         return 0;
@@ -114,6 +152,15 @@ pub fn choose_grow_k_draft_for(n_spec: usize, df_max_m: usize, max_verify_m: usi
         4
     } else if (5..=8).contains(&n_spec) && max_verify_m <= 48 && n_spec * 6 <= df_max_m {
         6
+    } else if (5..=8).contains(&n_spec)
+        && max_verify_m >= 96
+        && n_spec * 12 <= df_max_m
+        && n_spec * 12 <= max_verify_m
+        && n_spec * 16 > max_verify_m
+    {
+        12
+    } else if n_spec > 8 && max_verify_m >= 96 && n_spec * 8 <= df_max_m {
+        8
     } else if n_spec <= 8 && n_spec * 16 <= df_max_m && (n_spec <= 4 || max_verify_m >= 96) {
         16
     } else if n_spec <= 8 && n_spec * 8 <= df_max_m && (n_spec <= 4 || max_verify_m >= 48) {
@@ -223,6 +270,34 @@ impl DraftGrowthCursor {
         }
         self.tree
     }
+}
+
+/// Truncate a `DraftTree` to at most `cap` nodes, preserving
+/// distribution-exactness exactly as `DraftGrowthCursor::finish` does
+/// (pruned child edges removed, `drawn` pointers past the cut reset so
+/// verification falls back to exact full-`p` sampling). Used by the
+/// non-grow batched path to enforce a per-sequence node budget (e.g.
+/// the remaining reasoning tokens) that the tree builders' own
+/// 2-node minimum would otherwise exceed.
+pub fn truncate_tree_to(mut tree: DraftTree, cap: usize) -> DraftTree {
+    if tree.tokens.is_empty() {
+        return tree;
+    }
+    let n = cap.clamp(1, tree.tokens.len());
+    tree.tokens.truncate(n);
+    tree.depths.truncate(n);
+    tree.masks.truncate(n);
+    tree.children.truncate(n);
+    tree.drawn.truncate(n);
+    tree.odds.truncate(n);
+    for i in 0..n {
+        tree.children[i].retain(|&ch| ch < n);
+        if tree.drawn[i] >= n as i32 {
+            tree.drawn[i] = -1;
+            tree.odds[i].clear();
+        }
+    }
+    tree
 }
 
 /// Highest-marginal cursor that still has a next node (`None` when all are
@@ -449,7 +524,17 @@ mod tests {
         assert_eq!(choose_grow_k_draft(17, 64), 0);
         assert_eq!(choose_grow_k_draft(0, 64), 0);
         assert_eq!(choose_grow_k_draft_for(8, 128, 128), 16);
-        assert_eq!(choose_grow_k_draft_for(8, 128, 96), 16);
+        // TOK=96 scaling: K=12 for 7..=8 (12 fits the verify budget,
+        // 16 would overflow it); K=16 for 5..=6 (6*16=96 exactly).
+        assert_eq!(choose_grow_k_draft_for(8, 128, 96), 12);
+        assert_eq!(choose_grow_k_draft_for(7, 128, 96), 12);
+        assert_eq!(choose_grow_k_draft_for(6, 128, 96), 16);
+        assert_eq!(choose_grow_k_draft_for(5, 128, 96), 16);
+        // Wide waves at M>=96 take K=8 (16*8=128 = df_max_m).
+        assert_eq!(choose_grow_k_draft_for(9, 128, 96), 8);
+        assert_eq!(choose_grow_k_draft_for(16, 128, 96), 8);
+        assert_eq!(choose_grow_k_draft_for(9, 128, 128), 8);
+        assert_eq!(choose_grow_k_draft_for(16, 128, 128), 8);
         assert_eq!(choose_grow_k_draft_for(8, 128, 64), 8);
         // M=32: k=4 for 5..=8 streams (8*4=32 exact 1:1).
         assert_eq!(choose_grow_k_draft_for(8, 128, 32), 4);
@@ -463,27 +548,43 @@ mod tests {
         assert_eq!(choose_grow_k_draft_for(8, 128, 48), 6);
         assert_eq!(choose_grow_k_draft_for(5, 64, 48), 6);
         assert_eq!(choose_grow_k_draft_for(8, 64, 48), 6);
-        // Default M=40 pairs with K=6 for 5..=8 streams.
-        assert_eq!(choose_grow_k_draft_for(8, 128, batch_max_m_for(8)), 6);
+        // Q4TC 5..=8 (M=40) and MixedIq >=5 (M=48) both pair with K=6;
+        // Q4TC >=9 (M=96) pairs with K=12 for 8 streams' worth of
+        // budget (here n=9, K=8 via the wide-wave rule).
+        // (Assumes no GLIMMER_BATCH_MAX_M override.)
+        assert_eq!(choose_grow_k_draft_for(8, 128, batch_max_m_for(false, 8)), 6);
+        assert_eq!(choose_grow_k_draft_for(8, 128, batch_max_m_for(true, 8)), 6);
+        assert_eq!(choose_grow_k_draft_for(9, 128, batch_max_m_for(false, 9)), 8);
+        assert_eq!(choose_grow_k_draft_for(16, 128, batch_max_m_for(false, 16)), 8);
         // <=4 streams are unaffected by the <=32 / <=48 rules (k=16 tier
         // has no max_verify_m gate for n_spec <= 4).
         assert_eq!(choose_grow_k_draft_for(4, 128, 32), 16);
         assert_eq!(choose_grow_k_draft_for(4, 128, 48), 16);
         assert_eq!(choose_grow_k_draft_for(1, 64, 48), 16);
-        // >8 streams still fall through to k=4 at M=32 / M=48.
+        // >8 streams still fall through to k=4 at M=32 / M=48 (< 96).
         assert_eq!(choose_grow_k_draft_for(9, 128, 32), 4);
         assert_eq!(choose_grow_k_draft_for(9, 128, 48), 4);
         // The <=32 / <=48 rules require the draft batch to fit; a too-small
         // df_max_m falls back instead of returning an over-cap k.
         assert_eq!(choose_grow_k_draft_for(8, 24, 32), 0);
         assert_eq!(choose_grow_k_draft_for(8, 40, 48), 4);
-        assert_eq!(batch_max_m_for(0), 64);
-        assert_eq!(batch_max_m_for(1), 64);
-        assert_eq!(batch_max_m_for(4), 64);
-        assert_eq!(batch_max_m_for(5), 40);
-        assert_eq!(batch_max_m_for(8), 40);
-        assert_eq!(batch_max_m_for(9), 40);
-        assert_eq!(batch_max_m_for(16), 40);
+        // Q4TC: 64 at <=4, 40 at 5..=8, 96 at >=9.
+        for n_spec in [0usize, 1, 4] {
+            assert_eq!(batch_max_m_for(false, n_spec), 64);
+        }
+        for n_spec in 5..=8 {
+            assert_eq!(batch_max_m_for(false, n_spec), 40);
+        }
+        for n_spec in [9usize, 16] {
+            assert_eq!(batch_max_m_for(false, n_spec), 96);
+        }
+        // MixedIq: 32 at <=4, 48 at >=5.
+        for n_spec in [0usize, 1, 4] {
+            assert_eq!(batch_max_m_for(true, n_spec), 32);
+        }
+        for n_spec in [5usize, 8, 9, 16] {
+            assert_eq!(batch_max_m_for(true, n_spec), 48);
+        }
     }
 
     #[test]
@@ -514,8 +615,9 @@ mod tests {
 
     #[test]
     fn suffix_cap_for_scales_fairly_for_five_or_more_streams() {
-        // One fair share (`max_m / n_spec`) plus at most 3, hard-capped at 8:
-        // never the legacy 14 at the `M=40` tier.
+        // One fair share (`max_m / n_spec`) plus at most 3, hard-capped
+        // at 8 for M<=48 (never the legacy 14 at the `M=40` tier) and at
+        // 12 for M>=64 (12-row code/suffix unlock at M=96, N=8).
         assert_eq!(suffix_cap_for(5, 40), 8);
         assert_eq!(suffix_cap_for(6, 40), 8);
         assert_eq!(suffix_cap_for(7, 40), 8);
@@ -525,24 +627,33 @@ mod tests {
         assert_eq!(suffix_cap_for(16, 40), 5);
         assert_eq!(suffix_cap_for(32, 40), 4);
         assert_eq!(suffix_cap_for(8, 48), 8);
-        assert_eq!(suffix_cap_for(8, 128), 8);
+        assert_eq!(suffix_cap_for(5, 64), 12);
+        assert_eq!(suffix_cap_for(8, 64), 11);
+        assert_eq!(suffix_cap_for(8, 96), 12);
+        assert_eq!(suffix_cap_for(16, 96), 9);
+        assert_eq!(suffix_cap_for(8, 128), 12);
         for n_spec in 5..=16 {
             let cap = suffix_cap_for(n_spec, 40);
             assert!(cap <= 8, "n_spec={n_spec} cap={cap}");
             assert!(cap <= 40 / n_spec + 3, "n_spec={n_spec} cap={cap}");
         }
+        for n_spec in 5..=16 {
+            let cap = suffix_cap_for(n_spec, 96);
+            assert!(cap <= 12, "n_spec={n_spec} cap={cap}");
+            assert!(cap <= 96 / n_spec + 3, "n_spec={n_spec} cap={cap}");
+        }
     }
 
     #[test]
     fn grow_together_eight_stream_suffix_hit_does_not_starve_peers() {
-        // `N=8, M=40` production shape: one hot suffix stream reserved at
-        // the fair suffix cap (8, not 14), three higher-confidence and four
-        // lower-confidence planner streams. The fair floor must keep every
-        // peer at >= 4 rows while the hot stream still beats the
-        // low-confidence peers.
-        let max_m = batch_max_m_for(8);
+        // `N=8, M=40` fairness shape (explicit budget, now the
+        // `GLIMMER_BATCH_MAX_M=40` A/B tier): one hot suffix stream
+        // reserved at the fair suffix cap (8, not 14), three
+        // higher-confidence and four lower-confidence planner streams.
+        // The fair floor must keep every peer at >= 4 rows while the hot
+        // stream still beats the low-confidence peers.
+        let max_m = 40usize;
         let suf_cap = suffix_cap_for(8, max_m);
-        assert_eq!(max_m, 40);
         assert_eq!(suf_cap, 8);
         let suf_draft: Vec<u32> = (100..123).collect();
         let mut cursors: Vec<DraftGrowthCursor> =
@@ -566,6 +677,33 @@ mod tests {
         assert!(cursors[0].used() > cursors[7].used());
         // The `M=40 K=6` tier is untouched by the fairness change.
         assert_eq!(choose_grow_k_draft_for(8, 128, max_m), 6);
+    }
+
+    #[test]
+    fn grow_together_eight_stream_at_m96_unlocks_suffix_cap_12() {
+        // TOK=96 Q4TC wave (the n>=9 tier, batch_max_m_for(false, 9)):
+        // suffix cap 12 (was 8 at M=40) and K=12. Cursors exhaust
+        // before the budget: suffix 12 + 3 high peers x 8 + 4 low
+        // peers x 5 = 56.
+        let max_m = batch_max_m_for(false, 9);
+        let suf_cap = suffix_cap_for(8, max_m);
+        assert_eq!(max_m, 96);
+        assert_eq!(suf_cap, 12);
+        assert_eq!(choose_grow_k_draft_for(8, 128, max_m), 12);
+        let suf_draft: Vec<u32> = (100..123).collect();
+        let mut cursors: Vec<DraftGrowthCursor> =
+            vec![DraftGrowthCursor::from_suffix_linear(99, &suf_draft, suf_cap)];
+        for _ in 0..3 {
+            cursors.push(synthetic_planner_tree(&[1.0, 0.65, 0.50, 0.35, 0.20, 0.12, 0.08, 0.05]));
+        }
+        for _ in 0..4 {
+            cursors.push(synthetic_planner_tree(&[1.0, 0.45, 0.30, 0.15, 0.08]));
+        }
+        let used = grow_together(&mut cursors, max_m, grow_tail_lambda_for(8));
+        assert_eq!(used, 56);
+        assert_eq!(cursors[0].used(), 12);
+        assert!(cursors[1..].iter().all(|c| c.used() >= 4));
+        assert!(cursors[0].used() > cursors[7].used());
     }
 
     #[test]
@@ -626,10 +764,13 @@ mod tests {
         }
         assert_eq!(grow_together(&mut quad, 28, GROW_TAIL_LAMBDA), 28);
         assert_eq!(quad[0].used(), 24);
-        // The surrounding policy knobs for `1..=4` are bit-identical too.
+        // The surrounding policy knobs for `1..=4` are bit-identical too,
+        // except batch_max_m_for which is now concurrency/backend-aware:
+        // Q4TC stays 64, MixedIq drops to the M=32 RM4 shape.
         for n_spec in 1..=4 {
             assert_eq!(grow_tail_lambda_for(n_spec), GROW_TAIL_LAMBDA);
-            assert_eq!(batch_max_m_for(n_spec), 64);
+            assert_eq!(batch_max_m_for(false, n_spec), 64);
+            assert_eq!(batch_max_m_for(true, n_spec), 32);
             assert_eq!(choose_grow_k_draft_for(n_spec, 128, 64), 16);
         }
     }

@@ -345,6 +345,11 @@ static int launch_paged_attn_core(
     // 2B. INT8 TC Global Q4_1 Attention:
     //     - fast12 TILE=64 4-slot mbarrier (0 spills, no fence!) for single-seq shared-KV M=1..12
     //       (including 480K/900K decode at M=12 — 2x faster than 48k TILE=32!).
+    //       Single-seq is (M == 1 || kv_group_size == M) and max_kv_len > 256:
+    //       M=1..4 -> fast4x2, M=5..8 -> fast8, M=9..12 -> fast12. fast8 is
+    //       REG_LO=false (SMEM-backed L/off, 88,192 B), the same zero-spill
+    //       class as fast12, so M=5..8 long-ctx decode no longer pays the
+    //       former 168-reg / 4 B-spill tax.
     //     - 48 KB 2-CTA/SM kernel for M=13..64 (or multi-seq M=2..12). launch_gqa16_global_i8_48k
     //       routes kv_group_size-qualified M=9..64 shapes to Cfg<8,8,2,2,16,2> (2 CTAs/SM);
     //       unqualified shapes fall back to 1-CTA Cfg<16,16,4,2,64,4>.

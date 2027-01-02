@@ -397,6 +397,18 @@ pub(crate) fn run_iq_section(eng: &mut GlimmerEngine, next_u32: &mut dyn FnMut()
                 check_qe(&mat_qe, &ref_w_qe, m, y_stride, next_u32)?;
             }
         }
+        // Persistent IQ4_XS / IQ2_XXS M=48 and M=64 (total_nt 6 and 8):
+        // both route to the ticket-claimed persistent kernel in
+        // iq_qe_other.cuh (RM4 declines M > 32). M=64 also appears in
+        // the exemplar loop above; this dedicated 64x512 shape pins
+        // both Ms for exactly these two kinds.
+        for &kind in &[BlockKind::Iq4Xs, BlockKind::Iq2Xxs] {
+            let (raw, ref_w) = make_iq_synth(kind, 64, 512, next_u32)?;
+            let mat = MixedMatrix::from_raw(&raw, 64, 512, kind)?;
+            for &m in &[48usize, 64] {
+                check_qe(&mat, &ref_w, m, 64, next_u32)?;
+            }
+        }
         // Persistent 256x64 probes: IQ3 dispatch selects it when
         // rows % 256 == 0; the other / split dispatches require
         // rows % 256 == 0 and rows > 8704 (8960 is the smallest such).

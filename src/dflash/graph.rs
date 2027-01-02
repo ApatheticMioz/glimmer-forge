@@ -59,6 +59,7 @@ impl DFlash2Drafter {
         enum ScreenSrc<'a> {
             Qe(&'a crate::weights::Q4TcQeMatrix),
             Iq4Xs(&'a crate::iq::MixedMatrix),
+            Iq3S(&'a crate::iq::MixedMatrix),
         }
         let src = match &eng.backend {
             ModelBackend::Q4Tc(w) => {
@@ -67,15 +68,20 @@ impl DFlash2Drafter {
                 ScreenSrc::Qe(q)
             }
             ModelBackend::MixedIq(w) => {
-                if w.cfg.n_embd != 6656 || w.output.kind != crate::iq::BlockKind::Iq4Xs {
+                if w.cfg.n_embd != 6656
+                    || !matches!(w.output.kind, crate::iq::BlockKind::Iq4Xs | crate::iq::BlockKind::Iq3S)
+                {
                     return Ok(());
                 }
-                ScreenSrc::Iq4Xs(&w.output)
+                match w.output.kind {
+                    crate::iq::BlockKind::Iq3S => ScreenSrc::Iq3S(&w.output),
+                    _ => ScreenSrc::Iq4Xs(&w.output),
+                }
             }
         };
         let out_ptr = match src {
             ScreenSrc::Qe(q) => q.w.ptr as usize,
-            ScreenSrc::Iq4Xs(m) => m.data.ptr as usize,
+            ScreenSrc::Iq4Xs(m) | ScreenSrc::Iq3S(m) => m.data.ptr as usize,
         };
         let mut guard = self.lm_screen.lock().unwrap();
         if let Some(sc) = guard.as_ref() {
@@ -120,6 +126,11 @@ impl DFlash2Drafter {
                     w_sign.ptr, row_scale.as_mut_ptr(), col_abs.as_mut_ptr(),
                     n_vocab as i32, stream,
                 ),
+                ScreenSrc::Iq3S(m) => glimmer_dflash_screen_pack_iq3s(
+                    m.data.ptr,
+                    w_sign.ptr, row_scale.as_mut_ptr(), col_abs.as_mut_ptr(),
+                    n_vocab as i32, stream,
+                ),
             }
             // No sync here: the memset/pack kernels are ordered on `stream`
             // before the next consumer (`enqueue_draft_block_batch`, via
@@ -130,6 +141,7 @@ impl DFlash2Drafter {
         let kind_label = match src {
             ScreenSrc::Qe(_) => "Q4TC_QE",
             ScreenSrc::Iq4Xs(_) => "IQ4_XS",
+            ScreenSrc::Iq3S(_) => "IQ3_S",
         };
         tracing::debug!(
             "Packed DFlash 1-bit bmma screen head [{}] ({:.1} MiB, V_cand={}) in {:.2} ms",
@@ -391,7 +403,11 @@ impl DFlash2Drafter {
                             false
                         }
                     }
-                    ModelBackend::MixedIq(w) if w.output.kind == crate::iq::BlockKind::Iq4Xs && w.output.rows >= SCREEN_DENSE_VOCAB && eng.scratch.max_batch >= out_pad => {
+                    ModelBackend::MixedIq(w) if matches!(w.output.kind, crate::iq::BlockKind::Iq4Xs | crate::iq::BlockKind::Iq3S) && w.output.rows >= SCREEN_DENSE_VOCAB && eng.scratch.max_batch >= out_pad => {
+                        // IQ3_S stays at c_per_warp=1 (V_cand=1024) until a
+                        // top-16 recall A/B vs full IQ3_S proves 2 at
+                        // out_rows <= 16; IQ4_XS keeps the shared setting.
+                        let c_per_warp = if w.output.kind == crate::iq::BlockKind::Iq3S { 1 } else { c_per_warp };
                         let guard = self.lm_screen.lock().unwrap();
                         if let Some(sc) = guard.as_ref().filter(|s| s.output_ptr == w.output.data.ptr as usize && s.n_vocab == eng.cfg().n_vocab) {
                             // Dense top-8K merge parity with the Q4TC_QE path
@@ -461,15 +477,27 @@ impl DFlash2Drafter {
                                 out_rows as i32, SCREEN_DENSE_VOCAB as i32, DF_TOP_K as i32,
                                 1.0, 0.0, stream,
                             );
-                            glimmer_dflash_screen_forward_iq4xs(
-                                sc.w_sign.ptr, sc.row_scale.as_ptr(), sc.col_abs.as_ptr(),
-                                w.output.data.ptr,
-                                self.norm_buf.ptr, sc.h_bits.ptr, sc.h_alpha.as_mut_ptr(),
-                                sc.cand_ids.as_mut_ptr(), sc.cand_vals.as_mut_ptr(),
-                                sc.dense_ids.as_ptr(), sc.dense_vals.as_ptr(),
-                                eng.scratch.topk_ids.as_mut_ptr(), eng.scratch.topk_vals.as_mut_ptr(),
-                                out_rows as i32, sc.n_vocab as i32, SCREEN_DENSE_VOCAB as i32, c_per_warp, stream,
-                            );
+                            if w.output.kind == crate::iq::BlockKind::Iq3S {
+                                glimmer_dflash_screen_forward_iq3s(
+                                    sc.w_sign.ptr, sc.row_scale.as_ptr(), sc.col_abs.as_ptr(),
+                                    w.output.data.ptr,
+                                    self.norm_buf.ptr, sc.h_bits.ptr, sc.h_alpha.as_mut_ptr(),
+                                    sc.cand_ids.as_mut_ptr(), sc.cand_vals.as_mut_ptr(),
+                                    sc.dense_ids.as_ptr(), sc.dense_vals.as_ptr(),
+                                    eng.scratch.topk_ids.as_mut_ptr(), eng.scratch.topk_vals.as_mut_ptr(),
+                                    out_rows as i32, sc.n_vocab as i32, SCREEN_DENSE_VOCAB as i32, c_per_warp, stream,
+                                );
+                            } else {
+                                glimmer_dflash_screen_forward_iq4xs(
+                                    sc.w_sign.ptr, sc.row_scale.as_ptr(), sc.col_abs.as_ptr(),
+                                    w.output.data.ptr,
+                                    self.norm_buf.ptr, sc.h_bits.ptr, sc.h_alpha.as_mut_ptr(),
+                                    sc.cand_ids.as_mut_ptr(), sc.cand_vals.as_mut_ptr(),
+                                    sc.dense_ids.as_ptr(), sc.dense_vals.as_ptr(),
+                                    eng.scratch.topk_ids.as_mut_ptr(), eng.scratch.topk_vals.as_mut_ptr(),
+                                    out_rows as i32, sc.n_vocab as i32, SCREEN_DENSE_VOCAB as i32, c_per_warp, stream,
+                                );
+                            }
                             true
                         } else {
                             false

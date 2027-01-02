@@ -291,7 +291,9 @@ mod tests {
         let (w, h) = pack_q4k_qe_host(&[(&raw, rows)], cols).unwrap();
         // One activation token. xs32 holds, per (group, sub-block), the sum
         // of the 32 int8 activations in that sub-block.
-        let x_q: Vec<i8> = (0..cols).map(|k| ((k * 53 + 37) % 251) as i8 - 125).collect();
+        let x_q: Vec<i8> = (0..cols)
+            .map(|k| (((k * 53 + 37) % 251) as i32 - 125) as i8)
+            .collect();
         let mut xs32_expected = vec![0i32; n_groups * 8];
         for g in 0..n_groups {
             for sb in 0..8 {

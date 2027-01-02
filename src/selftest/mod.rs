@@ -3,6 +3,7 @@
 mod attn_isolation;
 mod attn_logprobs;
 mod dflash_conv;
+mod dflash_screen;
 mod gemm_iq;
 mod gemm_q4tc;
 mod global_i8;
@@ -147,9 +148,10 @@ const SEED_QE_GLU_SPLIT_LORA: u64 = 0x9e00_0000_0000_0006;
 const SEED_ATTN_ISOLATION: u64 = 0xa770_0000_0000_0007;
 const SEED_PROJECTION: u64 = 0x9e11_0000_0000_0008;
 const SEED_LM_HEAD_LORA: u64 = 0x1a0a_0000_0000_0009;
+const SEED_DFLASH_SCREEN: u64 = 0xdf1a_0000_0000_000a;
 
 #[cfg(test)]
-const SECTION_SEEDS: [u64; 11] = [
+const SECTION_SEEDS: [u64; 12] = [
     SEED_Q4TC,
     SEED_IQ,
     SEED_DFLASH_CONV,
@@ -161,6 +163,7 @@ const SECTION_SEEDS: [u64; 11] = [
     SEED_ATTN_ISOLATION,
     SEED_PROJECTION,
     SEED_LM_HEAD_LORA,
+    SEED_DFLASH_SCREEN,
 ];
 
 pub fn run_selftest(eng: &mut GlimmerEngine) -> Result<()> {
@@ -172,7 +175,8 @@ pub fn run_selftest(eng: &mut GlimmerEngine) -> Result<()> {
         HD_MAX_SCORE_PAGES
     );
 
-    // Kernel unit parity first: Q4TC, IQ, DFlash conv / Q4K_QE, activation
+    // Kernel unit parity first: Q4TC, IQ, DFlash conv / Q4K_QE, DFlash
+    // IQ3_S screen, activation
     // LoRA, global-i8, attention-logprobs, SWA Q4, attn-isolation, and
     // residual-projection sections must all run (and fail loudly on their
     // own) before the end-to-end M=72 lm_head chunk section, so a Check B
@@ -185,6 +189,8 @@ pub fn run_selftest(eng: &mut GlimmerEngine) -> Result<()> {
     gemm_iq::run_iq_section(eng, &mut rng_iq)?;
     let mut rng_dflash = seeded_rng(SEED_DFLASH_CONV);
     dflash_conv::run_dflash_conv_section(eng, &mut rng_dflash)?;
+    let mut rng_dflash_screen = seeded_rng(SEED_DFLASH_SCREEN);
+    dflash_screen::run_dflash_screen_section(eng, &mut rng_dflash_screen)?;
     let mut rng_lora = seeded_rng(SEED_LORA);
     lora::run_activation_lora_section(eng, &mut rng_lora)?;
     // Restored split-GLU (glu == 2) + LoRA parity (QE packing/matmul home
