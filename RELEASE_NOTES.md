@@ -1,6 +1,6 @@
-# Glimmer Forge v0.3.12 Release Notes
+# Glimmer Forge v0.4.0 Release Notes
 
-I keep this release pre-1.0. I bumped `Cargo.toml` and `Cargo.lock` from `0.3.11` to `0.3.12`, and I synced `README.md`, `docs/SERVING_PROFILES.md`, and `results/MANIFEST.json` with the recipes and numbers below. I did not tag this release yet, and I did not pin a v0.3.12 binary or archive hash: `results/MANIFEST.json` still holds the last pinned v0.3.11 hashes and says so, so I will replace them with the v0.3.12 release build before I tag.
+I keep this release pre-1.0. I bumped `Cargo.toml` and `Cargo.lock` to `0.4.0`, and I synced `README.md`, `docs/SERVING_PROFILES.md`, and `results/MANIFEST.json` with the recipes and numbers below. I did not tag this release yet, and I did not pin a v0.4.0 binary or archive hash: `results/MANIFEST.json` still holds the last pinned v0.3.11 hashes and says so, so I will replace them with the v0.4.0 release build before I tag.
 
 ## Highlights
 
@@ -12,19 +12,19 @@ I keep this release pre-1.0. I bumped `Cargo.toml` and `Cargo.lock` from `0.3.11
 - **T=0 cold-prefill determinism (`t0_dirty`):** I poison attention scratch with `0xA5` under `GLIMMER_DIRTY_SCRATCH=1` and I require bit-identical output over 50 iterations in the `t0_dirty` selftest, so a prior launch cannot leak stale split-K state into a cold prefill.
 - **Pre-1.0 `--profile` presets, unified `--lora`, strict validation:** I added `--profile p1|p2|p3` presets (explicit flags always win), I unified LoRA on repeatable `--lora <path>[:scale]` with `--lora-scaled` kept as a hidden alias, and I validate server and tokenizer inputs before I open the model.
 
-## Verification (v0.3.12)
+## Verification (v0.4.0)
 
-I verified v0.3.12 on an RTX 3090 (24 GiB, `sm_86`, 262.5 W power cap, Windows 11). I recorded these numbers from the v3 scorecard and the GPU hammer receipts:
+I verified v0.4.0 on an RTX 3090 (24 GiB, `sm_86`, 262.5 W power cap, Windows 11). I recorded these numbers from the v3 scorecard and the GPU hammer receipts:
 
 - `python -I scripts/check_hygiene.py`: `hygiene: OK`.
-- `GLIMMER_CHECK_ONLY=1 RUSTFLAGS="-D warnings" cargo clippy --release --locked --all-targets --target-dir target\chk_v0312`: 0 warnings.
+- `GLIMMER_CHECK_ONLY=1 RUSTFLAGS="-D warnings" cargo clippy --release --locked --all-targets --target-dir target\chk_v040`: 0 warnings.
 - `cargo test`: `550/550` passed, 0 failed.
 - P1/P2/P3 `selftest`: PASS on all three profiles.
 - Edge hammer: `105/105` PASS. `COLD`/`WARM`/`DISK` KV parity: OK.
 - Profile 1 (`1M UD-Q4_K_XL`) vs QEngine v2.7.1: `ms/step` wins 5/6, TTFT wins 6/6, long-context `ms/step` wins 4/4, long-context decode wins 3/4. Multi-project N=8 wall `89.94 s` vs `109.95 s`; N=16 steady / peak `682.3 / 755.4` tok/s.
 - Profile 2 (`2M Ora 3.1bpw` with `--swa-kv-type q4_1`): Gate64 `c=8` `409.2` tok/s, Gate256 `c=8` `399.8` tok/s, Multiproj N=8 steady / peak `402.7 / 527.5` tok/s, Club Code `161-171` tok/s.
 
-**Release assets:** Local v0.3.12 prep only. No v0.3.12 binary or archive hash is pinned yet. The split-archive layout is unchanged from v0.3.11, and `results/MANIFEST.json` retains the last pinned v0.3.11 build hashes and says so in `locked_binary.archive_note`.
+**Release assets:** Local v0.4.0 prep only. No v0.4.0 binary or archive hash is pinned yet. The split-archive layout is unchanged from v0.3.11, and `results/MANIFEST.json` retains the last pinned v0.3.11 build hashes and says so in `locked_binary.archive_note`.
 
 ---
 
