@@ -77,6 +77,11 @@ jobs:
     runs-on: windows-2022
     env:
       GLIMMER_CUDA_ARCH: sm_86
+      # Canonical list of GPU-only / ISTA-fixture tests skipped on CPU
+      # runners (no #[ignore] exists). Single source of truth:
+      # release.yml extracts this exact value from this file instead
+      # of re-listing the names; edit the list here only.
+      GPU_TEST_SKIPS: "ista_gguf_header_731_tensors_and_real_block_parity_all_13_kinds qe_glu_split_lora_parity stage_resident_ancestors_partial_chunk_reads_exact_slots partial_resident_cow_counts_pages_resident_and_times_alloc pinned_ring_ram_restore_reports_ram_h2d_and_content rollback_restore_with_real_stream_releases_pages staged_h2d_rollback_on_later_missing_page_retries_and_keeps_h2d_time"
     steps:
       - uses: actions/checkout@v7
 
@@ -117,15 +122,16 @@ jobs:
         # Release builds (--release --locked) run in release.yml.
         # GPU-only tests and the ISTA GGUF fixture test cannot run on
         # the CPU runner and are gated by local Tier 3 GPU verification.
-        run: >-
-          cargo test --profile dev-release --locked --
-          --skip ista_gguf_header_731_tensors_and_real_block_parity_all_13_kinds
-          --skip qe_glu_split_lora_parity
-          --skip stage_resident_ancestors_partial_chunk_reads_exact_slots
-          --skip partial_resident_cow_counts_pages_resident_and_times_alloc
-          --skip pinned_ring_ram_restore_reports_ram_h2d_and_content
-          --skip rollback_restore_with_real_stream_releases_pages
-          --skip staged_h2d_rollback_on_later_missing_page_retries_and_keeps_h2d_time
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $skipArgs = @()
+          foreach ($name in ($env:GPU_TEST_SKIPS -split '\s+')) {
+            if ($name) { $skipArgs += @('--skip', $name) }
+          }
+          if ($skipArgs.Count -ne 14) { throw "GPU_TEST_SKIPS must list 7 tests, got $($skipArgs.Count / 2)" }
+          & cargo test --profile dev-release --locked -- @skipArgs
+          if ($LASTEXITCODE -ne 0) { throw "cargo test failed with exit code $LASTEXITCODE" }
 
   cuda-arch-compile:
     needs: changes

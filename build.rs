@@ -1,10 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::UNIX_EPOCH;
 
 fn parse_cuda_version_dir(name: &str) -> Option<(u32, u32)> {
     let rest = name.strip_prefix('v')?;
@@ -152,18 +152,26 @@ fn fnv1a_update(hash: &mut u64, bytes: &[u8]) {
     }
 }
 
-fn file_sig(path: &Path) -> (u64, u128) {
-    let Ok(meta) = fs::metadata(path) else {
-        return (0, 0);
-    };
-    let len = meta.len();
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    (len, mtime)
+/// FNV-1a hash of a file's *contents*, streamed in chunks so large
+/// headers (e.g. `iq_tables.cuh`) need no extra allocation. `None` when
+/// the file cannot be read, kept distinct from the hash of an empty
+/// file. Length+mtime signatures silently reused stale `.obj` files
+/// after same-size edits with preserved mtimes (git checkout, patch
+/// tools); content hashing does not. Std-only: `build.rs` is compiled
+/// by `rustc` alone (no `[build-dependencies]`), so no hash crate
+/// (xxh3/blake3/sha256) is available here.
+fn file_content_hash(path: &Path) -> Option<u64> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        fnv1a_update(&mut h, &buf[..n]);
+    }
+    Some(h)
 }
 
 fn parse_local_includes(path: &Path) -> Vec<String> {
@@ -231,7 +239,25 @@ fn collect_transitive_includes(
     deps
 }
 
-fn cu_flags_tag(cu: &Path, cuda_arch: &str, is_windows: bool, nvcc: &Path) -> String {
+/// `nvcc --version` output, normalised to single spaces. Mixed into the
+/// CU stamp so an in-place CUDA upgrade at the same path invalidates
+/// stale objects; falls back to a deterministic marker if nvcc cannot
+/// be queried (compilation will then fail loudly on its own).
+fn nvcc_version_string(nvcc: &Path) -> String {
+    match Command::new(nvcc).arg("--version").output() {
+        Ok(out) if out.status.success() => {
+            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+            if text.trim().is_empty() {
+                text = String::from_utf8_lossy(&out.stderr).into_owned();
+            }
+            text.split_whitespace().collect::<Vec<_>>().join(" ")
+        }
+        Ok(out) => format!("failed:{}:{}", out.status, String::from_utf8_lossy(&out.stderr).trim()),
+        Err(e) => format!("unavailable:{e}"),
+    }
+}
+
+fn cu_flags_tag(cu: &Path, cuda_arch: &str, is_windows: bool, nvcc: &Path, nvcc_version: &str) -> String {
     let gemm_attn = is_gemm_or_attn(cu);
     let rul = if gemm_attn {
         if cu.to_string_lossy().to_ascii_lowercase().contains("fast12") {
@@ -242,31 +268,54 @@ fn cu_flags_tag(cu: &Path, cuda_arch: &str, is_windows: bool, nvcc: &Path) -> St
     } else {
         "none"
     };
+    // v3: stamps hash file contents (see `file_content_hash`) and the
+    // nvcc version string, not len+mtime or the nvcc path alone; the
+    // bump invalidates stamps written by v2.
     format!(
-        "v1|arch={cuda_arch}|win={is_windows}|ga={gemm_attn}|rul={rul}|nvcc={}",
+        "v3|arch={cuda_arch}|win={is_windows}|ga={gemm_attn}|rul={rul}|nvcc={}|nvcc_version={nvcc_version}",
         nvcc.display()
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_cu_stamp(
     cu: &Path,
     deps: &[PathBuf],
     cuda_arch: &str,
     is_windows: bool,
     nvcc: &Path,
-    build_rs_sig: (u64, u128),
+    nvcc_version: &str,
+    build_rs_hash: Option<u64>,
+    content_hash_cache: &mut HashMap<PathBuf, Option<u64>>,
 ) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let tag = cu_flags_tag(cu, cuda_arch, is_windows, nvcc);
+    let tag = cu_flags_tag(cu, cuda_arch, is_windows, nvcc, nvcc_version);
     fnv1a_update(&mut h, tag.as_bytes());
-    fnv1a_update(&mut h, &build_rs_sig.0.to_le_bytes());
-    fnv1a_update(&mut h, &build_rs_sig.1.to_le_bytes());
+    fnv1a_update(&mut h, b"\0");
+    // Mix in a presence discriminant so an unreadable file is not
+    // confused with a file whose content hash happens to be 0.
+    match build_rs_hash {
+        Some(v) => {
+            fnv1a_update(&mut h, &[1]);
+            fnv1a_update(&mut h, &v.to_le_bytes());
+        }
+        None => fnv1a_update(&mut h, &[0]),
+    }
     for d in deps {
         fnv1a_update(&mut h, d.to_string_lossy().as_bytes());
         fnv1a_update(&mut h, b"\0");
-        let (len, mtime) = file_sig(d);
-        fnv1a_update(&mut h, &len.to_le_bytes());
-        fnv1a_update(&mut h, &mtime.to_le_bytes());
+        // Cache per path: shared headers (e.g. `glimmer_common.cuh`)
+        // are hashed once per build-script run, not once per TU.
+        let content = *content_hash_cache
+            .entry(d.clone())
+            .or_insert_with(|| file_content_hash(d));
+        match content {
+            Some(v) => {
+                fnv1a_update(&mut h, &[1]);
+                fnv1a_update(&mut h, &v.to_le_bytes());
+            }
+            None => fnv1a_update(&mut h, &[0]),
+        }
     }
     format!("{h:016x}")
 }
@@ -287,7 +336,8 @@ fn nvcc_job_count(n_tasks: usize) -> usize {
 }
 
 /// Compile one `.cu` translation unit with `nvcc`. Inherits stdout/stderr
-/// so `-Xptxas -v` diagnostics stay visible. Returns a descriptive error
+/// so `-Xptxas -v` diagnostics stay visible when that opt-in is enabled.
+/// Returns a descriptive error
 /// instead of panicking so the caller can report all failed units.
 fn compile_one(
     nvcc: &Path,
@@ -308,9 +358,12 @@ fn compile_one(
         "--use_fast_math",
         "-std=c++17",
         "--expt-relaxed-constexpr",
-        "-Xptxas",
-        "-v",
     ]);
+    // Quiet/fast by default: `-Xptxas -v` dumps per-kernel register/
+    // spill statistics for every TU. Opt in only with GLIMMER_PTXAS_V=1.
+    if env::var("GLIMMER_PTXAS_V").as_deref() == Ok("1") {
+        cmd.args(["-Xptxas", "-v"]);
+    }
     for dir in include_dirs {
         cmd.arg("-I").arg(dir.display().to_string());
     }
@@ -355,6 +408,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=GLIMMER_CUDA_ARCH");
     println!("cargo:rerun-if-env-changed=GLIMMER_CHECK_ONLY");
+    println!("cargo:rerun-if-env-changed=GLIMMER_PTXAS_V");
 
     // Recursive discovery first, so every .cu/.cuh gets a rerun directive
     // even in GLIMMER_CHECK_ONLY mode. Directory directives cover files
@@ -406,13 +460,24 @@ fn main() {
         objs.push(out_dir.join(name));
     }
 
-    let build_rs_sig = file_sig(Path::new("build.rs"));
+    let nvcc_version = nvcc_version_string(&nvcc);
+    let build_rs_hash = file_content_hash(Path::new("build.rs"));
     let mut inc_cache: HashMap<PathBuf, Vec<String>> = HashMap::new();
+    let mut content_hash_cache: HashMap<PathBuf, Option<u64>> = HashMap::new();
     let mut stale: Vec<(usize, PathBuf, PathBuf, PathBuf, String)> = Vec::new();
     for (idx, (cu, obj)) in cu_files.iter().zip(objs.iter()).enumerate() {
         let cu_norm = fs::canonicalize(cu).unwrap_or_else(|_| cu.clone());
         let deps = collect_transitive_includes(&cu_norm, &include_dirs, &mut inc_cache);
-        let stamp = compute_cu_stamp(cu, &deps, &cuda_arch, is_windows, &nvcc, build_rs_sig);
+        let stamp = compute_cu_stamp(
+            cu,
+            &deps,
+            &cuda_arch,
+            is_windows,
+            &nvcc,
+            &nvcc_version,
+            build_rs_hash,
+            &mut content_hash_cache,
+        );
         let stamp_path = PathBuf::from(format!("{}.stamp", obj.display()));
         let up_to_date = obj.is_file()
             && fs::read_to_string(&stamp_path)
@@ -487,31 +552,64 @@ fn main() {
         );
     }
 
-    if is_windows {
-        let lib_path = out_dir.join("glimmer_cuda.lib");
-        let mut lib_cmd = Command::new("lib.exe");
-        lib_cmd.arg("/NOLOGO");
-        lib_cmd.arg(format!("/OUT:{}", lib_path.display()));
-        for obj in &objs {
-            lib_cmd.arg(obj);
+    // Re-archive when an object was (re)compiled, the archive is
+    // missing, or the sorted object list differs from the archive
+    // stamp: removing a .cu shrinks `objs` with no stale entries, and
+    // `ar rcs` would otherwise leave the removed TU's member in the
+    // archive. Re-running lib.exe/ar over unchanged objects on every
+    // build-script invocation is still avoided when the stamp matches.
+    let lib_path = if is_windows {
+        out_dir.join("glimmer_cuda.lib")
+    } else {
+        out_dir.join("libglimmer_cuda.a")
+    };
+    let archive_stamp = out_dir.join("glimmer_cuda.archive_stamp");
+    let mut archive_members: Vec<String> = objs
+        .iter()
+        .map(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.display().to_string())
+        })
+        .collect();
+    archive_members.sort();
+    let archive_stamp_contents = archive_members.join("\n");
+    let archive_stamp_matches = fs::read_to_string(&archive_stamp)
+        .map(|s| s.trim() == archive_stamp_contents)
+        .unwrap_or(false);
+    if !stale.is_empty() || !lib_path.is_file() || !archive_stamp_matches {
+        if is_windows {
+            let mut lib_cmd = Command::new("lib.exe");
+            lib_cmd.arg("/NOLOGO");
+            lib_cmd.arg(format!("/OUT:{}", lib_path.display()));
+            for obj in &objs {
+                lib_cmd.arg(obj);
+            }
+            let status = lib_cmd.status().expect(
+                "failed to invoke lib.exe (run inside VS Build Tools x64 Dev Shell / vcvars64.bat)",
+            );
+            if !status.success() {
+                panic!("lib.exe failed");
+            }
+        } else {
+            let mut ar_cmd = Command::new("ar");
+            ar_cmd.arg("rcs").arg(&lib_path);
+            for obj in &objs {
+                ar_cmd.arg(obj);
+            }
+            let status = ar_cmd.status().expect("failed to invoke ar");
+            if !status.success() {
+                panic!("ar failed");
+            }
         }
-        let status = lib_cmd
-            .status()
-            .expect("failed to invoke lib.exe (run inside VS Build Tools x64 Dev Shell / vcvars64.bat)");
-        if !status.success() {
-            panic!("lib.exe failed");
+        if let Err(e) = fs::write(&archive_stamp, &archive_stamp_contents) {
+            panic!("failed to write {}: {e}", archive_stamp.display());
         }
     } else {
-        let lib_path = out_dir.join("libglimmer_cuda.a");
-        let mut ar_cmd = Command::new("ar");
-        ar_cmd.arg("rcs").arg(&lib_path);
-        for obj in &objs {
-            ar_cmd.arg(obj);
-        }
-        let status = ar_cmd.status().expect("failed to invoke ar");
-        if !status.success() {
-            panic!("ar failed");
-        }
+        println!(
+            "cargo:warning=CUDA incremental build: all objects up-to-date and {} exists; skipping re-archive",
+            lib_path.display()
+        );
     }
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=glimmer_cuda");
