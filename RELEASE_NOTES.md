@@ -14,7 +14,7 @@ I keep this release pre-1.0. I bumped `Cargo.toml` and `Cargo.lock` to `0.4.0`, 
 
 ## Verification (v0.4.0)
 
-I verified v0.4.0 on an RTX 3090 (24 GiB, `sm_86`, 262.5 W power cap, Windows 11). I recorded these numbers from the v3 scorecard and the GPU hammer receipts:
+I verified v0.4.0 on an RTX 3090 (24 GiB, 262.5 W power cap, Windows 11). I recorded these numbers from the v3 scorecard and the GPU hammer receipts:
 
 - `python -I scripts/check_hygiene.py`: `hygiene: OK`.
 - `GLIMMER_CHECK_ONLY=1 RUSTFLAGS="-D warnings" cargo clippy --release --locked --all-targets --target-dir target\chk_v040`: 0 warnings.
@@ -30,7 +30,7 @@ I verified v0.4.0 on an RTX 3090 (24 GiB, `sm_86`, 262.5 W power cap, Windows 11
 
 # Glimmer Forge v0.3.11 Release Notes
 
-Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
+Native Rust + CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B on RTX 3090 / Ampere+ NVIDIA GPUs across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
 
 ## Highlights
 
@@ -64,7 +64,7 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
 
 ## Verification (v0.3.11)
 
-- GitHub Actions CI run `53022008640` (all 5 jobs PASS: `changes`, `check-hygiene`, `cuda-tests`, `cuda-arch-compile` `sm_89` and `sm_120`) and provenance-attested release run `53022008773` (`594 passed, 7 GPU-only skipped`).
+- GitHub Actions CI run `53022008640` (all 5 jobs PASS: `changes`, `check-hygiene`, `cuda-tests`, `cuda-arch-compile` (Ada / RTX 40-series and Blackwell / RTX 50-series)) and provenance-attested release run `53022008773` (`594 passed, 7 GPU-only skipped`).
 - Local RTX 3090 (`262.5 W`): `601/601` unit tests x 3 consecutive runs (`0` flakes), `cargo clippy --all-targets -- -D warnings` (`0` warnings), P1/P2/P3 `selftest` `504/504` PASS (`0` FAIL, `16/16` exact graph parity), `production_gate.py` `6/6` PASS (`0` errors, `100.0 MiB` WDDM flat).
 - Non-toy real-silicon and live client gates: 50,000-file Windows NTFS cold/warm startup (`30/30`), A4500 20 GiB offload & 271k cold-restart (`25/25`, `0` drops), diagnostics sanitizer allowlist (`16/16`), `B=1..8` cross-slot isolation (`16/16`), and live OpenCode `v2.5.1` + Castor multi-turn traffic (`12/12` turns, `78` tool calls, `2.54M` prompt tokens at `92.71%` cache hit, `0` graph drops).
 
@@ -72,7 +72,7 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
 
 # Glimmer Forge v0.3.10 Release Notes
 
-Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
+Native Rust + CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B on RTX 3090 / Ampere+ NVIDIA GPUs across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
 
 ## Highlights
 
@@ -84,7 +84,7 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
   - Off-by-default structured JSONL diagnostics (`--diagnostics off|summary|trace`, bounded async rotated writer, strict allowlist sanitizer, `glimmer-forge diagnostics export --sanitize`).
   - Fixed sanitizer allowlists to accept real `RestoreReport` tiers/reasons (`cold`, `vram`, `ok`, `no_snap_match`, `spilled_page_missing`, etc.) and `disk_prune` reasons so `Summary` mode records every completed, errored, and cancelled request instead of dropping normal completions.
   - Fixed `vllm:request_prefill_time_seconds` (now independent of TTFT), split phase timers (`queue_wait_ms`, `decode_ms` before D2H, no bogus `0 ms` TTFT on cancels or `max_tokens == 0`), `"cancelled"` outcome with mid-prefill disconnect cancellation, bounded `req_tx` with HTTP `503` backpressure, `with_graceful_shutdown`, and bounded-label disk/diagnostics Prometheus metrics.
-- **[Issue #21](https://github.com/ApatheticMioz/glimmer-forge/issues/21) - `sm_120` `Check B` `MixedIq` tolerance:**
+- **[Issue #21](https://github.com/ApatheticMioz/glimmer-forge/issues/21) - Blackwell RTX 50-series `Check B` `MixedIq` tolerance:**
   - Combined `row64_tol` / `lse64_tol` bound for `MixedIq` in `lm_head_chunk.rs` with explicit missing-top-64 diagnostics (no misleading `inf`).
 - **[Issue #24](https://github.com/ApatheticMioz/glimmer-forge/issues/24) - `alpha=0.0` fallback and `output.weight` `lm_head` LoRA (`f860a37`):**
   - `adapter.lora.alpha == 0.0` now falls back to `rank` with an explicit startup `WARN` log (`eff_scale == user_scale`), matching `llama.cpp` behavior while still surfacing missing explicit alpha values.
@@ -107,7 +107,7 @@ Verified on RTX 3090 (`262.5 W`, Windows 11).
 - `python -I scripts/check_hygiene.py`: `hygiene: OK`.
 - `cargo clippy --all-targets -- -D warnings` (`GLIMMER_CHECK_ONLY=1`): 0 warnings.
 - `cargo test --profile dev-release --target-dir target\staging`: `445/445` passed locally (including LoRA [#24](https://github.com/ApatheticMioz/glimmer-forge/issues/24) and terminal UI suites; previous pre-[#24](https://github.com/ApatheticMioz/glimmer-forge/issues/24) `--release --locked` run passed `414/414`); Windows CUDA CI reported `439 passed, 6 skipped` (release run `52850164672`, CI `52850164456` CUDA jobs; green CI on `4c93d3e` is `52851652379`).
-- `cuda-arch-compile` `sm_89` (Ada) and `sm_120` (Blackwell): clean compile.
+- `cuda-arch-compile` for Ada (RTX 40-series) and Blackwell (RTX 50-series): clean compile.
 - P1 `selftest`: PASS (`max_logit_diff = 0.00000`, `16/16` exact graph parity).
 - Live [#23](https://github.com/ApatheticMioz/glimmer-forge/issues/23) 3-request smoke (`--diagnostics summary`, `--kv-ram-mib 1024 --kv-cache-disk-gib 4`): `REQ1` (long `max_tokens: 3500`), `REQ2` (warm follow-up), and `REQ3` (early cancel) recorded `3/3` lines in `diag.jsonl`; `vllm:request_prefill_time_seconds_sum != vllm:time_to_first_token_seconds_sum`; `diagnostics export --sanitize` exited 0 with `records_written=3`.
 - `production_gate.py` P1 (`--gates sse,prefix,asymmetric,saturation,soak,agentic`): `6/6 PASS`.
@@ -116,14 +116,14 @@ Verified on RTX 3090 (`262.5 W`, Windows 11).
 
 # Glimmer Forge v0.3.9 Release Notes
 
-Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
+Native Rust + CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B on RTX 3090 / Ampere+ NVIDIA GPUs across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
 
 ## Highlights
 
-- **[Issue #21](https://github.com/ApatheticMioz/glimmer-forge/issues/21) - Blackwell (`sm_120`) / Ada (`sm_89`) CUDA hardening and configurable VRAM headroom (crediting [@mkjplayer](https://github.com/mkjplayer)):**
+- **[Issue #21](https://github.com/ApatheticMioz/glimmer-forge/issues/21) - Blackwell (RTX 50-series) / Ada (RTX 40-series) CUDA hardening and configurable VRAM headroom (crediting [@mkjplayer](https://github.com/mkjplayer)):**
   - PTX-compliant `bool bar_live = false` + `mbarrier.inval.shared.b64` across all persistent kernels (`iq_qe_*`, `decode_global_i8_48k`, `decode_shared_kv_i8`, `prefill_fa8`, `q4tc_legacy_chunk`, `q4tc_qe_persistent`) and 4 missing `__syncwarp()` fixes before lane-0 `mbarrier.arrive`, plus the `iq_cp16_pred` async-proxy fix.
   - Configurable `--min-free-vram-mib` / `GLIMMER_MIN_FREE_VRAM_MIB` (defaults: `512 MiB` Windows / `256 MiB` Linux; `0` disables).
-  - Parallel GitHub Actions `cuda-arch-compile` check for `sm_89` (Ada) and `sm_120` (Blackwell) on every code PR/push.
+  - Parallel GitHub Actions `cuda-arch-compile` check for Ada (RTX 40-series) and Blackwell (RTX 50-series) on every code PR/push.
 - **Native `Q4K-QE` non-uniform Tensor-Core DFlash drafter (`35c2514`):**
   - Zero-growth `Q4kQeMatrix` packer + `q4k_qe.cu` / `q4k_qe_persistent.{cuh,cu}` replacing and deleting the legacy `StdQ4K` drafter fallback; cuts P2 draft latency from `5.7-6.1 ms` to `4.0-4.2 ms` (`-31%`) and frees ~200 MiB VRAM.
   - Unlocked `ConvProjWeights::Qe` and dense-8K `IQ4_XS` screen pre-pass on P2.
@@ -141,7 +141,7 @@ Verified on RTX 3090 (`262.5 W`, Windows 11).
 - `python -I scripts/check_hygiene.py`: `hygiene: OK`.
 - `cargo clippy --release --locked --all-targets -- -D warnings`: 0 warnings.
 - `cargo test --release --locked --bin glimmer-forge`: `339/339` passed (including `doc_recipe_tests`).
-- `cuda-arch-compile` `sm_89` (Ada) and `sm_120` (Blackwell): clean compile.
+- `cuda-arch-compile` for Ada (RTX 40-series) and Blackwell (RTX 50-series): clean compile.
 - P1 and P2 `selftest`: `366/366 PASS` on both, including all 13 `IQ_QE` kinds, `10/10` `IQ_QE_KSPLIT_*`, and `16/16` exact graph parity.
 - `compute-sanitizer` `memcheck` and `synccheck`: `0 errors`.
 - `production_gate.py` `6/6 PASS` on P1 and P2 with `0.0 MiB` VRAM soak delta.
@@ -150,7 +150,7 @@ Verified on RTX 3090 (`262.5 W`, Windows 11).
 
 # Glimmer Forge v0.3.8 Release Notes
 
-Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
+Native Rust + CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B on RTX 3090 / Ampere+ NVIDIA GPUs across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
 
 ## Highlights
 
@@ -191,7 +191,7 @@ Verified on RTX 3090 (`262.5 W`, Windows 11).
 
 # Glimmer Forge v0.3.7 Release Notes
 
-Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
+Native Rust + CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B on RTX 3090 / Ampere+ NVIDIA GPUs across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
 
 ## Highlights
 
@@ -230,7 +230,7 @@ Verified on RTX 3090 (`262.5 W`, Windows 11).
 
 # Glimmer Forge v0.3.6 Release Notes
 
-Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
+Native Rust + CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B on RTX 3090 / Ampere+ NVIDIA GPUs across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
 
 ## Highlights
 
@@ -269,7 +269,7 @@ Verified on RTX 3090 (`262.5 W`, Windows 11).
 
 # Glimmer Forge v0.3.5 Release Notes
 
-Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
+Native Rust + CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B on RTX 3090 / Ampere+ NVIDIA GPUs across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
 
 ## Highlights
 
@@ -288,7 +288,7 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
   - Added 10 Prometheus `/metrics` series (`forge_dflash_strips_total`, `forge_kv_ram_*`, `forge_kv_disk_*`).
 - **Standard-Crate Plumbing & Serving Docs:**
   - Added `xxhash-rust` (`xxh3`) for disk/RAM checksums, sampled GGUF fingerprints, and `VisCache` keys, and migrated CUDA graph sidecar LRUs in `src/engine/graph.rs` and `src/dflash/draft.rs` to `lru::LruCache::unbounded()`.
-  - Added [`docs/SERVING_PROFILES.md`](docs/SERVING_PROFILES.md) with `sm_86` VRAM ceilings (16 / 20 / 24 / 48 GiB) and actionable P1/P2/P3 and tiered-KV recipes.
+  - Added [`docs/SERVING_PROFILES.md`](docs/SERVING_PROFILES.md) with VRAM ceilings for RTX 3090 / Ampere+ NVIDIA GPUs (16 / 20 / 24 / 48 GiB) and actionable P1/P2/P3 and tiered-KV recipes.
 
 **Release assets (`8bd2afd`, GitHub Actions run `52444695518`):** slim `glimmer-forge-v0.3.5-win-x64-sm86.zip` (`11,896,281 B`, SHA-256 `4c08fe2cc258082810449905be758799d024b722ce3c3633fc9345b6ead28942`; inner `glimmer-forge.exe` `27,430,912 B`, SHA-256 `8C432B278C78DD0E89AAD69EFCC91F6BFEC207D842B70A4DE5DC4F42F7B64148`), optional `cuda131-runtime-dlls-win-x64.zip` (`403,887,915 B`, SHA-256 `3dd338d8beca1ab87cbe659363442623f2e56b436f0cfdee7677a18478672d33`, byte-identical to the v0.3.0–v0.3.4 runtime pack), and `SHA256SUMS.txt` (`205 B`, SHA-256 `b48fe83e034ab43512797e89fa682946284fb44c801ada09d4446eeee0500367`).
 
@@ -310,7 +310,7 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
 
 # Glimmer Forge v0.3.4 Release Notes
 
-Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
+Native Rust + CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B on RTX 3090 / Ampere+ NVIDIA GPUs across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
 
 ## Highlights
 
@@ -343,7 +343,7 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
 
 # Glimmer Forge v0.3.3 Release Notes
 
-Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
+Native Rust + CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B on RTX 3090 / Ampere+ NVIDIA GPUs across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
 
 ## Highlights
 
@@ -372,7 +372,7 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
 
 # Glimmer Forge v0.3.2 Release Notes
 
-Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
+Native Rust + CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B on RTX 3090 / Ampere+ NVIDIA GPUs across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
 
 ## Highlights
 
@@ -409,7 +409,7 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
 
 # Glimmer Forge v0.3.1 Release Notes
 
-Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`). Minimal patch over `v0.3.0` with two contributor bug fixes and build/CI hardening; CUDA kernels and CLI defaults are unchanged.
+Native Rust + CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B on RTX 3090 / Ampere+ NVIDIA GPUs across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`). Minimal patch over `v0.3.0` with two contributor bug fixes and build/CI hardening; CUDA kernels and CLI defaults are unchanged.
 
 ## Highlights
 
@@ -436,7 +436,7 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
 
 # Glimmer Forge v0.3.0 Release Notes
 
-Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
+Native Rust + CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B on RTX 3090 / Ampere+ NVIDIA GPUs across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
 
 ## Highlights
 
@@ -471,7 +471,7 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
 
 # Glimmer Forge v0.2.5 Release Notes
 
-Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
+Native Rust + CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B on RTX 3090 / Ampere+ NVIDIA GPUs across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
 
 ## v0.2.5 (`948aa35`)
 
@@ -517,7 +517,7 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
 
 # Glimmer Forge v0.2.4 Release Notes
 
-Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
+Native Rust + CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B on RTX 3090 / Ampere+ NVIDIA GPUs across three profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
 
 ## v0.2.4
 
@@ -545,7 +545,7 @@ Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glim
 
 # Glimmer Forge v0.2.3 Release Notes
 
-Native Rust + NVIDIA Ampere (`sm_86`) CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B across three first-class profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
+Native Rust + CUDA/PTX serving engine for Meta Muse Glimmer 1.5 30B on RTX 3090 / Ampere+ NVIDIA GPUs across three first-class profiles: Profile 1 (`1M` Meta/Unsloth `Q4_K`), Profile 2 (`2M` unified pool `ISTA GSQ-RCO IQ3_XXS`), and Profile 3 (`Unbound INT4-Q4_K` + `Spellbreak F16 LoRA`).
 
 ## Highlights
 

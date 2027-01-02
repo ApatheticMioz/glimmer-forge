@@ -462,7 +462,8 @@ pub async fn run_http_server_with_options(
     Ok(())
 }
 
-/// Resolve when `Ctrl-C` is pressed, or when SIGTERM arrives on Unix.
+/// Resolve when `Ctrl-C` is pressed, or when SIGTERM arrives on Unix, or
+/// when `CTRL_BREAK_EVENT` arrives on Windows.
 /// `axum::serve(...).with_graceful_shutdown(shutdown_signal())` stops
 /// accepting new connections and drains in-flight requests, after which
 /// the caller's `DiagnosticsSink` / `DiskKvTier` drop cleanly.
@@ -483,8 +484,39 @@ pub async fn shutdown_signal() {
             }
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        // `ctrl_break()` registers the handler synchronously and returns
+        // a `CtrlBreak` stream; await its `recv()` in the `select!`,
+        // mirroring the Unix SIGTERM branch above.
+        match tokio::signal::windows::ctrl_break() {
+            Ok(mut ctrl_break) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = ctrl_break.recv() => {}
+                }
+            }
+            Err(err) => {
+                tracing::warn!("failed to register CTRL_BREAK handler: {err}");
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(all(test, windows))]
+mod shutdown_signal_tests {
+    use super::shutdown_signal;
+
+    #[test]
+    fn shutdown_signal_is_a_future_on_windows() {
+        // Compile-time check only: constructing the future must not await
+        // it, which would block waiting for Ctrl-C / CTRL_BREAK_EVENT.
+        fn assert_future<T: std::future::Future>(_: T) {}
+        assert_future(shutdown_signal());
     }
 }
