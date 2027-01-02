@@ -1,6 +1,6 @@
 # Glimmer Forge v0.4.1 Release Notes
 
-`v0.4.1` is the bugfix release for `v0.4.0` and the official Ora 3.1bpw GGUF. `Cargo.toml` and `Cargo.lock` are `0.4.1`; assets are built and attested by the `v0.4.1` Release workflow, with exact run id, archive/exe hashes and sizes pinned in `results/MANIFEST.json` and the post-release sync commit.
+`v0.4.1` is the bugfix release for `v0.4.0` and the official Ora 3.1bpw GGUF. `Cargo.toml` and `Cargo.lock` are `0.4.1`, tagged [`v0.4.1`](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.4.1) on commit `cbec19a` (release workflow run `53299933722`).
 
 ## Highlights
 
@@ -12,7 +12,7 @@
 
 ## Verification (v0.4.1)
 
-- `cargo test --release --locked`: `556/556` passed locally (`0` failed).
+- `cargo test --release --locked`: `556/556` passed locally (`0` failed); `v0.4.1` release CI: `554` passed, `2` GPU-filtered (`556` total).
 - P1 `--profile p1` / `q4_1`, P2 original Ora `--profile p2`, P3 LoRA `--profile p3` `selftest`: PASS.
 - Live P1 disk tier (`--kv-cache-dir` + `--kv-cache-disk-gib 2`): 107 blobs / 108,867,632 B durable before graceful stop; restart restored `5760/5871` cached tokens from disk and a suffix request restored `5856/5882`; schema v2 restore subphases populated.
 - Live model switch (P1 -> P2 Ora -> P1 with one shared disk cache dir): P1 conversation (5872 prompt tokens) persisted before stop; P2 wrote a separate model-fingerprint namespace; switching back to P1 restored `5871/5872` cached tokens (final token reserved for sampling) in `1286.0 ms` TTFT with graceful stops throughout.
@@ -21,7 +21,9 @@
 
 ## Release assets
 
-Built and attested by the `v0.4.1` Release workflow; exact run id, archive/exe hashes and sizes are pinned in `results/MANIFEST.json` and the post-release sync commit.
+- `glimmer-forge-v0.4.1-win-x64-sm86.zip` `15,634,284 B` SHA-256 `8355f7fcd92ef7b3d3037fef00a58d0854c6a4c8c3d21e67bcd600daf7567b27` (inner `glimmer-forge.exe` `36,024,832 B` `250C06DB2FE15A95D259FF779923424E554C1BDF1454200BF1A72B641D19357A`)
+- `cuda131-runtime-dlls-win-x64.zip` `403,887,915 B` SHA-256 `3dd338d8beca1ab87cbe659363442623f2e56b436f0cfdee7677a18478672d33`
+- `SHA256SUMS.txt` `205 B` SHA-256 `dd7c5a4560d58822a4ec2a747b81e02eaae04483ad9876ff47099b3289c40d46`
 
 ---
 

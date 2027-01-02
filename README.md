@@ -506,7 +506,7 @@ Release history (full changelog and SHA-256 hashes in [RELEASE_NOTES.md](RELEASE
 
 | Version | Commit | Highlights |
 |---|---|---|
-| [v0.4.1](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.4.1) | `v0.4.1` | Official Ora metadata fallback, P1/`q4_1` selftest bounds, kvcore persistence/restore fixes, shutdown/trace fixes, synced release gates; `556/556` local tests |
+| [v0.4.1](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.4.1) | `cbec19a` | Official Ora metadata fallback, P1/`q4_1` selftest bounds, kvcore persistence/restore fixes, shutdown/trace fixes, synced release gates; `556/556` local tests |
 | [v0.4.0](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.4.0) | `c7a4dc1` | Ora 3.1bpw + RM4, SQLite kvcore, `#31` launch-ring telemetry, `--profile` presets + unified `--lora`; `550` passed + `2` filtered CI |
 | [v0.3.11](https://github.com/ApatheticMioz/glimmer-forge/releases/tag/v0.3.11) | `61d3311` | Disk-KV startup, batched restore, burst backpressure; `eff_grp` fix ([#29](https://github.com/ApatheticMioz/glimmer-forge/pull/29)); projection ([#27](https://github.com/ApatheticMioz/glimmer-forge/pull/27)) |
 
