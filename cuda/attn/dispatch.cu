@@ -122,6 +122,18 @@ static inline void ensure_attn_init(cudaStream_t stream) {
     }
 }
 
+// Launch-isolate the fa8_v2 self-resetting ticket/flags: reset both on the
+// launch stream before every fa8_v2_chunk_kernel launch so a prior launch
+// (any shape/layer/early-exit) can never leak a stale counter into the next
+// reduction. Two tiny async memsets; negligible next to the chunk kernel.
+static inline void fa8_reset_sync_state(cudaStream_t stream) {
+    ensure_attn_init(stream);
+    attn_check_cuda(cudaMemsetAsync(g_fa8_ticket, 0, sizeof(unsigned), stream),
+                    "cudaMemsetAsync(g_fa8_ticket)");
+    attn_check_cuda(cudaMemsetAsync(g_fa8_flags, 0, (size_t)g_attn_sms * sizeof(unsigned), stream),
+                    "cudaMemsetAsync(g_fa8_flags)");
+}
+
 extern "C" void glimmer_attn_gate_to_q8(
     const void* attn_out, const void* qkvg,
     void* xq, float* ratios, float* scales, void* sums,
@@ -245,7 +257,7 @@ static int launch_paged_attn_core(
         float* SK = (float*)(base + 16 * 1024 * 1024);           // 256 KiB
         float* SV = (float*)(base + 16 * 1024 * 1024 + 262144);  // 256 KiB
         const float k_mul = kq_scale * FA8_LOG2E;
-        ensure_attn_init(stream);
+        fa8_reset_sync_state(stream);
         const int n_qblk = (M + 7) / 8;
         const int n_units = n_qblk * GL_N_HEAD_KV;
         const int chunk0_tiles = ((max_kv_len < FA8_CHUNK ? max_kv_len : FA8_CHUNK) + FA8_TILE - 1) / FA8_TILE;
@@ -265,6 +277,7 @@ static int launch_paged_attn_core(
                 cb, clen, n_tiles, layer_idx, n_layers, k_mul,
                 K8, V8, SK, SV
             );
+            fa8_reset_sync_state(stream);
             fa8_v2_chunk_kernel<false><<<agrid, 256, FA8_RING * (8192 + 8192 + 256 + 256) + FA8_RING * 16, stream>>>(
                 (const half*)Q, (const TokenMeta*)meta,
                 K8, V8, SK, SV, part_O, part_L, (half*)out,
@@ -291,7 +304,7 @@ static int launch_paged_attn_core(
         const size_t off_kv = 4u * 1024 * 1024;
         const size_t total_need = off_kv + k8_bytes + v8_bytes + 2 * sk_bytes;
         if (chunk_len > 0 && stage_bytes <= off_kv && total_need <= 18u * 1024 * 1024) {
-            ensure_attn_init(stream);
+            fa8_reset_sync_state(stream);
             uint8_t* kb = (uint8_t*)fa8_scratch + off_kv;
             uint2* K8 = (uint2*)(kb);
             uint2* V8 = (uint2*)(kb + k8_bytes);

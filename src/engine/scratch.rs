@@ -1,7 +1,7 @@
 //! `ScratchArena`: pre-allocated forward-pass scratch, double-buffered
 //! prefill staging, and lazy LSE scratch.
 
-use crate::cuda::{vram_info, DevBuf, PinnedBuf};
+use crate::cuda::{cuda_check, cudaMemsetAsync, vram_info, DevBuf, PinnedBuf};
 use crate::ffi::TokenMeta;
 use anyhow::{bail, Result};
 use std::ffi::c_void;
@@ -70,6 +70,17 @@ pub struct ScratchArena {
     pub w8a8_x_scale: Option<DevBuf>,   // `max_batch * 4` B (4 KiB @ max_batch=1024)
     pub w8a8_c_i32: Option<DevBuf>,     // 84 MiB tiled int32 accum (168 MiB when max_batch > 1024)
     pub w8a8_c_budget: usize,
+}
+
+/// `GLIMMER_DIRTY_SCRATCH=1` poisons attention scratch/staging before every
+/// forward pass to expose stale/uninitialized scratch reads deterministically.
+pub(crate) fn dirty_scratch_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("GLIMMER_DIRTY_SCRATCH")
+            .map(|v| v.trim() != "0" && !v.trim().eq_ignore_ascii_case("false"))
+            .unwrap_or(false)
+    })
 }
 
 /// Dynamic SMEM of `fa8_v2_chunk_kernel` (RING=4): 4*(8192+8192+256+256)
@@ -330,6 +341,30 @@ impl ScratchArena {
             self.topk_lse_tmp_sum = Some(DevBuf::alloc(rows * 64 * 4)?);
             self.topk_lse = Some(DevBuf::alloc(rows * 4)?);
             self.topk_lse_host = Some(PinnedBuf::alloc(rows * 4)?);
+        }
+        Ok(())
+    }
+
+    /// Debug/test helper: fill every attention workspace buffer and the
+    /// input staging buffers with `byte` so any read of unwritten scratch or
+    /// padding rows shows up as a bit mismatch instead of silently reusing
+    /// stale bytes from a prior request/chunk. Enabled per forward pass by
+    /// `GLIMMER_DIRTY_SCRATCH=1` and by the `t0_dirty` selftest section.
+    pub fn poison_attention_scratch_async(&self, stream: *mut c_void, byte: i32) -> Result<()> {
+        let bufs: [(&DevBuf, &str); 10] = [
+            (&self.part_o, "poison part_o"),
+            (&self.part_l, "poison part_l"),
+            (&self.fa8_scratch, "poison fa8_scratch"),
+            (&self.taps_buf, "poison taps_buf"),
+            (&self.tokens_dev, "poison tokens_dev"),
+            (&self.meta_dev, "poison meta_dev"),
+            (&self.tokens_dev_b, "poison tokens_dev_b"),
+            (&self.meta_dev_b, "poison meta_dev_b"),
+            (&self.topk_tmp_ids, "poison topk_tmp_ids"),
+            (&self.topk_tmp_vals, "poison topk_tmp_vals"),
+        ];
+        for (b, what) in bufs {
+            cuda_check(unsafe { cudaMemsetAsync(b.ptr, byte, b.bytes, stream) }, what)?;
         }
         Ok(())
     }

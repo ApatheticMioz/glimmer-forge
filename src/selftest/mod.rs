@@ -12,6 +12,7 @@ mod lm_head_lora;
 mod lora;
 mod projection;
 mod swa_q4;
+mod t0_dirty;
 
 use crate::cuda::{cuda_check, cudaDeviceSynchronize, Event};
 use crate::dflash::HD_MAX_SCORE_PAGES;
@@ -149,9 +150,10 @@ const SEED_ATTN_ISOLATION: u64 = 0xa770_0000_0000_0007;
 const SEED_PROJECTION: u64 = 0x9e11_0000_0000_0008;
 const SEED_LM_HEAD_LORA: u64 = 0x1a0a_0000_0000_0009;
 const SEED_DFLASH_SCREEN: u64 = 0xdf1a_0000_0000_000a;
+const SEED_T0_DIRTY: u64 = 0x70d1_0000_0000_0009;
 
 #[cfg(test)]
-const SECTION_SEEDS: [u64; 12] = [
+const SECTION_SEEDS: [u64; 13] = [
     SEED_Q4TC,
     SEED_IQ,
     SEED_DFLASH_CONV,
@@ -164,6 +166,7 @@ const SECTION_SEEDS: [u64; 12] = [
     SEED_PROJECTION,
     SEED_LM_HEAD_LORA,
     SEED_DFLASH_SCREEN,
+    SEED_T0_DIRTY,
 ];
 
 pub fn run_selftest(eng: &mut GlimmerEngine) -> Result<()> {
@@ -208,6 +211,8 @@ pub fn run_selftest(eng: &mut GlimmerEngine) -> Result<()> {
     attn_isolation::run_attn_isolation_section(eng, &mut rng_isolation)?;
     let mut rng_projection = seeded_rng(SEED_PROJECTION);
     projection::run_projection_section(eng, &mut rng_projection)?;
+    let mut rng_t0_dirty = seeded_rng(SEED_T0_DIRTY);
+    t0_dirty::run_t0_dirty_section(eng, &mut rng_t0_dirty)?;
     lm_head_chunk::run_lm_head_chunk_parity_section(eng)?;
     let mut rng_lm_head_lora = seeded_rng(SEED_LM_HEAD_LORA);
     lm_head_lora::run_lm_head_lora_section(eng, &mut rng_lm_head_lora)?;

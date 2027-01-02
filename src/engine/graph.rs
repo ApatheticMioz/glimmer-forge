@@ -544,6 +544,9 @@ impl GlimmerEngine {
         if need_lse {
             self.scratch.ensure_lse_scratch()?;
         }
+        if crate::engine::scratch::dirty_scratch_enabled() {
+            self.scratch.poison_attention_scratch_async(self.stream.raw, 0xA5)?;
+        }
 
         let vis_buf = if let Some(ve) = vis_embds_f16 {
             if !ve.is_empty() { Some(DevBuf::from_slice_async(ve, self.stream.raw)?) } else { None }

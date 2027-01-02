@@ -500,14 +500,20 @@ fa8_v2_chunk_kernel(
             if (tid == 0) s_arr = atomicInc(&flags[tail_i], (unsigned)(k_q - 1));
             __syncthreads();
             if (s_arr == (unsigned)(k_q - 1) && q_ok) {
+                // Acquire side of the split-K handoff: every writer fenced its
+                // ws_ML/ws_O stores before its atomicInc, so fence before the
+                // reducer's reads and load the workspace through L2 (__ldcg)
+                // instead of non-coherent L1. Matches the QE persistent
+                // kernels (q4tc_qe_persistent.cuh / q4k_qe_persistent.cuh).
+                __threadfence();
                 const size_t h0 = (size_t)q * GL_N_HEAD + hkv * 16 + r;
                 const size_t h1 = h0 + 8;
-                float mm0 = is_first_chunk ? -1e30f : state_ML[h0 * 2 + 0];
-                float mm1 = is_first_chunk ? -1e30f : state_ML[h1 * 2 + 0];
+                float mm0 = is_first_chunk ? -1e30f : __ldcg(&state_ML[h0 * 2 + 0]);
+                float mm1 = is_first_chunk ? -1e30f : __ldcg(&state_ML[h1 * 2 + 0]);
                 for (int p = 0; p < k_q; ++p) {
                     const size_t p0 = ((size_t)(tail_i * k_q + p) * 8 + warp) * 16 + r;
-                    mm0 = fmaxf(mm0, ws_ML[p0 * 2 + 0]);
-                    mm1 = fmaxf(mm1, ws_ML[(p0 + 8) * 2 + 0]);
+                    mm0 = fmaxf(mm0, __ldcg(&ws_ML[p0 * 2 + 0]));
+                    mm1 = fmaxf(mm1, __ldcg(&ws_ML[(p0 + 8) * 2 + 0]));
                 }
                 float sl0 = 0.0f, sl1 = 0.0f;
                 float mo[16][4];
@@ -538,24 +544,24 @@ fa8_v2_chunk_kernel(
                 for (int p = 0; p < k_q; ++p) {
                     const size_t p0 = ((size_t)(tail_i * k_q + p) * 8 + warp) * 16 + r;
                     const size_t p1 = p0 + 8;
-                    const float pm0 = ws_ML[p0 * 2 + 0];
+                    const float pm0 = __ldcg(&ws_ML[p0 * 2 + 0]);
                     if (pm0 > -1e20f) {
                         const float w0 = exp2f(pm0 - mm0);
-                        sl0 += ws_ML[p0 * 2 + 1] * w0;
+                        sl0 += __ldcg(&ws_ML[p0 * 2 + 1]) * w0;
                         #pragma unroll
                         for (int gd = 0; gd < 16; ++gd) {
-                            mo[gd][0] = fmaf(w0, ws_O[p0 * GL_HEAD_DIM + gd * 8 + 2 * c],     mo[gd][0]);
-                            mo[gd][1] = fmaf(w0, ws_O[p0 * GL_HEAD_DIM + gd * 8 + 2 * c + 1], mo[gd][1]);
+                            mo[gd][0] = fmaf(w0, __ldcg(&ws_O[p0 * GL_HEAD_DIM + gd * 8 + 2 * c]),     mo[gd][0]);
+                            mo[gd][1] = fmaf(w0, __ldcg(&ws_O[p0 * GL_HEAD_DIM + gd * 8 + 2 * c + 1]), mo[gd][1]);
                         }
                     }
-                    const float pm1 = ws_ML[p1 * 2 + 0];
+                    const float pm1 = __ldcg(&ws_ML[p1 * 2 + 0]);
                     if (pm1 > -1e20f) {
                         const float w1 = exp2f(pm1 - mm1);
-                        sl1 += ws_ML[p1 * 2 + 1] * w1;
+                        sl1 += __ldcg(&ws_ML[p1 * 2 + 1]) * w1;
                         #pragma unroll
                         for (int gd = 0; gd < 16; ++gd) {
-                            mo[gd][2] = fmaf(w1, ws_O[p1 * GL_HEAD_DIM + gd * 8 + 2 * c],     mo[gd][2]);
-                            mo[gd][3] = fmaf(w1, ws_O[p1 * GL_HEAD_DIM + gd * 8 + 2 * c + 1], mo[gd][3]);
+                            mo[gd][2] = fmaf(w1, __ldcg(&ws_O[p1 * GL_HEAD_DIM + gd * 8 + 2 * c]),     mo[gd][2]);
+                            mo[gd][3] = fmaf(w1, __ldcg(&ws_O[p1 * GL_HEAD_DIM + gd * 8 + 2 * c + 1]), mo[gd][3]);
                         }
                     }
                 }
