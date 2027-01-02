@@ -459,10 +459,12 @@ fn report_fatal_cuda(code: c_int, operation: &str) {
 }
 
 pub fn cuda_check(err: c_int, ctx: &str) -> Result<()> {
-    trace_operation("check", ctx);
     if err == 0 {
         return Ok(());
     }
+    // Only failed checks enter the ring: recording every successful check
+    // evicted causal launches from the 64-entry window before a later fault.
+    trace_operation("check", ctx);
     let msg = cuda_error_string(err);
     report_fatal_cuda(err, ctx);
     bail!("CUDA error ({}) in {}: {}", err, ctx, msg);
@@ -917,6 +919,19 @@ mod tests {
         assert_eq!(rec.request_id, 4242);
         TRACE_ENABLED.store(false, Ordering::SeqCst);
         set_request_phase(0, "idle");
+    }
+
+    #[test]
+    fn successful_cuda_check_does_not_flood_trace_ring() {
+        let _guard = cuda_trace_test_lock();
+        reset_cuda_trace_for_test();
+        TRACE_ENABLED.store(true, Ordering::SeqCst);
+        for _ in 0..CUDA_TRACE_RING_CAP * 2 {
+            cuda_check(0, "successful check").unwrap();
+        }
+        let ring = trace_ring().lock().unwrap();
+        assert!(ring.entries.is_empty(), "successful checks must not enter the ring");
+        TRACE_ENABLED.store(false, Ordering::SeqCst);
     }
 
     #[test]

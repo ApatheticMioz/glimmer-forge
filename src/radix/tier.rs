@@ -36,14 +36,19 @@ pub fn compute_layout_fingerprint(inp: &LayoutFingerprintInputs<'_>) -> Result<u
     hasher.update(&(inp.swa_window as u64).to_le_bytes());
     hasher.update(&(inp.swa_kv_type.len() as u64).to_le_bytes());
     hasher.update(inp.swa_kv_type.as_bytes());
-    let mut loras: Vec<(&str, u32)> =
-        inp.loras.iter().map(|(n, s)| (n.as_str(), s.to_bits())).collect();
+    let mut loras: Vec<(&str, u32, u128)> = inp
+        .loras
+        .iter()
+        .map(|(n, s, h)| (n.as_str(), s.to_bits(), *h))
+        .collect();
     loras.sort_unstable();
     hasher.update(&(loras.len() as u64).to_le_bytes());
-    for &(name, bits) in &loras {
+    hasher.update(b"FGKV-loras-v2\0");
+    for &(name, bits, content) in &loras {
         hasher.update(&(name.len() as u64).to_le_bytes());
         hasher.update(name.as_bytes());
         hasher.update(&bits.to_le_bytes());
+        hasher.update(&content.to_le_bytes());
     }
     if !inp.projections.is_empty() {
         let mut projections: Vec<(&str, u32, u128)> = inp
@@ -71,7 +76,9 @@ pub struct LayoutFingerprintInputs<'a> {
     pub n_swa_layers: usize,
     pub swa_kv_type: &'a str,
     pub swa_window: usize,
-    pub loras: &'a [(String, f32)],
+    /// `(adapter file name, scale, whole-file content hash)` so an in-place
+    /// adapter edit cannot reuse KV cached against the old weights.
+    pub loras: &'a [(String, f32, u128)],
     pub projections: &'a [(String, f32, u128)],
 }
 

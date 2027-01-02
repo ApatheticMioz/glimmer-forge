@@ -489,18 +489,31 @@ pub async fn shutdown_signal() {
     }
     #[cfg(windows)]
     {
-        // `ctrl_break()` registers the handler synchronously and returns
-        // a `CtrlBreak` stream; await its `recv()` in the `select!`,
-        // mirroring the Unix SIGTERM branch above.
-        match tokio::signal::windows::ctrl_break() {
-            Ok(mut ctrl_break) => {
+        // Register CTRL_BREAK plus console close/logoff/shutdown so window
+        // close and OS shutdown run the same graceful drain + WAL checkpoint
+        // as Ctrl-C. Each registration returns a stream awaited in select!.
+        use tokio::signal::windows as w;
+        match (
+            w::ctrl_break(),
+            w::ctrl_close(),
+            w::ctrl_logoff(),
+            w::ctrl_shutdown(),
+        ) {
+            (Ok(mut ctrl_break), Ok(mut ctrl_close), Ok(mut ctrl_logoff), Ok(mut ctrl_shutdown)) => {
                 tokio::select! {
                     _ = tokio::signal::ctrl_c() => {}
                     _ = ctrl_break.recv() => {}
+                    _ = ctrl_close.recv() => {}
+                    _ = ctrl_logoff.recv() => {}
+                    _ = ctrl_shutdown.recv() => {}
                 }
             }
-            Err(err) => {
-                tracing::warn!("failed to register CTRL_BREAK handler: {err}");
+            (b, c, l, s) => {
+                let err = [b.err(), c.err(), l.err(), s.err()]
+                    .into_iter()
+                    .flatten()
+                    .next();
+                tracing::warn!("failed to register a Windows console handler: {err:?}");
                 let _ = tokio::signal::ctrl_c().await;
             }
         }

@@ -14,12 +14,15 @@ mod spec_kblk;
 mod spec_mixed;
 mod spec_single;
 mod state;
+mod shutdown;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod answer_reserve_tests;
 #[cfg(test)]
 mod spawn_tests;
+#[cfg(test)]
+mod shutdown_tests;
 #[cfg(test)]
 mod brutal_tests;
 
@@ -32,6 +35,7 @@ pub use state::{
 use crate::diagnostics::{current_ts_unix_ms, DiskPruneRecord, DiagnosticsSink, SCHEMA_VERSION};
 
 use admission::{admit_waiting, finish_seq, isolate_batched_decode_error, reap_finished, spawn_deferred_suffixes};
+use shutdown::reject_pending_on_shutdown;
 use draft_pool::{age_draft_fairness, rebalance_draft_slots};
 use decode_plain::{prepare_plain_decode, step_batched_decode_plain};
 use prefill::step_prefill_chunk;
@@ -432,11 +436,14 @@ pub fn spawn_scheduler(
             let mut drafter_reload_last_attempt: Option<Instant> = None;
 
             loop {
-                // Shutdown drains in-flight sequences first: only break
-                // once nothing is active (waiting-but-unadmitted requests
-                // are dropped with the HTTP layer already drained).
-                if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) && active.is_empty() {
-                    break;
+                // Shutdown drains active sequences first, rejects any
+                // waiting/queued requests explicitly (so HTTP handlers do not
+                // hang), and stops admitting new work.
+                if shutdown_thread.load(std::sync::atomic::Ordering::SeqCst) {
+                    reject_pending_on_shutdown(&mut waiting, &mut req_rx);
+                    if active.is_empty() {
+                        break;
+                    }
                 }
                 // 1+2. Drain newly arrived requests, admit waiting requests, and
                 // promote free DFlash slots (see admission::admit_waiting).

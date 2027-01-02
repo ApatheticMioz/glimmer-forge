@@ -424,6 +424,7 @@ impl CacheStateMachine {
     /// payload for simulation). Returns false if the page is missing or the
     /// capacity plan rejected; on rejection the live GPU/RAM copy is kept.
     pub fn spill_page(&mut self, hash: BlockKey, bytes: u64) -> bool {
+        let _ = bytes;
         let Some(node) = self.tree.node(hash) else {
             return false;
         };
@@ -441,11 +442,25 @@ impl CacheStateMachine {
             n.loc.gpu = None;
             n.loc.ram = false;
         }
-        let payload = self
-            .mem_payloads
-            .get(&RecordKey::page(hash))
-            .map(|p| p.to_vec())
-            .unwrap_or_else(|| Self::synthetic_payload(hash, bytes));
+        let payload = match self.mem_payloads.get(&RecordKey::page(hash)) {
+            Some(p) => p.to_vec(),
+            None => {
+                #[cfg(test)]
+                {
+                    Self::synthetic_payload(hash, bytes)
+                }
+                #[cfg(not(test))]
+                {
+                    // Production must never publish synthetic page bytes under
+                    // a real content-addressed key when capture is missing.
+                    if let Some(n) = self.tree.node_mut(hash) {
+                        n.loc.gpu = saved_gpu;
+                        n.loc.ram = saved_ram;
+                    }
+                    return false;
+                }
+            }
+        };
         let bytes = payload.len() as u64;
         match self.write_now(RecordKey::page(hash), bytes, &payload) {
             Ok(ReserveOutcome::Reserved { .. }) | Ok(ReserveOutcome::Duplicate { .. }) => true,

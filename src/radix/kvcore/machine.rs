@@ -500,6 +500,7 @@ impl CacheStateMachine {
         blob_path(&self.base_dir, kind, key)
     }
 
+    #[cfg(test)]
     pub(crate) fn synthetic_payload(key: BlockKey, bytes: u64) -> Vec<u8> {
         // Deterministic, cheap payload for pure simulation tests (scaled
         // units are a few bytes; real integration passes actual KV bytes).

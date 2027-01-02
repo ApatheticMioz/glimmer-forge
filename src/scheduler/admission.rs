@@ -539,6 +539,9 @@ pub(super) fn admit_waiting(
     drafter_reload_last_attempt: &mut Option<Instant>,
     shutdown: &std::sync::atomic::AtomicBool,
 ) -> bool {
+    if shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+        super::shutdown::reject_pending_on_shutdown(waiting, req_rx); return false;
+    }
     // Retry a DFlash reload that failed after a vision swap, but only
     // when the scheduler is idle (0 active seqs) and no drafter is
     // resident, so admission below can pick up draft slots again.

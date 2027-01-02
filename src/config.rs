@@ -120,9 +120,46 @@ impl ModelConfig {
         {
             anyhow::bail!("tokenizer special token id out of range for vocab_size={}", n_vocab);
         }
-        let default_temp = req_f("general.sampling.temp")?;
-        let default_top_p = req_f("general.sampling.top_p")?;
-        let default_top_k = req_u("general.sampling.top_k")? as u32;
+        // Official Ora 3.1bpw GGUF metadata omits the three
+        // `general.sampling.*` keys. Fall back to the Meta defaults instead
+        // of rejecting the model; explicit keys are still validated strictly.
+        let opt_f = |k: &str| -> Result<Option<f32>> {
+            match g.metadata.get(k) {
+                None => Ok(None),
+                Some(v) => {
+                    let x = v
+                        .as_f32()
+                        .ok_or_else(|| anyhow!("missing or invalid required GGUF key {}", k))?;
+                    if !x.is_finite() {
+                        anyhow::bail!("non-finite GGUF metadata value for {}", k);
+                    }
+                    Ok(Some(x))
+                }
+            }
+        };
+        let opt_u = |k: &str| -> Result<Option<usize>> {
+            match g.metadata.get(k) {
+                None => Ok(None),
+                Some(v) => v
+                    .as_u32()
+                    .map(|x| Some(x as usize))
+                    .ok_or_else(|| anyhow!("missing or invalid required GGUF key {}", k)),
+            }
+        };
+        let sampling_defaulted = !g.metadata.contains_key("general.sampling.temp")
+            || !g.metadata.contains_key("general.sampling.top_p")
+            || !g.metadata.contains_key("general.sampling.top_k");
+        let default_temp = opt_f("general.sampling.temp")?.unwrap_or(1.0);
+        let default_top_p = opt_f("general.sampling.top_p")?.unwrap_or(0.95);
+        let default_top_k = opt_u("general.sampling.top_k")?.unwrap_or(64) as u32;
+        if sampling_defaulted {
+            tracing::warn!(
+                "GGUF is missing general.sampling.* metadata; using Meta defaults temp={} top_p={} top_k={}",
+                default_temp,
+                default_top_p,
+                default_top_k
+            );
+        }
         if default_temp < 0.0 || !(default_top_p > 0.0 && default_top_p <= 1.0) || default_top_k == 0 {
             anyhow::bail!(
                 "invalid sampling metadata: temp={} top_p={} top_k={}",
@@ -416,5 +453,27 @@ mod tests {
         let g6 = open_kvs(&kvs6, vec![], false);
         let f6 = GgufFile::open(g6.path(), false).unwrap();
         assert!(ModelConfig::from_gguf(&f6).is_err());
+
+        // 7. Missing optional general.sampling.* metadata falls back to the
+        // Meta defaults (official Ora 3.1bpw omits all three keys).
+        let mut kvs7 = base_kvs_full();
+        kvs7.retain(|(k, _, _)| !k.starts_with("general.sampling."));
+        let g7 = open_kvs(&kvs7, vec![], false);
+        let f7 = GgufFile::open(g7.path(), false).unwrap();
+        let c7 = ModelConfig::from_gguf(&f7).unwrap();
+        assert_eq!(c7.default_temp, 1.0);
+        assert_eq!(c7.default_top_p, 0.95);
+        assert_eq!(c7.default_top_k, 64);
+
+        // 8. Present-but-invalid sampling metadata still fails loudly.
+        let mut kvs8 = base_kvs_full();
+        for e in kvs8.iter_mut() {
+            if e.0 == "general.sampling.top_p" {
+                e.2 = 0.0f32.to_le_bytes().to_vec();
+            }
+        }
+        let g8 = open_kvs(&kvs8, vec![], false);
+        let f8 = GgufFile::open(g8.path(), false).unwrap();
+        assert!(ModelConfig::from_gguf(&f8).is_err());
     }
 }

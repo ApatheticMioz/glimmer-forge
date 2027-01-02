@@ -351,39 +351,35 @@ fn issue33_restore_subphase_fields_bulk_reserve_and_peak_pending_jobs() {
 }
 
 #[test]
-fn swa_wrap_full_page_snapshot_rejects_incomplete_ring_and_safe_wrap_parity() {
+fn swa_wrap_full_page_snapshot_falls_back_to_safe_partial_anchor_and_wrap_parity() {
     let cap = 64 * 1024 * 1024;
     // 2160 tokens -> would-be full-page anchor token_end=2048, but capture
-    // happens after the 33-page SWA ring wrapped and overwrote page 0, so
-    // the single-authority insert publishes no snapshot at all.
+    // happens after the 33-page SWA ring wrapped and overwrote page 0, so the
+    // full-page anchor would clamp. v0.4.0 falls back to the last partial-page
+    // anchor at 2160, whose wrapped SWA closure (pages 1..33) is complete.
     let dir = tempfile::tempdir().unwrap();
     let tokens: Vec<u32> = (1..=2160).collect();
     {
         let mut rkv = new_rkv(dir.path(), cap);
         insert(&mut rkv, &tokens);
-        // Single-authority fix: capture at 2160 would clamp away SWA page 0
-        // required at snap_tick_end 2048, so insert_prefix_impl publishes
-        // no snap (and no tails) at all instead of a clamped closure.
+        let snaps: Vec<u32> = rkv.core().snaps.values().map(|s| s.token_end as u32).collect();
         assert!(
-            rkv.core().snaps.is_empty(),
-            "clamped wrap insert must publish no snapshot"
+            !snaps.contains(&2048),
+            "no 2048 snap may survive a clamping capture: {snaps:?}"
         );
-        assert!(
-            !rkv.core().snaps.values().any(|s| s.token_end == 2048),
-            "no 2048 snap may survive a clamping capture"
-        );
+        assert_eq!(snaps, vec![2160], "2160 partial-page fallback snapshot expected");
         let mut kv = kv_pool();
         let out = rkv
             .match_and_restore(&mut kv, None, &tokens, 0, 0, std::ptr::null_mut())
             .unwrap();
-        assert_ne!(out.report.reason, "ok", "{:?}", out.report);
-        assert_eq!(out.matched_tokens, 0, "clamped wrap insert must not hit");
-        assert!(out.page_tbl.is_empty());
+        assert_eq!(out.report.reason, "ok", "{:?}", out.report);
+        assert_eq!(out.matched_tokens, 2160, "partial fallback must restore");
+        rkv.release_pages(&mut kv, &out.page_tbl);
         rkv.core().check_invariants().unwrap();
     }
     {
         let mut rkv2 = new_rkv(dir.path(), cap);
-        assert_eq!(restore_tokens(&mut rkv2, &tokens), 0);
+        assert_eq!(restore_tokens(&mut rkv2, &tokens), 2160);
         rkv2.core().check_invariants().unwrap();
     }
     // 2176 tokens aligns exactly with the wrapped reachable window (pages
@@ -530,9 +526,14 @@ fn post_wrap_clamp_overshoot_skips_then_exact_snap_hits_full_prefix() {
         let mut rkv = new_rkv(dir.path(), cap);
         insert_with_drafter(&mut rkv, &df, &overshoot);
         assert!(
-            rkv.core().snaps.is_empty(),
-            "aligned 3760 > snap 3712 clamps both rings: no snap may publish"
+            !rkv.core().snaps.values().any(|s| s.token_end == 3712),
+            "aligned 3760 > snap 3712 clamps both rings: no 3712 snap may publish"
         );
+        assert!(
+            rkv.core().snaps.values().any(|s| s.token_end == 3760),
+            "clamped 3712 full anchor falls back to safe 3760 partial anchor"
+        );
+        assert_eq!(restore_with_drafter(&mut rkv, &df, &overshoot), (3760, true));
         insert_with_drafter(&mut rkv, &df, &exact);
         let snap = rkv
             .core()
@@ -578,6 +579,10 @@ fn post_wrap_clamp_overshoot_skips_then_exact_snap_hits_full_prefix() {
             !rkv.core().snaps.values().any(|s| s.token_end == 5760),
             "aligned 5808 > snap 5760 clamps both rings: no 5760 snap"
         );
+        assert!(
+            rkv.core().snaps.values().any(|s| s.token_end == 5808),
+            "clamped 5760 full anchor falls back to safe 5808 partial anchor"
+        );
         insert_with_drafter(&mut rkv, &df, &exact2);
         let snap = rkv
             .core()
@@ -598,6 +603,41 @@ fn post_wrap_clamp_overshoot_skips_then_exact_snap_hits_full_prefix() {
     let mut shared2 = exact2.clone();
     shared2.extend(200_001..200_105);
     assert_eq!(restore_with_drafter(&mut rkv, &df, &shared2).0, 5760);
+    rkv.core().check_invariants().unwrap();
+}
+
+#[test]
+fn rejected_memory_only_snapshot_retries_to_durable_on_reinsert() {
+    // A rejected snapshot retained in memory (loc.disk=None) must not shadow
+    // a later identical insert once admission can succeed.
+    let dir = tempfile::tempdir().unwrap();
+    let cap = 64 * 1024 * 1024;
+    let tokens: Vec<u32> = (1..=640).collect();
+    let mut rkv = new_rkv(dir.path(), cap);
+    insert(&mut rkv, &tokens);
+    let snap_key = rkv
+        .core()
+        .snaps
+        .values()
+        .next()
+        .expect("initial snap")
+        .key;
+    {
+        let m = rkv.core_mut();
+        let s = m.snaps.get_mut(&snap_key).expect("snap");
+        s.loc.disk = None;
+        s.tail_deps.clear();
+        s.closure_mask = 0;
+        m.snap_closure_expected.remove(&snap_key);
+    }
+    insert(&mut rkv, &tokens);
+    let snap = rkv.core().snaps.get(&snap_key).expect("snap after retry");
+    assert!(
+        snap.loc.has_durable_disk(),
+        "reinsert must republish memory-only rejected snapshot: {snap:?}"
+    );
+    assert!(rkv.core().snap_closure_expected.contains_key(&snap_key));
+    assert_eq!(restore_tokens(&mut rkv, &tokens), 640);
     rkv.core().check_invariants().unwrap();
 }
 

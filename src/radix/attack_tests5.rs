@@ -158,12 +158,11 @@ fn attack_closure_manifest_forged_metadata_must_not_accept_noncanonical_key() {
 }
 
 #[test]
-fn attack_swa_wrap_snapshot_closure_missing_required_ring_page() {
-    // Aligned prompt len 2160 -> would-be full-page snapshot token_end 2048
-    // (page 15 anchor); SWA ring 33 pages=2112, capture occurs at 2160 so
-    // page 0 was overwritten by 2112..2159. Reachable window for
-    // token_end=2048 still needs logical page 0..31; capture drops page 0
-    // via safe_start=1. Single-authority fix: publish no snapshot at all.
+fn attack_swa_wrap_snapshot_closure_uses_required_ring_pages_only() {
+    // Aligned prompt len 2160 -> full-page snapshot token_end 2048 (page 15
+    // anchor) would require SWA page 0, overwritten by 2112..2159. The insert
+    // must not publish that clamped 2048 snapshot; it falls back to the 2160
+    // partial-page anchor whose reachable closure is pages 1..33 only.
     let dir = tempfile::tempdir().unwrap();
     let (tier, _, _) =
         super::tier::DiskKvTier::open_with_reserve(dir.path(), 0xABBA_5555, 64 * 1024 * 1024, None)
@@ -191,16 +190,32 @@ fn attack_swa_wrap_snapshot_closure_missing_required_ring_page() {
         std::ptr::null_mut(),
     )
     .unwrap();
+    let snaps: Vec<_> = rkv.core().snaps.values().cloned().collect();
     assert!(
-        rkv.core().snaps.is_empty(),
-        "clamped wrap insert must publish no snapshot, not a closure missing SWA page 0"
+        !snaps.iter().any(|s| s.token_end == 2048),
+        "clamped 2048 wrap snapshot must not be published: {snaps:?}"
     );
+    let snap = snaps
+        .iter()
+        .find(|s| s.token_end == 2160)
+        .expect("safe partial 2160 fallback snapshot");
+    let mut pages: Vec<u32> = snap
+        .tail_deps
+        .iter()
+        .filter_map(|t| rkv.core().tail(*t).map(|r| r.range_start))
+        .collect();
+    pages.sort();
+    assert!(
+        !pages.contains(&0),
+        "clamped closure must not require overwritten SWA page 0: {pages:?}"
+    );
+    assert_eq!(pages, (1..34).collect::<Vec<u32>>());
     let mut kv2 = adapter_kv();
     let out = rkv
         .match_and_restore(&mut kv2, None, &tokens, 0, 0, std::ptr::null_mut())
         .unwrap();
-    assert_ne!(out.report.reason, "ok", "{:?}", out.report);
-    assert_eq!(out.matched_tokens, 0);
+    assert_eq!(out.report.reason, "ok", "{:?}", out.report);
+    assert_eq!(out.matched_tokens, 2160);
 }
 
 #[test]

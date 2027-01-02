@@ -160,7 +160,6 @@ impl RadixKvManager {
         let mut lazy_alloc_ms = 0.0f64;
         let mut lazy_alloc_pages = 0u32;
         let mut disk_ms = 0.0f64;
-        let mut bytes_spilled = 0u64;
         let t_copy = Instant::now();
         // Bulk-reserve destination pages once; on refusal fall back to lazy
         // per-page allocation with exact counts/timing.
@@ -310,7 +309,6 @@ impl RadixKvManager {
             } else {
                 pages_disk += 1;
             }
-            bytes_spilled += page_bytes as u64;
             report.pages_attempted += 1;
             page_tbl.push(dst);
         }
@@ -478,7 +476,7 @@ impl RadixKvManager {
         report.pages_resident = pages_resident;
         report.pages_ram = pages_ram;
         report.pages_disk = pages_disk;
-        report.bytes_spilled = bytes_spilled;
+        report.bytes_spilled = self.evict_spill_bytes.saturating_sub(evict_base.5);
         report.alloc_ms = alloc_ms;
         report.lazy_alloc_pages = lazy_alloc_pages;
         report.lazy_alloc_ms = lazy_alloc_ms;
@@ -491,7 +489,7 @@ impl RadixKvManager {
         report.backpressure_ms = (self.evict_spill_ms - evict_base.3).max(0.0);
         report.pages_spilled = self.evict_spill_pages.saturating_sub(evict_base.4) as u32;
         report.pages_freed = self.evictions.saturating_sub(evict_base.6).saturating_add(0) as u32;
-        let _ = (evict_base.5, evict_base.7);
+        let _ = evict_base.7;
         peak_pending_jobs = peak_pending_jobs.max(self.core.machine().pending_jobs_snapshot());
         peak_pending_bytes = peak_pending_bytes.max(self.core.machine().reserved_bytes());
         report.peak_pending_jobs = peak_pending_jobs;
@@ -731,12 +729,40 @@ impl RadixKvManager {
             // `snap_tick_end`, publish nothing (structural pages stay).
             let has_swa = kv.n_swa_layers * kv.swa_layer_bytes > 0;
             let has_draft = drafter.is_some();
-            let clamps = super::kvcore::window::capture_clamps_required(
+            let mut snap_anchor = snap_anchor;
+            let mut snap_chain = snap_chain;
+            let mut snap_bidx = snap_bidx;
+            let mut snap_tick_end = snap_tick_end;
+            let mut clamps = super::kvcore::window::capture_clamps_required(
                 snap_tick_end,
                 aligned_len,
                 has_swa,
                 has_draft,
             );
+            if clamps {
+                // A full-page anchor whose SWA window was overwritten by the
+                // current capture horizon cannot be captured safely. Fall back
+                // to the last (partial) page anchor at the current aligned
+                // length, whose wrapped tail closure is still resident; this
+                // keeps completed conversations cacheable instead of dropping
+                // them entirely (e.g. 2160 tokens -> partial 2160 anchor rather
+                // than a clamped 2048 full-page anchor).
+                if tick_end > full_pages * KV_GLOBAL_PAGE {
+                    let partial_clamps = super::kvcore::window::capture_clamps_required(
+                        tick_end,
+                        aligned_len,
+                        has_swa,
+                        has_draft,
+                    );
+                    if !partial_clamps {
+                        snap_anchor = last_anchor;
+                        snap_chain = chain_keys.clone();
+                        snap_bidx = bidx_u32;
+                        snap_tick_end = tick_end;
+                        clamps = false;
+                    }
+                }
+            }
             let existing = self
                 .core
                 .machine()
@@ -744,7 +770,13 @@ impl RadixKvManager {
                 .values()
                 .find(|s| s.anchor_page == snap_anchor && s.token_end == snap_tick_end)
                 .map(|s| s.key);
-            if let Some(existing_key) = existing {
+            let existing_durable = existing.is_some_and(|key| {
+                self.core
+                    .machine()
+                    .snapped(key)
+                    .is_some_and(|s| s.loc.has_durable_disk())
+            });
+            if let Some(existing_key) = existing.filter(|_| existing_durable) {
                 // Committed snapshots are immutable: tier/priority is part of
                 // the snapshot key binding and DB row, so a later insert at a
                 // different tier must never rewrite the existing record. Only
@@ -760,7 +792,7 @@ impl RadixKvManager {
                         let mut pending = Vec::new();
                         let mut deps = Vec::new();
                         let snap_rec = self.core.machine().snapped(existing_key).cloned();
-                        let (chain, snap_tick_end) = match snap_rec
+                        let (chain, snap_te) = match snap_rec
                             .as_ref()
                             .and_then(|s| self.core.machine().chain_of(s.anchor_page).map(|c| (c, s.token_end)))
                         {
@@ -772,8 +804,8 @@ impl RadixKvManager {
                         if let Err(e) = self.build_draft_tail_blocks(
                             df,
                             &chain,
-                            snap_tick_end,
-                            snap_tick_end,
+                            snap_te,
+                            snap_te,
                             dflash_slot,
                             stream,
                             &mut pending,
@@ -797,6 +829,13 @@ impl RadixKvManager {
                 self.core.machine_mut().bump_version();
                 self.restore_gpu_slots(&resident_pages);
                 return Ok(());
+            }
+            if let Some(stale_key) = existing.filter(|_| !existing_durable) {
+                // A previously rejected snapshot is retained in memory only
+                // (loc.disk=None); it must not shadow a later retry once
+                // capacity/closure conditions allow durable admission.
+                self.core.machine_mut().snaps.remove(&stale_key);
+                self.core.machine_mut().snap_closure_expected.remove(&stale_key);
             }
             if clamps {
                 return Ok(());

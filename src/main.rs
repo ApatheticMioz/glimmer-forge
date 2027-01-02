@@ -434,8 +434,16 @@ fn run() -> Result<()> {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| p.to_string_lossy().into_owned())
             };
-            let lora_fingerprints: Vec<(String, f32)> =
-                lora_specs.iter().map(|spec| (file_name(&spec.path), spec.scale)).collect();
+            let lora_fingerprints: Vec<(String, f32, u128)> = lora_specs
+                .iter()
+                .map(|spec| -> Result<(String, f32, u128)> {
+                    Ok((
+                        file_name(&spec.path),
+                        spec.scale,
+                        crate::radix::hash_file_content(&spec.path)?,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
             // A projection changes the cached KV just like an adapter does,
             // and its identity is the whole-file content hash (not the
             // file name): editing the vector file in place must not reuse
